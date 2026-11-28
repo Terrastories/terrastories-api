@@ -111,6 +111,44 @@ describe('post-restore CLI', () => {
     after.close();
   });
 
+  it('sqlite: a rerun without --allow-unrelated-lineage is refused when only the claim entries an override run copied are left', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-drill-pr-'));
+    const restoredFile = path.join(dir, 'restored.db');
+    const frozenFile = path.join(dir, 'frozen.db');
+    const restored = makeDb(restoredFile, 1);
+    // An audit-empty backup: a documented reason for the override.
+    restored.exec('DELETE FROM audit_entries');
+    restored.close();
+    const frozen = makeDb(frozenFile, 0);
+    frozen.exec(`
+      INSERT INTO users (id, is_active, role) VALUES (9, 1, 'admin');
+      INSERT INTO audit_entries (id, community_id, action, actor_id, resource_type, resource_ids, outcome) VALUES (5, 1, 'claim_token.consume', 9, 'claim_token', '[5,9]', 'success');
+    `);
+    frozen.close();
+    const args = [
+      'sqlite',
+      restoredFile,
+      '--replay-from',
+      frozenFile,
+      '--after-audit-id',
+      '0',
+    ];
+    const override = run([...args, '--allow-unrelated-lineage']);
+    expect(override.status, override.stderr).toBe(0);
+    const between = new Sqlite(restoredFile);
+    // The claim of an account the backup has no row for: copied, actor nulled.
+    expect(
+      between.prepare('SELECT id, actor_id FROM audit_entries').all()
+    ).toEqual([{ id: 5, actor_id: null }]);
+    between.close();
+    const rerun = run(args);
+    expect(rerun.status).toBe(2);
+    expect(rerun.stderr).toContain(
+      'no audit entries besides successful claim entries'
+    );
+    expect(rerun.stderr).toContain('No account rows were changed');
+  });
+
   it('sqlite: a refused replay still purges credentials and changes no account rows', () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-drill-pr-'));
     const restored = makeDb(path.join(dir, 'restored.db'), 1);

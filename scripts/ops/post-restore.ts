@@ -191,13 +191,21 @@ export const COMMUNITY_AUTHORITY_COLUMNS = [
 const AUDIT_SCRUBBED = ['ip_address', 'user_agent'];
 
 /**
+ * A successful claim entry can never anchor the lineage: the claim history
+ * replay below copies every one of them from the frozen database, with the
+ * actor, or nulled and put back on a rerun, so each equals the frozen row by
+ * construction. `REPLAYABLE_CLAIM_SQL` is the same test for SQL.
+ */
+const REPLAYABLE_CLAIM_SQL =
+  "action IS 'claim_token.consume' AND outcome IS 'success'";
+
+/**
  * A successful claim entry with no actor is not application history: the
  * application always records the claiming account. It is what the claim
  * history replay below writes when that account was created after the backup
- * and has no restored row. `REPLAYED_CLAIM_SQL` is the same test for SQL.
+ * and has no restored row, so the newest restored entry is compared without
+ * `actor_id` when it is one.
  */
-const REPLAYED_CLAIM_SQL =
-  "action IS 'claim_token.consume' AND outcome IS 'success' AND actor_id IS NULL";
 const isReplayedClaim = (row: Record<string, unknown>) =>
   row.action === 'claim_token.consume' &&
   row.outcome === 'success' &&
@@ -212,17 +220,73 @@ const canon = (row: unknown, exclude: string[] = []): string =>
   );
 
 /**
+ * Whether the frozen database holds a restored community deprovisioned since
+ * the backup: the one change the application makes to a slug. Deprovisioning
+ * an unclaimed empty community (admin.repository.ts,
+ * deprovisionCommunityAtomically) deactivates the row, sets deprovisioned_at,
+ * renames the slug to the first free `deprovisioned-<id>` or
+ * `deprovisioned-<id>-<n>`, and writes a successful
+ * `system.community.deprovision` system entry naming the community (a
+ * refused attempt is audited as a failure and changes nothing). Every mark
+ * must be there: without them a different slug is a different community.
+ * `backupRow` is the restored community, `frozenRow` the frozen one (both
+ * `(id, slug, created_at)`).
+ */
+function deprovisionedSinceBackup(
+  frozen: Database.Database,
+  backupRow: Record<string, unknown>,
+  frozenRow: Record<string, unknown>
+): boolean {
+  // The community itself (id, created_at) must still be the same.
+  if (canon(frozenRow, ['slug']) !== canon(backupRow, ['slug'])) return false;
+  const id = Number(frozenRow.id);
+  const marks = frozen
+    .prepare('SELECT is_active, deprovisioned_at FROM communities WHERE id = ?')
+    .get(frozenRow.id) as
+    | { is_active: unknown; deprovisioned_at: unknown }
+    | undefined;
+  if (
+    !marks ||
+    (marks.is_active !== 0 && marks.is_active !== 0n) ||
+    marks.deprovisioned_at === null ||
+    marks.deprovisioned_at === undefined ||
+    typeof frozenRow.slug !== 'string' ||
+    !new RegExp(`^deprovisioned-${id}(?:-\\d+)?$`).test(frozenRow.slug)
+  )
+    return false;
+  const entries = frozen
+    .prepare(
+      "SELECT resource_ids FROM audit_entries WHERE action = 'system.community.deprovision' AND resource_type = 'system' AND outcome = 'success'"
+    )
+    .all() as Array<{ resource_ids: unknown }>;
+  return entries.some((entry) => {
+    let ids: unknown = entry.resource_ids;
+    if (typeof ids === 'string') {
+      try {
+        ids = JSON.parse(ids);
+      } catch {
+        return false;
+      }
+    }
+    return (Array.isArray(ids) ? ids : [ids]).includes(id);
+  });
+}
+
+/**
  * Lineage check (fail closed, before any write): the restored backup must be
  * an ancestor of the frozen database. Matching on id/created_at alone is not
  * enough: a frozen database of a different lineage (for example Rails-derived,
- * keeping source ids and created_at) can reuse the same tuples. Requires the
- * restored database's newest audit row to exist identically (all columns) in
- * the frozen one, its newest user (id, created_at) to exist there, and every
- * restored community (id, slug, created_at) to exist there. Without audit rows
- * only the users/communities checks run. On a rerun the newest entry can be
- * the claim entry an earlier replay copied with its actor dropped: that entry
- * is compared without `actor_id` and cannot anchor the lineage, so the newest
- * entry no replay wrote is compared as well.
+ * keeping source ids and created_at) can reuse the same tuples. Requires:
+ * the restored database's newest audit row to exist identically (all columns)
+ * in the frozen one; its newest audit row that is not a successful claim
+ * (there must be one) to exist there as well, because the claim history
+ * replay copies or actor-restores those and they match by construction; its
+ * newest user (id, created_at) to exist there; and every restored community
+ * (id, slug, created_at) to exist there, unless only its slug changed by a
+ * deprovision the frozen database records. A restored database with no audit
+ * rows, or none but successful claims, cannot be anchored. On a rerun the
+ * newest entry can be the claim entry an earlier replay copied with its actor
+ * dropped: that entry is compared without `actor_id`.
  */
 function checkLineage(
   frozen: Database.Database,
@@ -258,17 +322,24 @@ function checkLineage(
       diverged.push(
         `newest restored audit entry ${newestAudit.id} is absent or different in the frozen database`
       );
-    if (replayed) {
-      const anchor = restored
-        .prepare(
-          `SELECT * FROM audit_entries WHERE NOT (${REPLAYED_CLAIM_SQL}) ORDER BY id DESC LIMIT 1`
-        )
-        .get() as Record<string, unknown> | undefined;
-      if (anchor && differs(anchor, AUDIT_SCRUBBED))
-        diverged.push(
-          `restored audit entry ${anchor.id} (the newest one no replay wrote) is absent or different in the frozen database`
-        );
-    }
+    // The lineage rests on the newest entry no replay can write or alter:
+    // not a successful claim, whether or not an earlier replay copied it.
+    const anchor = restored
+      .prepare(
+        `SELECT * FROM audit_entries WHERE NOT (${REPLAYABLE_CLAIM_SQL}) ORDER BY id DESC LIMIT 1`
+      )
+      .get() as Record<string, unknown> | undefined;
+    if (!anchor)
+      diverged.push(
+        'restored database has no audit entries besides successful claim entries, so lineage cannot be anchored'
+      );
+    else if (
+      String(anchor.id) !== String(newestAudit.id) &&
+      differs(anchor, AUDIT_SCRUBBED)
+    )
+      diverged.push(
+        `restored audit entry ${anchor.id} (the newest one no replay wrote) is absent or different in the frozen database`
+      );
   }
   const newestUser = restored
     .prepare(
@@ -292,7 +363,16 @@ function checkLineage(
   );
   for (const c of communities) {
     const same = frozenCommunity.get((c as { id: number }).id);
-    if (!same || canon(same) !== canon(c))
+    // A different slug is accepted for one recorded lifecycle change only.
+    if (
+      !same ||
+      (canon(same) !== canon(c) &&
+        !deprovisionedSinceBackup(
+          frozen,
+          c as Record<string, unknown>,
+          same as Record<string, unknown>
+        ))
+    )
       diverged.push(
         `community ${(c as { id: number }).id} (id, slug, created_at) differs in the frozen database`
       );

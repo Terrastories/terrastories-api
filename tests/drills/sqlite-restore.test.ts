@@ -27,6 +27,7 @@ import Sqlite from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { sql } from 'drizzle-orm';
+import { AdminRepository } from '../../src/repositories/admin.repository.js';
 import { communityUnclaimedAndEmptySql } from '../../src/repositories/bootstrap.repository.js';
 import { CommunitySovereigntyRepository } from '../../src/repositories/community-sovereignty.repository.js';
 import { createHonoApp } from '../../src/hono-app.js';
@@ -1594,6 +1595,404 @@ describe('SQLite field-kit restore drill (#136)', () => {
     } finally {
       removeClaim(LATE_CLAIMED);
       removeClaim(CLAIMED);
+    }
+  });
+
+  // --allow-unrelated-lineage is the documented, dangerous way through when
+  // the lineage cannot be proven. What that replay writes into the restored
+  // database must not turn the next run, without the override, into a
+  // verified lineage.
+  const OVERRIDE = { allowUnrelatedLineage: true };
+  /** A successful claim entry written by an account the backup already holds. */
+  const claimByExisting = (communityId: number, actorId: number) =>
+    Number(
+      live
+        .prepare(
+          "INSERT INTO audit_entries (community_id, actor_id, action, resource_type, resource_ids, outcome, created_at) VALUES (?, ?, 'claim_token.consume', 'claim_token', '[]', 'success', ?)"
+        )
+        .run(communityId, actorId, Date.now()).lastInsertRowid
+    );
+  /**
+   * A restored copy of CLAIMED (present in the backup) and its claim after the
+   * backup: by `claimant` 'late' (an account created after the backup, so the
+   * replayed copy is nulled) or 'existing' (adminAlpha: the copy carries its
+   * actor).
+   */
+  const claimedCopy = (label: string, claimant: 'late' | 'existing') => {
+    const { db } = restore(label, true);
+    addCommunity(live, CLAIMED);
+    addCommunity(db, CLAIMED);
+    return {
+      db,
+      claim:
+        claimant === 'late'
+          ? claimAfterBackup(CLAIMED)
+          : {
+              claimant: ids.adminAlpha,
+              auditId: claimByExisting(CLAIMED, ids.adminAlpha),
+            },
+    };
+  };
+  /** The rerun without the override is refused for `reason` and changes nothing. */
+  const refusedWithoutOverride = (
+    db: Sqlite.Database,
+    reason: RegExp,
+    why = 'rerun without the override'
+  ) => {
+    const before = snapshotSqlite(db);
+    expect(() => replayAccountChanges(live, db, auditMarker), why).toThrow(
+      reason
+    );
+    expect(diffSnapshots(before, snapshotSqlite(db)), why).toEqual([]);
+  };
+  /** Nothing is left to anchor the lineage but successful claim entries. */
+  const NO_ANCHOR =
+    /no audit entries besides successful claim entries.*No account rows were changed/;
+  /** The backup's own newest entry (the anchor) is not the frozen one. */
+  const divergentAnchor = () =>
+    new RegExp(
+      `restored audit entry ${auditMarker} .*absent or different.*No account rows were changed`
+    );
+
+  it.each([
+    ['nulled', 'late'],
+    ['with its actor', 'existing'],
+  ] as const)(
+    'refuses a rerun without the override when the only restored audit entries are claim copies (%s)',
+    (_copy, claimant) => {
+      const { db, claim } = claimedCopy(
+        `lineage-claim-only-${claimant}`,
+        claimant
+      );
+      try {
+        // An audit-empty backup: a documented reason for the override.
+        db.prepare('DELETE FROM audit_entries').run();
+        const first = replayAccountChanges(live, db, auditMarker, OVERRIDE);
+        expect(first.lineage).toBe('skipped');
+        expect(first.reconciled.claim_audit).toEqual({
+          copied: 1,
+          skipped: 0,
+          actorsNulled: claimant === 'late' ? 1 : 0,
+        });
+        const entries = 'SELECT id, actor_id FROM audit_entries';
+        expect(db.prepare(entries).all()).toEqual([
+          {
+            id: claim.auditId,
+            actor_id: claimant === 'late' ? null : ids.adminAlpha,
+          },
+        ]);
+        refusedWithoutOverride(db, NO_ANCHOR);
+        if (claimant === 'late') {
+          // The operator re-creates the account and reruns with the override:
+          // the copy now carries its actor, and still anchors nothing.
+          recreate(db, 'users', claim.claimant);
+          expect(
+            replayAccountChanges(live, db, auditMarker, OVERRIDE).reconciled
+              .claim_audit
+          ).toEqual({ copied: 1, skipped: 0, actorsNulled: 0 });
+          expect(db.prepare(entries).all()).toEqual([
+            { id: claim.auditId, actor_id: claim.claimant },
+          ]);
+          refusedWithoutOverride(db, NO_ANCHOR, 'after the actor was put back');
+        }
+        // The override remains the only way through.
+        expect(
+          replayAccountChanges(live, db, auditMarker, OVERRIDE).lineage
+        ).toBe('skipped');
+      } finally {
+        removeClaim(CLAIMED);
+      }
+    }
+  );
+
+  it.each([
+    ['nulled', 'late'],
+    ['with its actor', 'existing'],
+  ] as const)(
+    'still refuses the divergent backup entry under a claim copy (%s)',
+    (_copy, claimant) => {
+      const { db, claim } = claimedCopy(
+        `lineage-claim-anchor-${claimant}`,
+        claimant
+      );
+      try {
+        // The backup's own newest entry is not the frozen database's (another
+        // lineage reusing the id): only the override replays past it, and the
+        // claim entry it copies becomes the newest restored one.
+        db.prepare(
+          "UPDATE audit_entries SET outcome = 'failure' WHERE id = ?"
+        ).run(auditMarker);
+        replayAccountChanges(live, db, auditMarker, OVERRIDE);
+        expect(
+          db.prepare('SELECT max(id) AS m FROM audit_entries').get()
+        ).toEqual({ m: claim.auditId });
+        refusedWithoutOverride(db, divergentAnchor());
+        if (claimant === 'late') {
+          recreate(db, 'users', claim.claimant);
+          replayAccountChanges(live, db, auditMarker, OVERRIDE);
+          expect(
+            db
+              .prepare('SELECT id, actor_id FROM audit_entries WHERE id = ?')
+              .get(claim.auditId)
+          ).toEqual({ id: claim.auditId, actor_id: claim.claimant });
+        }
+        // The copy matches the frozen database exactly, so only the anchor
+        // (the backup's own newest entry) can refuse it.
+        refusedWithoutOverride(db, divergentAnchor());
+      } finally {
+        removeClaim(CLAIMED);
+      }
+    }
+  );
+
+  it('accepts the communities deprovisioned after the backup and replays the other communities as before', async () => {
+    const { db } = restore('lineage-deprovisioned', true);
+    const EMPTY = 782;
+    const SUFFIXED = 783; // its base tombstone slug is taken by a legacy community
+    const SUPER = 784;
+    const legacy = `deprovisioned-${SUFFIXED}`;
+    const now = Date.now();
+    // Two empty unclaimed communities of the backup, and the super admin who
+    // deprovisions them.
+    for (const target of [live, db]) {
+      addCommunity(target, EMPTY);
+      addCommunity(target, SUFFIXED);
+      target
+        .prepare(
+          "INSERT INTO users (id, email, first_name, last_name, role, community_id, is_active, password_hash, created_at, updated_at) VALUES (?, 'drill-super@drill.test', 'S', 'A', 'super_admin', NULL, 1, 'x', ?, ?)"
+        )
+        .run(SUPER, now, now);
+    }
+    try {
+      live
+        .prepare(
+          "INSERT INTO communities (name, slug, locale, public_stories, is_active, created_at, updated_at) VALUES (?, ?, 'en', 0, 1, ?, ?)"
+        )
+        .run(legacy, legacy, now, now);
+      const repository = new AdminRepository(drizzle(live));
+      const deprovision = (communityId: number) =>
+        repository.deprovisionCommunityAtomically({
+          actorId: SUPER,
+          communityId,
+          now: new Date(),
+        });
+      // The real path (admin.repository.ts deprovisionCommunityAtomically).
+      expect(await deprovision(EMPTY)).toEqual({ outcome: 'deprovisioned' });
+      expect(await deprovision(SUFFIXED)).toEqual({
+        outcome: 'deprovisioned',
+      });
+      const slugs = `SELECT id, slug FROM communities WHERE id IN (${EMPTY}, ${SUFFIXED}) ORDER BY id`;
+      expect(live.prepare(slugs).all()).toEqual([
+        { id: EMPTY, slug: `deprovisioned-${EMPTY}` },
+        { id: SUFFIXED, slug: `${legacy}-2` },
+      ]);
+      expect(db.prepare(slugs).all()).toEqual([
+        { id: EMPTY, slug: `claimed-${EMPTY}` },
+        { id: SUFFIXED, slug: `claimed-${SUFFIXED}` },
+      ]);
+
+      const result = replayAccountChanges(live, db, auditMarker);
+      expect(result.lineage).toBe('verified');
+      // The account and authority changes of the other communities replay as
+      // before.
+      expect(result.replayed).toEqual(
+        expect.arrayContaining([ids.viewerAlpha, ids.adminAlpha])
+      );
+      expect(
+        db
+          .prepare('SELECT is_active FROM users WHERE id = ?')
+          .get(ids.viewerAlpha)
+      ).toEqual({ is_active: 0 });
+      expect(result.reconciled.community_sovereignty_requests).toMatchObject({
+        copied: 1,
+        skipped: 0,
+      });
+      expect(result.reconciled.community_stewards).toMatchObject({
+        copied: 0,
+        skipped: 0,
+      });
+      // The deprovisioning itself (the withdrawal flags) is replayed too,
+      // and nothing else in the communities changed.
+      expect(result.communitiesUpdated).toEqual([EMPTY, SUFFIXED]);
+      const flags =
+        'SELECT id, is_active, deprovisioned_at FROM communities WHERE id IN (?, ?) ORDER BY id';
+      expect(db.prepare(flags).all(EMPTY, SUFFIXED)).toEqual(
+        live.prepare(flags).all(EMPTY, SUFFIXED)
+      );
+    } finally {
+      live
+        .prepare(
+          "DELETE FROM audit_entries WHERE action = 'system.community.deprovision'"
+        )
+        .run();
+      live.prepare('DELETE FROM users WHERE id = ?').run(SUPER);
+      live
+        .prepare('DELETE FROM communities WHERE id IN (?, ?) OR slug = ?')
+        .run(EMPTY, SUFFIXED, legacy);
+    }
+  });
+
+  it('refuses a changed community slug that is not a recorded deprovision', () => {
+    const { db } = restore('lineage-deprovision-forged', true);
+    const saved = live
+      .prepare(
+        'SELECT slug, is_active, deprovisioned_at, created_at FROM communities WHERE id = ?'
+      )
+      .get(ids.beta) as {
+      slug: string;
+      is_active: number;
+      deprovisioned_at: number | null;
+      created_at: number;
+    };
+    const base = `deprovisioned-${ids.beta}`;
+    const now = Date.now();
+    const restoreBeta = () => {
+      live
+        .prepare(
+          'UPDATE communities SET slug = ?, is_active = ?, deprovisioned_at = ?, created_at = ? WHERE id = ?'
+        )
+        .run(
+          saved.slug,
+          saved.is_active,
+          saved.deprovisioned_at,
+          saved.created_at,
+          ids.beta
+        );
+      live
+        .prepare(
+          "DELETE FROM audit_entries WHERE action = 'system.community.deprovision'"
+        )
+        .run();
+    };
+    /** How the frozen database holds beta: its row, and a deprovision audit entry if any. */
+    const frozenHolds = (
+      slug: string,
+      isActive: number,
+      deprovisionedAt: number | null,
+      entry?: [outcome: string, resourceType: string, resourceIds: string]
+    ) => {
+      live
+        .prepare(
+          'UPDATE communities SET slug = ?, is_active = ?, deprovisioned_at = ?, created_at = ? WHERE id = ?'
+        )
+        .run(slug, isActive, deprovisionedAt, saved.created_at, ids.beta);
+      if (entry)
+        live
+          .prepare(
+            "INSERT INTO audit_entries (actor_id, action, resource_type, resource_ids, outcome, created_at) VALUES (?, 'system.community.deprovision', ?, ?, ?, ?)"
+          )
+          .run(ids.adminAlpha, entry[1], entry[2], entry[0], now);
+    };
+    const recorded = (slug = base) =>
+      frozenHolds(slug, 0, now, [
+        'success',
+        'system',
+        JSON.stringify([ids.beta]),
+      ]);
+    /** Each leaves out or forges one mark of the recorded deprovision. */
+    const forgeries: Array<[string, () => void]> = [
+      [
+        'a renamed, still active community',
+        () => frozenHolds('renamed', 1, null),
+      ],
+      ['a tombstone without its audit entry', () => frozenHolds(base, 0, now)],
+      [
+        'a tombstone whose deprovision was refused',
+        () =>
+          frozenHolds(base, 0, now, [
+            'failure',
+            'system',
+            JSON.stringify([ids.beta]),
+          ]),
+      ],
+      [
+        'a tombstone whose entry is not a system entry',
+        () =>
+          frozenHolds(base, 0, now, [
+            'success',
+            'community',
+            JSON.stringify([ids.beta]),
+          ]),
+      ],
+      [
+        'a tombstone whose entry names another community',
+        () =>
+          frozenHolds(base, 0, now, [
+            'success',
+            'system',
+            JSON.stringify([ids.alpha]),
+          ]),
+      ],
+      [
+        'a tombstone whose entry is unreadable',
+        () => frozenHolds(base, 0, now, ['success', 'system', '[not json']),
+      ],
+      ['a tombstone slug of another id', () => recorded(`${base}0`)],
+      [
+        'a tombstone slug with a suffix that is not a number',
+        () => recorded(`${base}-x`),
+      ],
+      [
+        'a tombstone slug on an active community',
+        () =>
+          frozenHolds(base, 1, now, [
+            'success',
+            'system',
+            JSON.stringify([ids.beta]),
+          ]),
+      ],
+      [
+        'a tombstone slug without the deprovision mark',
+        () =>
+          frozenHolds(base, 0, null, [
+            'success',
+            'system',
+            JSON.stringify([ids.beta]),
+          ]),
+      ],
+      [
+        'a recorded deprovision of a community with another created_at',
+        () => {
+          recorded();
+          live
+            .prepare(
+              'UPDATE communities SET created_at = created_at + 1 WHERE id = ?'
+            )
+            .run(ids.beta);
+        },
+      ],
+    ];
+    const differs = new RegExp(
+      `community ${ids.beta} .*differs.*No account rows were changed`
+    );
+    try {
+      for (const [forgery, forge] of forgeries) {
+        forge();
+        try {
+          refusedWithoutOverride(db, differs, forgery);
+        } finally {
+          restoreBeta();
+        }
+      }
+      // The marks on the restored side alone prove nothing either.
+      db.prepare(
+        'UPDATE communities SET slug = ?, is_active = 0, deprovisioned_at = ? WHERE id = ?'
+      ).run(base, now, ids.beta);
+      refusedWithoutOverride(
+        db,
+        differs,
+        'a restored community that merely looks deprovisioned'
+      );
+      db.prepare(
+        'UPDATE communities SET slug = ?, is_active = 1, deprovisioned_at = NULL WHERE id = ?'
+      ).run(saved.slug, ids.beta);
+      // Control: the same tombstone is accepted once its entry is recorded.
+      recorded(`${base}-3`);
+      expect(replayAccountChanges(live, db, auditMarker).lineage).toBe(
+        'verified'
+      );
+    } finally {
+      restoreBeta();
     }
   });
 });

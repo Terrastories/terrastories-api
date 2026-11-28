@@ -130,7 +130,10 @@ export interface ReplayResult {
     string,
     { copied: number; skipped: number; actorsNulled: number }
   >;
-  /** Communities whose enable/withdrawal flags were copied from the frozen database. */
+  /**
+   * Communities whose enable/withdrawal flags were copied from the frozen
+   * database, with the tombstone slug of one deprovisioned since the backup.
+   */
   communitiesUpdated: number[];
 }
 
@@ -215,9 +218,23 @@ const canon = (row: unknown, exclude: string[] = []): string =>
   JSON.stringify(
     Object.entries(row as Record<string, unknown>)
       .filter(([k]) => !exclude.includes(k))
-      .map(([k, v]) => [k, typeof v === 'bigint' ? v.toString() : v])
+      // JSON has no BigInt: an integer stays apart from text reading the same.
+      .map(([k, v]) => [
+        k,
+        typeof v === 'bigint' ? ['integer', v.toString()] : v,
+      ])
       .sort(([a], [b]) => String(a).localeCompare(String(b)))
   );
+
+/**
+ * A read whose integers come back as BigInt. Every row compared between the
+ * two databases is read this way on both sides: as numbers, two 64-bit
+ * integers one apart (2^53 and 2^53 + 1) are one value, so a differing
+ * timestamp or id would compare equal.
+ */
+const exact = <BindParameters extends unknown[] | {}, Result>(
+  statement: Database.Statement<BindParameters, Result>
+) => statement.safeIntegers(true);
 
 /**
  * The suffix of a tombstone slug `deprovisionCommunityAtomically` can write:
@@ -230,7 +247,7 @@ const TOMBSTONE_SLUG_SUFFIX = '(?:-(?:2|[3-9]|[1-9]\\d|100))?';
  * Whether a `system.community.deprovision` entry names `id` alone, the way
  * the writer stores it (`'[<id>]'`): one id, in an array.
  */
-function namesOnly(entry: { resource_ids: unknown }, id: number): boolean {
+function namesOnly(entry: { resource_ids: unknown }, id: bigint): boolean {
   if (typeof entry.resource_ids !== 'string') return false;
   let ids: unknown;
   try {
@@ -238,7 +255,14 @@ function namesOnly(entry: { resource_ids: unknown }, id: number): boolean {
   } catch {
     return false;
   }
-  return Array.isArray(ids) && ids.length === 1 && ids[0] === id;
+  // JSON.parse returns a number, which reproduces the stored integer only
+  // while it is a safe one: beyond 2^53 it may stand for either of two ids.
+  return (
+    Array.isArray(ids) &&
+    ids.length === 1 &&
+    Number.isSafeInteger(ids[0]) &&
+    BigInt(ids[0]) === id
+  );
 }
 
 /**
@@ -254,8 +278,8 @@ function namesOnly(entry: { resource_ids: unknown }, id: number): boolean {
  * and changes nothing). Every mark must be there: without them a different
  * slug is a different community, and an entry that merely names the
  * community, or was recorded at another time, proves nothing.
- * `backupRow` is the restored community, `frozenRow` the frozen one (both
- * `(id, slug, created_at)`).
+ * `backupRow` is the restored community, `frozenRow` the frozen one; each
+ * carries at least `id`, `slug` and `created_at`.
  */
 function deprovisionedSinceBackup(
   frozen: Database.Database,
@@ -263,41 +287,41 @@ function deprovisionedSinceBackup(
   frozenRow: Record<string, unknown>
 ): boolean {
   // The community itself (id, created_at) must still be the same.
-  if (canon(frozenRow, ['slug']) !== canon(backupRow, ['slug'])) return false;
-  const id = Number(frozenRow.id);
-  const marks = frozen
-    .prepare('SELECT is_active, deprovisioned_at FROM communities WHERE id = ?')
-    .get(frozenRow.id) as
-    | { is_active: unknown; deprovisioned_at: unknown }
+  const identity = (row: Record<string, unknown>) =>
+    canon({ id: row.id, created_at: row.created_at });
+  if (identity(frozenRow) !== identity(backupRow)) return false;
+  // Integers are read as BigInt and compared as such. As numbers, 2^53 and
+  // 2^53 + 1 are one value: an entry recorded at another time would pass for
+  // one recorded at deprovisioned_at.
+  const marks = exact(
+    frozen.prepare(
+      'SELECT id, is_active, deprovisioned_at FROM communities WHERE id = ?'
+    )
+  ).get(frozenRow.id) as
+    | { id: unknown; is_active: unknown; deprovisioned_at: unknown }
     | undefined;
   if (
     !marks ||
-    (marks.is_active !== 0 && marks.is_active !== 0n) ||
-    !(
-      typeof marks.deprovisioned_at === 'number' ||
-      typeof marks.deprovisioned_at === 'bigint'
-    ) ||
+    typeof marks.id !== 'bigint' ||
+    marks.is_active !== 0n ||
+    typeof marks.deprovisioned_at !== 'bigint' ||
     typeof frozenRow.slug !== 'string' ||
-    !new RegExp(`^deprovisioned-${id}${TOMBSTONE_SLUG_SUFFIX}$`).test(
+    !new RegExp(`^deprovisioned-${marks.id}${TOMBSTONE_SLUG_SUFFIX}$`).test(
       frozenRow.slug
     )
   )
     return false;
-  const entries = frozen
-    .prepare(
+  const id = marks.id;
+  const deprovisionedAt = marks.deprovisioned_at;
+  const entries = exact(
+    frozen.prepare(
       "SELECT resource_ids, created_at FROM audit_entries WHERE community_id IS NULL AND action = 'system.community.deprovision' AND resource_type = 'system' AND outcome = 'success'"
     )
-    .all() as Array<{ resource_ids: unknown; created_at: unknown }>;
-  // A column holding anything but an integer never matches: Number() would
-  // turn NULL or '' into 0.
-  const stamp = (value: unknown) =>
-    typeof value === 'number' || typeof value === 'bigint'
-      ? Number(value)
-      : NaN;
-  const deprovisionedAt = Number(marks.deprovisioned_at);
+  ).all() as Array<{ resource_ids: unknown; created_at: unknown }>;
+  // Only an integer equal to deprovisioned_at matches: NULL, text or a real
+  // is never a BigInt.
   return entries.some(
-    (entry) =>
-      stamp(entry.created_at) === deprovisionedAt && namesOnly(entry, id)
+    (entry) => entry.created_at === deprovisionedAt && namesOnly(entry, id)
   );
 }
 
@@ -323,9 +347,9 @@ function checkLineage(
   restored: Database.Database
 ): 'verified' {
   const diverged: string[] = [];
-  const newestAudit = restored
-    .prepare('SELECT * FROM audit_entries ORDER BY id DESC LIMIT 1')
-    .get() as Record<string, unknown> | undefined;
+  const newestAudit = exact(
+    restored.prepare('SELECT * FROM audit_entries ORDER BY id DESC LIMIT 1')
+  ).get() as Record<string, unknown> | undefined;
   if (!newestAudit) {
     // Nothing anchors the lineage: users and communities alone can collide
     // across lineages, so refuse unless the operator overrides.
@@ -337,9 +361,9 @@ function checkLineage(
     // ip_address/user_agent (scrubExpiredAuditNetworkMetadata in
     // audit-entry.repository.ts), so compare the immutable columns only.
     const differs = (row: Record<string, unknown>, exclude: string[]) => {
-      const same = frozen
-        .prepare('SELECT * FROM audit_entries WHERE id = ?')
-        .get(row.id);
+      const same = exact(
+        frozen.prepare('SELECT * FROM audit_entries WHERE id = ?')
+      ).get(row.id);
       return !same || canon(same, exclude) !== canon(row, exclude);
     };
     const replayed = isReplayedClaim(newestAudit);
@@ -354,11 +378,11 @@ function checkLineage(
       );
     // The lineage rests on the newest entry no replay can write or alter:
     // not a successful claim, whether or not an earlier replay copied it.
-    const anchor = restored
-      .prepare(
+    const anchor = exact(
+      restored.prepare(
         `SELECT * FROM audit_entries WHERE NOT (${REPLAYABLE_CLAIM_SQL}) ORDER BY id DESC LIMIT 1`
       )
-      .get() as Record<string, unknown> | undefined;
+    ).get() as Record<string, unknown> | undefined;
     if (!anchor)
       diverged.push(
         'restored database has no audit entries besides successful claim entries, so lineage cannot be anchored'
@@ -371,40 +395,36 @@ function checkLineage(
         `restored audit entry ${anchor.id} (the newest one no replay wrote) is absent or different in the frozen database`
       );
   }
-  const newestUser = restored
-    .prepare(
+  const newestUser = exact(
+    restored.prepare(
       'SELECT id, created_at FROM users ORDER BY created_at DESC, id DESC LIMIT 1'
     )
-    .get() as { id: number; created_at: unknown } | undefined;
+  ).get() as { id: bigint; created_at: unknown } | undefined;
   if (newestUser) {
-    const same = frozen
-      .prepare('SELECT id, created_at FROM users WHERE id = ?')
-      .get(newestUser.id);
+    const same = exact(
+      frozen.prepare('SELECT id, created_at FROM users WHERE id = ?')
+    ).get(newestUser.id);
     if (!same || canon(same) !== canon(newestUser))
       diverged.push(
         `newest restored user ${newestUser.id} (id, created_at) differs in the frozen database`
       );
   }
-  const communities = restored
-    .prepare('SELECT id, slug, created_at FROM communities')
-    .all();
-  const frozenCommunity = frozen.prepare(
-    'SELECT id, slug, created_at FROM communities WHERE id = ?'
+  const communities = exact(
+    restored.prepare('SELECT id, slug, created_at FROM communities')
+  ).all() as Array<Record<string, unknown>>;
+  const frozenCommunity = exact(
+    frozen.prepare('SELECT id, slug, created_at FROM communities WHERE id = ?')
   );
   for (const c of communities) {
-    const same = frozenCommunity.get((c as { id: number }).id);
+    const same = frozenCommunity.get(c.id);
     // A different slug is accepted for one recorded lifecycle change only.
     if (
       !same ||
       (canon(same) !== canon(c) &&
-        !deprovisionedSinceBackup(
-          frozen,
-          c as Record<string, unknown>,
-          same as Record<string, unknown>
-        ))
+        !deprovisionedSinceBackup(frozen, c, same as Record<string, unknown>))
     )
       diverged.push(
-        `community ${(c as { id: number }).id} (id, slug, created_at) differs in the frozen database`
+        `community ${c.id} (id, slug, created_at) differs in the frozen database`
       );
   }
   if (diverged.length > 0)
@@ -463,14 +483,14 @@ export function replayAccountChanges(
   // restored account rows directly, on every security-relevant column.
   const cols0 = ACCOUNT_AUTHORITY_COLUMNS.join(', ');
   const selectAll = `SELECT id, created_at, ${cols0} FROM users`;
-  const frozenRows = frozen.prepare(selectAll).all() as Array<
+  const frozenRows = exact(frozen.prepare(selectAll)).all() as Array<
     Record<string, unknown>
   >;
   const frozenIds = new Set(frozenRows.map((r) => Number(r.id)));
   const restoredById = new Map(
-    (restored.prepare(selectAll).all() as Array<Record<string, unknown>>).map(
-      (r) => [Number(r.id), r]
-    )
+    (
+      exact(restored.prepare(selectAll)).all() as Array<Record<string, unknown>>
+    ).map((r) => [Number(r.id), r])
   );
   // Fail closed on a reused id: an earlier restore can roll the sequence back,
   // so the same id may name different people in the two databases. Match on id
@@ -702,8 +722,10 @@ export function replayAccountChanges(
       const putAudit = restored.prepare(
         `INSERT INTO audit_entries (${auditCols.join(', ')}) VALUES (${auditCols.map((c) => '@' + c).join(', ')})`
       );
-      const restoredEntry = restored.prepare(
-        `SELECT ${auditCols.join(', ')} FROM audit_entries WHERE id = ?`
+      const restoredEntry = exact(
+        restored.prepare(
+          `SELECT ${auditCols.join(', ')} FROM audit_entries WHERE id = ?`
+        )
       );
       const setActor = restored.prepare(
         'UPDATE audit_entries SET actor_id = ? WHERE id = ?'
@@ -714,11 +736,11 @@ export function replayAccountChanges(
       // maximum: on a rerun the entries an earlier replay copied, and those it
       // skipped because the community had no restored row yet, sit at or below
       // that maximum.
-      for (const r of frozen
-        .prepare(
+      for (const r of exact(
+        frozen.prepare(
           `SELECT ${auditCols.join(', ')} FROM audit_entries WHERE action = 'claim_token.consume' AND outcome = 'success'`
         )
-        .all() as Array<Record<string, unknown>>) {
+      ).all() as Array<Record<string, unknown>>) {
         const earlier = restoredEntry.get(r.id) as
           | Record<string, unknown>
           | undefined;
@@ -753,29 +775,82 @@ export function replayAccountChanges(
       }
       result.reconciled.claim_audit = tally;
     }
-    // Community enable/withdrawal flags.
+    // Community enable/withdrawal flags, and the tombstone slug of a community
+    // deprovisioned since the backup (deprovisionedSinceBackup). The
+    // deprovision frees the old slug: a community created since can hold it in
+    // the frozen database alone, and the operator re-creates that community
+    // after this replay, against the unique slug index.
     const cc = COMMUNITY_AUTHORITY_COLUMNS.join(', ');
+    const communityRow = `SELECT id, slug, created_at, ${cc} FROM communities`;
     const setC = restored.prepare(
-      `UPDATE communities SET ${COMMUNITY_AUTHORITY_COLUMNS.map((c) => `${c} = @${c}`).join(', ')} WHERE id = @id`
+      `UPDATE communities SET ${[...COMMUNITY_AUTHORITY_COLUMNS, 'slug'].map((c) => `${c} = @${c}`).join(', ')} WHERE id = @id`
     );
     const restoredCommunities = new Map(
       (
-        restored.prepare(`SELECT id, ${cc} FROM communities`).all() as Array<
+        exact(restored.prepare(communityRow)).all() as Array<
           Record<string, unknown>
         >
       ).map((r) => [Number(r.id), r])
     );
-    for (const fc of frozen
-      .prepare(`SELECT id, ${cc} FROM communities`)
-      .all() as Array<Record<string, unknown>>) {
+    const frozenCommunities = exact(
+      frozen.prepare(communityRow)
+    ).all() as Array<Record<string, unknown>>;
+    const tombstones = new Map<number, string>(); // community id -> slug to copy
+    for (const fc of frozenCommunities) {
       const rc = restoredCommunities.get(Number(fc.id));
       if (
         rc &&
-        COMMUNITY_AUTHORITY_COLUMNS.some((c) => !Object.is(fc[c], rc[c]))
-      ) {
-        setC.run(fc);
-        result.communitiesUpdated.push(Number(fc.id));
+        typeof fc.slug === 'string' &&
+        fc.slug !== rc.slug &&
+        deprovisionedSinceBackup(frozen, rc, fc)
+      )
+        tombstones.set(Number(fc.id), fc.slug);
+    }
+    // Two passes. A restored community can still hold the tombstone slug
+    // another one is about to receive: one named like that tombstone, itself
+    // deprovisioned since (the writer takes the first free candidate, so that
+    // slug was freed first). Each such holder moves to a temporary slug before
+    // any final one is applied. A holder that keeps its slug would be two
+    // communities of the frozen database on one slug, which its unique index
+    // forbids: refused, like every other conflict, before anything is kept.
+    const holderOf = new Map<string, number>(); // restored slug -> community id
+    for (const [id, rc] of restoredCommunities)
+      if (typeof rc.slug === 'string') holderOf.set(rc.slug, id);
+    const slugTaken = restored.prepare(
+      'SELECT 1 FROM communities WHERE slug = ? LIMIT 1'
+    );
+    const stageSlug = restored.prepare(
+      'UPDATE communities SET slug = @t WHERE id = @id'
+    );
+    const finalSlugs = new Set(tombstones.values());
+    const temporarySlug = (id: number) => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const t = `restore-slug ${nextToken()} ${id}`;
+        if (!finalSlugs.has(t) && !slugTaken.get(t)) return t;
       }
+      throw new Error('post-restore: no collision-free temporary found');
+    };
+    for (const [id, slug] of tombstones) {
+      const holder = holderOf.get(slug);
+      if (holder === undefined) continue;
+      if (!tombstones.has(holder))
+        throw new Error(
+          `post-restore: the tombstone slug ${slug} of community ${id} is held by community ${holder} in the restored database; no rows were changed.`
+        );
+      stageSlug.run({ id: holder, t: temporarySlug(holder) });
+    }
+    for (const fc of frozenCommunities) {
+      const id = Number(fc.id);
+      const rc = restoredCommunities.get(id);
+      if (!rc) continue;
+      const tombstone = tombstones.get(id);
+      if (
+        tombstone === undefined &&
+        !COMMUNITY_AUTHORITY_COLUMNS.some((c) => !Object.is(fc[c], rc[c]))
+      )
+        continue;
+      setC.run({ ...fc, slug: tombstone ?? rc.slug });
+      result.communitiesUpdated.push(id);
     }
     // Accounts created after the backup cannot be re-created here; report any
     // identifier a restored account still holds so the re-creation will not fail.

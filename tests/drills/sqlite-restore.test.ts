@@ -1237,12 +1237,17 @@ describe('SQLite field-kit restore drill (#136)', () => {
         sql`select ${communityUnclaimedAndEmptySql(communityId)} as v`
       ) as { v: number }
     ).v;
-  const addCommunity = (target: Sqlite.Database, id: number) =>
+  /** An unclaimed empty community; `name` equals `slug`, as the writer requires. */
+  const addCommunity = (
+    target: Sqlite.Database,
+    id: number,
+    slug: string = `claimed-${id}`
+  ) =>
     target
       .prepare(
         "INSERT INTO communities (id, name, slug, locale, public_stories, is_active, created_at, updated_at) VALUES (?, ?, ?, 'en', 0, 1, 1, 1)"
       )
-      .run(id, `claimed-${id}`, `claimed-${id}`);
+      .run(id, slug, slug);
   /** A claim by a new account: the consumed token, a sibling token the same account issued (superseded), and the audit entry. */
   const claimAfterBackup = (communityId: number) => {
     const now = Date.now();
@@ -1819,6 +1824,8 @@ describe('SQLite field-kit restore drill (#136)', () => {
       expect(db.prepare(flags).all(EMPTY, SUFFIXED)).toEqual(
         live.prepare(flags).all(EMPTY, SUFFIXED)
       );
+      // So is each tombstone slug.
+      expect(db.prepare(slugs).all()).toEqual(live.prepare(slugs).all());
     } finally {
       live
         .prepare(
@@ -2054,6 +2061,279 @@ describe('SQLite field-kit restore drill (#136)', () => {
       }
     } finally {
       restoreBeta();
+    }
+  });
+
+  it('refuses a tombstone whose audit entry is recorded one integer after deprovisioned_at, both beyond 2^53', () => {
+    const { db } = restore('lineage-deprovision-int64', true);
+    const saved = live
+      .prepare(
+        'SELECT slug, is_active, deprovisioned_at FROM communities WHERE id = ?'
+      )
+      .get(ids.beta) as {
+      slug: string;
+      is_active: number;
+      deprovisioned_at: number | null;
+    };
+    const base = `deprovisioned-${ids.beta}`;
+    const T = 9007199254740992n; // 2^53: as a number, T and T + 1n are one value
+    /** The frozen database holds beta as a tombstone stamped `at`, its entry recorded at `entryAt`. */
+    const holds = (at: bigint, entryAt: bigint) => {
+      live
+        .prepare(
+          'UPDATE communities SET slug = ?, is_active = 0, deprovisioned_at = ? WHERE id = ?'
+        )
+        .run(base, at, ids.beta);
+      live
+        .prepare(
+          "INSERT INTO audit_entries (community_id, actor_id, action, resource_type, resource_ids, outcome, created_at) VALUES (NULL, ?, 'system.community.deprovision', 'system', ?, 'success', ?)"
+        )
+        .run(ids.adminAlpha, JSON.stringify([ids.beta]), entryAt);
+    };
+    const restoreBeta = () => {
+      live
+        .prepare(
+          'UPDATE communities SET slug = ?, is_active = ?, deprovisioned_at = ? WHERE id = ?'
+        )
+        .run(saved.slug, saved.is_active, saved.deprovisioned_at, ids.beta);
+      live
+        .prepare(
+          "DELETE FROM audit_entries WHERE action = 'system.community.deprovision'"
+        )
+        .run();
+    };
+    try {
+      holds(T, T + 1n);
+      refusedWithoutOverride(
+        db,
+        new RegExp(
+          `community ${ids.beta} .*differs.*No account rows were changed`
+        ),
+        'an entry recorded one integer after deprovisioned_at'
+      );
+      // Control: the same integers, the entry recorded at deprovisioned_at,
+      // are the recorded deprovision.
+      restoreBeta();
+      holds(T, T);
+      expect(replayAccountChanges(live, db, auditMarker).lineage).toBe(
+        'verified'
+      );
+    } finally {
+      restoreBeta();
+    }
+  });
+
+  it('refuses a newest audit entry whose created_at differs by one integer beyond 2^53', () => {
+    const { db } = restore('lineage-audit-int64', true);
+    const saved = (
+      live
+        .prepare('SELECT created_at FROM audit_entries WHERE id = ?')
+        .get(auditMarker) as { created_at: number }
+    ).created_at;
+    const T = 9007199254740992n;
+    db.prepare('UPDATE audit_entries SET created_at = ? WHERE id = ?').run(
+      T,
+      auditMarker
+    );
+    live
+      .prepare('UPDATE audit_entries SET created_at = ? WHERE id = ?')
+      .run(T + 1n, auditMarker);
+    try {
+      refusedWithoutOverride(
+        db,
+        /newest restored audit entry .*absent or different.*No account rows were changed/,
+        'a newest audit entry one integer apart'
+      );
+    } finally {
+      live
+        .prepare('UPDATE audit_entries SET created_at = ? WHERE id = ?')
+        .run(saved, auditMarker);
+    }
+  });
+
+  it('refuses an id whose created_at differs by one integer beyond 2^53, even under the override', () => {
+    const { db } = restore('lineage-user-int64', true);
+    const saved = (
+      live
+        .prepare('SELECT created_at FROM users WHERE id = ?')
+        .get(ids.viewerAlpha) as { created_at: number }
+    ).created_at;
+    const T = 9007199254740992n;
+    db.prepare('UPDATE users SET created_at = ? WHERE id = ?').run(
+      T,
+      ids.viewerAlpha
+    );
+    live
+      .prepare('UPDATE users SET created_at = ? WHERE id = ?')
+      .run(T + 1n, ids.viewerAlpha);
+    try {
+      const before = snapshotSqlite(db);
+      expect(() =>
+        replayAccountChanges(live, db, auditMarker, OVERRIDE)
+      ).toThrow(/name different accounts.*no account rows were changed/);
+      expect(diffSnapshots(before, snapshotSqlite(db))).toEqual([]);
+    } finally {
+      live
+        .prepare('UPDATE users SET created_at = ? WHERE id = ?')
+        .run(saved, ids.viewerAlpha);
+    }
+  });
+
+  // A community deprovisioned since the backup through the real writer
+  // (admin.repository.ts deprovisionCommunityAtomically): deactivated, stamped,
+  // renamed to its tombstone slug and audited, which frees the slug it had at
+  // backup time.
+  const SUPER = 787; // the super admin the writer requires, in both databases
+  const addSuperAdmin = (target: Sqlite.Database) =>
+    target
+      .prepare(
+        "INSERT INTO users (id, email, first_name, last_name, role, community_id, is_active, password_hash, created_at, updated_at) VALUES (?, 'drill-super@drill.test', 'S', 'A', 'super_admin', NULL, 1, 'x', 1, 1)"
+      )
+      .run(SUPER);
+  const deprovision = (communityId: number) =>
+    new AdminRepository(drizzle(live)).deprovisionCommunityAtomically({
+      actorId: SUPER,
+      communityId,
+      now: new Date(),
+    });
+  const communitySlugs = (target: Sqlite.Database, ...ids: number[]) =>
+    target
+      .prepare(
+        `SELECT id, slug FROM communities WHERE id IN (${ids.map(() => '?').join(', ')}) ORDER BY id`
+      )
+      .all(...ids);
+  /** Removes what the tests below add to the frozen database. */
+  const removeDeprovisionFixtures = (...communityIds: number[]) => {
+    live
+      .prepare(
+        "DELETE FROM audit_entries WHERE action = 'system.community.deprovision'"
+      )
+      .run();
+    live.prepare('DELETE FROM users WHERE id = ?').run(SUPER);
+    live
+      .prepare(
+        `DELETE FROM communities WHERE id IN (${communityIds.map(() => '?').join(', ')})`
+      )
+      .run(...communityIds);
+  };
+
+  it('copies the tombstone slug of a community deprovisioned after the backup, so a community that since took the freed slug can be re-created', async () => {
+    const { db } = restore('lineage-slug-reuse', true);
+    const DEPROVISIONED = 785;
+    const SUCCESSOR = 786; // created after the backup under the freed slug
+    const freed = `claimed-${DEPROVISIONED}`;
+    for (const target of [live, db]) {
+      addCommunity(target, DEPROVISIONED);
+      addSuperAdmin(target);
+    }
+    try {
+      expect(await deprovision(DEPROVISIONED)).toEqual({
+        outcome: 'deprovisioned',
+      });
+      addCommunity(live, SUCCESSOR, freed);
+      // Hazard: the restored community still holds the slug.
+      expect(communitySlugs(db, DEPROVISIONED)).toEqual([
+        { id: DEPROVISIONED, slug: freed },
+      ]);
+
+      const first = replayAccountChanges(live, db, auditMarker);
+      expect(first.lineage).toBe('verified');
+      expect(first.communitiesUpdated).toEqual([DEPROVISIONED]);
+      expect(communitySlugs(db, DEPROVISIONED)).toEqual(
+        communitySlugs(live, DEPROVISIONED)
+      );
+
+      // Operator step: re-create the community created since from the frozen
+      // database.
+      recreate(db, 'communities', SUCCESSOR);
+      expect(communitySlugs(db, DEPROVISIONED, SUCCESSOR)).toEqual(
+        communitySlugs(live, DEPROVISIONED, SUCCESSOR)
+      );
+      // Rerun: nothing left to change.
+      const before = snapshotSqlite(db);
+      const rerun = replayAccountChanges(live, db, auditMarker);
+      expect(rerun.lineage).toBe('verified');
+      expect(rerun.communitiesUpdated).toEqual([]);
+      expect(diffSnapshots(before, snapshotSqlite(db))).toEqual([]);
+      expect(db.pragma('foreign_key_check')).toEqual([]);
+    } finally {
+      removeDeprovisionFixtures(DEPROVISIONED, SUCCESSOR);
+    }
+  });
+
+  it('copies tombstone slugs in two passes when a restored community still holds the slug another deprovisioned community receives', async () => {
+    const { db } = restore('lineage-slug-chain', true);
+    const SECOND = 788; // deprovisioned second, onto the slug the first freed
+    const FIRST = 789; // held SECOND's tombstone slug at backup time
+    for (const target of [live, db]) {
+      addCommunity(target, SECOND);
+      addCommunity(target, FIRST, `deprovisioned-${SECOND}`);
+      addSuperAdmin(target);
+    }
+    try {
+      expect(await deprovision(FIRST)).toEqual({ outcome: 'deprovisioned' });
+      expect(await deprovision(SECOND)).toEqual({
+        outcome: 'deprovisioned',
+      });
+      // The writer takes the first free candidate.
+      expect(communitySlugs(live, SECOND, FIRST)).toEqual([
+        { id: SECOND, slug: `deprovisioned-${SECOND}` },
+        { id: FIRST, slug: `deprovisioned-${FIRST}` },
+      ]);
+
+      const result = replayAccountChanges(live, db, auditMarker);
+      expect(result.lineage).toBe('verified');
+      expect(result.communitiesUpdated).toEqual([SECOND, FIRST]);
+      expect(communitySlugs(db, SECOND, FIRST)).toEqual(
+        communitySlugs(live, SECOND, FIRST)
+      );
+      // No temporary slug is left behind, and a rerun changes nothing.
+      expect(
+        db
+          .prepare(
+            "SELECT count(*) AS n FROM communities WHERE slug LIKE 'restore-slug %'"
+          )
+          .get()
+      ).toEqual({ n: 0 });
+      const before = snapshotSqlite(db);
+      const rerun = replayAccountChanges(live, db, auditMarker);
+      expect(rerun.lineage).toBe('verified');
+      expect(rerun.communitiesUpdated).toEqual([]);
+      expect(diffSnapshots(before, snapshotSqlite(db))).toEqual([]);
+    } finally {
+      removeDeprovisionFixtures(SECOND, FIRST);
+    }
+  });
+
+  it('refuses a tombstone slug that a restored community keeps, changing nothing', async () => {
+    const { db } = restore('lineage-slug-held', true);
+    const TOMBSTONED = 790;
+    const KEEPER = 791; // holds TOMBSTONED's tombstone slug in the restored copy
+    for (const target of [live, db]) {
+      addCommunity(target, TOMBSTONED);
+      addCommunity(target, KEEPER, `deprovisioned-${TOMBSTONED}`);
+      addSuperAdmin(target);
+    }
+    try {
+      // Nothing the application writes: the frozen database moved the holder
+      // to another slug, so only the override replays past the lineage check.
+      live
+        .prepare('UPDATE communities SET slug = ? WHERE id = ?')
+        .run('moved', KEEPER);
+      expect(await deprovision(TOMBSTONED)).toEqual({
+        outcome: 'deprovisioned',
+      });
+      const before = snapshotSqlite(db);
+      expect(() =>
+        replayAccountChanges(live, db, auditMarker, OVERRIDE)
+      ).toThrow(
+        new RegExp(
+          `tombstone slug deprovisioned-${TOMBSTONED} .*community ${KEEPER}.*no rows were changed`
+        )
+      );
+      expect(diffSnapshots(before, snapshotSqlite(db))).toEqual([]);
+    } finally {
+      removeDeprovisionFixtures(TOMBSTONED, KEEPER);
     }
   });
 });

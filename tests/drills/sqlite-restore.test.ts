@@ -1225,4 +1225,375 @@ describe('SQLite field-kit restore drill (#136)', () => {
       live.prepare('DELETE FROM communities WHERE id = 777').run();
     }
   });
+
+  // Claim history written after the backup by an account the backup has no
+  // row for (created after the backup).
+  const CLAIMED = 780;
+  const LATE_CLAIMED = 781; // created after the backup as well
+  const claimable = (target: Sqlite.Database, communityId: number) =>
+    (
+      drizzle(target).get(
+        sql`select ${communityUnclaimedAndEmptySql(communityId)} as v`
+      ) as { v: number }
+    ).v;
+  const addCommunity = (target: Sqlite.Database, id: number) =>
+    target
+      .prepare(
+        "INSERT INTO communities (id, name, slug, locale, public_stories, is_active, created_at, updated_at) VALUES (?, ?, ?, 'en', 0, 1, 1, 1)"
+      )
+      .run(id, `claimed-${id}`, `claimed-${id}`);
+  /** A claim by a new account: the consumed token, a sibling token the same account issued (superseded), and the audit entry. */
+  const claimAfterBackup = (communityId: number) => {
+    const now = Date.now();
+    const claimant = Number(
+      live
+        .prepare(
+          "INSERT INTO users (email, first_name, last_name, role, community_id, is_active, password_hash, created_at, updated_at) VALUES (?, 'Late', 'Claimant', 'admin', ?, 1, 'x', ?, ?)"
+        )
+        .run(`late-claimant-${communityId}@drill.test`, communityId, now, now)
+        .lastInsertRowid
+    );
+    live
+      .prepare(
+        'INSERT INTO claim_tokens (community_id, token_hash, issued_by, created_at, expires_at, consumed_at, consumed_by) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run(
+        communityId,
+        `late-claim-hash-${communityId}`,
+        ids.adminAlpha,
+        now - 2000,
+        now + 3600_000,
+        now,
+        claimant
+      );
+    live
+      .prepare(
+        'INSERT INTO claim_tokens (community_id, token_hash, issued_by, created_at, expires_at, superseded_at) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run(
+        communityId,
+        `late-sibling-hash-${communityId}`,
+        claimant,
+        now - 1000,
+        now + 3600_000,
+        now
+      );
+    const auditId = Number(
+      live
+        .prepare(
+          "INSERT INTO audit_entries (community_id, actor_id, action, resource_type, resource_ids, outcome, created_at) VALUES (?, ?, 'claim_token.consume', 'claim_token', '[]', 'success', ?)"
+        )
+        .run(communityId, claimant, now).lastInsertRowid
+    );
+    return { claimant, auditId };
+  };
+  /** Removes the claim fixtures and the community itself from the live database. */
+  const removeClaim = (communityId: number) => {
+    live
+      .prepare('DELETE FROM audit_entries WHERE community_id = ?')
+      .run(communityId);
+    live
+      .prepare('DELETE FROM claim_tokens WHERE community_id = ?')
+      .run(communityId);
+    live.prepare('DELETE FROM users WHERE community_id = ?').run(communityId);
+    live.prepare('DELETE FROM communities WHERE id = ?').run(communityId);
+  };
+  /** Operator step: re-create a missing row (account, community) from the frozen database. */
+  const recreate = (
+    db: Sqlite.Database,
+    table: 'users' | 'communities',
+    id: number
+  ) => {
+    const row = live
+      .prepare(`SELECT * FROM ${table} WHERE id = ?`)
+      .get(id) as Record<string, unknown>;
+    const cols = Object.keys(row);
+    db.prepare(
+      `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map((c) => '@' + c).join(', ')})`
+    ).run(row);
+  };
+
+  it('keeps claim history of an account created after the backup with its references nulled and counted, and a rerun restores them once the account exists', () => {
+    const { db } = restore('claim-actor', true);
+    // The late community's claim entry is older than the copied one.
+    const setup = () => {
+      addCommunity(live, LATE_CLAIMED);
+      claimAfterBackup(LATE_CLAIMED);
+      addCommunity(live, CLAIMED);
+      addCommunity(db, CLAIMED);
+      return claimAfterBackup(CLAIMED);
+    };
+    try {
+      const { claimant, auditId } = setup();
+      // First replay: the evidence is copied and every reference to an
+      // account with no restored row is nulled. claim_tokens also copies the
+      // seeded token, consumed after the backup in beforeAll.
+      const first = replayAccountChanges(live, db, auditMarker);
+      expect(first.lineage).toBe('verified');
+      expect(first.reconciled.claim_tokens).toEqual({
+        copied: 3,
+        skipped: 2,
+        actorsNulled: 2,
+      });
+      expect(first.reconciled.claim_audit).toEqual({
+        copied: 1,
+        skipped: 1,
+        actorsNulled: 1,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT issued_by, consumed_by FROM claim_tokens WHERE community_id = ? ORDER BY id'
+          )
+          .all(CLAIMED)
+      ).toEqual([
+        { issued_by: ids.adminAlpha, consumed_by: null },
+        { issued_by: null, consumed_by: null },
+      ]);
+      expect(
+        db
+          .prepare(
+            'SELECT count(*) AS n FROM claim_tokens WHERE community_id = ?'
+          )
+          .get(LATE_CLAIMED)
+      ).toEqual({ n: 0 });
+      expect(
+        db
+          .prepare(
+            'SELECT community_id, actor_id FROM audit_entries WHERE id > ?'
+          )
+          .all(auditMarker)
+      ).toEqual([{ community_id: CLAIMED, actor_id: null }]);
+      // The copy is now the newest restored audit entry.
+      expect(
+        db.prepare('SELECT max(id) AS m FROM audit_entries').get()
+      ).toEqual({ m: auditId });
+      expect(claimable(db, CLAIMED)).toBe(0);
+
+      // Rerun while the account is still missing: accepted, nothing rewritten;
+      // the late community's entry (older than the copied one) is skipped again.
+      const again = replayAccountChanges(live, db, auditMarker);
+      expect(again.lineage).toBe('verified');
+      expect(again.reconciled.claim_audit).toEqual({
+        copied: 0,
+        skipped: 1,
+        actorsNulled: 0,
+      });
+
+      // The operator re-creates the account from the frozen database and reruns.
+      recreate(db, 'users', claimant);
+      const retried = replayAccountChanges(live, db, auditMarker);
+      expect(retried.lineage).toBe('verified');
+      expect(retried.missing).not.toContain(claimant);
+      expect(retried.reconciled.claim_audit).toEqual({
+        copied: 1,
+        skipped: 1,
+        actorsNulled: 0,
+      });
+      expect(retried.reconciled.claim_tokens).toEqual({
+        copied: 3,
+        skipped: 2,
+        actorsNulled: 0,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT id, actor_id FROM audit_entries WHERE community_id = ?'
+          )
+          .all(CLAIMED)
+      ).toEqual([{ id: auditId, actor_id: claimant }]);
+      expect(
+        db
+          .prepare(
+            'SELECT issued_by, consumed_by FROM claim_tokens WHERE community_id = ? ORDER BY id'
+          )
+          .all(CLAIMED)
+      ).toEqual([
+        { issued_by: ids.adminAlpha, consumed_by: claimant },
+        { issued_by: claimant, consumed_by: null },
+      ]);
+      expect(claimable(db, CLAIMED)).toBe(0);
+      expect(db.pragma('foreign_key_check')).toEqual([]);
+    } finally {
+      removeClaim(CLAIMED);
+      removeClaim(LATE_CLAIMED);
+    }
+  });
+
+  it('restores the nulled actor on a rerun even when --after-audit-id is past the copied entry', () => {
+    const { db } = restore('claim-actor-late-id', true);
+    const setup = () => {
+      addCommunity(live, CLAIMED);
+      addCommunity(db, CLAIMED);
+      return claimAfterBackup(CLAIMED);
+    };
+    try {
+      const { claimant, auditId } = setup();
+      replayAccountChanges(live, db, auditMarker);
+      expect(
+        db
+          .prepare('SELECT actor_id FROM audit_entries WHERE id = ?')
+          .get(auditId)
+      ).toEqual({ actor_id: null });
+      recreate(db, 'users', claimant);
+      const retried = replayAccountChanges(live, db, auditId + 1000);
+      expect(retried.lineage).toBe('verified');
+      expect(retried.reconciled.claim_audit).toEqual({
+        copied: 1,
+        skipped: 0,
+        actorsNulled: 0,
+      });
+      expect(
+        db
+          .prepare('SELECT id, actor_id FROM audit_entries WHERE id > ?')
+          .all(auditMarker)
+      ).toEqual([{ id: auditId, actor_id: claimant }]);
+    } finally {
+      removeClaim(CLAIMED);
+    }
+  });
+
+  it('copies on a rerun the claim evidence it skipped for a community the operator has re-created', () => {
+    const { db } = restore('claim-late-community', true);
+    // The late community's claim entry is older than the copied one, so the
+    // restored maximum has moved past it after the first replay.
+    const setup = () => {
+      addCommunity(live, LATE_CLAIMED);
+      claimAfterBackup(LATE_CLAIMED);
+      addCommunity(live, CLAIMED);
+      addCommunity(db, CLAIMED);
+      return claimAfterBackup(CLAIMED);
+    };
+    try {
+      const { auditId } = setup();
+      const first = replayAccountChanges(live, db, auditMarker);
+      expect(first.reconciled.claim_audit).toEqual({
+        copied: 1,
+        skipped: 1,
+        actorsNulled: 1,
+      });
+      expect(
+        db.prepare('SELECT max(id) AS m FROM audit_entries').get()
+      ).toEqual({ m: auditId });
+
+      // The operator re-creates the community (its claimant is still missing)
+      // and reruns: the evidence skipped earlier must now be copied, or the
+      // community is claimable again.
+      recreate(db, 'communities', LATE_CLAIMED);
+      expect(claimable(db, LATE_CLAIMED)).toBe(1);
+      const retried = replayAccountChanges(live, db, auditMarker);
+      expect(retried.lineage).toBe('verified');
+      expect(retried.reconciled.claim_audit).toEqual({
+        copied: 1,
+        skipped: 0,
+        actorsNulled: 1,
+      });
+      expect(retried.reconciled.claim_tokens).toEqual({
+        copied: 5,
+        skipped: 0,
+        actorsNulled: 4,
+      });
+      expect(claimable(db, LATE_CLAIMED)).toBe(0);
+      expect(db.pragma('foreign_key_check')).toEqual([]);
+    } finally {
+      removeClaim(LATE_CLAIMED);
+      removeClaim(CLAIMED);
+    }
+  });
+
+  it('still refuses altered audit entries when a replayed claim entry is the newest restored row', () => {
+    const setup = () => {
+      addCommunity(live, CLAIMED);
+      return claimAfterBackup(CLAIMED);
+    };
+    try {
+      const { auditId } = setup();
+      // The newest entry no replay wrote (the backup's own newest) was altered.
+      const anchor = restore('tamper-anchor', true).db;
+      addCommunity(anchor, CLAIMED);
+      replayAccountChanges(live, anchor, auditMarker);
+      anchor
+        .prepare("UPDATE audit_entries SET outcome = 'failure' WHERE id = ?")
+        .run(auditMarker);
+      const before = snapshotSqlite(anchor);
+      expect(() => replayAccountChanges(live, anchor, auditMarker)).toThrow(
+        new RegExp(
+          `restored audit entry ${auditMarker} .*absent or different.*No account rows were changed`
+        )
+      );
+      expect(diffSnapshots(before, snapshotSqlite(anchor))).toEqual([]);
+
+      // The copied claim entry was altered on a column other than its nulled actor.
+      const copied = restore('tamper-claim', true).db;
+      addCommunity(copied, CLAIMED);
+      replayAccountChanges(live, copied, auditMarker);
+      copied
+        .prepare("UPDATE audit_entries SET resource_ids = '[1]' WHERE id = ?")
+        .run(auditId);
+      expect(() => replayAccountChanges(live, copied, auditMarker)).toThrow(
+        new RegExp(
+          `newest restored audit entry ${auditId} is absent or different.*No account rows were changed`
+        )
+      );
+
+      // No replay involved: an altered newest entry is refused as before.
+      const plain = restore('tamper-plain', true).db;
+      plain
+        .prepare(
+          "UPDATE audit_entries SET outcome = 'failure' WHERE id = (SELECT max(id) FROM audit_entries)"
+        )
+        .run();
+      expect(() => replayAccountChanges(live, plain, auditMarker)).toThrow(
+        /newest restored audit entry .* is absent or different.*No account rows were changed/
+      );
+    } finally {
+      removeClaim(CLAIMED);
+    }
+  });
+
+  it('does not put an actor back on a copied entry that no longer matches the frozen one', () => {
+    const { db } = restore('tamper-repair', true);
+    // Two claims: the older copy is altered below, the newer one stays intact.
+    const setup = () => {
+      addCommunity(live, LATE_CLAIMED);
+      const older = claimAfterBackup(LATE_CLAIMED);
+      addCommunity(live, CLAIMED);
+      return { older, newer: claimAfterBackup(CLAIMED) };
+    };
+    try {
+      const { older, newer } = setup();
+      for (const id of [LATE_CLAIMED, CLAIMED]) addCommunity(db, id);
+      replayAccountChanges(live, db, auditMarker);
+      // The lineage rests on the intact newer copy and on the backup's own
+      // newest entry, so the rerun proceeds past the altered older copy.
+      db.prepare(
+        "UPDATE audit_entries SET resource_ids = '[1]' WHERE id = ?"
+      ).run(older.auditId);
+      expect(
+        db.prepare('SELECT max(id) AS m FROM audit_entries').get()
+      ).toEqual({ m: newer.auditId });
+      recreate(db, 'users', older.claimant);
+      const retried = replayAccountChanges(live, db, auditMarker);
+      expect(retried.lineage).toBe('verified');
+      expect(retried.reconciled.claim_audit).toEqual({
+        copied: 0,
+        skipped: 0,
+        actorsNulled: 0,
+      });
+      expect(
+        db
+          .prepare(
+            'SELECT id, actor_id, resource_ids FROM audit_entries WHERE id = ?'
+          )
+          .get(older.auditId)
+      ).toEqual({
+        id: older.auditId,
+        actor_id: null,
+        resource_ids: '[1]',
+      });
+    } finally {
+      removeClaim(LATE_CLAIMED);
+      removeClaim(CLAIMED);
+    }
+  });
 });

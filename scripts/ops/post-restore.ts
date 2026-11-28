@@ -190,6 +190,19 @@ export const COMMUNITY_AUTHORITY_COLUMNS = [
 /** Audit columns the scheduled network-metadata scrub may null. */
 const AUDIT_SCRUBBED = ['ip_address', 'user_agent'];
 
+/**
+ * A successful claim entry with no actor is not application history: the
+ * application always records the claiming account. It is what the claim
+ * history replay below writes when that account was created after the backup
+ * and has no restored row. `REPLAYED_CLAIM_SQL` is the same test for SQL.
+ */
+const REPLAYED_CLAIM_SQL =
+  "action IS 'claim_token.consume' AND outcome IS 'success' AND actor_id IS NULL";
+const isReplayedClaim = (row: Record<string, unknown>) =>
+  row.action === 'claim_token.consume' &&
+  row.outcome === 'success' &&
+  row.actor_id === null;
+
 const canon = (row: unknown, exclude: string[] = []): string =>
   JSON.stringify(
     Object.entries(row as Record<string, unknown>)
@@ -206,7 +219,10 @@ const canon = (row: unknown, exclude: string[] = []): string =>
  * restored database's newest audit row to exist identically (all columns) in
  * the frozen one, its newest user (id, created_at) to exist there, and every
  * restored community (id, slug, created_at) to exist there. Without audit rows
- * only the users/communities checks run.
+ * only the users/communities checks run. On a rerun the newest entry can be
+ * the claim entry an earlier replay copied with its actor dropped: that entry
+ * is compared without `actor_id` and cannot anchor the lineage, so the newest
+ * entry no replay wrote is compared as well.
  */
 function checkLineage(
   frozen: Database.Database,
@@ -215,7 +231,7 @@ function checkLineage(
   const diverged: string[] = [];
   const newestAudit = restored
     .prepare('SELECT * FROM audit_entries ORDER BY id DESC LIMIT 1')
-    .get() as { id: number } | undefined;
+    .get() as Record<string, unknown> | undefined;
   if (!newestAudit) {
     // Nothing anchors the lineage: users and communities alone can collide
     // across lineages, so refuse unless the operator overrides.
@@ -223,19 +239,36 @@ function checkLineage(
       'restored database has no audit entries, so lineage cannot be anchored'
     );
   } else {
-    const same = frozen
-      .prepare('SELECT * FROM audit_entries WHERE id = ?')
-      .get(newestAudit.id);
     // The only permitted mutation of an audit entry is the scheduled scrub of
     // ip_address/user_agent (scrubExpiredAuditNetworkMetadata in
     // audit-entry.repository.ts), so compare the immutable columns only.
+    const differs = (row: Record<string, unknown>, exclude: string[]) => {
+      const same = frozen
+        .prepare('SELECT * FROM audit_entries WHERE id = ?')
+        .get(row.id);
+      return !same || canon(same, exclude) !== canon(row, exclude);
+    };
+    const replayed = isReplayedClaim(newestAudit);
     if (
-      !same ||
-      canon(same, AUDIT_SCRUBBED) !== canon(newestAudit, AUDIT_SCRUBBED)
+      differs(
+        newestAudit,
+        replayed ? [...AUDIT_SCRUBBED, 'actor_id'] : AUDIT_SCRUBBED
+      )
     )
       diverged.push(
         `newest restored audit entry ${newestAudit.id} is absent or different in the frozen database`
       );
+    if (replayed) {
+      const anchor = restored
+        .prepare(
+          `SELECT * FROM audit_entries WHERE NOT (${REPLAYED_CLAIM_SQL}) ORDER BY id DESC LIMIT 1`
+        )
+        .get() as Record<string, unknown> | undefined;
+      if (anchor && differs(anchor, AUDIT_SCRUBBED))
+        diverged.push(
+          `restored audit entry ${anchor.id} (the newest one no replay wrote) is absent or different in the frozen database`
+        );
+    }
   }
   const newestUser = restored
     .prepare(
@@ -277,7 +310,10 @@ function checkLineage(
  * the frozen pre-restore database (selected by action only, the user resolved
  * per writer: resource_ids, else actor_id), copy the columns onto the
  * restored row. Users with no restored row (created after the backup) are
- * returned and printed; re-create them from the frozen database by hand.
+ * returned and printed; re-create them from the frozen database by hand, then
+ * rerun: the claim-history references that were nulled for them are restored.
+ * A rerun also copies the claim evidence skipped for a community that has
+ * been re-created since.
  */
 export function replayAccountChanges(
   frozen: Database.Database,
@@ -505,7 +541,11 @@ export function replayAccountChanges(
     // treats a consumed claim token or a successful claim audit entry as proof
     // a community was claimed. Copy the frozen consumed/superseded tokens and
     // the successful-claim audit evidence for restored communities, or a
-    // community claimed after the backup becomes claimable again.
+    // community claimed after the backup becomes claimable again. A reference
+    // to an account with no restored row is nulled and counted, and evidence
+    // for a community with no restored row is skipped and counted; once the
+    // operator re-creates them, a rerun copies what it skipped and puts the
+    // nulled references back.
     if (
       hasTable(frozen, 'claim_tokens') &&
       hasTable(restored, 'claim_tokens')
@@ -523,51 +563,85 @@ export function replayAccountChanges(
       ];
       const upsertToken = restored.prepare(
         `INSERT INTO claim_tokens (${tokenCols.join(', ')}) VALUES (${tokenCols.map((c) => '@' + c).join(', ')})
-         ON CONFLICT(id) DO UPDATE SET consumed_at = excluded.consumed_at, consumed_by = excluded.consumed_by, superseded_at = excluded.superseded_at`
+         ON CONFLICT(id) DO UPDATE SET issued_by = excluded.issued_by, consumed_at = excluded.consumed_at, consumed_by = excluded.consumed_by, superseded_at = excluded.superseded_at`
       );
-      let copied = 0;
-      let skipped = 0;
+      const tally = { copied: 0, skipped: 0, actorsNulled: 0 };
       for (const r of frozen
         .prepare(
           `SELECT ${tokenCols.join(', ')} FROM claim_tokens WHERE consumed_at IS NOT NULL OR superseded_at IS NOT NULL`
         )
         .all() as Array<Record<string, unknown>>) {
         if (!communityIdsNow.has(Number(r.community_id))) {
-          skipped++;
+          tally.skipped++;
           continue;
         }
         for (const c of ['issued_by', 'consumed_by'])
-          if (r[c] !== null && !userIdsNow.has(Number(r[c]))) r[c] = null;
+          if (r[c] !== null && !userIdsNow.has(Number(r[c]))) {
+            r[c] = null;
+            tally.actorsNulled++;
+          }
         upsertToken.run(r);
-        copied++;
+        tally.copied++;
       }
-      result.reconciled.claim_tokens = { copied, skipped, actorsNulled: 0 };
+      result.reconciled.claim_tokens = tally;
     }
     if (hasTable(frozen, 'audit_entries')) {
-      const maxRestoredAudit = (
-        restored
-          .prepare('SELECT coalesce(max(id), 0) AS m FROM audit_entries')
-          .get() as { m: number }
-      ).m;
       const auditCols = columnsOf(restored, 'audit_entries').filter((c) =>
         columnsOf(frozen, 'audit_entries').includes(c)
       );
       const putAudit = restored.prepare(
         `INSERT INTO audit_entries (${auditCols.join(', ')}) VALUES (${auditCols.map((c) => '@' + c).join(', ')})`
       );
-      let copied = 0;
+      const restoredEntry = restored.prepare(
+        `SELECT ${auditCols.join(', ')} FROM audit_entries WHERE id = ?`
+      );
+      const setActor = restored.prepare(
+        'UPDATE audit_entries SET actor_id = ? WHERE id = ?'
+      );
+      const tally = { copied: 0, skipped: 0, actorsNulled: 0 };
+      const keep = [...AUDIT_SCRUBBED, 'actor_id'];
+      // Every successful claim entry, not only those past the restored
+      // maximum: on a rerun the entries an earlier replay copied, and those it
+      // skipped because the community had no restored row yet, sit at or below
+      // that maximum.
       for (const r of frozen
         .prepare(
-          `SELECT ${auditCols.join(', ')} FROM audit_entries WHERE id > ? AND action = 'claim_token.consume' AND outcome = 'success'`
+          `SELECT ${auditCols.join(', ')} FROM audit_entries WHERE action = 'claim_token.consume' AND outcome = 'success'`
         )
-        .all(maxRestoredAudit) as Array<Record<string, unknown>>) {
-        if (!communityIdsNow.has(Number(r.community_id))) continue;
-        if (r.actor_id !== null && !userIdsNow.has(Number(r.actor_id)))
+        .all() as Array<Record<string, unknown>>) {
+        const earlier = restoredEntry.get(r.id) as
+          | Record<string, unknown>
+          | undefined;
+        if (earlier) {
+          // Already in the restored database: a row of the backup, or the copy
+          // an earlier replay made. Only the copy can lack its actor: put it
+          // back once the operator re-creates the account, and only on an
+          // entry otherwise identical to the frozen one.
+          if (
+            earlier.actor_id === null &&
+            canon(earlier, keep) === canon(r, keep) &&
+            r.actor_id !== null &&
+            userIdsNow.has(Number(r.actor_id))
+          ) {
+            setActor.run(r.actor_id, r.id);
+            tally.copied++;
+          }
+          continue;
+        }
+        if (!communityIdsNow.has(Number(r.community_id))) {
+          tally.skipped++;
+          continue;
+        }
+        // The claiming account was created after the backup: keep the claim
+        // evidence, drop the actor reference.
+        if (r.actor_id !== null && !userIdsNow.has(Number(r.actor_id))) {
           r.actor_id = null;
+          tally.actorsNulled++;
+        }
         putAudit.run(r);
-        copied++;
+        tally.copied++;
       }
-      result.reconciled.claim_audit = { copied, skipped: 0, actorsNulled: 0 };
+      result.reconciled.claim_audit = tally;
     }
     // Community enable/withdrawal flags.
     const cc = COMMUNITY_AUTHORITY_COLUMNS.join(', ');

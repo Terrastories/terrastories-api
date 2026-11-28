@@ -66,6 +66,51 @@ describe('post-restore CLI', () => {
     check.close();
   });
 
+  it('sqlite: a rerun after re-creating a post-backup claimant restores the nulled actor instead of refusing the lineage', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-drill-pr-'));
+    const restoredFile = path.join(dir, 'restored.db');
+    const frozenFile = path.join(dir, 'frozen.db');
+    const restored = makeDb(restoredFile, 1);
+    const frozen = makeDb(frozenFile, 0);
+    // Community 1, present in the backup, was claimed after the backup by an
+    // account the backup has no row for.
+    frozen.exec(`
+      INSERT INTO users (id, is_active, role) VALUES (9, 1, 'admin');
+      INSERT INTO audit_entries (id, community_id, action, actor_id, resource_type, resource_ids, outcome) VALUES (5, 1, 'claim_token.consume', 9, 'claim_token', '[5,9]', 'success');
+    `);
+    frozen.close();
+    restored.close();
+    const args = [
+      'sqlite',
+      restoredFile,
+      '--replay-from',
+      frozenFile,
+      '--after-audit-id',
+      '1',
+    ];
+    const first = run(args);
+    expect(first.status, first.stderr).toBe(0);
+    const between = new Sqlite(restoredFile);
+    expect(
+      between.prepare('SELECT actor_id FROM audit_entries WHERE id = 5').get()
+    ).toEqual({ actor_id: null });
+    // The operator re-creates the account, then reruns the same command.
+    between
+      .prepare("INSERT INTO users (id, is_active, role) VALUES (9, 1, 'admin')")
+      .run();
+    between.close();
+    const second = run(args);
+    expect(second.status, second.stderr).toBe(0);
+    const after = new Sqlite(restoredFile);
+    expect(
+      after.prepare('SELECT id, actor_id FROM audit_entries ORDER BY id').all()
+    ).toEqual([
+      { id: 1, actor_id: null },
+      { id: 5, actor_id: 9 },
+    ]);
+    after.close();
+  });
+
   it('sqlite: a refused replay still purges credentials and changes no account rows', () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-drill-pr-'));
     const restored = makeDb(path.join(dir, 'restored.db'), 1);

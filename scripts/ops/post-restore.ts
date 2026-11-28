@@ -220,15 +220,40 @@ const canon = (row: unknown, exclude: string[] = []): string =>
   );
 
 /**
+ * The suffix of a tombstone slug `deprovisionCommunityAtomically` can write:
+ * it takes the first free candidate, the bare `deprovisioned-<id>` or
+ * `deprovisioned-<id>-<n>` with n = 2..100 (no `-1`, no leading zero).
+ */
+const TOMBSTONE_SLUG_SUFFIX = '(?:-(?:2|[3-9]|[1-9]\\d|100))?';
+
+/**
+ * Whether a `system.community.deprovision` entry names `id` alone, the way
+ * the writer stores it (`'[<id>]'`): one id, in an array.
+ */
+function namesOnly(entry: { resource_ids: unknown }, id: number): boolean {
+  if (typeof entry.resource_ids !== 'string') return false;
+  let ids: unknown;
+  try {
+    ids = JSON.parse(entry.resource_ids);
+  } catch {
+    return false;
+  }
+  return Array.isArray(ids) && ids.length === 1 && ids[0] === id;
+}
+
+/**
  * Whether the frozen database holds a restored community deprovisioned since
  * the backup: the one change the application makes to a slug. Deprovisioning
  * an unclaimed empty community (admin.repository.ts,
  * deprovisionCommunityAtomically) deactivates the row, sets deprovisioned_at,
  * renames the slug to the first free `deprovisioned-<id>` or
- * `deprovisioned-<id>-<n>`, and writes a successful
- * `system.community.deprovision` system entry naming the community (a
- * refused attempt is audited as a failure and changes nothing). Every mark
- * must be there: without them a different slug is a different community.
+ * `deprovisioned-<id>-<n>` (n = 2..100) and, in the same atomic unit and with
+ * the same clock reading, writes a successful `system.community.deprovision`
+ * system entry (community_id NULL) created at deprovisioned_at whose
+ * resource_ids is exactly `[<id>]` (a refused attempt is audited as a failure
+ * and changes nothing). Every mark must be there: without them a different
+ * slug is a different community, and an entry that merely names the
+ * community, or was recorded at another time, proves nothing.
  * `backupRow` is the restored community, `frozenRow` the frozen one (both
  * `(id, slug, created_at)`).
  */
@@ -248,28 +273,32 @@ function deprovisionedSinceBackup(
   if (
     !marks ||
     (marks.is_active !== 0 && marks.is_active !== 0n) ||
-    marks.deprovisioned_at === null ||
-    marks.deprovisioned_at === undefined ||
+    !(
+      typeof marks.deprovisioned_at === 'number' ||
+      typeof marks.deprovisioned_at === 'bigint'
+    ) ||
     typeof frozenRow.slug !== 'string' ||
-    !new RegExp(`^deprovisioned-${id}(?:-\\d+)?$`).test(frozenRow.slug)
+    !new RegExp(`^deprovisioned-${id}${TOMBSTONE_SLUG_SUFFIX}$`).test(
+      frozenRow.slug
+    )
   )
     return false;
   const entries = frozen
     .prepare(
-      "SELECT resource_ids FROM audit_entries WHERE action = 'system.community.deprovision' AND resource_type = 'system' AND outcome = 'success'"
+      "SELECT resource_ids, created_at FROM audit_entries WHERE community_id IS NULL AND action = 'system.community.deprovision' AND resource_type = 'system' AND outcome = 'success'"
     )
-    .all() as Array<{ resource_ids: unknown }>;
-  return entries.some((entry) => {
-    let ids: unknown = entry.resource_ids;
-    if (typeof ids === 'string') {
-      try {
-        ids = JSON.parse(ids);
-      } catch {
-        return false;
-      }
-    }
-    return (Array.isArray(ids) ? ids : [ids]).includes(id);
-  });
+    .all() as Array<{ resource_ids: unknown; created_at: unknown }>;
+  // A column holding anything but an integer never matches: Number() would
+  // turn NULL or '' into 0.
+  const stamp = (value: unknown) =>
+    typeof value === 'number' || typeof value === 'bigint'
+      ? Number(value)
+      : NaN;
+  const deprovisionedAt = Number(marks.deprovisioned_at);
+  return entries.some(
+    (entry) =>
+      stamp(entry.created_at) === deprovisionedAt && namesOnly(entry, id)
+  );
 }
 
 /**
@@ -282,11 +311,12 @@ function deprovisionedSinceBackup(
  * (there must be one) to exist there as well, because the claim history
  * replay copies or actor-restores those and they match by construction; its
  * newest user (id, created_at) to exist there; and every restored community
- * (id, slug, created_at) to exist there, unless only its slug changed by a
- * deprovision the frozen database records. A restored database with no audit
- * rows, or none but successful claims, cannot be anchored. On a rerun the
- * newest entry can be the claim entry an earlier replay copied with its actor
- * dropped: that entry is compared without `actor_id`.
+ * (id, slug, created_at) to exist there, unless only its slug changed to the
+ * tombstone of a deprovision the frozen database audits at its
+ * deprovisioned_at (deprovisionedSinceBackup). A restored database with no
+ * audit rows, or none but successful claims, cannot be anchored. On a rerun
+ * the newest entry can be the claim entry an earlier replay copied with its
+ * actor dropped: that entry is compared without `actor_id`.
  */
 function checkLineage(
   frozen: Database.Database,

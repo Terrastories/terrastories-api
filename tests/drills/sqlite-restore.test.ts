@@ -1869,7 +1869,9 @@ describe('SQLite field-kit restore drill (#136)', () => {
       slug: string,
       isActive: number,
       deprovisionedAt: number | null,
-      entry?: [outcome: string, resourceType: string, resourceIds: string]
+      entry?: [outcome: string, resourceType: string, resourceIds: string],
+      // Where the entry departs from the one the writer records with the tombstone.
+      apart?: { createdAt?: number; communityId?: number }
     ) => {
       live
         .prepare(
@@ -1879,16 +1881,24 @@ describe('SQLite field-kit restore drill (#136)', () => {
       if (entry)
         live
           .prepare(
-            "INSERT INTO audit_entries (actor_id, action, resource_type, resource_ids, outcome, created_at) VALUES (?, 'system.community.deprovision', ?, ?, ?, ?)"
+            "INSERT INTO audit_entries (community_id, actor_id, action, resource_type, resource_ids, outcome, created_at) VALUES (?, ?, 'system.community.deprovision', ?, ?, ?, ?)"
           )
-          .run(ids.adminAlpha, entry[1], entry[2], entry[0], now);
+          .run(
+            apart?.communityId ?? null,
+            ids.adminAlpha,
+            entry[1],
+            entry[2],
+            entry[0],
+            apart?.createdAt ?? now
+          );
     };
-    const recorded = (slug = base) =>
-      frozenHolds(slug, 0, now, [
-        'success',
-        'system',
-        JSON.stringify([ids.beta]),
-      ]);
+    /** The entry deprovisionCommunityAtomically records, at `now`. */
+    const valid: [string, string, string] = [
+      'success',
+      'system',
+      JSON.stringify([ids.beta]),
+    ];
+    const recorded = (slug = base) => frozenHolds(slug, 0, now, valid);
     /** Each leaves out or forges one mark of the recorded deprovision. */
     const forgeries: Array<[string, () => void]> = [
       [
@@ -1927,11 +1937,55 @@ describe('SQLite field-kit restore drill (#136)', () => {
         'a tombstone whose entry is unreadable',
         () => frozenHolds(base, 0, now, ['success', 'system', '[not json']),
       ],
+      // The entry is written in the same atomic unit as the tombstone, with the
+      // same clock reading: an entry that merely names the community is not proof.
+      [
+        'a tombstone re-stamped after its deprovision was recorded (a stale entry)',
+        () => frozenHolds(base, 0, now + 1, valid, { createdAt: now }),
+      ],
+      [
+        'a tombstone whose entry is recorded at another time than deprovisioned_at',
+        () => frozenHolds(base, 0, now, valid, { createdAt: now - 1 }),
+      ],
+      [
+        'a tombstone whose entry names it among other communities',
+        () =>
+          frozenHolds(base, 0, now, [
+            'success',
+            'system',
+            JSON.stringify([ids.beta, ids.alpha]),
+          ]),
+      ],
+      [
+        'a tombstone whose entry names it among other communities, last',
+        () =>
+          frozenHolds(base, 0, now, [
+            'success',
+            'system',
+            JSON.stringify([ids.alpha, ids.beta]),
+          ]),
+      ],
+      [
+        'a tombstone whose entry is filed under a community, not at system level',
+        () => frozenHolds(base, 0, now, valid, { communityId: ids.beta }),
+      ],
+      [
+        'a tombstone whose entry names it without the array the writer writes',
+        () =>
+          frozenHolds(base, 0, now, ['success', 'system', String(ids.beta)]),
+      ],
       ['a tombstone slug of another id', () => recorded(`${base}0`)],
       [
         'a tombstone slug with a suffix that is not a number',
         () => recorded(`${base}-x`),
       ],
+      // The writer takes the first free candidate: the bare slug, else -2..-100.
+      ...['-0', '-1', '-01', '-02', '-101'].map(
+        (suffix): [string, () => void] => [
+          `a tombstone slug with the suffix ${suffix}, which the writer never writes`,
+          () => recorded(`${base}${suffix}`),
+        ]
+      ),
       [
         'a tombstone slug on an active community',
         () =>
@@ -1986,11 +2040,18 @@ describe('SQLite field-kit restore drill (#136)', () => {
       db.prepare(
         'UPDATE communities SET slug = ?, is_active = 1, deprovisioned_at = NULL WHERE id = ?'
       ).run(saved.slug, ids.beta);
-      // Control: the same tombstone is accepted once its entry is recorded.
-      recorded(`${base}-3`);
-      expect(replayAccountChanges(live, db, auditMarker).lineage).toBe(
-        'verified'
-      );
+      // Control: the same tombstone is accepted once its entry is recorded,
+      // with every slug the writer can produce at the bounds, each on a fresh
+      // restored copy.
+      for (const slug of [base, `${base}-2`, `${base}-100`]) {
+        const fresh = restore(`lineage-deprovision-ok-${slug}`, true).db;
+        recorded(slug);
+        expect(
+          replayAccountChanges(live, fresh, auditMarker).lineage,
+          slug
+        ).toBe('verified');
+        restoreBeta();
+      }
     } finally {
       restoreBeta();
     }

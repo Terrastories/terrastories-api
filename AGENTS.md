@@ -8,7 +8,7 @@ Before planning, editing, reviewing, or implementing an issue:
 
 1. Read `docs/SOURCE-OF-TRUTH.md`.
 2. Read the governing sections of `docs/SPEC-V2.md`.
-3. For Hono migration work, read the relevant part of `docs/PHASE-1-PLAN.md`.
+3. For Hono contract work, consult the relevant routes in `docs/V2-ROUTE-REGISTRY.md` and gates in `docs/CONTRACTS.md`.
 4. For production-hardening/release work, read the relevant part of `docs/PRODUCTION-READINESS-ROADMAP-2026.md`.
 5. Read the complete GitHub issue/PR and current code/tests.
 
@@ -173,7 +173,7 @@ Keep durable context small and single-owned:
 
 - `docs/SPEC-V2.md`: canonical product/architecture contract.
 - `docs/SOURCE-OF-TRUTH.md`: authority/navigation/change-control rules.
-- `docs/PHASE-1-PLAN.md`: active Fastify → Hono migration plan.
+- `docs/V2-ROUTE-REGISTRY.md` and `docs/CONTRACTS.md`: route inventory and contract gates.
 - `docs/PRODUCTION-READINESS-ROADMAP-2026.md`: current hardening/release plan.
 - `AGENTS.md`: repository execution rules.
 - repository skills: narrow repeatable workflows.

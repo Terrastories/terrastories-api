@@ -1,8 +1,10 @@
 # Workers Paid profile (approved option, not active)
 
-**Status (2026-11-23, #295):** the hosted profile stays on Workers Free (SPEC-V2 Section 5, #184). Staging measurements on 2026-11-23, recorded in issue [#295](https://github.com/Terrastories/terrastories-api/issues/295), show CPU above the 10 ms Free budget on several routes (`POST /v2/media` up to 92 ms, `POST /v2/community/export` 87 ms, `/v2/community/erasure` 63 ms, `POST /v2/stories` 56 ms, others 14 to 25 ms), all with outcome ok and no error 1102 yet (per the issue). This file is the plan for switching to Workers Paid if Free stops holding. Nothing here is applied. Switching needs a spec change, an owner decision and a payment method: **REQUIRES HUMAN APPROVAL**.
+**Status (2026-11-23, #295):** the hosted profile stays on Workers Free (SPEC-V2 Section 5, #184). Staging measurements on 2026-11-23, recorded in issue [#295](https://github.com/Terrastories/terrastories-api/issues/295), show CPU above the 10 ms Free budget on several routes (`POST /v2/media` up to 92 ms, `POST /v2/community/export` 87 ms, `/v2/community/erasure` 63 ms, `POST /v2/stories` 56 ms, others 14 to 25 ms), all with outcome ok and no error 1102 yet (per the issue). This paragraph records the original measurement and proposal, not current approval status. See the decision below.
 
 **Decided (2026-11-24, [#187](https://github.com/Terrastories/terrastories-api/issues/187)):** a Workers Paid production profile is allowed; Workers Free stays a supported profile and the staging profile; the Paid erasure bound is accepted at 31 days worst case. SPEC-V2 is amended accordingly. The payment method (step 2) still needs human approval.
+
+Implementation preparation landed in #302–#305; do not repeat it without checking current code and configuration. Actual account activation/payment and release proof remain separate human-approved operations.
 
 Prices and limits below were read on 2026-11-23. Recheck them before acting.
 

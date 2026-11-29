@@ -147,6 +147,98 @@ describe('post-restore CLI', () => {
       'no audit entries besides successful claim entries'
     );
     expect(rerun.stderr).toContain('No account rows were changed');
+    // Nothing mismatched: the override is the documented way through.
+    expect(rerun.stderr).toContain('--allow-unrelated-lineage');
+    expect(rerun.stderr).not.toContain('lineage/audit mismatch');
+  });
+
+  it('sqlite: a backup with no audit entries is refused naming --allow-unrelated-lineage, which an audit mismatch is never', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-drill-pr-'));
+    const emptyFile = path.join(dir, 'empty.db');
+    const mismatchFile = path.join(dir, 'mismatch.db');
+    const empty = makeDb(emptyFile, 1);
+    empty.exec('DELETE FROM audit_entries');
+    empty.close();
+    // The backup's newest audit entry is not the frozen database's.
+    const divergent = makeDb(mismatchFile, 1);
+    divergent.exec("UPDATE audit_entries SET outcome = 'failure' WHERE id = 1");
+    divergent.close();
+    makeDb(path.join(dir, 'frozen.db'), 0).close();
+    const replay = (file: string) =>
+      run([
+        'sqlite',
+        file,
+        '--replay-from',
+        path.join(dir, 'frozen.db'),
+        '--after-audit-id',
+        '0',
+      ]);
+    const unanchored = replay(emptyFile);
+    expect(unanchored.status).toBe(2);
+    expect(unanchored.stderr).toContain(
+      'restored database has no audit entries'
+    );
+    expect(unanchored.stderr).toContain('--allow-unrelated-lineage');
+    expect(unanchored.stderr).not.toContain('lineage/audit mismatch');
+    const mismatch = replay(mismatchFile);
+    expect(mismatch.status).toBe(2);
+    expect(mismatch.stderr).toContain('is absent or different');
+    expect(mismatch.stderr).toContain(
+      'lineage/audit mismatch: it must not be bypassed'
+    );
+    expect(mismatch.stderr).not.toContain('--allow-unrelated-lineage');
+  });
+
+  it('sqlite: replays a community whose id is beyond 2^53 onto its own row and reports the id exactly', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-drill-pr-'));
+    const restoredFile = path.join(dir, 'restored.db');
+    const frozenFile = path.join(dir, 'frozen.db');
+    const restored = makeDb(restoredFile, 1);
+    const frozen = makeDb(frozenFile, 0);
+    const A = 9007199254740992n; // 2^53
+    const B = 9007199254740993n; // Number(B) === Number(A)
+    for (const [db, aActive] of [
+      [restored, 1],
+      [frozen, 0],
+    ] as const) {
+      // B is withdrawn in both: the restored copy already holds the flags A
+      // is withdrawn with in the frozen one.
+      db.prepare(
+        'INSERT INTO communities (id, slug, created_at, is_active) VALUES (?, ?, 1, ?)'
+      ).run(A, 'int64-a', aActive);
+      db.prepare(
+        'INSERT INTO communities (id, slug, created_at, is_active) VALUES (?, ?, 1, 0)'
+      ).run(B, 'int64-b');
+    }
+    restored.close();
+    frozen.close();
+    const r = run([
+      'sqlite',
+      restoredFile,
+      '--replay-from',
+      frozenFile,
+      '--after-audit-id',
+      '0',
+    ]);
+    expect(r.status, r.stderr).toBe(0);
+    // A JSON number cannot hold the id exactly: it is printed as decimal text.
+    const report = JSON.parse(r.stdout) as {
+      replay: { communitiesUpdated: unknown[] };
+    };
+    expect(report.replay.communitiesUpdated).toEqual(['9007199254740992']);
+    const check = new Sqlite(restoredFile);
+    expect(
+      check
+        .prepare(
+          'SELECT id, is_active FROM communities WHERE id >= ? ORDER BY id'
+        )
+        .safeIntegers(true)
+        .all(A)
+    ).toEqual([
+      { id: A, is_active: 0n },
+      { id: B, is_active: 0n },
+    ]);
+    check.close();
   });
 
   it('sqlite: a refused replay still purges credentials and changes no account rows', () => {
@@ -171,6 +263,8 @@ describe('post-restore CLI', () => {
     expect(r.stderr).toContain(
       'Sessions, login codes and claim tokens were purged'
     );
+    // An audit-empty backup can only be verified by hand: the refusal says so.
+    expect(r.stderr).toContain('--allow-unrelated-lineage');
     const check = new Sqlite(path.join(dir, 'restored.db'));
     const n = (sql: string) => (check.prepare(sql).get() as { n: number }).n;
     expect(n('SELECT count(*) AS n FROM sessions')).toBe(0);

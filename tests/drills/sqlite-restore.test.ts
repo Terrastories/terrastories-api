@@ -1240,7 +1240,7 @@ describe('SQLite field-kit restore drill (#136)', () => {
   /** An unclaimed empty community; `name` equals `slug`, as the writer requires. */
   const addCommunity = (
     target: Sqlite.Database,
-    id: number,
+    id: number | bigint,
     slug: string = `claimed-${id}`
   ) =>
     target
@@ -2334,6 +2334,381 @@ describe('SQLite field-kit restore drill (#136)', () => {
       expect(diffSnapshots(before, snapshotSqlite(db))).toEqual([]);
     } finally {
       removeDeprovisionFixtures(TOMBSTONED, KEEPER);
+    }
+  });
+
+  // SQLite ids are 64-bit integers. As numbers, 2^53 and 2^53 + 1 are one
+  // value: every id the replay looks a row up by, compares or binds is kept
+  // exact, and only what it reports narrows back to a number, when that is
+  // still exact.
+  const INT64_A = 9007199254740992n; // 2^53
+  const INT64_B = 9007199254740993n; // 2^53 + 1: Number(INT64_B) === Number(INT64_A)
+  /** An account of alpha without an email, active, with no username. */
+  const addUser = (
+    target: Sqlite.Database,
+    id: bigint,
+    firstName: string,
+    createdAt: number,
+    role = 'viewer'
+  ) =>
+    target
+      .prepare(
+        "INSERT INTO users (id, first_name, last_name, role, community_id, is_active, password_hash, created_at, updated_at) VALUES (?, ?, 'Int64', ?, ?, 1, 'x', ?, ?)"
+      )
+      .run(id, firstName, role, ids.alpha, createdAt, createdAt);
+  /**
+   * A row inserted with an explicit id moves AUTOINCREMENT past it, and the
+   * frozen database is shared by every test: puts each table's sequence back
+   * once the test is done, so later rows take the ids they always did.
+   */
+  const sequenceRestorer = (...tables: string[]) => {
+    const saved = tables.map((table) => {
+      const row = live
+        .prepare('SELECT seq FROM sqlite_sequence WHERE name = ?')
+        .get(table) as { seq: number } | undefined;
+      return [table, row?.seq] as const;
+    });
+    return () => {
+      for (const [table, seq] of saved) {
+        if (seq === undefined)
+          live.prepare('DELETE FROM sqlite_sequence WHERE name = ?').run(table);
+        else
+          live
+            .prepare('UPDATE sqlite_sequence SET seq = ? WHERE name = ?')
+            .run(seq, table);
+      }
+    };
+  };
+
+  it('keeps community ids one integer apart beyond 2^53 apart: a withdrawal is not skipped because its neighbour already holds the frozen flags', () => {
+    const { db } = restore('int64-communities', true);
+    const flags =
+      'SELECT id, is_active, public_stories, beta FROM communities WHERE id IN (?, ?) ORDER BY id';
+    // At backup time A is active, and B was withdrawn before the backup: the
+    // restored copy already holds exactly the flags A is withdrawn with after.
+    const restoreSequences = sequenceRestorer('communities');
+    for (const target of [live, db]) {
+      addCommunity(target, INT64_A, 'int64-a');
+      addCommunity(target, INT64_B, 'int64-b');
+      target
+        .prepare('UPDATE communities SET is_active = 0, beta = 1 WHERE id = ?')
+        .run(INT64_B);
+    }
+    // After the backup: A is withdrawn too.
+    live
+      .prepare('UPDATE communities SET is_active = 0, beta = 1 WHERE id = ?')
+      .run(INT64_A);
+    try {
+      const result = replayAccountChanges(live, db, auditMarker);
+      expect(result.lineage).toBe('verified');
+      expect(db.prepare(flags).all(INT64_A, INT64_B)).toEqual(
+        live.prepare(flags).all(INT64_A, INT64_B)
+      );
+      // Only A changed, and it is reported as itself.
+      expect(result.communitiesUpdated).toEqual([INT64_A]);
+    } finally {
+      live
+        .prepare('DELETE FROM communities WHERE id IN (?, ?)')
+        .run(INT64_A, INT64_B);
+      restoreSequences();
+    }
+  });
+
+  it('keeps user ids one integer apart beyond 2^53 apart: an account is replayed onto its own row, and a post-backup account is reported missing instead of written over its neighbour', () => {
+    const { db } = restore('int64-users', true);
+    const C = INT64_A + 4n; // Number(D), the id below it, rounds to Number(C)
+    const D = INT64_A + 3n; // created after the backup
+    const createdAt = Date.now();
+    // U and V are in both databases and differ, as the replay compares them,
+    // only in is_active once U is disabled after the backup: V was disabled
+    // before it. C is in both; D only in the frozen one.
+    const restoreSequences = sequenceRestorer('users');
+    for (const target of [live, db]) {
+      addUser(target, INT64_A, 'U', createdAt);
+      addUser(target, INT64_B, 'V', createdAt);
+      addUser(target, C, 'C', createdAt);
+      target
+        .prepare('UPDATE users SET is_active = 0 WHERE id = ?')
+        .run(INT64_B);
+    }
+    live.prepare('UPDATE users SET is_active = 0 WHERE id = ?').run(INT64_A);
+    addUser(live, D, 'D', createdAt, 'admin');
+    // A post-backup account with an id that is a safe integer.
+    const SAFE = 2000;
+    addUser(live, BigInt(SAFE), 'Safe', createdAt);
+    try {
+      const result = replayAccountChanges(live, db, auditMarker);
+      const user = (id: bigint) =>
+        db
+          .prepare('SELECT is_active, role, first_name FROM users WHERE id = ?')
+          .get(id);
+      // Disabled after the backup: disabled again, on its own row.
+      expect(user(INT64_A)).toEqual({
+        is_active: 0,
+        role: 'viewer',
+        first_name: 'U',
+      });
+      expect(user(INT64_B)).toEqual({
+        is_active: 0,
+        role: 'viewer',
+        first_name: 'V',
+      });
+      // An account created after the backup has no restored row to receive it:
+      // the account whose id is Number(D) keeps its own row.
+      expect(user(C)).toEqual({
+        is_active: 1,
+        role: 'viewer',
+        first_name: 'C',
+      });
+      expect(
+        db.prepare('SELECT count(*) AS n FROM users WHERE id = ?').get(D)
+      ).toEqual({ n: 0 });
+      expect(result.replayed).toContain(INT64_A);
+      expect(result.replayed).not.toContain(INT64_B);
+      // Both are reported: the large id exactly, as it is stored, and never as
+      // the number it rounds to; the safe one as a number.
+      expect(result.missing).toContain(D);
+      expect(result.missing).not.toContain(Number(D));
+      expect(result.missing).toContain(SAFE);
+    } finally {
+      live
+        .prepare('DELETE FROM users WHERE id IN (?, ?, ?, ?, ?)')
+        .run(INT64_A, INT64_B, C, D, SAFE);
+      restoreSequences();
+    }
+  });
+
+  it('skips the claim evidence and authority rows of a community and an account created after the backup with ids beyond 2^53, instead of moving them to the ids they round to', () => {
+    const { db } = restore('int64-authority', true);
+    // In the backup: community A, unclaimed, and the account UA. After it:
+    // community B, its claimant VB, and what VB's claim and request recorded.
+    const createdAt = Date.now();
+    const now = Date.now();
+    const restoreSequences = sequenceRestorer('communities', 'users');
+    for (const target of [live, db]) {
+      addCommunity(target, INT64_A, 'int64-a');
+      addUser(target, INT64_A, 'UA', createdAt);
+    }
+    addCommunity(live, INT64_B, 'int64-b');
+    addUser(live, INT64_B, 'VB', createdAt);
+    live
+      .prepare(
+        "INSERT INTO claim_tokens (community_id, token_hash, issued_by, created_at, expires_at, consumed_at, consumed_by) VALUES (?, 'int64-claim-hash', ?, ?, ?, ?, ?)"
+      )
+      .run(INT64_B, ids.adminAlpha, now - 2000, now + 3600_000, now, INT64_B);
+    live
+      .prepare(
+        "INSERT INTO audit_entries (community_id, actor_id, action, resource_type, resource_ids, outcome, created_at) VALUES (?, ?, 'claim_token.consume', 'claim_token', '[]', 'success', ?)"
+      )
+      .run(INT64_B, INT64_B, now);
+    live
+      .prepare(
+        "INSERT INTO community_sovereignty_requests (id, community_id, kind, state, initiated_by, initiated_by_role, requested_at, updated_at) VALUES ('req-int64', ?, 'erasure', 'requested', ?, 'admin', ?, ?)"
+      )
+      .run(INT64_B, INT64_B, now, now);
+    // A steward designation of the account created after the backup.
+    live
+      .prepare(
+        'INSERT INTO community_stewards (community_id, user_id, designated_by, designated_at, updated_at) VALUES (?, ?, ?, ?, ?)'
+      )
+      .run(INT64_A, INT64_B, ids.adminAlpha, now, now);
+    try {
+      const result = replayAccountChanges(live, db, auditMarker);
+      expect(result.lineage).toBe('verified');
+      // Nothing of B or VB reached A or UA, the rows Number(B) and
+      // Number(VB) name: A holds no claim, no request and no steward.
+      const count = (table: string, column: string, id: bigint) =>
+        db
+          .prepare(`SELECT count(*) AS n FROM ${table} WHERE ${column} = ?`)
+          .get(id);
+      expect(count('claim_tokens', 'community_id', INT64_A)).toEqual({ n: 0 });
+      expect(count('audit_entries', 'community_id', INT64_A)).toEqual({
+        n: 0,
+      });
+      expect(
+        count('community_sovereignty_requests', 'community_id', INT64_A)
+      ).toEqual({ n: 0 });
+      expect(count('community_stewards', 'user_id', INT64_A)).toEqual({ n: 0 });
+      expect(result.reconciled.claim_tokens.skipped).toBe(1);
+      expect(result.reconciled.claim_audit.skipped).toBe(1);
+      expect(result.reconciled.community_sovereignty_requests.skipped).toBe(1);
+      expect(result.reconciled.community_stewards).toEqual({
+        copied: 0,
+        skipped: 1,
+        actorsNulled: 0,
+      });
+      // A is still unclaimed, so its first administrator can claim it.
+      expect(claimable(db, Number(INT64_A))).toBe(1);
+    } finally {
+      live
+        .prepare(
+          "DELETE FROM community_sovereignty_requests WHERE id = 'req-int64'"
+        )
+        .run();
+      live
+        .prepare('DELETE FROM community_stewards WHERE user_id = ?')
+        .run(INT64_B);
+      live
+        .prepare('DELETE FROM claim_tokens WHERE community_id = ?')
+        .run(INT64_B);
+      live
+        .prepare('DELETE FROM audit_entries WHERE community_id = ?')
+        .run(INT64_B);
+      live
+        .prepare('DELETE FROM users WHERE id IN (?, ?)')
+        .run(INT64_A, INT64_B);
+      live
+        .prepare('DELETE FROM communities WHERE id IN (?, ?)')
+        .run(INT64_A, INT64_B);
+      restoreSequences();
+    }
+  });
+
+  it('takes the audit id to replay after as a BigInt, and refuses a number that may stand for two ids', () => {
+    const { db } = restore('int64-after-id', true);
+    const refused =
+      /replay after must be a non-negative integer.*no account rows were changed/;
+    const before = snapshotSqlite(db);
+    expect(() => replayAccountChanges(live, db, 2 ** 53)).toThrow(refused);
+    // Nor one no SQLite integer can hold.
+    expect(() =>
+      replayAccountChanges(live, db, BigInt(auditMarker) + 2n ** 63n)
+    ).toThrow(refused);
+    expect(diffSnapshots(before, snapshotSqlite(db))).toEqual([]);
+    expect(replayAccountChanges(live, db, BigInt(auditMarker)).lineage).toBe(
+      'verified'
+    );
+  });
+
+  it('refuses, before any write, an audit entry naming a resource id beyond 2^53, which its JSON text cannot hand back exactly', () => {
+    const { db } = restore('int64-audit-entry', true);
+    // Not something the application can write (validateResourceIds admits a
+    // resource id only as a safe integer): as a number the id is 2^53.
+    const entryId = Number(
+      live
+        .prepare(
+          "INSERT INTO audit_entries (actor_id, action, resource_type, resource_ids, outcome, created_at) VALUES (?, 'user.update', 'user', '[9007199254740993]', 'success', ?)"
+        )
+        .run(ids.adminAlpha, Date.now()).lastInsertRowid
+    );
+    try {
+      const before = snapshotSqlite(db);
+      expect(() => replayAccountChanges(live, db, auditMarker)).toThrow(
+        new RegExp(
+          `audit entry ${entryId} .*not a safe integer.*no account rows were changed`
+        )
+      );
+      expect(diffSnapshots(before, snapshotSqlite(db))).toEqual([]);
+    } finally {
+      live.prepare('DELETE FROM audit_entries WHERE id = ?').run(entryId);
+    }
+  });
+
+  // A refusal names the override only for a backup the check cannot anchor.
+  const OVERRIDE_FLAG = '--allow-unrelated-lineage';
+  const MISMATCH = /lineage\/audit mismatch: it must not be bypassed/;
+  /** The message of the refusal a run without the override throws. */
+  const refusalOf = (db: Sqlite.Database) => {
+    try {
+      replayAccountChanges(live, db, auditMarker);
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+    throw new Error('expected the replay to be refused');
+  };
+
+  it('names --allow-unrelated-lineage for a backup with no audit entries, and for one whose only audit entries are claim copies', () => {
+    const empty = restore('override-hint-empty', true).db;
+    empty.prepare('DELETE FROM audit_entries').run();
+    const forEmpty = refusalOf(empty);
+    expect(forEmpty).toContain('restored database has no audit entries');
+    expect(forEmpty).toContain('No account rows were changed');
+    expect(forEmpty).toContain(OVERRIDE_FLAG);
+    expect(forEmpty).not.toMatch(MISMATCH);
+
+    const { db } = claimedCopy('override-hint-claims', 'late');
+    try {
+      db.prepare('DELETE FROM audit_entries').run();
+      replayAccountChanges(live, db, auditMarker, OVERRIDE);
+      const forClaims = refusalOf(db);
+      expect(forClaims).toContain(
+        'no audit entries besides successful claim entries'
+      );
+      expect(forClaims).toContain('No account rows were changed');
+      expect(forClaims).toContain(OVERRIDE_FLAG);
+      expect(forClaims).not.toMatch(MISMATCH);
+    } finally {
+      removeClaim(CLAIMED);
+    }
+  });
+
+  it.each([
+    [
+      'an altered newest audit entry',
+      'audit',
+      (db: Sqlite.Database) =>
+        db
+          .prepare(
+            "UPDATE audit_entries SET outcome = 'failure' WHERE id = (SELECT max(id) FROM audit_entries)"
+          )
+          .run(),
+      /newest restored audit entry .* is absent or different/,
+    ],
+    [
+      'a restored community the frozen database holds differently',
+      'community',
+      (db: Sqlite.Database) =>
+        db
+          .prepare('UPDATE communities SET slug = ? WHERE id = ?')
+          .run('renamed', ids.alpha),
+      /community .* differs in the frozen database/,
+    ],
+    [
+      'a newest user the frozen database holds differently',
+      'user',
+      (db: Sqlite.Database) =>
+        db
+          .prepare(
+            'UPDATE users SET created_at = created_at + 1 WHERE id = (SELECT id FROM users ORDER BY created_at DESC, id DESC LIMIT 1)'
+          )
+          .run(),
+      /newest restored user .* differs in the frozen database/,
+    ],
+  ] as const)(
+    'names no override for a lineage/audit mismatch: %s',
+    (_mismatch, dir, alter, reason) => {
+      const db = restore(`override-hint-mismatch-${dir}`, true).db;
+      alter(db);
+      const before = snapshotSqlite(db);
+      const message = refusalOf(db);
+      expect(message).toMatch(reason);
+      expect(message).toContain('No account rows were changed');
+      expect(message).toMatch(MISMATCH);
+      expect(message).not.toContain(OVERRIDE_FLAG);
+      expect(diffSnapshots(before, snapshotSqlite(db))).toEqual([]);
+    }
+  );
+
+  it('names no override when a mismatch sits beside a reason the override covers', () => {
+    const { db, claim } = claimedCopy('override-hint-both', 'late');
+    try {
+      db.prepare('DELETE FROM audit_entries').run();
+      replayAccountChanges(live, db, auditMarker, OVERRIDE);
+      // The only restored entry is now a claim copy, and it is altered.
+      db.prepare(
+        "UPDATE audit_entries SET resource_ids = '[1]' WHERE id = ?"
+      ).run(claim.auditId);
+      const message = refusalOf(db);
+      expect(message).toContain(
+        'no audit entries besides successful claim entries'
+      );
+      expect(message).toContain(
+        'is absent or different in the frozen database'
+      );
+      expect(message).toMatch(MISMATCH);
+      expect(message).not.toContain(OVERRIDE_FLAG);
+    } finally {
+      removeClaim(CLAIMED);
     }
   });
 });

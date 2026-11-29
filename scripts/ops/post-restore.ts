@@ -114,15 +114,22 @@ export async function applyPostRestorePostgres(
   return result;
 }
 
+/**
+ * A row id as the replay reports it: a number while it is exactly one (every
+ * id the application can write), else the BigInt it was read as. A number
+ * beyond 2^53 is never produced: it may stand for two different ids.
+ */
+export type ExactId = number | bigint;
+
 export interface ReplayResult {
   /** Users whose authority/identity columns were copied onto the restored DB. */
-  replayed: number[];
+  replayed: ExactId[];
   /** Users changed or created after the backup with no restored row: re-create them. */
-  missing: number[];
+  missing: ExactId[];
   /** Users deleted after the backup (restored row, none in the frozen DB): deactivated, review. */
-  removed: number[];
+  removed: ExactId[];
   /** Identifiers a restored account holds that a missing (post-backup) account also holds. */
-  conflicts: Array<{ id: number; column: string; heldBy: number }>;
+  conflicts: Array<{ id: ExactId; column: string; heldBy: ExactId }>;
   /** 'verified': the restored backup is an ancestor of the frozen DB; 'skipped': --allow-unrelated-lineage. */
   lineage: 'verified' | 'skipped';
   /** Authority tables replaced from the frozen database: rows copied / skipped (they reference users with no restored row). */
@@ -134,8 +141,23 @@ export interface ReplayResult {
    * Communities whose enable/withdrawal flags were copied from the frozen
    * database, with the tombstone slug of one deprovisioned since the backup.
    */
-  communitiesUpdated: number[];
+  communitiesUpdated: ExactId[];
 }
+
+/** `id` for a report: a number when it is exactly one, never a rounded one. */
+const reportId = (id: bigint): ExactId => {
+  const asNumber = Number(id);
+  return Number.isSafeInteger(asNumber) ? asNumber : id;
+};
+
+/** JSON for the operator: a BigInt id is printed as its exact decimal text. */
+const json = (value: unknown) =>
+  JSON.stringify(value, (_key, v) =>
+    typeof v === 'bigint' ? v.toString() : v
+  );
+
+/** A row read with `exact`: its integers are BigInts. */
+type Row = Record<string, unknown>;
 
 /**
  * Tables that grant authority and are replaced wholesale from the frozen
@@ -341,19 +363,29 @@ function deprovisionedSinceBackup(
  * audit rows, or none but successful claims, cannot be anchored. On a rerun
  * the newest entry can be the claim entry an earlier replay copied with its
  * actor dropped: that entry is compared without `actor_id`.
+ * A refusal is one of two kinds. Unanchored (nothing to rest on, and nothing
+ * mismatched): the operator may verify the lineage by hand and rerun with
+ * --allow-unrelated-lineage, the only refusal for which it is named. A
+ * mismatch (a compared entry, user or community is absent or differs): that
+ * override does not apply and must never bypass it, so it is not named.
  */
 function checkLineage(
   frozen: Database.Database,
   restored: Database.Database
 ): 'verified' {
-  const diverged: string[] = [];
+  // Two kinds of refusal, with opposite guidance. `unanchored`: the restored
+  // database holds nothing the check can rest on (the override's only use,
+  // after the operator verifies the lineage by hand). `mismatched`: something
+  // the check could compare differs, which the override must never bypass.
+  const unanchored: string[] = [];
+  const mismatched: string[] = [];
   const newestAudit = exact(
     restored.prepare('SELECT * FROM audit_entries ORDER BY id DESC LIMIT 1')
   ).get() as Record<string, unknown> | undefined;
   if (!newestAudit) {
     // Nothing anchors the lineage: users and communities alone can collide
     // across lineages, so refuse unless the operator overrides.
-    diverged.push(
+    unanchored.push(
       'restored database has no audit entries, so lineage cannot be anchored'
     );
   } else {
@@ -373,7 +405,7 @@ function checkLineage(
         replayed ? [...AUDIT_SCRUBBED, 'actor_id'] : AUDIT_SCRUBBED
       )
     )
-      diverged.push(
+      mismatched.push(
         `newest restored audit entry ${newestAudit.id} is absent or different in the frozen database`
       );
     // The lineage rests on the newest entry no replay can write or alter:
@@ -384,14 +416,14 @@ function checkLineage(
       )
     ).get() as Record<string, unknown> | undefined;
     if (!anchor)
-      diverged.push(
+      unanchored.push(
         'restored database has no audit entries besides successful claim entries, so lineage cannot be anchored'
       );
     else if (
       String(anchor.id) !== String(newestAudit.id) &&
       differs(anchor, AUDIT_SCRUBBED)
     )
-      diverged.push(
+      mismatched.push(
         `restored audit entry ${anchor.id} (the newest one no replay wrote) is absent or different in the frozen database`
       );
   }
@@ -405,7 +437,7 @@ function checkLineage(
       frozen.prepare('SELECT id, created_at FROM users WHERE id = ?')
     ).get(newestUser.id);
     if (!same || canon(same) !== canon(newestUser))
-      diverged.push(
+      mismatched.push(
         `newest restored user ${newestUser.id} (id, created_at) differs in the frozen database`
       );
   }
@@ -423,13 +455,19 @@ function checkLineage(
       (canon(same) !== canon(c) &&
         !deprovisionedSinceBackup(frozen, c, same as Record<string, unknown>))
     )
-      diverged.push(
+      mismatched.push(
         `community ${c.id} (id, slug, created_at) differs in the frozen database`
       );
   }
-  if (diverged.length > 0)
+  // A mismatch is never made safe by an unanchored database beside it: the
+  // override skips the whole check, so it is named only when nothing did.
+  if (mismatched.length > 0)
     throw new Error(
-      `post-restore: the frozen database is not a descendant of the restored backup (unrelated lineage): ${diverged.join('; ')}. No account rows were changed. Use --allow-unrelated-lineage only after verifying by hand.`
+      `post-restore: the frozen database is not a descendant of the restored backup (unrelated lineage): ${[...unanchored, ...mismatched].join('; ')}. No account rows were changed. This is a lineage/audit mismatch: it must not be bypassed. The unrelated-lineage override does not apply here and does not resolve it (docs/OPERATIONS-GOVERNANCE.md 6.5). Identify which before going further.`
+    );
+  if (unanchored.length > 0)
+    throw new Error(
+      `post-restore: the lineage of the restored backup cannot be anchored: ${unanchored.join('; ')}. No account rows were changed. The frozen database may or may not descend from it: verify by hand that it does (docs/OPERATIONS-GOVERNANCE.md 6.5), then rerun with --allow-unrelated-lineage, which skips the lineage check and is dangerous.`
     );
   return 'verified';
 }
@@ -448,30 +486,53 @@ function checkLineage(
 export function replayAccountChanges(
   frozen: Database.Database,
   restored: Database.Database,
-  afterAuditId: number,
+  /** Entries with a greater audit id are read; a BigInt carries one past 2^53. */
+  afterAuditId: number | bigint,
   options: { tempSource?: () => string; allowUnrelatedLineage?: boolean } = {}
 ): ReplayResult {
+  // A number past 2^53 may stand for either of two audit ids: refused here,
+  // before anything is read, rather than replayed from another id.
+  if (
+    !(typeof afterAuditId === 'bigint'
+      ? afterAuditId >= 0n && afterAuditId < 2n ** 63n
+      : Number.isSafeInteger(afterAuditId) && afterAuditId >= 0)
+  )
+    throw new Error(
+      'post-restore: the audit id to replay after must be a non-negative integer that fits 64 bits, a BigInt beyond 2^53; no account rows were changed.'
+    );
   const lineage = options.allowUnrelatedLineage
     ? 'skipped'
     : checkLineage(frozen, restored);
   const placeholders = ACCOUNT_CHANGE_AUDIT_ACTIONS.map(() => '?').join(',');
-  const entries = frozen
-    .prepare(
-      `SELECT action, actor_id, resource_ids FROM audit_entries WHERE id > ? AND outcome = 'success' AND action IN (${placeholders})`
+  const entries = exact(
+    frozen.prepare(
+      `SELECT id, action, actor_id, resource_ids FROM audit_entries WHERE id > ? AND outcome = 'success' AND action IN (${placeholders})`
     )
-    .all(afterAuditId, ...ACCOUNT_CHANGE_AUDIT_ACTIONS) as Array<{
+  ).all(afterAuditId, ...ACCOUNT_CHANGE_AUDIT_ACTIONS) as Array<{
+    id: bigint;
     action: string;
-    actor_id: number | null;
+    actor_id: bigint | null;
     resource_ids: string | null;
   }>;
-  const userIds = new Set<number>();
+  const userIds = new Set<bigint>();
   for (const entry of entries) {
     const parsed: unknown = entry.resource_ids
       ? JSON.parse(entry.resource_ids)
       : [];
-    const ids = (Array.isArray(parsed) ? parsed : [parsed])
-      .map(Number)
-      .filter((id) => Number.isInteger(id));
+    const ids: bigint[] = [];
+    for (const id of Array.isArray(parsed) ? parsed : [parsed]) {
+      // The application records a resource id only as a safe integer (it
+      // refuses its own entry otherwise: validateResourceIds). A larger one
+      // is not a value a number can hold: JSON.parse may have rounded it to
+      // the other of two ids, so the entry is refused, never guessed.
+      const asNumber = Number(id as number);
+      if (!Number.isInteger(asNumber)) continue;
+      if (!Number.isSafeInteger(asNumber))
+        throw new Error(
+          `post-restore: audit entry ${entry.id} (${entry.action}) names a resource id that is not a safe integer (${entry.resource_ids}), so the account it names cannot be read exactly; no account rows were changed.`
+        );
+      ids.push(BigInt(asNumber));
+    }
     if (ids.length === 0 && entry.action.startsWith('auth.') && entry.actor_id)
       ids.push(entry.actor_id);
     for (const id of ids) userIds.add(id);
@@ -481,16 +542,20 @@ export function replayAccountChanges(
   // (hono-auth.service.ts auditAuthEvent, user-management.service.ts audit),
   // so an unaudited change would never be replayed. Compare the frozen and
   // restored account rows directly, on every security-relevant column.
+  // Every id below is the BigInt `exact` reads it as, in lookups and in bound
+  // parameters alike: as numbers, 2^53 and 2^53 + 1 are one value, and two
+  // rows one id apart would share a key (a change to one skipped or applied to
+  // the other). Only reports narrow an id back to a number, when exact.
   const cols0 = ACCOUNT_AUTHORITY_COLUMNS.join(', ');
   const selectAll = `SELECT id, created_at, ${cols0} FROM users`;
-  const frozenRows = exact(frozen.prepare(selectAll)).all() as Array<
-    Record<string, unknown>
-  >;
-  const frozenIds = new Set(frozenRows.map((r) => Number(r.id)));
+  const frozenRows = exact(frozen.prepare(selectAll)).all() as Array<Row>;
+  const idOf = (row: Row) => row.id as bigint;
+  const frozenById = new Map(frozenRows.map((r) => [idOf(r), r]));
   const restoredById = new Map(
-    (
-      exact(restored.prepare(selectAll)).all() as Array<Record<string, unknown>>
-    ).map((r) => [Number(r.id), r])
+    (exact(restored.prepare(selectAll)).all() as Array<Row>).map((r) => [
+      idOf(r),
+      r,
+    ])
   );
   // Fail closed on a reused id: an earlier restore can roll the sequence back,
   // so the same id may name different people in the two databases. Match on id
@@ -498,24 +563,24 @@ export function replayAccountChanges(
   // changing anything.
   const ambiguous = frozenRows
     .filter((fr) => {
-      const rr = restoredById.get(Number(fr.id));
+      const rr = restoredById.get(idOf(fr));
       return (
         rr !== undefined &&
         (!Object.is(fr.created_at, rr.created_at) ||
           !Object.is(fr.community_id, rr.community_id))
       );
     })
-    .map((fr) => Number(fr.id));
+    .map(idOf);
   if (ambiguous.length > 0)
     throw new Error(
       `post-restore: user ids ${ambiguous.join(', ')} name different accounts in the frozen and restored databases (created_at/community_id differ); no account rows were changed. Resolve by hand (a legitimate community move needs the restored row aligned first).`
     );
   for (const fr of frozenRows) {
-    const rr = restoredById.get(Number(fr.id));
+    const rr = restoredById.get(idOf(fr));
     if (!rr)
-      userIds.add(Number(fr.id)); // created after the backup: reported missing
+      userIds.add(idOf(fr)); // created after the backup: reported missing
     else if (ACCOUNT_AUTHORITY_COLUMNS.some((c) => !Object.is(fr[c], rr[c])))
-      userIds.add(Number(fr.id));
+      userIds.add(idOf(fr));
   }
   const assign = ACCOUNT_AUTHORITY_COLUMNS.map((c) => `${c} = @${c}`).join(
     ', '
@@ -552,17 +617,20 @@ export function replayAccountChanges(
   const taken = restored.prepare(
     'SELECT 1 FROM users WHERE username = @t OR username_normalized = @t OR email = @e OR email_normalized = @e LIMIT 1'
   );
-  const holder = restored.prepare(
-    'SELECT id FROM users WHERE username = @v OR username_normalized = @v OR email = @v OR email_normalized = @v LIMIT 1'
+  const holder = exact(
+    restored.prepare(
+      'SELECT id FROM users WHERE username = @v OR username_normalized = @v OR email = @v OR email_normalized = @v LIMIT 1'
+    )
   );
+  const missing: bigint[] = [];
   restored.transaction(() => {
-    const rows: Array<{ id: number; row: Record<string, unknown> }> = [];
+    const rows: Array<{ id: bigint; row: Row }> = [];
     const reserved = new Set<string>(); // final values and generated values
     for (const id of userIds) {
-      const row = frozenRows.find((r) => Number(r.id) === id);
+      const row = frozenById.get(id);
       if (!row) continue;
       if (!exists.get(id)) {
-        result.missing.push(id);
+        missing.push(id);
         continue;
       }
       rows.push({ id, row });
@@ -574,7 +642,7 @@ export function replayAccountChanges(
       ])
         if (typeof row[c] === 'string') reserved.add(row[c] as string);
     }
-    const generate = (prefix: string, id: number) => {
+    const generate = (prefix: string, id: bigint) => {
       for (let attempt = 0; attempt < 100; attempt++) {
         const t = `${prefix} ${nextToken()} ${id}`;
         const e = `${t}@replay.invalid`;
@@ -587,21 +655,21 @@ export function replayAccountChanges(
     };
     // Deleted after the backup: deactivate and release the identifiers.
     for (const id of restoredById.keys())
-      if (!frozenIds.has(id)) {
+      if (!frozenById.has(id)) {
         tombstone.run({ id, ...generate('restore-removed', id) });
-        result.removed.push(id);
+        result.removed.push(reportId(id));
       }
     for (const { id } of rows) stage.run({ id, ...generate('replay tmp', id) });
     for (const { id, row } of rows) {
       update.run({ ...row, id });
-      result.replayed.push(id);
+      result.replayed.push(reportId(id));
     }
     // Authority tables, replaced from the frozen database after the account
     // replay (same transaction, lineage already proven).
     const userIdsNow = new Set(
-      (
-        restored.prepare('SELECT id FROM users').all() as Array<{ id: number }>
-      ).map((r) => Number(r.id))
+      (exact(restored.prepare('SELECT id FROM users')).all() as Array<Row>).map(
+        idOf
+      )
     );
     const hasTable = (db: Database.Database, name: string) =>
       db
@@ -617,10 +685,10 @@ export function replayAccountChanges(
       ).map((c) => c.name);
     const communityIdsNow = new Set(
       (
-        restored.prepare('SELECT id FROM communities').all() as Array<{
-          id: number;
-        }>
-      ).map((r) => Number(r.id))
+        exact(
+          restored.prepare('SELECT id FROM communities')
+        ).all() as Array<Row>
+      ).map(idOf)
     );
     for (const spec of RECONCILED_TABLES) {
       if (!hasTable(frozen, spec.name) || !hasTable(restored, spec.name))
@@ -628,36 +696,29 @@ export function replayAccountChanges(
       const shared = columnsOf(frozen, spec.name).filter((c) =>
         columnsOf(restored, spec.name).includes(c)
       );
-      const rowsF = frozen
-        .prepare(`SELECT ${shared.join(', ')} FROM ${spec.name}`)
-        .all() as Array<Record<string, unknown>>;
+      const rowsF = exact(
+        frozen.prepare(`SELECT ${shared.join(', ')} FROM ${spec.name}`)
+      ).all() as Array<Row>;
       restored.prepare(`DELETE FROM ${spec.name}`).run();
       const insert = restored.prepare(
         `INSERT INTO ${spec.name} (${shared.join(', ')}) VALUES (${shared.map((c) => '@' + c).join(', ')})`
       );
       const tally = { copied: 0, skipped: 0, actorsNulled: 0 };
+      // A reference names a row that is not there. NULL, and a column the
+      // table does not have, name none.
+      const danglingReference = (value: unknown, ids: Set<bigint>) =>
+        value !== null && value !== undefined && !ids.has(value as bigint);
       for (const r of rowsF) {
         // Skip (and count) rows naming a user or a community that has no
         // restored row (created after the backup): inserting them would fail
         // the foreign key and roll back the whole replay.
         const dangling =
-          spec.userColumns.some(
-            (c) =>
-              r[c] !== null &&
-              r[c] !== undefined &&
-              !userIdsNow.has(Number(r[c]))
-          ) ||
-          (r.community_id !== null &&
-            r.community_id !== undefined &&
-            !communityIdsNow.has(Number(r.community_id)));
+          spec.userColumns.some((c) => danglingReference(r[c], userIdsNow)) ||
+          danglingReference(r.community_id, communityIdsNow);
         if (dangling) tally.skipped++;
         else {
           for (const c of spec.nullableUserColumns ?? [])
-            if (
-              r[c] !== null &&
-              r[c] !== undefined &&
-              !userIdsNow.has(Number(r[c]))
-            ) {
+            if (danglingReference(r[c], userIdsNow)) {
               r[c] = null;
               tally.actorsNulled++;
             }
@@ -696,17 +757,17 @@ export function replayAccountChanges(
          ON CONFLICT(id) DO UPDATE SET issued_by = excluded.issued_by, consumed_at = excluded.consumed_at, consumed_by = excluded.consumed_by, superseded_at = excluded.superseded_at`
       );
       const tally = { copied: 0, skipped: 0, actorsNulled: 0 };
-      for (const r of frozen
-        .prepare(
+      for (const r of exact(
+        frozen.prepare(
           `SELECT ${tokenCols.join(', ')} FROM claim_tokens WHERE consumed_at IS NOT NULL OR superseded_at IS NOT NULL`
         )
-        .all() as Array<Record<string, unknown>>) {
-        if (!communityIdsNow.has(Number(r.community_id))) {
+      ).all() as Array<Row>) {
+        if (!communityIdsNow.has(r.community_id as bigint)) {
           tally.skipped++;
           continue;
         }
         for (const c of ['issued_by', 'consumed_by'])
-          if (r[c] !== null && !userIdsNow.has(Number(r[c]))) {
+          if (r[c] !== null && !userIdsNow.has(r[c] as bigint)) {
             r[c] = null;
             tally.actorsNulled++;
           }
@@ -740,10 +801,8 @@ export function replayAccountChanges(
         frozen.prepare(
           `SELECT ${auditCols.join(', ')} FROM audit_entries WHERE action = 'claim_token.consume' AND outcome = 'success'`
         )
-      ).all() as Array<Record<string, unknown>>) {
-        const earlier = restoredEntry.get(r.id) as
-          | Record<string, unknown>
-          | undefined;
+      ).all() as Array<Row>) {
+        const earlier = restoredEntry.get(r.id) as Row | undefined;
         if (earlier) {
           // Already in the restored database: a row of the backup, or the copy
           // an earlier replay made. Only the copy can lack its actor: put it
@@ -753,20 +812,20 @@ export function replayAccountChanges(
             earlier.actor_id === null &&
             canon(earlier, keep) === canon(r, keep) &&
             r.actor_id !== null &&
-            userIdsNow.has(Number(r.actor_id))
+            userIdsNow.has(r.actor_id as bigint)
           ) {
             setActor.run(r.actor_id, r.id);
             tally.copied++;
           }
           continue;
         }
-        if (!communityIdsNow.has(Number(r.community_id))) {
+        if (!communityIdsNow.has(r.community_id as bigint)) {
           tally.skipped++;
           continue;
         }
         // The claiming account was created after the backup: keep the claim
         // evidence, drop the actor reference.
-        if (r.actor_id !== null && !userIdsNow.has(Number(r.actor_id))) {
+        if (r.actor_id !== null && !userIdsNow.has(r.actor_id as bigint)) {
           r.actor_id = null;
           tally.actorsNulled++;
         }
@@ -786,25 +845,23 @@ export function replayAccountChanges(
       `UPDATE communities SET ${[...COMMUNITY_AUTHORITY_COLUMNS, 'slug'].map((c) => `${c} = @${c}`).join(', ')} WHERE id = @id`
     );
     const restoredCommunities = new Map(
-      (
-        exact(restored.prepare(communityRow)).all() as Array<
-          Record<string, unknown>
-        >
-      ).map((r) => [Number(r.id), r])
+      (exact(restored.prepare(communityRow)).all() as Array<Row>).map(
+        (r) => [idOf(r), r] as const
+      )
     );
     const frozenCommunities = exact(
       frozen.prepare(communityRow)
-    ).all() as Array<Record<string, unknown>>;
-    const tombstones = new Map<number, string>(); // community id -> slug to copy
+    ).all() as Array<Row>;
+    const tombstones = new Map<bigint, string>(); // community id -> slug to copy
     for (const fc of frozenCommunities) {
-      const rc = restoredCommunities.get(Number(fc.id));
+      const rc = restoredCommunities.get(idOf(fc));
       if (
         rc &&
         typeof fc.slug === 'string' &&
         fc.slug !== rc.slug &&
         deprovisionedSinceBackup(frozen, rc, fc)
       )
-        tombstones.set(Number(fc.id), fc.slug);
+        tombstones.set(idOf(fc), fc.slug);
     }
     // Two passes. A restored community can still hold the tombstone slug
     // another one is about to receive: one named like that tombstone, itself
@@ -813,7 +870,7 @@ export function replayAccountChanges(
     // any final one is applied. A holder that keeps its slug would be two
     // communities of the frozen database on one slug, which its unique index
     // forbids: refused, like every other conflict, before anything is kept.
-    const holderOf = new Map<string, number>(); // restored slug -> community id
+    const holderOf = new Map<string, bigint>(); // restored slug -> community id
     for (const [id, rc] of restoredCommunities)
       if (typeof rc.slug === 'string') holderOf.set(rc.slug, id);
     const slugTaken = restored.prepare(
@@ -823,7 +880,7 @@ export function replayAccountChanges(
       'UPDATE communities SET slug = @t WHERE id = @id'
     );
     const finalSlugs = new Set(tombstones.values());
-    const temporarySlug = (id: number) => {
+    const temporarySlug = (id: bigint) => {
       for (let attempt = 0; attempt < 100; attempt++) {
         const t = `restore-slug ${nextToken()} ${id}`;
         if (!finalSlugs.has(t) && !slugTaken.get(t)) return t;
@@ -840,7 +897,7 @@ export function replayAccountChanges(
       stageSlug.run({ id: holder, t: temporarySlug(holder) });
     }
     for (const fc of frozenCommunities) {
-      const id = Number(fc.id);
+      const id = idOf(fc);
       const rc = restoredCommunities.get(id);
       if (!rc) continue;
       const tombstone = tombstones.get(id);
@@ -850,12 +907,12 @@ export function replayAccountChanges(
       )
         continue;
       setC.run({ ...fc, slug: tombstone ?? rc.slug });
-      result.communitiesUpdated.push(id);
+      result.communitiesUpdated.push(reportId(id));
     }
     // Accounts created after the backup cannot be re-created here; report any
     // identifier a restored account still holds so the re-creation will not fail.
-    for (const id of result.missing) {
-      const row = frozenRows.find((r) => Number(r.id) === id)!;
+    for (const id of missing) {
+      const row = frozenById.get(id)!;
       for (const c of [
         'username',
         'username_normalized',
@@ -865,15 +922,21 @@ export function replayAccountChanges(
         const v = row[c];
         const held =
           typeof v === 'string'
-            ? (holder.get({ v }) as { id: number } | undefined)
+            ? (holder.get({ v }) as Row | undefined)
             : undefined;
-        if (held) result.conflicts.push({ id, column: c, heldBy: held.id });
+        if (held)
+          result.conflicts.push({
+            id: reportId(id),
+            column: c,
+            heldBy: reportId(idOf(held)),
+          });
       }
     }
+    result.missing = missing.map(reportId);
   })();
   if (result.conflicts.length > 0)
     console.warn(
-      `post-restore: accounts created after the backup conflict with restored identifiers: ${JSON.stringify(result.conflicts)}`
+      `post-restore: accounts created after the backup conflict with restored identifiers: ${json(result.conflicts)}`
     );
   if (result.removed.length > 0)
     console.warn(
@@ -976,7 +1039,7 @@ async function main(argv: string[]): Promise<void> {
         frozen.close();
       }
     }
-    console.log(JSON.stringify({ purge, replay }));
+    console.log(json({ purge, replay }));
   } finally {
     db.close();
   }

@@ -18,6 +18,12 @@ on:
         required: false
         default: ''
 
+# Only superseded revisions of the same PR may cancel one another.
+# Main pushes and manual release/evidence runs have unique groups.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -59,6 +65,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: api-comparison-report
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           path: api-comparison-report.html
 
       - name: Comment PR with results

@@ -158,3 +158,8 @@ scripts/fix_database.ts
 .env.production.backup
 
 graft/
+
+# Local agent/editor state (shared agent skills and configuration stay tracked)
+/.marscode/
+/.claude/context/issues/
+/.claude/settings.local.json

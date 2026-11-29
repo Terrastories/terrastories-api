@@ -121,14 +121,6 @@
   "author": "Terrastories Team",
   "license": "MIT",
   "lint-staged": {
-    "src/**/*.ts": [
-      "eslint --fix",
-      "prettier --write"
-    ],
-    "tests/**/*.ts": [
-      "eslint --fix",
-      "prettier --write"
-    ],
     "**/*.{js,jsx,ts,tsx}": [
       "eslint --fix",
       "prettier --write"

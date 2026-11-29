@@ -26,4 +26,3 @@ Phase 1 is complete only when, on the exact merge candidate:
 7. Required type, lint, format, test/coverage, and build gates are green without masked failures.
 8. `/api/v1` remains intact for temporary coexistence until an explicitly approved cutover.
 9. The merge candidate remains consistent with `SPEC-V2.md` and the production-readiness roadmap.
-

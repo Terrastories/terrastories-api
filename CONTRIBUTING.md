@@ -30,6 +30,10 @@ npm run db:migrate
 npm run db:seed
 ```
 
+## Optional agent tools
+
+The shared Claude MCP configuration uses the current working directory as the Serena project. Start Claude from the repository root (including when using a dedicated worktree) and verify Serena resolves that root before allowing edits. Keep machine-specific overrides local and never commit credentials. These tools are optional; the canonical development and validation commands do not depend on them.
+
 ## Before implementing an issue
 
 - Read the complete issue and its labels/dependencies.

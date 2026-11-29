@@ -1,7 +1,7 @@
 # Terrastories API Source of Truth
 
 **Status:** Canonical navigation and change-control contract  
-**Last reviewed:** 2026-09-27
+**Last reviewed:** 2026-11-29
 
 Read this immediately after `AGENTS.md`. Its purpose is to stop issues, roadmaps, legacy behavior, tests, or current implementation details from silently redefining API V2.
 
@@ -11,7 +11,7 @@ When artifacts disagree, use this order and stop rather than guessing:
 
 1. **Explicit user-approved product decisions + `docs/SPEC-V2.md`** — canonical V2 product/architecture contract.
 2. **Explicitly accepted amendments/ADRs referenced from this file** — deliberate changes to that contract. None are currently listed.
-3. **`docs/PHASE-1-PLAN.md`** — active Fastify → Hono migration execution plan, subordinate to the spec.
+3. **`docs/V2-ROUTE-REGISTRY.md` and `docs/CONTRACTS.md`** — route inventory and contract gates, subordinate to the spec.
 4. **`docs/PRODUCTION-READINESS-ROADMAP-2026.md`** — testing/security/operations/release proof, subordinate to the spec.
 5. **GitHub issues** — implementation units. Issues must cite and obey the governing spec.
 6. **Current code/tests, Fastify V1, and legacy Rails behavior** — implementation/history evidence, not authority for intended V2 behavior when they conflict with the spec.
@@ -24,7 +24,7 @@ These are summaries for navigation; `SPEC-V2.md` owns the full wording.
 
 - Hono is the target HTTP framework for Cloudflare Workers and Node.js.
 - One product supports three first-class launch profiles (#195):
-  - Cloudflare Workers Free + D1 + R2;
+  - Cloudflare Workers + D1 + R2 (Free default/staging; Paid approved production option per SPEC-V2 §5);
   - Node.js + SQLite or PostgreSQL + self-hosted storage;
   - Node.js + SQLite + local filesystem for fully offline field kits.
 - D1/SQLite and PostgreSQL are equal first-class database targets for shared behavior.
@@ -60,7 +60,7 @@ The permanent project-context surface is intentionally small:
 - `CONTRIBUTING.md` — human contribution workflow.
 - `docs/SOURCE-OF-TRUTH.md` — this authority/navigation contract.
 - `docs/SPEC-V2.md` — canonical V2 product/architecture specification.
-- `docs/PHASE-1-PLAN.md` — current Hono migration plan; delete or replace when that phase is genuinely complete.
+- `docs/V2-ROUTE-REGISTRY.md` and `docs/CONTRACTS.md` — current route inventory and contract gates. The retired Phase 1 plan is a historical reference, not an active implementation plan.
 - `docs/PRODUCTION-READINESS-ROADMAP-2026.md` — current path to production; delete/replace after production readiness is proven and a new active plan exists.
 - `.agents/skills/spec-guard/SKILL.md` — pre-implementation drift gate.
 - `.agents/skills/pr-cycle/SKILL.md` — PR/review/CI lifecycle.

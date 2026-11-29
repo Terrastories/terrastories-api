@@ -6,12 +6,13 @@
 
 Historical 2025 documents describe the Fastify TypeScript API as production-ready, but V2 introduces a Fastify-to-Hono migration and therefore needs a new production-readiness proof. Production readiness is a property of a specific revision and deployment configuration, not a permanent repository label.
 
-Current baseline as of 2026-11-12 (#193):
+Current baseline as of 2026-11-29:
 
-- `main` runs Fastify V1. PR #132 was closed on 2026-11-11 and superseded by a thin Hono slice re-landed off `main`: health, login, durable session, revocation, and one protected media read (about 1,500 lines cap).
-- Fastify freeze: after #162, #177 and #160 merge, no new Fastify-only route work. #177 is merged; #162 and #160 are open.
-- Launch profiles (#195): Cloudflare Workers + D1 + R2 (hosted; Workers Free by default and for staging, Workers Paid approved for production, #295); Node.js with SQLite or PostgreSQL (self-hosted); offline Node.js + SQLite field kit. Free hosting is the default; a Workers Paid production profile is approved, about USD 5/month base (#184, #295, SPEC-V2 Section 5). Both SQLite and PostgreSQL stay (#196 closed).
-- #194, measured on Workers Free: server-side bcrypt/Argon2id killed the Worker (error 1102) and PBKDF2 100k fails under sustained load; the client-stretching auth gate passed.
+- Hono V2 domain routes are on main; production and field-kit images use Hono (#285). Fastify is frozen legacy/development evidence, not a supported production writer. PR #132 is superseded.
+- Launch profiles remain as specified in SPEC-V2 §5: Workers Free default/staging, Paid approved production option, Node self-hosted SQLite/PostgreSQL, and offline SQLite field kit. No profile is declared production-ready here.
+- Merged implementation evidence: #307 OpenAPI/drift, #308 readiness/shutdown, #309 security headers, #312/#316 role/route coverage, #313 adversarial media, #314 sessions, #315 restore drills, #323 resilience, #324 observability. Remaining acceptance criteria are tracked in the reconciled issues; implementation evidence is not exact-profile release proof.
+- Outstanding work includes staged CSV media (#282/#322), orphan sweep wiring (#326), PostgreSQL restore replay (#325), capacity/abuse evidence (#144/#295), and final release integration (#147). This is not an exhaustive replacement for the gates below.
+- #194 measured Workers Free authentication limits; client stretching passed. Preserve the approved protocol and profile-specific evidence.
 
 Historical 2026-08-22 baseline:
 
@@ -255,7 +256,7 @@ A Terrastories API revision is production-ready only when all of the following a
 ## Recommended execution order
 
 1. **Baseline trust:** Phase 0.
-2. **Hono thin slice and three-profile gate (#193):** land the thin Hono slice off `main` — health, login, durable session, revocation, and one protected media read; PR #132 is closed and superseded — and pass the SPEC-V2 Section 13 three-profile feasibility gate on real Workers Free + D1 + R2, Node, and disconnected Node+SQLite. Fastify freeze: after #162, #177 and #160 merge, no new Fastify-only route work.
+2. **Hono foundation and three-profile gate (#193):** the thin Hono slice (health, login, durable session, revocation, one protected media read) has landed on `main` (PR #132 closed and superseded); subsequent V2 domain slices are on `main`. The remaining gate is the SPEC-V2 Section 13 three-profile feasibility proof on real Workers Free + D1 + R2, Node, and disconnected Node+SQLite. Fastify freeze: after #162, #177 and #160 merge, no new Fastify-only route work.
 3. **Contract harness:** #134, then #145/#146 domain cases with Rails-parity schema normalization (Phase 1).
 4. **Data safety:** Phase 2 — #137/#140, Rails Stage-1 capture (#164) and Stage-2 transform, then #136. Stage-1 capture is schema-independent and may land whenever ready, but it is not ahead of the transport on the critical path.
 5. **Auth/session + sovereignty:** Phases 3 and 4 in parallel where independent.

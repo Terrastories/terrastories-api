@@ -1,22 +1,6 @@
-# Cloudflare staging
+# Cloudflare staging — operational reference
 
-**Status (2026-11-12, #193):** the Cloudflare Containers experiment below requires Workers Paid and is off the table because free hosting is required (#184). The hosted profile launches on Workers Free + D1 + R2 (#195); Node-profile staging is ephemeral docker-compose in GitHub Actions on the exact image digest (#147). The rest of this file is kept as historical analysis.
-
-## Current feasibility
-
-The current main runtime is Fastify (`src/app.ts`, `src/server.ts`). The Hono
-foundation is the thin Hono slice re-landed off `main`; PR #132 was closed and
-superseded (#193); see `PHASE-1-PLAN.md`. This revision has no Worker
-entrypoint, Wrangler dependency/configuration, D1 binding adapter, or R2 storage
-adapter. `src/db/index.ts` opens native better-sqlite3 or a PostgreSQL connection;
-`src/services/storage/local-storage.adapter.ts` uses local filesystem storage.
-Password hashing imports native Argon2. The Dockerfile packages a Node server,
-not a Workers/D1/R2 application. No Cloudflare container deployment is configured.
-
-Deploying a health-only placeholder or the existing Node container would not
-prove the SPEC-V2 Section 5 hosted profile. Staging V2 therefore requires the
-Hono foundation and runtime/database/storage/password/session adapters first.
-No Cloudflare resources or DNS changes are required for this route restriction.
+**Status (2026-11-29):** Hono Workers/D1/R2 staging exists (#297). Workers Free is the default/staging profile; Paid is an approved production option, subject to human approval and profile-specific proof. Use [CUTOVER-RUNBOOK](CUTOVER-RUNBOOK.md), [OPERATIONS-GOVERNANCE](OPERATIONS-GOVERNANCE.md), and [WORKERS-PAID-PROFILE](WORKERS-PAID-PROFILE.md) for current procedures. The rejected Containers experiment and pre-Hono feasibility analysis are preserved in [Git history](https://github.com/Terrastories/terrastories-api/blob/38a664b0de7f58b4107b8b89ea447b53aa7a9b4d/docs/CLOUDFLARE-STAGING.md). The retained command outline below is historical and must be checked against current `scripts/staging/`, `wrangler.jsonc` and the pinned CLI before use; it does not authorize remote mutations.
 
 Development routes and the demo CLI seeder require exactly `NODE_ENV=development`
 or `NODE_ENV=test`. Unset, staging, production, field-kit, offline and unknown
@@ -36,8 +20,7 @@ shared offline admin marker.
 Issue #147 owns staging integration. Follow SPEC-V2 Sections 5, 7, 8, 12 and 13
 and roadmap Phase 9; this document does not declare a release ready.
 
-1. Land the Hono foundation and supply a Worker fetch entrypoint. Implement D1,
-   R2, durable database sessions, and Workers-compatible password adapters. Prove
+1. Hono, D1/R2 and durable sessions are implemented. Prove
    login, protected media, revocation and Rails bcrypt verification on the real
    platform while retaining PostgreSQL and offline SQLite support.
 2. Pin Wrangler locally and commit a reviewed `wrangler.jsonc` with an isolated
@@ -49,8 +32,7 @@ and roadmap Phase 9; this document does not declare a release ready.
    to serve (`503 {"code":"config-refused"}` on every route, including
    `/health`) while the committed `https://example.org` template or a missing
    origin remains. Set `CORS_ORIGINS` only if a second origin needs credentialed
-   access. These binding names are
-   proposed until the adapters define their contract. Do not bind production
+   access. Check binding names against the current adapters. Do not bind production
    data. Use a workers.dev URL; do not change DNS. Confirm the intended account
    and resource costs before creating anything; paid resources need approval.
    Local `wrangler dev` must not carry staging values: put
@@ -69,9 +51,7 @@ and roadmap Phase 9; this document does not declare a release ready.
    verify secret presence without printing them; review the final Worker adapter
    for its exact secret requirements. D1/R2 use bindings rather than `DATABASE_URL` or
    local upload-directory variables.
-4. After those prerequisites exist, use the following command outline from the
-   repo root. It is a future procedure, not runnable deployment support shipped
-   by this revision. Validate commands against the pinned CLI before execution.
+4. Use the following historical command outline only after checking the current staging scripts and configuration. Validate commands against the pinned CLI before execution.
 
    ```bash
    cf auth whoami
@@ -108,15 +88,15 @@ and roadmap Phase 9; this document does not declare a release ready.
    the hourly cron is the reaction window — the hold closes it. See
    [`OPERATIONS-GOVERNANCE.md` §6.4](./OPERATIONS-GOVERNANCE.md#64-restore-hold-for-the-orphan-sweeper)
    for the full procedure and the exact hold semantics. If a run fails after a
-   migration's guard,
-   restore in place (destructive: it overwrites the database, cancels in-flight
-   queries and asks for confirmation) with
-   `npx wrangler d1 time-travel restore terrastories-staging --env staging --bookmark=<bookmark>`,
-   repair the data, re-apply, and lift the hold only after the restored D1 and
-   R2 agree with each other and with the out-of-band erasure records. Time Travel is always on: 7 days of history
-   on Workers Free, 30 on Paid
-   (https://developers.cloudflare.com/d1/reference/time-travel/). See the header
-   of `src/db/migrations/0005_composite_tenant_fks.sql`. Secrets are entered
+   migration's guard, do not restore in place: follow
+   [`OPERATIONS-GOVERNANCE.md` §6.3-6.4](./OPERATIONS-GOVERNANCE.md) — restore
+   into a fresh database (D1 Time Travel is always on: 7 days of history on
+   Workers Free, 30 on Paid,
+   https://developers.cloudflare.com/d1/reference/time-travel/), run the
+   post-restore step (`scripts/ops/post-restore.ts`) to purge credentials and
+   replay account changes, reconcile against the out-of-band erasure records,
+   and lift the hold only after the restored D1 and R2 agree with each other.
+   See the header of `src/db/migrations/0005_composite_tenant_fks.sql`. Secrets are entered
    interactively or supplied from an approved
    environment-backed secret source. Seed only synthetic data through authorized
    V2 bootstrap/import tooling, not the development endpoint or demo seeder.
@@ -133,42 +113,6 @@ and roadmap Phase 9; this document does not declare a release ready.
 
    Run the canonical auth, sovereignty, media, migration, and failure tests on
    that deployment. A health check alone is insufficient release evidence.
-
-## Interim: Node container staging
-
-A separate Worker plus Durable Object can route to the existing Node production
-image on Cloudflare Containers. This is a feasible interim experiment, not a
-replacement for #147 Workers/D1/R2 evidence or the SPEC-V2 §13 feasibility gate.
-No deployment config or resources are created here: pinning Wrangler and the
-Container SDK, routing, secret forwarding, and storage policy need a separately
-reviewed setup after cost approval. No deployment is authorized yet.
-
-- Use only synthetic data. Build the production target for linux/amd64 and
-  forward NODE_ENV=production plus unique JWT_SECRET and SESSION_SECRET through
-  Worker secrets into the Container environment, never literal config values.
-- Use staging-only external PostgreSQL for persistence, or treat local SQLite
-  and uploads as disposable. The writable disk resets after the instance sleeps;
-  the Container class defaults to sleep after 10 minutes of inactivity. R2 FUSE
-  or snapshots need separate configuration and do not prove the R2 StorageAdapter.
-- The current Fastify session store is in memory. Limit the experiment to one
-  instance and expect logouts on sleep/restart. This conflicts with SPEC-V2 §7's
-  durable-session requirement and blocks production/community use; it is not
-  solved by external PostgreSQL for domain data.
-- Workers Paid is required (currently $5/month base). Containers add metered CPU,
-  memory, disk and egress costs beyond included usage. Obtain approval of the
-  account, size, instance cap, budget and external database cost before any
-  deploy/resource creation; do not assume a free preview.
-- After approval and reviewed wiring, dry-run then deploy using the pinned
-  Wrangler, record image digest/Worker version, and run the health and GET/HEAD
-  404 checks above. Exercise sleep/restart and document data loss/logouts.
-- Teardown requires reviewing the pinned CLI commands to delete the staging
-  Worker/Container application and uploaded images, then separately retire any
-  staging database/storage after retention approval. Delete no shared resources.
-
-References: [getting started](https://developers.cloudflare.com/containers/get-started/),
-[lifecycle](https://developers.cloudflare.com/containers/concepts/architecture/),
-[pricing](https://developers.cloudflare.com/containers/platform/pricing/),
-[environment variables](https://developers.cloudflare.com/containers/configuration/environment-variables/).
 
 ## Teardown and rollback
 

@@ -1,6 +1,6 @@
 # Terrastories API V2 — Domain Build Plan
 
-**Status:** Execution plan for building [`docs/V2-ROUTE-REGISTRY.md`](V2-ROUTE-REGISTRY.md) on Hono (#134, #145, #146)  
+**Status:** Historical slice sequence and remaining transition reference (2026-11-29); slices through administration have landed. Do not replay completed slices. Verify remaining contract gaps under #145/#146 and preserve Slice 15 frontend-dependent retirement. Original execution plan for building [`docs/V2-ROUTE-REGISTRY.md`](V2-ROUTE-REGISTRY.md) on Hono (#134, #145, #146)  
 **Date:** 2026-11-14  
 **Authority:** Subordinate to [`docs/SPEC-V2.md`](SPEC-V2.md) and [`docs/V2-ROUTE-REGISTRY.md`](V2-ROUTE-REGISTRY.md).
 

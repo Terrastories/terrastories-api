@@ -2,7 +2,7 @@
 
 Terrastories API is the backend for Terrastories, an offline-capable geostorytelling platform for Indigenous and local communities.
 
-The current development goal is **API V2**: migrate the HTTP layer from Fastify to Hono while preserving legacy Rails feature parity, community data sovereignty, offline field-kit support, and one shared codebase across Cloudflare and self-hosted deployments.
+The current development goal is **API V2**: complete production-readiness proof for the Hono backend while preserving legacy Rails feature parity, community data sovereignty, offline field-kit support, and one shared codebase across Cloudflare and self-hosted deployments.
 
 ## Canonical project context
 
@@ -68,7 +68,7 @@ The Fastify server (`dist/server.js`, `npm start`) is retained only for the `dev
 
 ## Current migration state
 
-`main` currently runs Fastify V1. Hono is the target framework, re-landed as a thin slice off `main` (health, login, durable session, revocation, one protected media read); PR #132 was closed on 2026-11-11 and superseded (#193). Production readiness must be proven by the active roadmap; historical “production ready” reports are intentionally not retained in this repository.
+`main` contains the V2 Hono implementation; production and field-kit images run Hono. The domain build slices through administration have landed, with the transitional Explore adapter retained until frontend cutover. Fastify V1 remains a development and legacy comparison surface, not a supported production writer. PR #132 was closed on 2026-11-11 and superseded (#193). This is implementation progress, not a production-readiness claim: the remaining profile-specific gates and release evidence (#147) still apply. See the [route registry](docs/V2-ROUTE-REGISTRY.md), [domain build plan](docs/V2-DOMAIN-BUILD-PLAN.md), and [frontend handoff](docs/V2-FRONTEND-HANDOFF.md).
 
 The production-readiness backlog is organized in GitHub with:
 
@@ -107,15 +107,15 @@ See `package.json` for the exact current scripts. Issue #133 landed in PR #152: 
 
 ```text
 src/
-├── routes/          current Fastify V1 transport handlers on main
+├── routes/          Hono V2 and legacy Fastify transport handlers
 ├── services/        business logic
 ├── repositories/    data access
 ├── db/              Drizzle schema/migrations/adapters
 ├── shared/          config, middleware, sessions, schemas, types
-└── server.ts        current Fastify runtime entrypoint on main
+└── server.ts        legacy Fastify development entrypoint
 ```
 
-The thin Hono slice off `main` introduces the Phase 1 Hono application builder and the first Hono transport routes; PR #132 was closed and superseded (#193).
+The Hono application and V2 domain routes are on `main`; the Phase 1 thin slice superseded PR #132 (#193). Use the current registry and code for implementation status.
 
 The intended dependency direction is Route → Service → Repository → Database.
 

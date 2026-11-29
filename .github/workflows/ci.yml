@@ -7,6 +7,12 @@ on:
   pull_request:
     branches: [main]
 
+# Only superseded revisions of the same PR may cancel one another.
+# Main pushes and manual release/evidence runs have unique groups.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -233,6 +239,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: restore-drill-reports
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           path: drill-reports/
           if-no-files-found: error
 
@@ -268,6 +275,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: persona-qa-report
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           path: qa-report.json
           if-no-files-found: error
 
@@ -338,6 +346,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: persona-qa-report-postgres
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           path: |
             qa-report-postgres.json
             qa-report-postgres-hono.json
@@ -379,5 +388,6 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: persona-qa-report-workers
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           path: qa-report-workers-hono.json
           if-no-files-found: error

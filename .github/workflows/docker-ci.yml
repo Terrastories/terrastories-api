@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
 
+# Only superseded revisions of the same PR may cancel one another.
+# Main pushes and manual release/evidence runs have unique groups.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

@@ -631,11 +631,14 @@ describe('workflow permissions', () => {
     );
   });
 
-  it('lets only the api-comparison job write PR comments', () => {
+  it('keeps API comparison read-only and reports via the job summary', () => {
     const workflow = readRepo('.github/workflows/api-comparison.yml');
     const block = workflowJobBlock(workflow, 'api-comparison');
     expect(block).not.toBe('');
-    expect(block).toContain('pull-requests: write');
+    expect(block).toContain('contents: read');
+    expect(workflow).not.toContain('pull-requests: write');
+    expect(block).toContain('GITHUB_STEP_SUMMARY');
+    expect(block).toContain('actions/upload-artifact@');
   });
 });
 

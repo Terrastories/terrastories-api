@@ -30,6 +30,10 @@ npm run db:migrate
 npm run db:seed
 ```
 
+## Optional agent tools
+
+The shared project MCP configuration lives in `.mcp.json` at the repository root (the Claude Code project scope). It uses the current working directory as the Serena project, so start Claude from the repository root (including when using a dedicated worktree) and verify Serena resolves that root before allowing edits. Interactive sessions normally prompt before loading project MCP servers; unattended modes such as `claude -p` and Agent SDK sessions can load them without prompting, including local execution of Serena from an unpinned Git ref. Use `--strict-mcp-config` to exclude project MCP servers from unattended runs. Keep machine-specific overrides local and never commit credentials. These tools are optional; the canonical development and validation commands do not depend on them.
+
 ## Before implementing an issue
 
 - Read the complete issue and its labels/dependencies.

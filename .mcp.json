@@ -14,7 +14,7 @@
         "--context",
         "ide-assistant",
         "--project",
-        "/home/luandro/Dev/digidem/terrastories-api"
+        "."
       ],
       "env": {}
     }

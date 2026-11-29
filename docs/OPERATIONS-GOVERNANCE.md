@@ -277,11 +277,11 @@ For an offline field kit, these tests establish only the local API/database/stor
 
 Changes to this document follow the `docs/SOURCE-OF-TRUTH.md` change-control contract: retention numbers belong to `docs/SPEC-V2.md` and may only change there; validator rules change in the same commit as `src/config/v2-runtime.ts` and their tests.
 
-## 9. Observability and alerts (#143)
+## 10. Observability and alerts (#143)
 
 Everything below is implemented; no telemetry is exported and no log line carries community content, credentials, or tokens. The implementation lives in `src/shared/observability/` (`log.ts` redaction + JSON logger, `request-log.ts` correlation) and is wired once in `src/hono-app.ts` for both Node and Workers.
 
-### 9.1 What exists
+### 10.1 What exists
 
 | Signal              | Where                                                                                                                                          | Content                                                                                                                                                                          |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -307,7 +307,7 @@ Everything below is implemented; no telemetry is exported and no log line carrie
 
 The request is identified by the matched route template (`/v2/stories/:id`), or by the fixed label `unmatched` when no handler route matched; raw paths, path ids and query strings are never read for logging. Bodies are never read for logging either.
 
-### 9.2 Redaction
+### 10.2 Redaction
 
 Every log record (message, fields, bound fields, error) passes through one `redact` function before `JSON.stringify`. It removes:
 
@@ -317,7 +317,7 @@ Every log record (message, fields, bound fields, error) passes through one `reda
 
 `Error` values are reduced to the class name and a shape-checked machine code (SQLSTATE, SQLite/D1 constraint kind or `errno`, also looked up in a bounded `cause` chain) only. No stack frames are logged: V8 may cache `error.stack` before `error.message` changes, so a frame-shaped line taken from the original message could pass any header or regex check. So neither `error.message`, `error.stack`, Drizzle's `query`/`params`, nor message text shaped like a stack frame or a `Caused by` caption can reach a log line. Operators correlate a report with the response's `X-Error-Id`/`X-Request-Id` and reproduce the failure from the named route; there is no debug mode that restores message or stack text. Request/response bodies are never passed to the logger, so story, place and speaker text cannot reach a log line even when a write fails. Proof: `tests/hono/observability-logging.test.ts` (credentials, cookies, login/claim/recovery codes, Authorization, presigned signatures, body-text markers, a failed story write whose Drizzle error embeds the title/body, stack-shaped and cached-stack messages, a URL with a query string, route templates, and the Workers log config).
 
-### 9.3 Audit events for privileged actions
+### 10.3 Audit events for privileged actions
 
 All entries are content-free (no bodies, titles, names, URLs, codes or tokens) and are covered by tests.
 
@@ -334,9 +334,9 @@ All entries are content-free (no bodies, titles, names, URLs, codes or tokens) a
 
 Also present: `system.community.provision`, `system.community.status.active`/`.disabled`, `system.community.deprovision`, steward designation/removal, auth login/logout/revoke/password/identifier changes, recovery-code generation/redeem, session revoke, and media/story visibility decisions.
 
-### 9.4 Alert thresholds
+### 10.4 Alert thresholds
 
-Thresholds are operator policy, not application behaviour; each is evaluated from the signals in §9.1.
+Thresholds are operator policy, not application behaviour; each is evaluated from the signals in §10.1.
 
 | Condition             | Page when                                                                                                                                                                                                                        | Warning when                                                                        |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
@@ -348,7 +348,7 @@ Thresholds are operator policy, not application behaviour; each is evaluated fro
 | Migration failure     | Node startup logs `startup failed: database is unreachable or not migrated` and exits non-zero                                                                                                                                   | `/ready` 503 after a deploy                                                         |
 | Session-store failure | database unavailable (sessions and throttle state are database rows) or an unexpected spike in 401/503                                                                                                                           | isolated 401 spikes from a single client                                            |
 
-### 9.5 Runbooks
+### 10.5 Runbooks
 
 **Database unavailable.** Check `/ready` and the process/container state. On Node the startup probe exits non-zero rather than serving a half-ready process; on Workers the app answers 503 from middleware. Verify the database host/volume, credentials and free space, restore service, then confirm `/ready` returns `{"status":"ready"}`. Sessions, login/recovery/claim codes, throttle rows and audit entries are all in that database — a restore revives them, so run the R1a global revocation before serving traffic again (§6.4, R1a).
 
@@ -364,8 +364,8 @@ Thresholds are operator policy, not application behaviour; each is evaluated fro
 
 **Session-store failure.** Sessions, throttle and code state are database rows, so treat it as the database runbook. If logins fail uniformly, confirm `/ready` and the `sessions`/`auth_throttle` tables are readable. After a restore, run R1a (§3) — old digests in the backup would otherwise authenticate again.
 
-**Field kit (offline) operators.** There is no telemetry export and no cloud dependency. Read the local service output: `docker compose -f docker-compose.yml -f docker-compose.field-kit.yml logs -f api` (or `journalctl -u <service>` for a native install), and follow one request by its `X-Request-Id` (`X-Error-Id` for an unhandled error). Keep `LOG_LEVEL=info` (the field-kit compose and `.env.field-kit` set it): `warn`/`error` would drop the request records and the 5xx-rate alert could not be computed; request lines are one small JSON object each. Audit entries are read through the community audit API (`GET /v2/community/audit-entries`) or the admin API on a connected deployment. Backups are local (`scripts/field-kit-backup.sh`, twice daily, `BACKUP_RETENTION_DAYS=3` default) and the same disk-pressure and backup-failure runbooks apply. Because logs are content-free by construction, community erasure leaves no log copy to purge locally.
+**Field kit (offline) operators.** There is no telemetry export and no cloud dependency. Read the local service output: `docker compose -f docker-compose.yml -f docker-compose.field-kit.yml logs -f api` (or `journalctl -u <service>` for a native install), and follow one request by its `X-Request-Id` (`X-Error-Id` for an unhandled error). Keep `LOG_LEVEL=info` (the field-kit compose and `.env.field-kit` set it): `warn`/`error` would drop the request records and the 5xx-rate alert could not be computed; request lines are one small JSON object each. Audit entries are read through the community audit API (`GET /v2/community/audit-entries`) or the admin API on a connected deployment. Backups are local (`scripts/field-kit-backup.sh`, twice daily, `BACKUP_RETENTION_DAYS=3` default) and the same disk-pressure and backup-failure runbooks apply. Because the application's structured logs are content-free by construction, community erasure leaves no copy to purge in those logs locally. This guarantee does **not** extend to the reverse proxy: the bundled nginx (`config/nginx/nginx.field-kit.conf`, `config/nginx/nginx.conf`) logs the raw `$request` line, which includes the query string and therefore any search text or `/export/download/<token>` token in the URL. Those proxy access-log records bypass the application's `redact` pass, so an operator following this runbook must also handle the proxy logs on erasure: within the erasure bound, rotate, purge or truncate the nginx access log (`nginx_logs` volume on the Node/PostgreSQL compose, `/var/log/nginx/access.log` in the field-kit container), or reconfigure proxy access logging to omit the query string and tokens (for example a `log_format` without `$request`/`$query_string`, or `access_log off`). Until the proxy logs are handled, a community erasure is not complete.
 
-### 9.6 Metrics endpoint decision (#127)
+### 10.6 Metrics endpoint decision (#127)
 
 No metrics endpoint is exposed on the V2 Hono runtime, and the legacy Fastify `/file-operations` route is not mounted. #127 is superseded by this design: request rate/error/latency come from the structured `http.request` lines, dependency health from `/health` and `/ready`, and privileged activity from the content-free audit trail. This avoids a new authenticated cross-community surface and leaves field-kit deployments without any in-process metrics store to maintain. If a Prometheus-style endpoint is added later it must be admin-only or bound to localhost on Node, and it must not carry community content, tokens or per-community aggregates.

@@ -39,7 +39,7 @@ services:
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
       - SESSION_SECRET=${SESSION_SECRET:?SESSION_SECRET is required}
       # info keeps the per-request `http.request` lines the 5xx-rate alert is
-      # computed from (docs/OPERATIONS-GOVERNANCE.md 9.4); warn/error would
+      # computed from (docs/OPERATIONS-GOVERNANCE.md 10.4); warn/error would
       # suppress them and the rate could not be computed.
       - LOG_LEVEL=info
       - HOT_RELOAD=false

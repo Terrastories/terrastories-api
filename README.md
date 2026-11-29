@@ -10,7 +10,7 @@ For product and architecture decisions, the source of truth is:
 
 1. [`docs/SOURCE-OF-TRUTH.md`](docs/SOURCE-OF-TRUTH.md) — authority, navigation, and change-control rules.
 2. [`docs/SPEC-V2.md`](docs/SPEC-V2.md) — canonical V2 product/architecture specification.
-3. [`docs/PHASE-1-PLAN.md`](docs/PHASE-1-PLAN.md) — active Fastify → Hono migration plan.
+3. [`docs/V2-ROUTE-REGISTRY.md`](docs/V2-ROUTE-REGISTRY.md) and [`docs/CONTRACTS.md`](docs/CONTRACTS.md) — current route inventory and contract gates.
 4. [`docs/PRODUCTION-READINESS-ROADMAP-2026.md`](docs/PRODUCTION-READINESS-ROADMAP-2026.md) — current production-hardening and release roadmap.
 5. [`AGENTS.md`](AGENTS.md) — repository-wide development and agent execution rules.
 

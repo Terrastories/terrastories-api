@@ -4,7 +4,7 @@
 
 This is the durable brief for the future frontend project. It rebuilds the old Rails UI on top of the Terrastories V2 API. The frontend starts after the API is finished.
 
-- Status: draft. Written 2026-11-22. The product owner agreed with all recommendations in the UI research memos. They are recorded as decisions in section 2.
+- Status: handoff brief, written 2026-11-22; repository decision updated 2026-11-29. Per [#185](https://github.com/Terrastories/terrastories-api/issues/185), the frontend belongs in `Terrastories/terrastories` under `ui/` on `master`, with short-lived `v2/*` branches, path-filtered CI and CODEOWNERS. Reuse Explore/Next work with attribution; static UI uses runtime configuration. At authorized cutover, tag final Rails, preserve `legacy-rails`, and release v3.0.0; the API stays in its own repository. Frontend start ordering and release gates are unchanged. Staging handoff (#297) is not production approval; staged media import (#282/#322) remains outstanding. The product owner agreed with all recommendations in the UI research memos. They are recorded as decisions in section 2.
 - Sources: the Rails UI interaction list, the decision memo, the tiles memo, and `docs/V2-ROUTE-REGISTRY.md`. Routes were checked against the registry and `src/hono-app.ts`.
 - Persona codes: PUB public visitor, VIE viewer, MEM member, EDI editor, ADM community admin, SUP super_admin.
 - "Journey step" means the name of a persona step in the API QA fixture that proves the route. "none" means no step exists. "(+N)" means N more steps.

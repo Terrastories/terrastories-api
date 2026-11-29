@@ -102,7 +102,7 @@ If an issue conflicts with the spec, mark it blocked and repair the issue/spec r
 
 ## Current execution sequence
 
-- The Hono Phase 1 foundation is the thin Hono slice re-landed off `main` (health, login, durable session, revocation, one protected media read); PR #132 was closed on 2026-11-11 and superseded (#193). Hono follow-up work builds on that slice rather than independently recreating it from `main`.
+- The Hono Phase 1 foundation was re-landed off `main`; PR #132 was closed on 2026-11-11 and superseded (#193). Subsequent V2 domain slices are on `main`. Follow-up work builds on the current V2 implementation and route registry, not the historical thin-slice baseline. Check merged implementation evidence before starting an old issue; preserve outstanding acceptance criteria.
 - `SPEC-V2.md` Section 3 pins the legacy behavior evidence; Section 4 owns the bounded launch continuity scenarios and their issue owners. The production roadmap and `pr-cycle` skill must use that same contract. Issue #147 owns named frontend/public-client revisions, disconnected browser evidence, and pilot community approval before cutover.
 - Existing parity-labelled Hono issues must be interpreted/revised against the new V2-native contract: Fastify/Rails comparison is discovery/regression evidence, not the release oracle.
 - Production-readiness issues use `priority:*`, `lane:*`, and `status:*` labels. `status:ready` means safe to start from the documented base; `status:blocked` means do not implement independently yet.

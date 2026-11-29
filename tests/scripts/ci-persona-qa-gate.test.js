@@ -324,13 +324,14 @@ describe('PostgreSQL persona QA CI release gate', () => {
   });
 
   it('installs dependencies and runs the qa:personas:postgres wrapper', () => {
-    // The gate must invoke the dedicated wrapper script, which runs the three
+    // The gate must invoke the dedicated wrapper script, which runs the four
     // PostgreSQL wrappers serially (they reset one shared database: the two
-    // persona wrappers and the import staged-media hold race) and fails
-    // closed when the PostgreSQL target is not selected.
+    // persona wrappers, the import staged-media hold race and the media
+    // upload race) and fails closed when the PostgreSQL target is not
+    // selected.
     const packageJson = JSON.parse(readRepo('package.json'));
     expect(packageJson.scripts['qa:personas:postgres']).toBe(
-      'QA_PERSONAS_POSTGRES=1 vitest run tests/scripts/qa-postgres/postgres-fastify.test.ts tests/scripts/qa-postgres/postgres-hono.test.ts tests/scripts/qa-postgres/postgres-revocation.test.ts tests/scripts/qa-postgres/postgres-import-hold.test.ts --maxWorkers=1 --no-file-parallelism'
+      'QA_PERSONAS_POSTGRES=1 vitest run tests/scripts/qa-postgres/postgres-fastify.test.ts tests/scripts/qa-postgres/postgres-hono.test.ts tests/scripts/qa-postgres/postgres-revocation.test.ts tests/scripts/qa-postgres/media-upload-race.test.ts tests/scripts/qa-postgres/postgres-import-hold.test.ts --maxWorkers=1 --no-file-parallelism'
     );
 
     expect(job.steps).toHaveLength(5);

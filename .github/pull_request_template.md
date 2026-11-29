@@ -12,4 +12,4 @@ Refs #<!-- issue number -->
 - Remaining gaps or blockers:
 - Rollback considerations:
 
-Follow [AGENTS.md](../AGENTS.md) and the repository PR-cycle skill. Do not include community data, secrets or protected content. Merge requires explicit authorization.
+Follow [AGENTS.md](https://github.com/Terrastories/terrastories-api/blob/main/AGENTS.md) and the repository PR-cycle skill. Do not include community data, secrets or protected content. Merge requires explicit authorization.

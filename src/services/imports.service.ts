@@ -64,7 +64,6 @@ import type { FoundationStorage } from './hono-foundation.service.js';
 import type { MediaCleanupCoordinator } from './media-cleanup.service.js';
 import {
   ImportsRepository,
-  type AdoptableStagedFile,
   type CommunityImportContext,
   type CreatePreviewOutcome,
   type ImportManifestRowRecord,
@@ -151,6 +150,14 @@ const IMPORT_MEDIA_MUST_BE_STAGED_BODY: V2ErrorResponse = Object.freeze({
     'Import preview does not accept multipart media on this deployment; stage each media file with POST /v2/media and list its id in mediaFileIds',
   code: 'import_media_must_be_staged',
 });
+
+/**
+ * A CSV media column names a staged file by a filename that more than one
+ * listed file has (#282). The filename itself stays out of the message:
+ * filenames are never leaked in error envelopes.
+ */
+const AMBIGUOUS_STAGED_MEDIA_FILENAME_MESSAGE =
+  'Ambiguous staged media filename: a CSV media column names a filename that more than one listed file has; reference these files by file id';
 
 const TOO_MANY_OPEN_PREVIEWS_BODY: V2ErrorResponse = {
   error: `Too many open import previews (maximum ${MAX_OPEN_IMPORT_PREVIEWS_PER_COMMUNITY} per community). Commit or discard an existing preview before starting another.`,
@@ -316,6 +323,70 @@ function* iterateListTokens(
  */
 function csvMediaName(name: string): string {
   return sanitizeUploadOriginalName(name);
+}
+
+/**
+ * The staged uploads of one preview, resolved one way by reference validation
+ * and by row mapping (#282), so a CSV media cell that validation accepts
+ * attaches in its row exactly the file it was accepted for.
+ */
+interface StagedMediaIndex {
+  /** Listed uploads by file id. */
+  byId: ReadonlyMap<string, StagedMediaUpload>;
+  /** Uploads by filename as `csvMediaName` spells it. */
+  byName: ReadonlyMap<string, readonly StagedMediaUpload[]>;
+  /**
+   * Filenames of the request's multipart media parts. A client is never told
+   * their file ids, so only a CSV media cell's filename can name them.
+   */
+  multipartNames: ReadonlySet<string>;
+}
+
+function indexStagedMedia(input: {
+  /** Multipart media parts, in part order. */
+  multipart: ReadonlyArray<StagedMediaUpload>;
+  /** Uploads listed in `mediaFileIds`, in list order. */
+  declared: ReadonlyArray<StagedMediaUpload>;
+}): StagedMediaIndex {
+  const byId = new Map<string, StagedMediaUpload>();
+  const byName = new Map<string, readonly StagedMediaUpload[]>();
+  // A multipart part is named as it was sent and as it is stored.
+  const filenamesOf = (upload: StagedMediaUpload): Set<string> =>
+    new Set([
+      csvMediaName(upload.rawFilename),
+      csvMediaName(upload.originalName),
+    ]);
+  const add = (upload: StagedMediaUpload) => {
+    for (const filename of filenamesOf(upload)) {
+      byName.set(filename, [...(byName.get(filename) ?? []), upload]);
+    }
+  };
+  const multipartNames = new Set<string>();
+  for (const upload of input.multipart) {
+    add(upload);
+    for (const filename of filenamesOf(upload)) multipartNames.add(filename);
+  }
+  for (const upload of input.declared) {
+    byId.set(upload.fileId, upload);
+    add(upload);
+  }
+  return { byId, byName, multipartNames };
+}
+
+/**
+ * Every staged upload a CSV media cell names with `token`: the listed upload
+ * with that file id, matched exactly as written, or every upload with that
+ * filename. One upload is the file the cell means; several mean the cell
+ * cannot say which one it means; none mean it is not a staged upload of this
+ * preview. Reference validation and row mapping both resolve through here.
+ */
+function stagedMediaNamedBy(
+  index: StagedMediaIndex,
+  token: string
+): readonly StagedMediaUpload[] {
+  const byId = index.byId.get(token);
+  if (byId) return [byId];
+  return index.byName.get(csvMediaName(token)) ?? [];
 }
 
 function parseFiniteCoordinate(raw: string): number | null {
@@ -741,12 +812,11 @@ export class ImportsService {
    * admin, SPEC-V2 §6.7) and that no other preview holds. Anything else is one
    * uniform not-found, so the answer never reveals whether an id exists in
    * another community, is attached, or is held by someone else's preview. Each
-   * declared file must also be referenced by a CSV media column, and two
-   * declared files may not share a filename. A media cell that lists more
-   * files than its column allows makes its row an error, but it still
-   * references the files it names: each one is checked against that cell on
-   * its own, so one over-limit cell never vouches for the other declared
-   * files.
+   * declared file must also be referenced by a CSV media column. A media cell
+   * that lists more files than its column allows makes its row an error, but
+   * it still references the files it names: each one is checked against that
+   * cell on its own, so one over-limit cell never vouches for the other
+   * declared files.
    *
    * Every id is judged available first, for the whole list, so the not-found
    * answer never depends on where the id sits: a filename or reference error
@@ -757,6 +827,17 @@ export class ImportsService {
    * staged upload's stored name is already sanitized (`café.png` is stored as
    * `caf-.png`): a CSV that spells the name as the uploader did only matches
    * after the same cleaning.
+   *
+   * One filename can therefore belong to two listed files: an upload stored
+   * as `caf-.png`, and one stored as `café.png` before the sanitizer existed.
+   * A CSV media column cannot say which of them it means, so any cell that
+   * uses that filename is refused, with the same answer whichever file is
+   * listed first. By file id the two never conflict, so both stay usable. A
+   * multipart media part has no id a client could name it by, so a listed
+   * file may not share its filename at all.
+   *
+   * The returned index is the one the rows are resolved with, so a cell is
+   * mapped exactly as it is checked here.
    */
   private async resolveDeclaredStagedMedia(input: {
     communityId: number;
@@ -765,100 +846,117 @@ export class ImportsService {
     mediaTokens: ReadonlySet<string>;
     /** Raw cells that list more references than their column allows. */
     overLimitCells: ReadonlyArray<string>;
-    legacyNames: ReadonlySet<string>;
+    /** The request's multipart media parts, in part order. */
+    multipartUploads: ReadonlyArray<StagedMediaUpload>;
   }): Promise<
-    | { ok: true; files: StagedMediaUpload[] }
+    | { ok: true; files: StagedMediaUpload[]; index: StagedMediaIndex }
     | {
         ok: false;
         status: 400 | 404;
         body: V2ErrorResponse | V2ValidationErrorResponse;
       }
   > {
-    if (input.ids.length === 0) return { ok: true, files: [] };
-    const adoptable = await this.repository.findAdoptableStagedFiles(
-      { communityId: input.communityId, actorId: input.actorId },
-      input.ids
-    );
-    // Availability comes first and covers the whole list: an id that is
-    // missing, foreign, attached or held is the same 404 wherever it sits.
-    const resolved: Array<{
-      file: AdoptableStagedFile;
-      category: MediaCategory;
-    }> = [];
-    for (const id of input.ids) {
-      const file = adoptable.get(id);
-      const rule = file ? MEDIA_MIME_RULES[file.mimeType] : undefined;
-      if (!file || !rule) {
-        return { ok: false, status: 404, body: NOT_FOUND_BODY };
+    const files: StagedMediaUpload[] = [];
+    if (input.ids.length > 0) {
+      const adoptable = await this.repository.findAdoptableStagedFiles(
+        { communityId: input.communityId, actorId: input.actorId },
+        input.ids
+      );
+      // Availability comes first and covers the whole list: an id that is
+      // missing, foreign, attached or held is the same 404 wherever it sits.
+      for (const id of input.ids) {
+        const file = adoptable.get(id);
+        const rule = file ? MEDIA_MIME_RULES[file.mimeType] : undefined;
+        if (!file || !rule) {
+          return { ok: false, status: 404, body: NOT_FOUND_BODY };
+        }
+        files.push({
+          fileId: file.id,
+          storageKey: file.storageKey,
+          rawFilename: file.originalName,
+          originalName: file.originalName,
+          mimeType: file.mimeType,
+          category: rule.category,
+          byteSize: file.byteSize,
+          checksum: file.checksum,
+        });
       }
-      resolved.push({ file, category: rule.category });
     }
+    const staged = indexStagedMedia({
+      multipart: input.multipartUploads,
+      declared: files,
+    });
+    const listedFileError = (position: number, message: string) =>
+      makeValidationErrorBody([
+        { path: `${IMPORT_STAGED_MEDIA_FIELD}[${position}]`, message },
+      ]);
+
+    const sharesWithMultipart = files.findIndex((file) =>
+      staged.multipartNames.has(csvMediaName(file.originalName))
+    );
+    if (sharesWithMultipart !== -1) {
+      return {
+        ok: false,
+        status: 400,
+        body: listedFileError(
+          sharesWithMultipart,
+          'Duplicate staged media filename'
+        ),
+      };
+    }
+
     const referencedIds = new Set<string>();
-    const referencedNames = new Set<string>();
+    /** Filenames a CSV media column shares between listed files. */
+    const ambiguousFilenames = new Set<string>();
     const addReference = (token: string) => {
-      referencedIds.add(token);
-      referencedNames.add(csvMediaName(token));
+      const named = stagedMediaNamedBy(staged, token);
+      if (named.length === 1) referencedIds.add(named[0]!.fileId);
+      else if (named.length > 1) {
+        ambiguousFilenames.add(csvMediaName(token));
+      }
     };
     for (const token of input.mediaTokens) addReference(token);
-    // Each over-limit cell is scanned once and only its tokens that name a
-    // declared file are kept.
-    const declaredNames = new Set(
-      resolved.map(({ file }) => csvMediaName(file.originalName))
-    );
+    // Each over-limit cell is scanned once.
     for (const cell of input.overLimitCells) {
       for (const token of iterateListTokens(cell, PIPE_LIST_TOKEN_PATTERN)) {
-        if (adoptable.has(token) || declaredNames.has(csvMediaName(token))) {
-          addReference(token);
-        }
+        addReference(token);
       }
     }
-    const isReferenced = (file: AdoptableStagedFile) =>
-      referencedIds.has(file.id) ||
-      referencedNames.has(csvMediaName(file.originalName));
-    const files: StagedMediaUpload[] = [];
-    const names = new Set<string>();
-    for (const [index, { file, category }] of resolved.entries()) {
-      if (
-        input.legacyNames.has(file.originalName) ||
-        names.has(file.originalName)
-      ) {
-        return {
-          ok: false,
-          status: 400,
-          body: makeValidationErrorBody([
-            {
-              path: `${IMPORT_STAGED_MEDIA_FIELD}[${index}]`,
-              message: 'Duplicate staged media filename',
-            },
-          ]),
-        };
-      }
-      if (!isReferenced(file)) {
-        return {
-          ok: false,
-          status: 400,
-          body: makeValidationErrorBody([
-            {
-              path: `${IMPORT_STAGED_MEDIA_FIELD}[${index}]`,
-              message:
-                'Staged media file is not referenced by any CSV media column',
-            },
-          ]),
-        };
-      }
-      names.add(file.originalName);
-      files.push({
-        fileId: file.id,
-        storageKey: file.storageKey,
-        rawFilename: file.originalName,
-        originalName: file.originalName,
-        mimeType: file.mimeType,
-        category,
-        byteSize: file.byteSize,
-        checksum: file.checksum,
-      });
+    if (ambiguousFilenames.size > 0) {
+      // One field per listed file that has such a filename, by position: the
+      // set of positions is the same whichever of them is listed first.
+      return {
+        ok: false,
+        status: 400,
+        body: makeValidationErrorBody(
+          files.flatMap((file, position) =>
+            ambiguousFilenames.has(csvMediaName(file.originalName))
+              ? [
+                  {
+                    path: `${IMPORT_STAGED_MEDIA_FIELD}[${position}]`,
+                    message: AMBIGUOUS_STAGED_MEDIA_FILENAME_MESSAGE,
+                  },
+                ]
+              : []
+          )
+        ),
+      };
     }
-    return { ok: true, files };
+
+    const unreferenced = files.findIndex(
+      (file) => !referencedIds.has(file.fileId)
+    );
+    if (unreferenced !== -1) {
+      return {
+        ok: false,
+        status: 400,
+        body: listedFileError(
+          unreferenced,
+          'Staged media file is not referenced by any CSV media column'
+        ),
+      };
+    }
+    return { ok: true, files, index: staged };
   }
 
   async previewImport(input: {
@@ -1334,6 +1432,19 @@ export class ImportsService {
         }
       }
 
+      // Multipart media parts and declared ids share one limit (#282): each
+      // list is capped on its own, so a request that splits its files between
+      // the two must not keep more than `MAX_IMPORT_MEDIA_FILES` in a preview.
+      if (
+        stagedMediaUploads.length + declaredStagedMediaIds.length >
+        MAX_IMPORT_MEDIA_FILES
+      ) {
+        fieldErrors.push({
+          path: IMPORT_STAGED_MEDIA_FIELD,
+          message: `Multipart media files and ${IMPORT_STAGED_MEDIA_FIELD} must total at most ${MAX_IMPORT_MEDIA_FILES} files`,
+        });
+      }
+
       if (fieldErrors.length > 0 || !parsedKind.success) {
         await this.cleanupUploadedStorageKeys(
           [...activeUploadedKeys],
@@ -1414,7 +1525,7 @@ export class ImportsService {
         ids: declaredStagedMediaIds,
         mediaTokens,
         overLimitCells: overLimitMediaCells,
-        legacyNames: seenMediaNames,
+        multipartUploads: stagedMediaUploads,
       });
       if (!stagedMedia.ok) {
         await this.cleanupUploadedStorageKeys(
@@ -1423,24 +1534,6 @@ export class ImportsService {
           activeUploadedKeys
         );
         return { status: stagedMedia.status, body: stagedMedia.body };
-      }
-
-      // A media column names a staged upload by its file id, exactly as
-      // written, or by filename (`csvMediaName`): the name as the multipart
-      // part was named, or as it is stored.
-      const stagedById = new Map<string, StagedMediaUpload>();
-      const stagedByName = new Map<string, StagedMediaUpload>();
-      const stagedUnderName = (name: string, upload: StagedMediaUpload) => {
-        stagedByName.set(name, upload);
-        stagedByName.set(csvMediaName(name), upload);
-      };
-      for (const upload of stagedMediaUploads) {
-        stagedUnderName(upload.rawFilename, upload);
-        stagedUnderName(upload.originalName, upload);
-      }
-      for (const staged of stagedMedia.files) {
-        stagedById.set(staged.fileId, staged);
-        stagedUnderName(staged.originalName, staged);
       }
 
       const authorizedExistingFiles = await this.resolveAttachableExistingFiles(
@@ -1457,8 +1550,9 @@ export class ImportsService {
           duplicateStrategy,
           audienceMapping,
           context,
-          stagedById,
-          stagedByName,
+          // The rows resolve every media cell through the same index that
+          // validated its references.
+          stagedMedia: stagedMedia.index,
           authorizedExistingFiles,
         });
 
@@ -2310,10 +2404,8 @@ export class ImportsService {
     duplicateStrategy: DuplicateStrategy;
     audienceMapping: AudienceMapping | undefined;
     context: CommunityImportContext;
-    /** Pre-staged uploads (#282) by file id. */
-    stagedById: ReadonlyMap<string, StagedMediaUpload>;
-    /** Staged uploads by filename: as sent, as stored, and as sanitized. */
-    stagedByName: ReadonlyMap<string, StagedMediaUpload>;
+    /** Every staged upload of this preview, by file id and by filename. */
+    stagedMedia: StagedMediaIndex;
     authorizedExistingFiles: ReadonlyMap<
       string,
       { id: string; mimeType: string; category: MediaCategory }
@@ -2394,15 +2486,18 @@ export class ImportsService {
       stagedByManifest: boolean;
     } | null => {
       const allowedCategories = ATTACHMENT_ROLE_ALLOWED_CATEGORIES[role];
-      // A file id is matched exactly as written. A filename is matched as
-      // written and through the upload sanitizer (`csvMediaName`): a staged
+      // A media cell is resolved by file id, exactly as written, or by
+      // filename through the upload sanitizer (`csvMediaName`): a staged
       // upload's stored name is already sanitized (#282), so `café.png` in a
       // cell only finds the upload stored as `caf-.png` after the cleaning.
-      const staged =
-        input.stagedById.get(token) ??
-        input.stagedByName.get(token) ??
-        input.stagedByName.get(csvMediaName(token));
-      if (staged) {
+      // Reference validation resolved this same cell through the same index,
+      // so a filename that more than one upload has was refused before any
+      // row was mapped; several uploads are treated as none, never guessed.
+      const [staged, ...alsoNamed] = stagedMediaNamedBy(
+        input.stagedMedia,
+        token
+      );
+      if (staged && alsoNamed.length === 0) {
         if (!allowedCategories.includes(staged.category)) {
           errorsForRow.push({
             row: rowNumber,

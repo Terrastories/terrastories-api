@@ -1254,7 +1254,10 @@ function registerSharedMapboxTests(harness: TestHarness) {
       [],
       harness.getNow()
     );
-    expect(first?.exposeMapboxCredentials).toBe(true);
+    expect(first).toMatchObject({
+      status: 'saved',
+      config: { exposeMapboxCredentials: true },
+    });
     // Omitted provider keys (undefined) keep stored values.
     const kept = await repo.upsertCommunityMapConfig(
       ctx.communityId,
@@ -1264,12 +1267,15 @@ function registerSharedMapboxTests(harness: TestHarness) {
       harness.getNow()
     );
     expect(kept).toMatchObject({
-      mapboxStyleUrl: 'mapbox://styles/atomic/one',
-      mapboxAccessToken: FAKE_PK_COMMUNITY,
-      exposeMapboxCredentials: true,
-      mapbox3d: true,
-      protomapsApiKey: FAKE_PROTOMAPS_KEY,
-      zoom: 3,
+      status: 'saved',
+      config: {
+        mapboxStyleUrl: 'mapbox://styles/atomic/one',
+        mapboxAccessToken: FAKE_PK_COMMUNITY,
+        exposeMapboxCredentials: true,
+        mapbox3d: true,
+        protomapsApiKey: FAKE_PROTOMAPS_KEY,
+        zoom: 3,
+      },
     });
     // Clearing only the token would leave a half pair: write is refused.
     const refused = await repo.upsertCommunityMapConfig(
@@ -1279,7 +1285,7 @@ function registerSharedMapboxTests(harness: TestHarness) {
       [],
       harness.getNow()
     );
-    expect(refused).toBeNull();
+    expect(refused).toEqual({ status: 'pair_rejected' });
     const tables = tablesFor(db);
     const [row] = await db
       .select({
@@ -1553,11 +1559,16 @@ describe('Mapbox & Protomaps map-config (SQLite + unit + D1 batch)', () => {
         ['exposeMapboxCredentials', 'mapboxAccessToken', 'mapboxStyleUrl'],
         currentNow
       );
-      expect(saved?.mapboxStyleUrl).toBe('mapbox://styles/d1/batch-v1');
-      expect(saved?.mapboxAccessToken).toBe(FAKE_PK_COMMUNITY);
-      expect(saved?.exposeMapboxCredentials).toBe(true);
-      expect(saved?.mapbox3d).toBe(true);
-      expect(saved?.protomapsApiKey).toBe(FAKE_PROTOMAPS_KEY);
+      expect(saved).toMatchObject({
+        status: 'saved',
+        config: {
+          mapboxStyleUrl: 'mapbox://styles/d1/batch-v1',
+          mapboxAccessToken: FAKE_PK_COMMUNITY,
+          exposeMapboxCredentials: true,
+          mapbox3d: true,
+          protomapsApiKey: FAKE_PROTOMAPS_KEY,
+        },
+      });
       expect(batchCalls).toHaveLength(1);
       expect(batchCalls[0]).toHaveLength(2);
       expect(batchCalls[0]![0]).toMatch(/^insert into "audit_entries"/i);
@@ -1708,7 +1719,10 @@ describe('Mapbox & Protomaps map-config (SQLite + unit + D1 batch)', () => {
         ['mapboxAccessToken', 'mapboxStyleUrl'],
         currentNow
       );
-      expect(first?.mapboxStyleUrl).toBe('mapbox://styles/d1/guard-v1');
+      expect(first).toMatchObject({
+        status: 'saved',
+        config: { mapboxStyleUrl: 'mapbox://styles/d1/guard-v1' },
+      });
       expect(await countAudits()).toBe(1);
 
       // Clearing only the token leaves a half pair: guard rejects, same
@@ -1720,7 +1734,7 @@ describe('Mapbox & Protomaps map-config (SQLite + unit + D1 batch)', () => {
         ['mapboxAccessToken', 'zoom'],
         currentNow
       );
-      expect(refused).toBeNull();
+      expect(refused).toEqual({ status: 'pair_rejected' });
       expect(await countAudits()).toBe(1);
       const [row] = await localDb
         .select({
@@ -1740,7 +1754,7 @@ describe('Mapbox & Protomaps map-config (SQLite + unit + D1 batch)', () => {
         ['zoom'],
         currentNow
       );
-      expect(kept?.zoom).toBe(4);
+      expect(kept).toMatchObject({ status: 'saved', config: { zoom: 4 } });
       expect(await countAudits()).toBe(2);
     } finally {
       batchSqlite.close();

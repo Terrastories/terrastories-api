@@ -36,6 +36,10 @@ import { deriveUserIdentityColumns } from '../../src/shared/utils/derived-column
 import { tablesFor } from '../../src/db/dialect.js';
 import { createHonoApp } from '../../src/hono-app.js';
 import { HonoFoundationRepository } from '../../src/repositories/hono-foundation.repository.js';
+import {
+  CommunityWritesRepository,
+  type MapConfigUpsertInput,
+} from '../../src/repositories/community-writes.repository.js';
 import { MediaWritesRepository } from '../../src/repositories/media-writes.repository.js';
 import { MediaCleanupCoordinator } from '../../src/services/media-cleanup.service.js';
 import type { FoundationStorage } from '../../src/services/hono-foundation.service.js';
@@ -356,6 +360,40 @@ async function stageMedia(
   const res = await rawUpload(app, cookie, filename, bytes);
   expect(res.status).toBe(201);
   return MediaUploadResponseSchema.parse(await res.json()).data.id;
+}
+
+/**
+ * An upload named before `POST /v2/media` sanitized stored names: its stored
+ * `originalName` keeps the name as it was sent. No uploader is on record, so
+ * only a same-community admin can hold it.
+ */
+async function stageUnsanitizedMedia(originalName: string): Promise<string> {
+  const fileId = randomUUID();
+  const storageKey = `communities/${ids.ownCommunity}/media/${fileId}`;
+  const now = new Date('2026-06-15T12:00:00.000Z');
+  await db.insert(tables.files).values({
+    id: fileId,
+    filename: fileId,
+    originalName,
+    path: storageKey,
+    storageKey,
+    url: `/v2/media/${fileId}`,
+    mimeType: 'image/png',
+    size: PNG_BYTES.byteLength,
+    byteSize: PNG_BYTES.byteLength,
+    checksum: sha256Hex(PNG_BYTES),
+    communityId: ids.ownCommunity,
+    isActive: true,
+    createdAt: now,
+    updatedAt: now,
+  });
+  // Commit re-verifies the held bytes against the stored checksum.
+  memStore.set(storageKey, {
+    bytes: PNG_BYTES,
+    contentType: 'image/png',
+    uploaded: APP_NOW,
+  });
+  return fileId;
 }
 
 function getMedia(cookie: string, fileId: string, suffix = '') {
@@ -1020,6 +1058,96 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
     expect(attachAudits).toEqual([{ outcome: 'denied' }]);
   });
 
+  // The same race for a map save. `PUT /v2/community/map-config` reads the
+  // upload as an active file of the community, and a preview holds it before
+  // the save writes. The write must refuse on its own: a map that points at
+  // held media is a map with unreachable media, and its foreign key keeps the
+  // held row from being deleted, so the preview could never be discarded.
+  it('refuses a map save that resolved a staging upload before a preview held it, so the preview can still be discarded', async () => {
+    const picId = await stageMedia(cookies.admin, 'held-before-map.png');
+    const findFile = CommunityWritesRepository.prototype.findCommunityFile;
+    let holding: Response | undefined;
+    const lookup = vi
+      .spyOn(CommunityWritesRepository.prototype, 'findCommunityFile')
+      .mockImplementation(async function (
+        this: CommunityWritesRepository,
+        communityId: number,
+        fileId: string
+      ) {
+        // The last read of the upload before the save's write.
+        const file = await findFile.call(this, communityId, fileId);
+        if (fileId === picId && !holding) {
+          holding = await postPreview(app, {
+            cookie: cookies.admin,
+            csvText: `name,photo\nHeld Before Map Place,${picId}\n`,
+            fields: { kind: 'places', ...declared([picId]) },
+          });
+        }
+        return file;
+      });
+    let save: Response;
+    try {
+      save = await app.request(`${API_ORIGIN}/v2/community/map-config`, {
+        method: 'PUT',
+        headers: {
+          cookie: cookies.admin,
+          origin: CLIENT_ORIGIN,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ zoom: 6, staticMapFileId: picId }),
+      });
+    } finally {
+      lookup.mockRestore();
+    }
+    expect(holding?.status).toBe(201);
+    expect(save.status).toBe(400);
+    expect(await save.json()).toEqual({
+      error: 'Validation failed',
+      code: 'validation_error',
+      details: {
+        fields: [
+          {
+            path: 'staticMapFileId',
+            message:
+              'Referenced static map file was not found in this community',
+          },
+        ],
+      },
+    });
+    // Nothing of the save was kept: no map configuration ...
+    const configs = await db
+      .select()
+      .from(tables.communityMapConfigs)
+      .where(eq(tables.communityMapConfigs.communityId, ids.ownCommunity));
+    expect(configs).toEqual([]);
+    // ... and no success audit entry.
+    const saveAudits = await db
+      .select({ id: tables.auditEntries.id })
+      .from(tables.auditEntries)
+      .where(
+        and(
+          eq(tables.auditEntries.action, 'community.map_config.update'),
+          eq(tables.auditEntries.communityId, ids.ownCommunity)
+        )
+      );
+    expect(saveAudits).toEqual([]);
+
+    // The preview alone holds the upload, and discarding it is not blocked by
+    // a map reference: the held row and its bytes are removed.
+    const data = ImportManifestDetailResponseSchema.parse(
+      await holding!.json()
+    ).data;
+    const heldKey = (await fileRow(picId))?.storageKey;
+    expect((await fileRow(picId))?.isActive).toBe(false);
+    const discarded = await app.request(`${API_ORIGIN}/v2/imports/${data.id}`, {
+      method: 'DELETE',
+      headers: { cookie: cookies.admin, origin: CLIENT_ORIGIN },
+    });
+    expect(discarded.status).toBe(200);
+    expect(await fileRow(picId)).toBeUndefined();
+    expect(memStore.has(heldKey!)).toBe(false);
+  });
+
   // The uniform 404 must not depend on where a dead id sits in `mediaFileIds`:
   // every listed id is judged available first, and only then is a file refused
   // for its filename or its references.
@@ -1053,9 +1181,9 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
     const foreignId = await stageMedia(cookies.foreign, 'order-foreign.png');
     const before = await snapshotState();
 
-    // The CSV names an unreferenced file, or the two files with one name.
+    // The CSV leaves a file unreferenced, or names two files by one filename.
     const unreferenced = 'name,photo\nOrder Place,\n';
-    const twins = `name,photo\nTwin Place One,${twinA}\nTwin Place Two,${twinB}\n`;
+    const twins = 'name,photo\nTwin Place,order-twin.png\n';
     // Listed alone, the caller's own files are refused with 400 ...
     for (const [listed, csvText] of [
       [[idleId], unreferenced],
@@ -1079,8 +1207,8 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
       const orders: Array<[string, string[], string]> = [
         ['after an unreferenced file', [idleId, deadId], unreferenced],
         ['before an unreferenced file', [deadId, idleId], unreferenced],
-        ['after a duplicate filename', [twinA, twinB, deadId], twins],
-        ['before a duplicate filename', [deadId, twinA, twinB], twins],
+        ['after an ambiguous filename', [twinA, twinB, deadId], twins],
+        ['before an ambiguous filename', [deadId, twinA, twinB], twins],
       ];
       for (const [position, listed, csvText] of orders) {
         const res = await postPreview(app, {
@@ -1311,25 +1439,7 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
 
     // An upload named before the sanitizer existed keeps its name as sent.
     // It is still found by that name, exactly as before.
-    const legacyId = randomUUID();
-    const legacyKey = `communities/${ids.ownCommunity}/media/${legacyId}`;
-    const now = new Date('2026-06-15T12:00:00.000Z');
-    await db.insert(tables.files).values({
-      id: legacyId,
-      filename: legacyId,
-      originalName: 'café.png',
-      path: legacyKey,
-      storageKey: legacyKey,
-      url: `/v2/media/${legacyId}`,
-      mimeType: 'image/png',
-      size: PNG_BYTES.byteLength,
-      byteSize: PNG_BYTES.byteLength,
-      checksum: sha256Hex(PNG_BYTES),
-      communityId: ids.ownCommunity,
-      isActive: true,
-      createdAt: now,
-      updatedAt: now,
-    });
+    const legacyId = await stageUnsanitizedMedia('café.png');
     const legacy = await postPreview(app, {
       cookie: cookies.admin,
       csvText: 'name,photo\nLegacy Name Place,café.png\n',
@@ -1343,7 +1453,205 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
     expect((await fileRow(legacyId))?.isActive).toBe(false);
   });
 
-  it('rejects malformed mediaFileIds and duplicate filenames with a field error, rolling back any legacy multipart media', async () => {
+  // Two listed files can have one filename: `POST /v2/media` stores `café.png`
+  // as `caf-.png`, and an upload named before the sanitizer existed is still
+  // stored as `café.png`. A CSV media column cannot say which of them it
+  // means, so it is refused in every spelling and wherever it sits, with the
+  // same answer whichever file is listed first.
+  it('answers the same 400 in either order when a CSV media column uses a filename shared by two listed files', async () => {
+    const storedId = await stageMedia(cookies.admin, 'café.png');
+    const legacyId = await stageUnsanitizedMedia('café.png');
+    const before = await snapshotState();
+    const ambiguous = {
+      error: 'Validation failed',
+      code: 'validation_error',
+      details: {
+        fields: [0, 1].map((index) => ({
+          path: `mediaFileIds[${index}]`,
+          message:
+            'Ambiguous staged media filename: a CSV media column names a filename that more than one listed file has; reference these files by file id',
+        })),
+      },
+    };
+    const crowded: string[] = Array.from(
+      { length: MAX_IMPORT_MEDIA_REFS_PER_ROW + 1 },
+      () => randomUUID()
+    );
+    crowded[MAX_IMPORT_MEDIA_REFS_PER_ROW] = 'caf-.png';
+    const columns: Array<[string, string]> = [
+      ['spelled as stored', 'caf-.png'],
+      ['spelled as sent', 'café.png'],
+      ['beside a file id', `${storedId}|café.png`],
+      ['inside an over-limit media cell', crowded.join('|')],
+    ];
+    for (const [listed, order] of [
+      ['listed first', [storedId, legacyId]],
+      ['listed last', [legacyId, storedId]],
+    ] as const) {
+      for (const [used, column] of columns) {
+        const res = await postPreview(app, {
+          cookie: cookies.admin,
+          csvText: `name,photo\nShared Name Place,${column}\n`,
+          fields: { kind: 'places', ...declared([...order]) },
+        });
+        expect(res.status, `${used}, ${listed}`).toBe(400);
+        expect(await res.json(), `${used}, ${listed}`).toEqual(ambiguous);
+      }
+    }
+    expect(await snapshotState()).toEqual(before);
+  });
+
+  // A file id is never ambiguous: two listed files may share a filename as
+  // long as no media column uses it.
+  it('holds two listed files that share a filename when the CSV names each by file id, whichever is listed first', async () => {
+    const pairs: Array<[string, () => Promise<[string, string]>]> = [
+      [
+        'a stored name and a name from before the sanitizer',
+        async () => [
+          await stageMedia(cookies.admin, 'café.png'),
+          await stageUnsanitizedMedia('café.png'),
+        ],
+      ],
+      [
+        'the same stored name',
+        async () => [
+          await stageMedia(cookies.admin, 'twin-by-id.png'),
+          await stageMedia(cookies.admin, 'twin-by-id.png'),
+        ],
+      ],
+    ];
+    for (const [shared, pair] of pairs) {
+      for (const reversed of [false, true]) {
+        const listed = `${shared}, listed ${reversed ? 'last' : 'first'}`;
+        const [first, second] = await pair();
+        const res = await postPreview(app, {
+          cookie: cookies.admin,
+          csvText: `name,photo\nBy Id ${first},${first}\nBy Id ${second},${second}\n`,
+          fields: {
+            kind: 'places',
+            ...declared(reversed ? [second, first] : [first, second]),
+          },
+        });
+        expect(res.status, listed).toBe(201);
+        const data = ImportManifestDetailResponseSchema.parse(
+          await res.json()
+        ).data;
+        expect(data.canCommit, listed).toBe(true);
+        expect(data.stagedMediaCount, listed).toBe(2);
+
+        // Each row keeps the file its cell named.
+        const committed = await commitManifest(cookies.admin, data.id);
+        expect(committed.status, listed).toBe(200);
+        const attached = await db
+          .select({
+            place: tables.places.name,
+            fileId: tables.attachments.fileId,
+          })
+          .from(tables.attachments)
+          .innerJoin(
+            tables.places,
+            eq(tables.places.id, tables.attachments.ownerId)
+          )
+          .where(inArray(tables.attachments.fileId, [first, second]));
+        expect(
+          Object.fromEntries(
+            attached.map(({ place, fileId }) => [place, fileId])
+          ),
+          listed
+        ).toEqual({
+          [`By Id ${first}`]: first,
+          [`By Id ${second}`]: second,
+        });
+        for (const fileId of [first, second]) {
+          expect((await fileRow(fileId))?.isActive, listed).toBe(true);
+        }
+      }
+    }
+  });
+
+  // A multipart media part has no file id a client could name it by, so a
+  // listed file may not have its filename under either spelling: whichever
+  // comes first in the request, and whatever the CSV cells say.
+  it('rejects a listed file that shares a filename with a multipart media part, and rolls the part back', async () => {
+    const storedId = await stageMedia(cookies.admin, 'café.png');
+    const legacyId = await stageUnsanitizedMedia('café.png');
+    const before = await snapshotState();
+    const refused = {
+      error: 'Validation failed',
+      code: 'validation_error',
+      details: {
+        fields: [
+          {
+            path: 'mediaFileIds[0]',
+            message: 'Duplicate staged media filename',
+          },
+        ],
+      },
+    };
+    for (const mediaFirst of [false, true]) {
+      for (const [fileId, partName, cell] of [
+        [legacyId, 'caf-.png', 'caf-.png'],
+        [storedId, 'café.png', 'café.png'],
+        // The cell names the listed file by its id: the request is still
+        // refused, since the part could never be told apart from the file.
+        [storedId, 'café.png', storedId],
+      ] as const) {
+        const res = await postPreview(app, {
+          cookie: cookies.admin,
+          csvText: `name,photo\nShared Part Place,${cell}\n`,
+          fields: { kind: 'places', ...declared([fileId]) },
+          mediaParts: [
+            { filename: partName, contentType: 'image/png', bytes: PNG_BYTES },
+          ],
+          mediaFirst,
+        });
+        expect(res.status, `${partName}, media first: ${mediaFirst}`).toBe(400);
+        expect(
+          await res.json(),
+          `${partName}, media first: ${mediaFirst}`
+        ).toEqual(refused);
+      }
+    }
+    expect(await snapshotState()).toEqual(before);
+  });
+
+  // Two multipart media parts may not share a filename either, as sent or
+  // once the upload sanitizer has cleaned it: a media cell could not say
+  // which of them it means, and neither can be named by file id.
+  it('rejects two multipart media parts that share a filename under either spelling, and stores neither', async () => {
+    const before = await snapshotState();
+    const refused = {
+      error: 'Validation failed',
+      code: 'validation_error',
+      details: {
+        fields: [{ path: 'media', message: 'Duplicate staged media filename' }],
+      },
+    };
+    for (const [names, cell] of [
+      // The sanitizer stores `café.png` as `caf-.png`.
+      [['café.png', 'caf-.png'], 'caf-.png'],
+      // A directory part never reaches the stored name.
+      [['legacy.png', 'photos/legacy.png'], 'legacy.png'],
+      // The sanitizer collapses `twin..png` to `twin.png`.
+      [['twin..png', 'twin.png'], 'twin.png'],
+    ] as const) {
+      const res = await postPreview(app, {
+        cookie: cookies.editor,
+        csvText: `name,photo\nTwin Part Place,${cell}\n`,
+        fields: { kind: 'places' },
+        mediaParts: names.map((filename) => ({
+          filename,
+          contentType: 'image/png',
+          bytes: PNG_BYTES,
+        })),
+      });
+      expect(res.status, names.join(' + ')).toBe(400);
+      expect(await res.json(), names.join(' + ')).toEqual(refused);
+    }
+    expect(await snapshotState()).toEqual(before);
+  });
+
+  it('rejects malformed mediaFileIds and an ambiguous filename with a field error, rolling back any legacy multipart media', async () => {
     const picId = await stageMedia(cookies.editor, 'valid-pic.png');
     const twinA = await stageMedia(cookies.editor, 'twin.png');
     const twinB = await stageMedia(cookies.editor, 'twin.png');
@@ -1393,14 +1701,101 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
       details: {
         fields: [
           {
+            path: 'mediaFileIds[0]',
+            message:
+              'Ambiguous staged media filename: a CSV media column names a filename that more than one listed file has; reference these files by file id',
+          },
+          {
             path: 'mediaFileIds[1]',
-            message: 'Duplicate staged media filename',
+            message:
+              'Ambiguous staged media filename: a CSV media column names a filename that more than one listed file has; reference these files by file id',
           },
         ],
       },
     });
 
     expect(await snapshotState()).toEqual(before);
+  });
+
+  // Multipart media parts and declared file ids are capped at
+  // `MAX_IMPORT_MEDIA_FILES` each, and one preview may keep no more than that
+  // many files in total: a request cannot double the limit by splitting its
+  // media between the two.
+  it('counts multipart media and declared file ids against one file limit', async () => {
+    const partCount = 50;
+    const multipart = Array.from({ length: partCount }, (_, i) => ({
+      filename: `mixed-part-${i}.png`,
+      contentType: 'image/png',
+      bytes: PNG_BYTES,
+    }));
+    const stageIds = async (count: number) => {
+      const staged: string[] = [];
+      for (let i = 0; i < count; i += 1) {
+        staged.push(await stageMedia(cookies.editor, `mixed-id-${i}.png`));
+      }
+      return staged;
+    };
+    const csvFor = (fileIds: string[]) =>
+      'name,photo\n' +
+      [
+        ...multipart.map((part, i) => `Mixed Part Place ${i},${part.filename}`),
+        ...fileIds.map((fileId, i) => `Mixed Id Place ${i},${fileId}`),
+      ].join('\n') +
+      '\n';
+
+    // One file over the limit: 50 parts and 51 ids. The parts were stored
+    // before the ids were known to exceed it, so they are rolled back.
+    const overIds = await stageIds(partCount + 1);
+    const before = await snapshotState();
+    const over = await postPreview(app, {
+      cookie: cookies.editor,
+      csvText: csvFor(overIds),
+      fields: { kind: 'places', ...declared(overIds) },
+      mediaParts: multipart,
+    });
+    expect(over.status).toBe(400);
+    expect(await over.json()).toEqual({
+      error: 'Validation failed',
+      code: 'validation_error',
+      details: {
+        fields: [
+          {
+            path: 'mediaFileIds',
+            message: `Multipart media files and mediaFileIds must total at most ${MAX_IMPORT_MEDIA_FILES} files`,
+          },
+        ],
+      },
+    });
+    expect(await snapshotState()).toEqual(before);
+
+    // Exactly the limit: 50 parts and 50 ids, every one referenced.
+    const limitIds = await stageIds(partCount);
+    const atLimit = await postPreview(app, {
+      cookie: cookies.editor,
+      csvText: csvFor(limitIds),
+      fields: { kind: 'places', ...declared(limitIds) },
+      mediaParts: multipart,
+    });
+    expect(atLimit.status).toBe(201);
+    const data = ImportManifestDetailResponseSchema.parse(
+      await atLimit.json()
+    ).data;
+    expect(data.canCommit).toBe(true);
+    expect(data.stagedMediaCount).toBe(MAX_IMPORT_MEDIA_FILES);
+    expect(data.validRowCount).toBe(MAX_IMPORT_MEDIA_FILES);
+    // Every file is held by the preview: the 50 listed uploads ...
+    const held = await db
+      .select({ id: tables.files.id, isActive: tables.files.isActive })
+      .from(tables.files)
+      .where(inArray(tables.files.id, limitIds));
+    expect(held).toHaveLength(partCount);
+    expect(held.every((row) => row.isActive === false)).toBe(true);
+    // ... and the 50 multipart parts, which were inserted as staged rows.
+    const inserted = await db
+      .select({ id: tables.files.id })
+      .from(tables.files)
+      .where(like(tables.files.originalName, `mixed-part-%`));
+    expect(inserted).toHaveLength(partCount);
   });
 
   it('rejects multipart media before storing a byte on the Workers runtime, while CSV-only and staged previews succeed', async () => {

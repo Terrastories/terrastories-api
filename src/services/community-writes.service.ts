@@ -311,22 +311,29 @@ export class CommunityWritesService {
         };
       }
 
+      // One answer for a static map file the save may not use, whether the
+      // check below or the save's own write refuses it (#282).
+      const staticMapNotFound = (): {
+        status: 400;
+        body: V2ValidationErrorResponse;
+      } => ({
+        status: 400,
+        body: makeValidationErrorBody([
+          {
+            path: 'staticMapFileId',
+            message:
+              'Referenced static map file was not found in this community',
+          },
+        ]),
+      });
+
       if (parsed.data.staticMapFileId !== null) {
         const ownedFile = await this.repository.findCommunityFile(
           caller.communityId,
           parsed.data.staticMapFileId
         );
         if (!ownedFile) {
-          return {
-            status: 400,
-            body: makeValidationErrorBody([
-              {
-                path: 'staticMapFileId',
-                message:
-                  'Referenced static map file was not found in this community',
-              },
-            ]),
-          };
+          return staticMapNotFound();
         }
       }
 
@@ -337,7 +344,7 @@ export class CommunityWritesService {
               .sort()
           : [];
 
-      const saved = await this.repository.upsertCommunityMapConfig(
+      const outcome = await this.repository.upsertCommunityMapConfig(
         caller.communityId,
         caller.actorId,
         {
@@ -365,8 +372,14 @@ export class CommunityWritesService {
         updatedFieldNames
       );
 
-      if (!saved) {
-        // Only the atomic merged-pair guard yields no row on a valid upsert.
+      if (outcome.status === 'static_map_unavailable') {
+        // An import preview held the upload, or it was removed, between the
+        // check above and the save's own write: nothing was saved.
+        return staticMapNotFound();
+      }
+      if (outcome.status === 'pair_rejected') {
+        // Only the atomic merged-pair guard rejects a save that reached its
+        // write otherwise.
         return {
           status: 400,
           body: makeValidationErrorBody([
@@ -378,6 +391,7 @@ export class CommunityWritesService {
           ]),
         };
       }
+      const saved = outcome.config;
 
       const projected = projectAuthenticatedMapConfig(
         'community',

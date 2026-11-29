@@ -256,7 +256,7 @@ A Terrastories API revision is production-ready only when all of the following a
 ## Recommended execution order
 
 1. **Baseline trust:** Phase 0.
-2. **Hono thin slice and three-profile gate (#193):** land the thin Hono slice off `main` — health, login, durable session, revocation, and one protected media read; PR #132 is closed and superseded — and pass the SPEC-V2 Section 13 three-profile feasibility gate on real Workers Free + D1 + R2, Node, and disconnected Node+SQLite. Fastify freeze: after #162, #177 and #160 merge, no new Fastify-only route work.
+2. **Hono foundation and three-profile gate (#193):** the thin Hono slice (health, login, durable session, revocation, one protected media read) has landed on `main` (PR #132 closed and superseded); subsequent V2 domain slices are on `main`. The remaining gate is the SPEC-V2 Section 13 three-profile feasibility proof on real Workers Free + D1 + R2, Node, and disconnected Node+SQLite. Fastify freeze: after #162, #177 and #160 merge, no new Fastify-only route work.
 3. **Contract harness:** #134, then #145/#146 domain cases with Rails-parity schema normalization (Phase 1).
 4. **Data safety:** Phase 2 — #137/#140, Rails Stage-1 capture (#164) and Stage-2 transform, then #136. Stage-1 capture is schema-independent and may land whenever ready, but it is not ahead of the transport on the critical path.
 5. **Auth/session + sovereignty:** Phases 3 and 4 in parallel where independent.

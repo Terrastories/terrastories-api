@@ -365,6 +365,8 @@ export function createHonoApp(options: FoundationOptions) {
         REQUEST_ID_HEADER,
         CLIENT_REQUEST_ID_HEADER,
         ERROR_ID_HEADER,
+        // Retry-After: clients read it on 429 and 503 upload_completion_pending.
+        'Retry-After',
       ],
     })
   );

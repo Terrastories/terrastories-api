@@ -386,8 +386,21 @@ const FILE_ID_CHUNK = 80;
  * that statement cannot go stale again. D1 and SQLite serialize writers, so
  * callers skip this there.
  *
- * Returns the subset of `fileIds` that exist and are now locked; ids whose row
- * is already gone are dropped because no delete can match them.
+ * Lock order: the rows are locked in ascending id order, statement by
+ * statement in that same order, and each statement says so with `ORDER BY`,
+ * so the database grants the locks in that order too. Every import write
+ * that locks `files` rows keeps it, so two of them that share files
+ * serialize instead of each waiting for a lock the other holds. A preview
+ * must pass every row it will judge in one call — the uploads it declares
+ * and the files its rows name by UUID alike (#326). Taken in two phases,
+ * declared then named, a preview that declared `B` and named `A` held `B`
+ * and waited for `A` while the commit of an open preview naming `A < B`
+ * held `A` and waited for `B`. `ImportsRepository.commitManifest` locks with
+ * a statement of its own and keeps this order.
+ *
+ * Returns the subset of `fileIds` that exist and are now locked, in the order
+ * they were given; ids whose row is already gone are dropped because no
+ * delete can match them.
  */
 export async function lockFileRowsForCleanup(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -398,13 +411,15 @@ export async function lockFileRowsForCleanup(
   const tables = tablesFor(connection);
   const unique = Array.from(new Set(fileIds)).filter(Boolean);
   if (unique.length === 0) return [];
+  const ordered = [...unique].sort();
   const locked = new Set<string>();
-  for (let i = 0; i < unique.length; i += FILE_ID_CHUNK) {
-    const chunk = unique.slice(i, i + FILE_ID_CHUNK);
+  for (let i = 0; i < ordered.length; i += FILE_ID_CHUNK) {
+    const chunk = ordered.slice(i, i + FILE_ID_CHUNK);
     const rows = (await executor
       .select({ id: tables.files.id })
       .from(tables.files)
       .where(inArray(tables.files.id, chunk))
+      .orderBy(asc(tables.files.id))
       .for('update')) as Array<{ id: string }>;
     for (const row of rows) locked.add(row.id);
   }

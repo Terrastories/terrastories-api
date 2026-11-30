@@ -813,6 +813,19 @@ describe(
         let sweeping:
           Promise<{ deletedCount: number; failedCount: number }> | undefined;
         try {
+          // The scene before the preview: the upload's bytes are the only
+          // stored object. The baseline is taken here, before the preview
+          // stores anything, and the row is read now rather than during the
+          // pause: the pool has two connections, which the paused preview and
+          // the sweep waiting on it then take both.
+          const [upload] = await db
+            .select({ path: tables.files.path })
+            .from(tables.files)
+            .where(eq(tables.files.id, scene.namedId));
+          const uploadPath = upload!.path;
+          const keysWithUpload = scene.store.size;
+          expect(scene.store.has(uploadPath)).toBe(true);
+
           pending = postNamedPreview(
             scene.app,
             scene.cookie,
@@ -837,7 +850,12 @@ describe(
               );
             }),
           ]);
-          const keysWithUpload = scene.store.size;
+          // The service stores a preview's source CSV before its transaction
+          // opens, so the paused preview has already added that one object.
+          expect(
+            [...scene.store.keys()].filter((key) => key.includes('/imports/'))
+          ).toHaveLength(1);
+          expect(scene.store.size).toBe(keysWithUpload + 1);
 
           // The sweep reaches the upload meanwhile. It must not finish while
           // the preview holds the row.
@@ -848,6 +866,10 @@ describe(
           });
           await new Promise((resolve) => setTimeout(resolve, 750));
           expect(settled).toBe(false);
+          // Waiting on the lock, it has deleted no bytes: the upload is still
+          // stored, next to the source CSV.
+          expect(scene.store.size).toBe(keysWithUpload + 1);
+          expect(scene.store.has(uploadPath)).toBe(true);
 
           resume();
           const preview = await pending;
@@ -858,15 +880,14 @@ describe(
           // it found the upload named and kept it, row and bytes.
           expect(await sweeping).toEqual({ deletedCount: 0, failedCount: 0 });
           const [named] = await db
-            .select({
-              isActive: tables.files.isActive,
-              path: tables.files.path,
-            })
+            .select({ isActive: tables.files.isActive })
             .from(tables.files)
             .where(eq(tables.files.id, scene.namedId));
           expect(named?.isActive).toBe(true);
+          // A successful preview persists its source CSV and sweeps nothing,
+          // so the count is exactly what it was at the pause.
           expect(scene.store.size).toBe(keysWithUpload + 1);
-          expect(scene.store.has(named!.path)).toBe(true);
+          expect(scene.store.has(uploadPath)).toBe(true);
           const detail = ImportManifestDetailResponseSchema.parse(
             await preview.json()
           ).data;
@@ -905,7 +926,7 @@ describe(
               .from(tables.files)
               .where(eq(tables.files.id, scene.namedId))
           ).toEqual([]);
-          expect(scene.store.has(named!.path)).toBe(false);
+          expect(scene.store.has(uploadPath)).toBe(false);
         } finally {
           // Never leave the paused transaction or the waiting sweep behind.
           resume();

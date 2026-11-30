@@ -1360,15 +1360,25 @@ export class ImportsRepository {
           return { status: 'too_many_open_previews' };
         }
 
+        // Lock both groups in one pass before either is judged or written
+        // (#326). An open preview may name two active uploads `A < B`, and a
+        // new preview may declare `B` — the adoption guard reads declared
+        // holds only — and name `A`. The open preview's commit locks `A`
+        // first, so a preview that locked its declared uploads before its
+        // named files held `B` and waited for `A` while the commit held `A`
+        // and waited for `B`: a deadlock. The union, in ascending id order,
+        // is the order the commit locks in as well, so the two serialize.
+        const lockedFileIds = new Set(
+          await lockFileRowsForCleanup(tx, this.connection, [
+            ...adoptedMediaFileIds,
+            ...namedExistingFileIds,
+          ])
+        );
+
         if (adoptedMediaFileIds.length > 0) {
-          // Lock the declared uploads in canonical id order, then deactivate
-          // exactly the rows that still satisfy the whole adoption guard.
-          const locked = await lockFileRowsForCleanup(
-            tx,
-            this.connection,
-            adoptedMediaFileIds
-          );
-          if (locked.length !== adoptedMediaFileIds.length) {
+          // Deactivate exactly the declared rows that are still there and
+          // still satisfy the whole adoption guard.
+          if (adoptedMediaFileIds.some((id) => !lockedFileIds.has(id))) {
             throw new StagedMediaUnavailableError();
           }
           const held = await tx
@@ -1387,21 +1397,16 @@ export class ImportsRepository {
         }
 
         if (namedExistingFileIds.length > 0) {
-          // Lock the files the rows name by UUID, in canonical id order, and
-          // judge each again under the lock (#326). The scheduled reclaim
-          // locks a row the same way before its guarded delete, so the two
-          // writes serialize on it: a sweep that reaches the row first has
-          // deleted it by the time the lock is granted, and this transaction
-          // rolls back; one that arrives second waits until this transaction
-          // ends, and its delete, a later statement, then sees the manifest
-          // and keeps the row. The lock is held until the manifest is
-          // committed, so nothing can take a named file in between.
-          const locked = await lockFileRowsForCleanup(
-            tx,
-            this.connection,
-            namedExistingFileIds
-          );
-          if (locked.length !== namedExistingFileIds.length) {
+          // Judge each file the rows name by UUID again under the lock
+          // (#326). The scheduled reclaim locks a row the same way before its
+          // guarded delete, so the two writes serialize on it: a sweep that
+          // reaches the row first has deleted it by the time the lock is
+          // granted, and this transaction rolls back; one that arrives second
+          // waits until this transaction ends, and its delete, a later
+          // statement, then sees the manifest and keeps the row. The lock is
+          // held until the manifest is committed, so nothing can take a named
+          // file in between.
+          if (namedExistingFileIds.some((id) => !lockedFileIds.has(id))) {
             throw new NamedFileUnavailableError();
           }
           const present = await this.findCommunityFilesByIds(
@@ -3695,7 +3700,11 @@ export class ImportsRepository {
             }
           }
 
-          // Validate & lock all referenced files (staged + existing) sorted
+          // Lock every referenced file, staged and named together, in the
+          // canonical file id order, before either group is validated. It is
+          // the order every other import write locks in (see
+          // `lockFileRowsForCleanup`), so a commit and a preview that share
+          // files serialize instead of deadlocking (#326).
           const allFileIds = Array.from(
             new Set([...stagedMediaIds, ...refs.existingFileIds])
           ).sort();

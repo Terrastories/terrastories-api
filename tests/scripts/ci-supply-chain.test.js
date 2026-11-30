@@ -118,8 +118,8 @@ describe('GitHub Actions supply-chain policy', () => {
     expect(packageJson.engines.node).toBe('>=22.20.0');
     expect(lockfile.packages[''].engines.node).toBe('>=22.20.0');
     expect(declaredMinimumNode(packageJson)).toBe('22.20.0');
-    expect(readRepo('README.md')).toContain('Node.js 22+');
-    expect(readRepo('CONTRIBUTING.md')).toContain('Node.js 22+');
+    expect(readRepo('README.md')).toContain('Node.js 22.20+');
+    expect(readRepo('CONTRIBUTING.md')).toContain('Node.js 22.20+');
     for (const stage of ['development', 'builder', 'production']) {
       expect(readRepo('Dockerfile')).toContain(
         `FROM node:26.13.1-alpine AS ${stage}`

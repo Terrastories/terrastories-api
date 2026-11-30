@@ -640,7 +640,7 @@ describe('Production Performance Validation - Phase 1', () => {
       );
 
       // Bound small leaks as well as the original percentage limits. Clean
-      // Node 20/22 calibration is emitted by CI; 2 KiB/request allows headroom
+      // Node 22/26 calibration is emitted by CI; 2 KiB/request allows headroom
       // for test/engine bookkeeping while rejecting a 4 KiB/request leak.
       // The practical detection floor is ~1.5 KiB/request above clean growth;
       // a ~1 KiB/request leak can pass. Calibration is isolated (-t); full-file

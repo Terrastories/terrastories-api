@@ -35,3 +35,7 @@ updates:
     schedule:
       interval: 'weekly'
     open-pull-requests-limit: 1
+    ignore:
+      # Node odd/early majors are not LTS; only follow LTS image lines.
+      - dependency-name: 'node'
+        versions: ['>=27']

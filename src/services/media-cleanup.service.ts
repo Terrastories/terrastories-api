@@ -496,6 +496,11 @@ export class MediaCleanupCoordinator {
    * references and deletes their bytes. The inline path normally removes the
    * row in the same transaction as the relation delete; this covers a row left
    * unreferenced by a crash or out-of-band mutation.
+   *
+   * Also the scheduled reclaim of never-attached staged uploads (#326):
+   * `runMaintenanceSweeps` calls it with `olderThan` and a bounded `limit`.
+   * It deletes master media bytes and has no hold check of its own, so a
+   * scheduled caller must find `restoreHoldActive()` false first.
    */
   async sweepUnreferencedFiles(
     opts: {
@@ -1608,6 +1613,17 @@ export class MediaCleanupCoordinator {
     } catch {
       return true;
     }
+  }
+
+  /**
+   * The same explicit restore hold, for a byte-deleting sweep that does not
+   * check it itself. `sweepUnreferencedFiles` has no hold check of its own,
+   * so its scheduled caller asks this first; every sweep then honors exactly
+   * one hold — the `sweepPaused` flag, the storage marker, and an unreadable
+   * marker counted as set.
+   */
+  async restoreHoldActive(): Promise<boolean> {
+    return this.orphanSweepPaused();
   }
 
   /**

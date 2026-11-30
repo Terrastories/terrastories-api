@@ -9,6 +9,7 @@ import {
   ORPHAN_SWEEP_REFERENCE_CHUNK,
   WORKER_SWEEP_SUBREQUEST_BUDGET,
 } from '../../src/services/media-cleanup.service.js';
+import { WORKER_UNREFERENCED_FILE_SWEEP_LIMIT } from '../../src/services/maintenance-sweeps.js';
 import { parseDeterministicZip } from '../../src/shared/utils/deterministic-zip.js';
 import { CreateCommunityExportResponseSchema } from '../../src/shared/schemas/community-export.js';
 import {
@@ -751,8 +752,14 @@ it('runs the orphan sweep from the scheduled() cron handler', async () => {
       db.prepare(
         "INSERT INTO files(id,filename,original_name,path,storage_key,url,mime_type,size,community_id,uploaded_by,created_at,updated_at) VALUES('11111111-1111-4111-8111-111111111111','keep','keep','communities/1/keep','communities/1/keep','https://ignored.invalid','image/png',3,1,NULL,0,0)"
       ),
+      // The kept file must be attached, not merely have a files row. Stamped
+      // at the epoch and referenced by nothing, a bare row is a staged upload
+      // past the retention window, which the maintenance sweep reclaims (#326).
+      db.prepare(
+        "INSERT INTO attachments(community_id,file_id,owner_type,owner_id,role,ordinal,created_at) VALUES(1,'11111111-1111-4111-8111-111111111111','story',1,'story_media',0,0)"
+      ),
     ]);
-    // Referenced object (has a files row) and orphan object (no files row).
+    // Referenced object (attached files row) and orphan object (no files row).
     await bucket.put('communities/1/keep', 'abc');
     await bucket.put('communities/1/orphan', 'xyz');
 
@@ -768,8 +775,16 @@ it('runs the orphan sweep from the scheduled() cron handler', async () => {
 
     // The orphan (no files row) is removed.
     expect(await bucket.get('communities/1/orphan')).toBeNull();
-    // The referenced object survives because its files row still exists.
+    // The referenced object survives: its files row still exists, and the
+    // maintenance sweep keeps that row because an attachment references it.
     expect(await bucket.get('communities/1/keep')).not.toBeNull();
+    expect(
+      await db
+        .prepare(
+          "SELECT id FROM files WHERE id = '11111111-1111-4111-8111-111111111111'"
+        )
+        .first()
+    ).not.toBeNull();
   } finally {
     await mf.dispose();
   }
@@ -778,7 +793,9 @@ it('runs the maintenance sweeps from the scheduled() cron handler', async () => 
   // The scheduled handler must also run the byte-free maintenance sweeps:
   // past-90-day audit entries lose ip/user_agent, expired session rows are
   // deleted, and spent non-blocking throttle rows are deleted. Live rows
-  // survive; ORPHAN_SWEEP_PAUSED does not pause these jobs.
+  // survive; ORPHAN_SWEEP_PAUSED does not pause these jobs. It does pause the
+  // unreferenced-file sweep, which deletes media bytes: a staged upload
+  // nothing references keeps its row and bytes while the hold is set (#326).
   const mf = startWorkerRuntime(
     await bundleWorkerModule(
       `import worker from './src/worker.js'; export default worker;`
@@ -788,11 +805,17 @@ it('runs the maintenance sweeps from the scheduled() cron handler', async () => 
   );
   try {
     const db = await mf.getD1Database('DB');
+    const bucket = await mf.getR2Bucket('MEDIA');
     await applyD1Migrations(db);
     const nowMs = Date.now();
+    const heldKey = 'communities/1/media/held-staged';
     await db.batch([
       db.prepare(
         "INSERT INTO communities(id,name,slug,created_at,updated_at) VALUES(1,'Maintenance','maintenance',0,0)"
+      ),
+      // A never-attached staged upload far past the retention window.
+      db.prepare(
+        `INSERT INTO files(id,filename,original_name,path,storage_key,url,mime_type,size,community_id,uploaded_by,created_at,updated_at) VALUES('22222222-2222-4222-8222-222222222222','held-staged','held-staged','${heldKey}','${heldKey}','https://ignored.invalid','image/png',3,1,NULL,0,0)`
       ),
       db.prepare(
         "INSERT INTO users(id,email,password_hash,first_name,last_name,role,community_id,created_at,updated_at) VALUES(1,'maintenance@example.org','anchor-hash','Maint','User','member',1,0,0)"
@@ -844,12 +867,22 @@ it('runs the maintenance sweeps from the scheduled() cron handler', async () => 
         )
         .bind(nowMs - 10 * 24 * 3600 * 1000),
     ]);
+    await bucket.put(heldKey, 'abc');
 
     const res = await mf.dispatchFetch(
       `http://localhost/cdn-cgi/handler/scheduled?cron=0+*+*+*+*&time=${nowMs}`,
       { method: 'POST' }
     );
     expect(res.status).toBe(200);
+
+    // The restore hold pauses the unreferenced-file sweep: row and bytes stay.
+    const heldFiles = await db
+      .prepare(
+        "SELECT id FROM files WHERE id = '22222222-2222-4222-8222-222222222222'"
+      )
+      .all();
+    expect(heldFiles.results).toHaveLength(1);
+    expect(await bucket.get(heldKey)).not.toBeNull();
 
     const audits = await db
       .prepare(
@@ -882,6 +915,107 @@ it('runs the maintenance sweeps from the scheduled() cron handler', async () => 
   }
 });
 
+it('reclaims unreferenced staged uploads from the scheduled() cron handler behind the restore hold (#326)', async () => {
+  // The hourly cron must also run the unreferenced-file sweep on real D1/R2:
+  // a never-attached upload past the retention window loses its row and its
+  // bytes, an attached file and a too-new upload stay, one run sweeps at most
+  // the Workers Free limit, and the storage restore-hold marker pauses it.
+  const mf = startWorkerRuntime(
+    await bundleWorkerModule(
+      `import worker from './src/worker.js'; export default worker;`
+    ),
+    { ENVIRONMENT: 'test' },
+    { unsafeTriggerHandlers: true }
+  );
+  try {
+    const db = await mf.getD1Database('DB');
+    const bucket = await mf.getR2Bucket('MEDIA');
+    await applyD1Migrations(db);
+    const HOUR = 60 * 60 * 1000;
+    // The cron fires two hours from now: the stale uploads are 32 h old then,
+    // past the 24 h retention window, and the fresh one 3 h.
+    const scheduledTime = Date.now() + 2 * HOUR;
+    const staleAt = scheduledTime - 32 * HOUR;
+    const freshAt = scheduledTime - 3 * HOUR;
+    const staleIds = [
+      '00000000-0000-4000-8000-00000000aa01',
+      '00000000-0000-4000-8000-00000000aa02',
+      '00000000-0000-4000-8000-00000000aa03',
+    ];
+    const attachedId = '00000000-0000-4000-8000-00000000aa04';
+    const freshId = '00000000-0000-4000-8000-00000000aa05';
+    const keyOf = (id: string) => `communities/1/media/${id}`;
+    const insertFile = (id: string, createdAt: number) =>
+      db
+        .prepare(
+          `INSERT INTO files(id,filename,original_name,path,storage_key,url,mime_type,size,community_id,uploaded_by,created_at,updated_at)
+           VALUES(?,?,'upload.png',?,?,'https://ignored.invalid','image/png',3,1,NULL,?,?)`
+        )
+        .bind(id, id, keyOf(id), keyOf(id), createdAt, createdAt);
+    await db.batch([
+      db.prepare(
+        "INSERT INTO communities(id,name,slug,created_at,updated_at) VALUES(1,'Unreferenced','unreferenced',0,0)"
+      ),
+      ...staleIds.map((id) => insertFile(id, staleAt)),
+      insertFile(attachedId, staleAt),
+      insertFile(freshId, freshAt),
+      db
+        .prepare(
+          `INSERT INTO attachments(community_id,file_id,owner_type,owner_id,role,ordinal,created_at) VALUES(1,?,'story',1,'story_media',0,?)`
+        )
+        .bind(attachedId, staleAt),
+    ]);
+    for (const id of [...staleIds, attachedId, freshId]) {
+      await bucket.put(keyOf(id), 'abc');
+    }
+    const dispatch = () =>
+      mf.dispatchFetch(
+        `http://localhost/cdn-cgi/handler/scheduled?cron=0+*+*+*+*&time=${scheduledTime}`,
+        { method: 'POST' }
+      );
+    const fileIds = async () =>
+      (
+        await db
+          .prepare('SELECT id FROM files ORDER BY id')
+          .all<{ id: string }>()
+      ).results.map((row) => row.id);
+
+    // While the storage restore-hold marker exists, no row and no byte goes.
+    await bucket.put('system/orphan-sweep-hold', '');
+    expect((await dispatch()).status).toBe(200);
+    expect(await fileIds()).toEqual([...staleIds, attachedId, freshId]);
+    for (const id of [...staleIds, attachedId, freshId]) {
+      expect(await bucket.head(keyOf(id))).not.toBeNull();
+    }
+
+    // Lifted, a run reclaims at most the Free-plan limit of the stale uploads
+    // (which ones is unspecified).
+    await bucket.delete('system/orphan-sweep-hold');
+    expect((await dispatch()).status).toBe(200);
+    const afterFirst = await fileIds();
+    const staleLeft = afterFirst.filter((id) => staleIds.includes(id));
+    expect(staleLeft).toHaveLength(
+      staleIds.length - WORKER_UNREFERENCED_FILE_SWEEP_LIMIT
+    );
+    expect(afterFirst.filter((id) => !staleIds.includes(id))).toEqual([
+      attachedId,
+      freshId,
+    ]);
+    for (const id of staleIds) {
+      const bytes = await bucket.head(keyOf(id));
+      // A removed row always takes its bytes with it.
+      expect(bytes === null).toBe(!staleLeft.includes(id));
+    }
+
+    // The next run finishes the backlog; the attached and fresh files stay.
+    expect((await dispatch()).status).toBe(200);
+    expect(await fileIds()).toEqual([attachedId, freshId]);
+    expect(await bucket.head(keyOf(attachedId))).not.toBeNull();
+    expect(await bucket.head(keyOf(freshId))).not.toBeNull();
+  } finally {
+    await mf.dispose();
+  }
+});
 it('resumes the scheduled R2 sweep past live objects across multiple runs', async () => {
   // More live (files-row-backed) objects sort before the orphan than the
   // per-run Worker budget, so a single run cannot reach it. The sweep
@@ -904,9 +1038,9 @@ it('resumes the scheduled R2 sweep past live objects across multiple runs', asyn
       )
       .run();
 
-    // More live (files-row-backed) objects than one scheduled run's
-    // subrequest budget can scan. The sweep pages 200 keys at a time; each
-    // full live page costs 1 list + ceil(200/45) reference queries. The
+    // More live (attachment-backed files-row) objects than one scheduled
+    // run's subrequest budget can scan. The sweep pages 200 keys at a time;
+    // each full live page costs 1 list + ceil(200/45) reference queries. The
     // bound below is derived from the budget constants, so it stays valid if
     // either constant changes — the orphan must be reached within it.
     const pageSize = 200;
@@ -929,6 +1063,13 @@ it('resumes the scheduled R2 sweep past live objects across multiple runs', asyn
       inserts.push(
         db.prepare(
           `INSERT INTO files(id,filename,original_name,path,storage_key,url,mime_type,size,community_id,uploaded_by,created_at,updated_at) VALUES('live-${suffix}','live-${suffix}','live-${suffix}','${key}','${key}','https://ignored.invalid','image/png',3,1,NULL,0,0)`
+        )
+      );
+      // Live means referenced: a bare files row this old is a staged upload
+      // past the retention window, which the maintenance sweep reclaims (#326).
+      inserts.push(
+        db.prepare(
+          `INSERT INTO attachments(community_id,file_id,owner_type,owner_id,role,ordinal,created_at) VALUES(1,'live-${suffix}','story',1,'story_media',0,0)`
         )
       );
     }
@@ -1263,6 +1404,16 @@ it('creates, completes and sweeps direct multipart uploads in workerd (#286)', a
     expect(
       await bucket.head(`communities/1/.multipart/${session.id}.json`)
     ).toBeNull();
+    // Attach the completed upload, as a finished upload would be. The hourly
+    // sweep below runs two days out, and a bare files row that old is a
+    // staged upload past the retention window, which the maintenance sweep
+    // reclaims (#326).
+    await db
+      .prepare(
+        "INSERT INTO attachments(community_id,file_id,owner_type,owner_id,role,ordinal,created_at) VALUES(1,?,'story',1,'story_media',0,0)"
+      )
+      .bind(file.id)
+      .run();
 
     // A second session is abandoned: the hourly orphan sweep deletes its
     // journal, which aborts the incomplete multipart upload.
@@ -1293,7 +1444,7 @@ it('creates, completes and sweeps direct multipart uploads in workerd (#286)', a
       await bucket.head(`communities/1/.multipart/${abandoned.id}.json`)
     ).toBeNull();
     await expect(abandonedUpload.uploadPart(2, chunks[1]!)).rejects.toThrow();
-    // The completed, referenced object survives the sweep.
+    // The completed, attached object survives the sweep.
     expect(await bucket.head(objectKey)).not.toBeNull();
   } finally {
     await mf.dispose();

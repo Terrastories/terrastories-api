@@ -1016,6 +1016,132 @@ it('reclaims unreferenced staged uploads from the scheduled() cron handler behin
     await mf.dispose();
   }
 });
+
+it('keeps an upload an open import preview names by UUID, and the bytes an attached row shares with a swept row, on D1 (#326)', async () => {
+  // Real D1/R2 through the hourly cron. A CSV media cell may name an
+  // unattached upload by UUID without the preview listing it in
+  // `mediaFileIds`: the preview records that in its normalized rows only, so
+  // no relation refers to the upload. The sweep must keep its row and its
+  // bytes while the preview is open, and reclaim both once it has closed. A
+  // row the sweep does remove loses its bytes only when no other files row
+  // still resolves to the same stored object.
+  const mf = startWorkerRuntime(
+    await bundleWorkerModule(
+      `import worker from './src/worker.js'; export default worker;`
+    ),
+    { ENVIRONMENT: 'test' },
+    { unsafeTriggerHandlers: true }
+  );
+  try {
+    const db = await mf.getD1Database('DB');
+    const bucket = await mf.getR2Bucket('MEDIA');
+    await applyD1Migrations(db);
+    const HOUR = 60 * 60 * 1000;
+    const scheduledTime = Date.now() + 2 * HOUR;
+    // Every upload below is 32 h old when the cron fires.
+    const staleAt = scheduledTime - 32 * HOUR;
+    const namedId = '00000000-0000-4000-8000-00000000bb01';
+    const sharedStaleId = '00000000-0000-4000-8000-00000000bb02';
+    const staleId = '00000000-0000-4000-8000-00000000bb03';
+    const attachedId = '00000000-0000-4000-8000-00000000bb04';
+    const sourceId = '00000000-0000-4000-8000-00000000bb05';
+    const keyOf = (id: string) => `communities/1/media/${id}`;
+    // One stored object behind two files rows: a stale unreferenced one and
+    // an attached one.
+    const sharedKey = 'communities/1/media/shared-object';
+    const insertFile = (id: string, key: string) =>
+      db
+        .prepare(
+          `INSERT INTO files(id,filename,original_name,path,storage_key,url,mime_type,size,community_id,uploaded_by,created_at,updated_at)
+           VALUES(?,?,'upload.png',?,?,'https://ignored.invalid','image/png',3,1,NULL,?,?)`
+        )
+        .bind(id, id, key, key, staleAt, staleAt);
+    await db.batch([
+      db.prepare(
+        "INSERT INTO communities(id,name,slug,created_at,updated_at) VALUES(1,'Held Media','held-media',0,0)"
+      ),
+      insertFile(namedId, keyOf(namedId)),
+      insertFile(sharedStaleId, sharedKey),
+      insertFile(staleId, keyOf(staleId)),
+      insertFile(attachedId, sharedKey),
+      insertFile(sourceId, keyOf(sourceId)),
+      db
+        .prepare(
+          `INSERT INTO attachments(community_id,file_id,owner_type,owner_id,role,ordinal,created_at) VALUES(1,?,'story',1,'story_media',0,?)`
+        )
+        .bind(attachedId, staleAt),
+      // An open preview whose media cell names the upload by UUID; it lists
+      // no staged media (`staged_file_ids`), as POST /v2/imports/preview
+      // stores such a reference.
+      db
+        .prepare(
+          `INSERT INTO import_manifests(community_id,kind,status,created_by,source_file_name,source_file_id,mappings,normalized_rows,row_count,row_errors,staged_file_ids,result_summary,committed_at,created_at)
+           VALUES(1,'places','previewed',NULL,'rows.csv',?,'{}',?,1,'[]','[]',NULL,NULL,?)`
+        )
+        .bind(
+          sourceId,
+          JSON.stringify({
+            kind: 'places',
+            rows: [
+              {
+                rowNumber: 1,
+                name: 'Named Place',
+                normalizedName: 'named place',
+                attachments: [
+                  {
+                    fileId: namedId,
+                    role: 'place_photo',
+                    ordinal: 0,
+                    stagedByManifest: false,
+                  },
+                ],
+              },
+            ],
+          }),
+          staleAt
+        ),
+    ]);
+    for (const key of [
+      keyOf(namedId),
+      sharedKey,
+      keyOf(staleId),
+      keyOf(sourceId),
+    ]) {
+      await bucket.put(key, 'abc');
+    }
+    const dispatch = () =>
+      mf.dispatchFetch(
+        `http://localhost/cdn-cgi/handler/scheduled?cron=0+*+*+*+*&time=${scheduledTime}`,
+        { method: 'POST' }
+      );
+    const fileIds = async () =>
+      (
+        await db
+          .prepare('SELECT id FROM files ORDER BY id')
+          .all<{ id: string }>()
+      ).results.map((row) => row.id);
+
+    // Both stale uploads nothing holds fit one Free-plan run. The named
+    // upload keeps its row and its bytes; the unreferenced row of the shared
+    // object goes alone.
+    expect((await dispatch()).status).toBe(200);
+    expect(await fileIds()).toEqual([namedId, attachedId, sourceId]);
+    expect(await bucket.head(keyOf(namedId))).not.toBeNull();
+    expect(await bucket.head(keyOf(staleId))).toBeNull();
+    expect(await bucket.head(sharedKey)).not.toBeNull();
+    expect(await bucket.head(keyOf(sourceId))).not.toBeNull();
+
+    // The preview closes without committing: the next run reclaims the named
+    // upload, and still leaves the shared object to the attached row.
+    await db.prepare("UPDATE import_manifests SET status = 'discarded'").run();
+    expect((await dispatch()).status).toBe(200);
+    expect(await fileIds()).toEqual([attachedId, sourceId]);
+    expect(await bucket.head(keyOf(namedId))).toBeNull();
+    expect(await bucket.head(sharedKey)).not.toBeNull();
+  } finally {
+    await mf.dispose();
+  }
+});
 it('resumes the scheduled R2 sweep past live objects across multiple runs', async () => {
   // More live (files-row-backed) objects sort before the orphan than the
   // per-run Worker budget, so a single run cannot reach it. The sweep

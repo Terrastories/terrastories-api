@@ -934,6 +934,69 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
     });
   });
 
+  it('keeps an unattached upload that a preview names by UUID without listing it, and reclaims it once that preview is discarded (#326)', async () => {
+    // The same existing-file reference for an upload nothing has attached:
+    // the uploader's own staging upload.
+    const namedId = await stageMedia(cookies.editor, 'named-pic.png');
+    const res = await postPreview(app, {
+      cookie: cookies.editor,
+      csvText: `name,photo\nNamed Place,${namedId}\n`,
+      fields: { kind: 'places' },
+    });
+    expect(res.status).toBe(201);
+    const data = ImportManifestDetailResponseSchema.parse(
+      await res.json()
+    ).data;
+    const [manifestRow] = await db
+      .select({
+        stagedFileIds: tables.importManifests.stagedFileIds,
+        normalizedRows: tables.importManifests.normalizedRows,
+      })
+      .from(tables.importManifests)
+      .where(eq(tables.importManifests.id, data.id));
+    // The preview keeps this upload through its normalized rows alone: it is
+    // neither declared staged media nor attached, so no relation names it.
+    expect(manifestRow!.stagedFileIds).toEqual([]);
+    expect(JSON.stringify(manifestRow!.normalizedRows).includes(namedId)).toBe(
+      true
+    );
+    const namedKey = (await fileRow(namedId))?.storageKey!;
+    expect(memStore.has(namedKey)).toBe(true);
+
+    // Positive control: an upload of the same age that no preview names.
+    const unheldId = await stageMedia(cookies.editor, 'unheld-pic.png');
+    const unheldKey = (await fileRow(unheldId))?.storageKey!;
+    const olderThan = new Date('2030-01-01T00:00:00.000Z');
+
+    // Past the retention window, the unreferenced-file sweep reclaims the
+    // upload no preview holds and leaves the named one, row and bytes.
+    expect(
+      await cleanup.sweepUnreferencedFiles({
+        fileIds: [namedId, unheldId],
+        olderThan,
+      })
+    ).toEqual({ deletedCount: 1, failedCount: 0 });
+    expect(await fileRow(unheldId)).toBeUndefined();
+    expect(memStore.has(unheldKey)).toBe(false);
+    expect((await fileRow(namedId))?.isActive).toBe(true);
+    expect(memStore.has(namedKey)).toBe(true);
+
+    // Discarding the preview ends its hold: the next sweep reclaims the
+    // upload with its bytes.
+    const discarded = await app.request(`${API_ORIGIN}/v2/imports/${data.id}`, {
+      method: 'DELETE',
+      headers: { cookie: cookies.editor, origin: CLIENT_ORIGIN },
+    });
+    expect(discarded.status).toBe(200);
+    expect(await fileRow(namedId)).toBeDefined();
+    expect(memStore.has(namedKey)).toBe(true);
+    expect(
+      await cleanup.sweepUnreferencedFiles({ fileIds: [namedId], olderThan })
+    ).toEqual({ deletedCount: 1, failedCount: 0 });
+    expect(await fileRow(namedId)).toBeUndefined();
+    expect(memStore.has(namedKey)).toBe(false);
+  });
+
   it('answers the same 404 for a missing id and for an upload deleted before the preview', async () => {
     const missing = await postPreview(app, {
       cookie: cookies.editor,
@@ -2662,6 +2725,66 @@ describe('POST /v2/imports/preview staged media on the D1 batch path (#282)', ()
       expect(d1Mem.store.size).toBe(
         keysWithUploads + MAX_OPEN_IMPORT_PREVIEWS_PER_COMMUNITY
       );
+    } finally {
+      d1.sqlite.close();
+    }
+  });
+
+  it('keeps an unattached upload that a preview names by UUID without listing it, and reclaims it once that preview is discarded (#326)', async () => {
+    // The preview's normalized rows are what the sweep reads, on the D1 batch
+    // path too: the D1 branch deletes in a batch with its surviving-row
+    // lookup, and must keep the upload while the preview is open.
+    const { d1, d1Tables, d1Mem, d1App, cookie } = await setupD1App();
+    try {
+      const namedId = await stageOnD1(d1App, cookie, 'named-pic.png');
+      const preview = await postPreview(d1App, {
+        cookie,
+        csvText: `name,photo\nNamed Place,${namedId}\n`,
+        fields: { kind: 'places' },
+      });
+      expect(preview.status).toBe(201);
+      const namedKey = `communities/1/media/${namedId}`;
+      expect(d1Mem.store.has(namedKey)).toBe(true);
+      const unheldId = await stageOnD1(d1App, cookie, 'unheld-pic.png');
+      const unheldKey = `communities/1/media/${unheldId}`;
+      const cleanup = new MediaCleanupCoordinator(d1.db, d1Mem.storage);
+      const olderThan = new Date('2030-01-01T00:00:00.000Z');
+      const fileRow = async (fileId: string) =>
+        (
+          await d1.db
+            .select({ id: d1Tables.files.id })
+            .from(d1Tables.files)
+            .where(eq(d1Tables.files.id, fileId))
+        )[0];
+
+      expect(
+        await cleanup.sweepUnreferencedFiles({
+          fileIds: [namedId, unheldId],
+          olderThan,
+        })
+      ).toEqual({ deletedCount: 1, failedCount: 0 });
+      expect(await fileRow(unheldId)).toBeUndefined();
+      expect(d1Mem.store.has(unheldKey)).toBe(false);
+      expect(await fileRow(namedId)).toBeDefined();
+      expect(d1Mem.store.has(namedKey)).toBe(true);
+
+      const data = ImportManifestDetailResponseSchema.parse(
+        await preview.json()
+      ).data;
+      const discarded = await d1App.request(
+        `${API_ORIGIN}/v2/imports/${data.id}`,
+        {
+          method: 'DELETE',
+          headers: { cookie, origin: CLIENT_ORIGIN },
+        }
+      );
+      expect(discarded.status).toBe(200);
+      expect(await fileRow(namedId)).toBeDefined();
+      expect(
+        await cleanup.sweepUnreferencedFiles({ fileIds: [namedId], olderThan })
+      ).toEqual({ deletedCount: 1, failedCount: 0 });
+      expect(await fileRow(namedId)).toBeUndefined();
+      expect(d1Mem.store.has(namedKey)).toBe(false);
     } finally {
       d1.sqlite.close();
     }

@@ -2905,4 +2905,202 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
       maxBytes: 64 * 1024 * 1024,
     })
   );
+
+  // 17. #326: the unreferenced-file sweep keeps a files row that an open
+  // import preview names by UUID in its normalized rows — a reference that
+  // has no relation row — and keeps the bytes of a row it removes while
+  // another files row still resolves to the same stored object, under
+  // storage_key or the legacy path. Both holds are query semantics each
+  // backend spells differently (jsonb containment and a FOR UPDATE
+  // transaction; json_each and a synchronous transaction), so both prove them.
+  const { inArray } = await import('drizzle-orm');
+  const { MediaCleanupCoordinator } =
+    await import('../src/services/media-cleanup.service.js');
+  const sweepCommunity = await communities.create({
+    name: 'Unreferenced File Sweep Community',
+  });
+  const sweepAt = new Date('2026-05-01T00:00:00.000Z');
+  const sweepIds = {
+    source: crypto.randomUUID(),
+    named: crypto.randomUUID(),
+    staleDuplicate: crypto.randomUUID(),
+    attached: crypto.randomUUID(),
+    stale: crypto.randomUUID(),
+  };
+  const sweepKeys = {
+    named: `communities/${sweepCommunity.id}/media/named`,
+    stale: `communities/${sweepCommunity.id}/media/stale`,
+    // One stored object behind two files rows; the attached one is a legacy
+    // row that resolves to it through `path` alone.
+    shared: `communities/${sweepCommunity.id}/media/shared-object`,
+  };
+  const sweepSourceKey = `communities/${sweepCommunity.id}/imports/${sweepIds.source}`;
+  const insertSweepFile = async (
+    id: string,
+    values: {
+      path: string;
+      storageKey: string | null;
+      mimeType?: string;
+      isActive?: boolean;
+    }
+  ) => {
+    await (database as any).insert(dialectTables.files).values({
+      id,
+      filename: id,
+      originalName: `${id}.png`,
+      url: `/v2/media/${id}`,
+      mimeType: 'image/png',
+      size: 3,
+      communityId: sweepCommunity.id,
+      uploadedBy: null,
+      isActive: true,
+      // PostgreSQL deliberately has no database default for the timestamps.
+      createdAt: sweepAt,
+      updatedAt: sweepAt,
+      ...values,
+    });
+  };
+  await insertSweepFile(sweepIds.source, {
+    path: sweepSourceKey,
+    storageKey: sweepSourceKey,
+    mimeType: 'text/csv',
+    isActive: false,
+  });
+  await insertSweepFile(sweepIds.named, {
+    path: sweepKeys.named,
+    storageKey: sweepKeys.named,
+  });
+  await insertSweepFile(sweepIds.staleDuplicate, {
+    path: sweepKeys.shared,
+    storageKey: sweepKeys.shared,
+  });
+  await insertSweepFile(sweepIds.attached, {
+    path: sweepKeys.shared,
+    storageKey: null,
+  });
+  await insertSweepFile(sweepIds.stale, {
+    path: sweepKeys.stale,
+    storageKey: sweepKeys.stale,
+  });
+  await (database as any).insert(dialectTables.attachments).values({
+    communityId: sweepCommunity.id,
+    fileId: sweepIds.attached,
+    ownerType: 'story',
+    ownerId: tenantFkStory.id,
+    role: 'story_media',
+    ordinal: 0,
+    createdAt: sweepAt,
+  });
+  // An open preview whose media cell names an upload by UUID without the
+  // preview listing it as staged media.
+  await (database as any).insert(dialectTables.importManifests).values({
+    communityId: sweepCommunity.id,
+    kind: 'places',
+    status: 'previewed',
+    createdBy: null,
+    sourceFileName: 'rows.csv',
+    sourceFileId: sweepIds.source,
+    mappings: {},
+    normalizedRows: {
+      kind: 'places',
+      rows: [
+        {
+          rowNumber: 1,
+          name: 'Named Place',
+          normalizedName: 'named place',
+          attachments: [
+            {
+              fileId: sweepIds.named,
+              role: 'place_photo',
+              ordinal: 0,
+              stagedByManifest: false,
+            },
+          ],
+        },
+      ],
+    },
+    rowCount: 1,
+    rowErrors: [],
+    stagedFileIds: [],
+    resultSummary: null,
+    committedAt: null,
+    createdAt: sweepAt.getTime(),
+  });
+  const deletedBytes: string[] = [];
+  const sweep = new MediaCleanupCoordinator(
+    database as any,
+    {
+      read: async () => null,
+      delete: async (key: string) => {
+        deletedBytes.push(key);
+      },
+    } as any
+  );
+  const sweepFileIds = Object.values(sweepIds);
+  const sweepOlderThan = new Date('2026-05-02T00:00:00.000Z');
+  const sweepRemaining = async () =>
+    (
+      await (database as any)
+        .select({ id: dialectTables.files.id })
+        .from(dialectTables.files)
+        .where(inArray(dialectTables.files.id, sweepFileIds))
+    )
+      .map((row: any) => row.id)
+      .sort();
+
+  // Only the upload nothing holds goes, with its bytes. The named upload
+  // keeps its row; the shared object keeps its bytes for the attached row.
+  assert.deepEqual(
+    await sweep.sweepUnreferencedFiles({
+      fileIds: sweepFileIds,
+      olderThan: sweepOlderThan,
+    }),
+    { deletedCount: 1, failedCount: 0 },
+    'the sweep must delete exactly the unheld upload and its bytes'
+  );
+  assert.deepEqual(
+    await sweepRemaining(),
+    [sweepIds.attached, sweepIds.named, sweepIds.source].sort(),
+    'the preview-named upload, the attached row and the source CSV must stay'
+  );
+  assert.deepEqual(deletedBytes, [sweepKeys.stale]);
+
+  // The preview closes without committing: its hold ends with it.
+  await (database as any)
+    .update(dialectTables.importManifests)
+    .set({ status: 'discarded' })
+    .where(eq(dialectTables.importManifests.sourceFileId, sweepIds.source));
+  assert.deepEqual(
+    await sweep.sweepUnreferencedFiles({
+      fileIds: sweepFileIds,
+      olderThan: sweepOlderThan,
+    }),
+    { deletedCount: 1, failedCount: 0 },
+    'a closed preview no longer holds its named upload'
+  );
+  assert.deepEqual(await sweepRemaining(), [
+    sweepIds.attached,
+    sweepIds.source,
+  ]);
+  assert.deepEqual(deletedBytes, [sweepKeys.stale, sweepKeys.named]);
+
+  // The attached row is the last one resolving to the shared object: once its
+  // relation is gone the sweep removes it and takes the bytes.
+  await (database as any)
+    .delete(dialectTables.attachments)
+    .where(eq(dialectTables.attachments.fileId, sweepIds.attached));
+  assert.deepEqual(
+    await sweep.sweepUnreferencedFiles({
+      fileIds: sweepFileIds,
+      olderThan: sweepOlderThan,
+    }),
+    { deletedCount: 1, failedCount: 0 },
+    'the last row resolving to an object takes its bytes with it'
+  );
+  assert.deepEqual(await sweepRemaining(), [sweepIds.source]);
+  assert.deepEqual(deletedBytes, [
+    sweepKeys.stale,
+    sweepKeys.named,
+    sweepKeys.shared,
+  ]);
 }

@@ -9,10 +9,15 @@
  * The same runs reclaim unreferenced staged files (#326): a `files` row that
  * no relation references is removed with its bytes once it is older than the
  * retention window, and never while the orphan sweep's restore hold is set.
+ * A row that no relation references may still be spoken for: an open import
+ * preview can name it by UUID in its normalized rows, and another `files` row
+ * can resolve to the same stored object. The sweep keeps the first, and keeps
+ * the bytes of the second. Both hold on SQLite and on the D1 batch path.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Sqlite from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { drizzle as drizzleD1 } from 'drizzle-orm/d1';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import {
   MAINTENANCE_SWEEP_FIRST_DELAY_MS,
@@ -32,8 +37,10 @@ import {
   ORPHAN_SWEEP_HOLD_KEY,
   type FoundationStorage,
 } from '../../src/services/hono-foundation.service.js';
+import { MediaCleanupCoordinator } from '../../src/services/media-cleanup.service.js';
 import { AUTH_THROTTLE_WINDOW_MS } from '../../src/shared/auth-policy.js';
 import { MAINTENANCE_SWEEP_ROW_LIMIT } from '../../src/shared/maintenance-sweep.js';
+import type { StoredNormalizedImportData } from '../../src/shared/schemas/imports.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -352,13 +359,26 @@ describe('runMaintenanceSweeps', () => {
       return { objects, storage };
     }
 
-    /** Seed one community file row and return its storage key. */
+    /**
+     * Seed one community file row and return the stored object it resolves to
+     * (`storage_key`, or `path` for a legacy row that has none).
+     */
     function seedFile(
       sqlite: Sqlite.Database,
-      file: { id: string; createdAtMs: number; communityId?: number }
+      file: {
+        id: string;
+        createdAtMs: number;
+        communityId?: number;
+        /** Legacy `path` column; defaults to the object key. */
+        path?: string;
+        /** `null` models a legacy row that resolves to its object through `path`. */
+        storageKey?: string | null;
+      }
     ): string {
       const communityId = file.communityId ?? 1;
       const key = `communities/${communityId}/media/${file.id}`;
+      const path = file.path ?? key;
+      const storageKey = file.storageKey === undefined ? key : file.storageKey;
       sqlite
         .prepare(
           `INSERT INTO files(id,filename,original_name,path,storage_key,url,mime_type,size,byte_size,community_id,uploaded_by,is_active,created_at,updated_at)
@@ -368,14 +388,14 @@ describe('runMaintenanceSweeps', () => {
           file.id,
           file.id,
           `${file.id}.png`,
-          key,
-          key,
+          path,
+          storageKey,
           `/v2/media/${file.id}`,
           communityId,
           file.createdAtMs,
           file.createdAtMs
         );
-      return key;
+      return storageKey ?? path;
     }
 
     function fileIds(sqlite: Sqlite.Database): string[] {
@@ -538,6 +558,345 @@ describe('runMaintenanceSweeps', () => {
       expect([...objects.keys()].sort()).toEqual(
         Object.values(keptKeys).sort()
       );
+    });
+
+    /**
+     * One D1-shaped client over an in-memory SQLite database, driven through
+     * the real drizzle-orm/d1 driver as tests/hono/media-attachments.test.ts
+     * does. `batch()` runs its statements in one transaction, so the sweep
+     * takes the D1 branch it takes on Workers.
+     */
+    function d1ClientOver(sqlite: Sqlite.Database) {
+      return {
+        prepare(query: string) {
+          let params: unknown[] = [];
+          const stmt = {
+            bind(...values: unknown[]) {
+              params = values;
+              return stmt;
+            },
+            all: async () => ({
+              results: sqlite.prepare(query).all(...params),
+              success: true,
+              meta: {},
+            }),
+            raw: async () =>
+              sqlite
+                .prepare(query)
+                .raw(true)
+                .all(...params),
+            first: async () => sqlite.prepare(query).get(...params) ?? null,
+            run: async () => {
+              const info = sqlite.prepare(query).run(...params);
+              return { success: true, meta: { changes: info.changes } };
+            },
+            _exec() {
+              const prepared = sqlite.prepare(query);
+              if (prepared.reader) return { results: prepared.all(...params) };
+              const info = prepared.run(...params);
+              return {
+                results: [],
+                success: true,
+                meta: { changes: info.changes },
+              };
+            },
+          };
+          return stmt;
+        },
+        async batch(statements: Array<{ _exec: () => unknown }>) {
+          return sqlite.transaction(() => statements.map((s) => s._exec()))();
+        },
+      };
+    }
+
+    /** One stored object that more than one `files` row can resolve to. */
+    const SHARED_OBJECT = 'communities/1/media/shared-object';
+
+    /**
+     * A `files` row that no relation references is not always garbage. An
+     * open import preview can name it by UUID, and another row can resolve to
+     * the same stored object; neither is visible to the relation checks, on
+     * SQLite or on the D1 batch path.
+     */
+    describe.each(['SQLite', 'D1'] as const)('on %s', (backend) => {
+      const connect = (sqlite: Sqlite.Database) =>
+        backend === 'SQLite'
+          ? drizzle(sqlite)
+          : drizzleD1(
+              d1ClientOver(sqlite) as unknown as Parameters<typeof drizzleD1>[0]
+            );
+      /** A timestamp comfortably past the retention window at `nowMs`. */
+      const past = (nowMs: number) =>
+        nowMs - UNREFERENCED_FILE_RETENTION_MS - 60_000;
+
+      /**
+       * An open (`previewed`) import manifest of community 1 whose places
+       * row names `fileId` by UUID in a media cell.
+       */
+      function seedPreviewNaming(
+        sqlite: Sqlite.Database,
+        input: { sourceFileId: string; fileId: string; createdAtMs: number }
+      ): void {
+        // What POST /v2/imports/preview stores when a CSV media cell names an
+        // existing file the preview did not list in `mediaFileIds`.
+        const normalizedRows: StoredNormalizedImportData = {
+          kind: 'places',
+          rows: [
+            {
+              rowNumber: 1,
+              name: 'Named Place',
+              normalizedName: 'named place',
+              description: null,
+              descriptionPlain: null,
+              typeOfPlace: null,
+              region: null,
+              latitude: null,
+              longitude: null,
+              attachments: [
+                {
+                  fileId: input.fileId,
+                  role: 'place_photo',
+                  ordinal: 0,
+                  stagedByManifest: false,
+                },
+              ],
+            },
+          ],
+          relatedPlacesToCreate: [],
+          relatedSpeakersToCreate: [],
+          skippedDuplicates: 0,
+          audienceCounts: null,
+          validRowCount: 1,
+          mediaCounts: { stagedCount: 0, existingCount: 1, totalRefs: 1 },
+        };
+        sqlite
+          .prepare(
+            `INSERT INTO import_manifests(community_id,kind,status,created_by,source_file_name,source_file_id,mappings,normalized_rows,row_count,row_errors,staged_file_ids,result_summary,committed_at,created_at)
+             VALUES(1,'places','previewed',NULL,'rows.csv',?,'{}',?,1,'[]','[]',NULL,NULL,?)`
+          )
+          .run(
+            input.sourceFileId,
+            JSON.stringify(normalizedRows),
+            input.createdAtMs
+          );
+      }
+
+      it('keeps an upload that an open import preview names by UUID in a media cell, and reclaims it once that preview is no longer open', async () => {
+        const { sqlite, nowMs } = seed();
+        const createdAtMs = past(nowMs);
+        // A media cell may name an existing file by UUID without the preview
+        // listing it in `mediaFileIds`. For the uploader's own unattached
+        // upload the preview accepts it and records it in its normalized rows
+        // as `stagedByManifest: false`; `staged_file_ids` never names it.
+        const namedId = '0b4b2c1a-7d3e-4f5a-9b8c-1d2e3f4a5b6c';
+        const keys = {
+          named: seedFile(sqlite, { id: namedId, createdAtMs }),
+          sourceCsv: seedFile(sqlite, { id: 'source-csv', createdAtMs }),
+          // Positive control: the same age, named by no preview.
+          stale: seedFile(sqlite, { id: 'stale-staged', createdAtMs }),
+        };
+        seedPreviewNaming(sqlite, {
+          sourceFileId: 'source-csv',
+          fileId: namedId,
+          createdAtMs,
+        });
+        const { objects, storage } = createByteStorage();
+        for (const key of Object.values(keys)) {
+          objects.set(key, Uint8Array.from([7, 8, 9]));
+        }
+        const db = connect(sqlite);
+        const run = () =>
+          runMaintenanceSweeps(db, {
+            now: () => new Date(nowMs),
+            log: vi.fn(),
+            storage,
+          });
+
+        await run();
+
+        expect(fileIds(sqlite)).toEqual([namedId, 'source-csv']);
+        expect([...objects.keys()].sort()).toEqual(
+          [keys.named, keys.sourceCsv].sort()
+        );
+
+        // The preview closes without committing: its hold ends with it, and
+        // the next run reclaims the upload with its bytes.
+        sqlite
+          .prepare("UPDATE import_manifests SET status = 'discarded'")
+          .run();
+        await run();
+
+        expect(fileIds(sqlite)).toEqual(['source-csv']);
+        expect([...objects.keys()]).toEqual([keys.sourceCsv]);
+      });
+
+      it.each([
+        {
+          heldBy: 'an attached row has the same storage_key and path',
+          candidate: { path: SHARED_OBJECT, storageKey: SHARED_OBJECT },
+          survivor: { path: SHARED_OBJECT, storageKey: SHARED_OBJECT },
+        },
+        {
+          heldBy:
+            'an attached legacy row resolves to the object through path alone',
+          candidate: { path: SHARED_OBJECT, storageKey: SHARED_OBJECT },
+          survivor: { path: SHARED_OBJECT, storageKey: null },
+        },
+        {
+          heldBy:
+            'an attached row resolves to the object through its storage_key and the candidate is a legacy row',
+          candidate: { path: SHARED_OBJECT, storageKey: null },
+          survivor: {
+            path: 'communities/1/media/attached',
+            storageKey: SHARED_OBJECT,
+          },
+        },
+      ])(
+        'removes only the unreferenced row while $heldBy: the bytes stay',
+        async ({ candidate, survivor }) => {
+          const { sqlite, nowMs } = seed();
+          const createdAtMs = past(nowMs);
+          seedFile(sqlite, {
+            id: 'stale-duplicate',
+            createdAtMs,
+            ...candidate,
+          });
+          seedFile(sqlite, { id: 'attached', createdAtMs, ...survivor });
+          sqlite
+            .prepare(
+              `INSERT INTO attachments(community_id,file_id,owner_type,owner_id,role,ordinal,created_at)
+               VALUES(1,'attached','story',7,'story_media',0,?)`
+            )
+            .run(createdAtMs);
+          const { objects, storage } = createByteStorage();
+          objects.set(SHARED_OBJECT, Uint8Array.from([4, 5, 6]));
+          const cleanup = new MediaCleanupCoordinator(
+            connect(sqlite),
+            storage,
+            {
+              log: vi.fn(),
+            }
+          );
+          const olderThan = new Date(nowMs);
+
+          expect(await cleanup.sweepUnreferencedFiles({ olderThan })).toEqual({
+            deletedCount: 0,
+            failedCount: 0,
+          });
+
+          // The unreferenced row is gone; the object it resolved to is not,
+          // because the attached row still resolves to it.
+          expect(fileIds(sqlite)).toEqual(['attached']);
+          expect(objects.has(SHARED_OBJECT)).toBe(true);
+
+          // Once no row resolves to the object any more, the sweep takes its
+          // bytes: the attached row is unreferenced now too.
+          sqlite
+            .prepare("DELETE FROM attachments WHERE file_id = 'attached'")
+            .run();
+          expect(await cleanup.sweepUnreferencedFiles({ olderThan })).toEqual({
+            deletedCount: 1,
+            failedCount: 0,
+          });
+          expect(fileIds(sqlite)).toEqual([]);
+          expect(objects.has(SHARED_OBJECT)).toBe(false);
+        }
+      );
+
+      it('removes two unreferenced rows that resolve to one object one per run, and takes the bytes with the last', async () => {
+        const { sqlite, nowMs } = seed();
+        const createdAtMs = past(nowMs);
+        seedFile(sqlite, {
+          id: 'stale-a',
+          createdAtMs,
+          path: SHARED_OBJECT,
+          storageKey: SHARED_OBJECT,
+        });
+        seedFile(sqlite, {
+          id: 'stale-b',
+          createdAtMs,
+          path: SHARED_OBJECT,
+          storageKey: null,
+        });
+        const { objects, storage } = createByteStorage();
+        objects.set(SHARED_OBJECT, Uint8Array.from([1]));
+        const cleanup = new MediaCleanupCoordinator(connect(sqlite), storage, {
+          log: vi.fn(),
+        });
+        const olderThan = new Date(nowMs);
+
+        // The first row goes and leaves the bytes to the row that remains.
+        expect(
+          await cleanup.sweepUnreferencedFiles({ olderThan, limit: 1 })
+        ).toEqual({ deletedCount: 0, failedCount: 0 });
+        expect(fileIds(sqlite)).toHaveLength(1);
+        expect(objects.has(SHARED_OBJECT)).toBe(true);
+
+        // The last row to resolve to the object takes its bytes with it.
+        expect(await cleanup.sweepUnreferencedFiles({ olderThan })).toEqual({
+          deletedCount: 1,
+          failedCount: 0,
+        });
+        expect(fileIds(sqlite)).toEqual([]);
+        expect(objects.has(SHARED_OBJECT)).toBe(false);
+      });
+    });
+
+    it('looks the rows that still resolve to an object up through the storage_key and path indexes, never a scan of files', async () => {
+      // One lookup runs per swept file. A scan of `files` there would read the
+      // whole table on D1 against the daily rows-read budget.
+      const { sqlite, nowMs } = seed();
+      const createdAtMs = nowMs - UNREFERENCED_FILE_RETENTION_MS - 60_000;
+      seedFile(sqlite, {
+        id: 'stale-duplicate',
+        createdAtMs,
+        path: SHARED_OBJECT,
+        storageKey: SHARED_OBJECT,
+      });
+      seedFile(sqlite, {
+        id: 'attached',
+        createdAtMs,
+        path: SHARED_OBJECT,
+        storageKey: SHARED_OBJECT,
+      });
+      sqlite
+        .prepare(
+          `INSERT INTO attachments(community_id,file_id,owner_type,owner_id,role,ordinal,created_at)
+           VALUES(1,'attached','story',7,'story_media',0,?)`
+        )
+        .run(createdAtMs);
+      const { objects, storage } = createByteStorage();
+      objects.set(SHARED_OBJECT, Uint8Array.from([1]));
+      const statements: Array<{ sql: string; params: unknown[] }> = [];
+      const db = drizzle(sqlite, {
+        logger: { logQuery: (sql, params) => statements.push({ sql, params }) },
+      });
+
+      await new MediaCleanupCoordinator(db, storage, {
+        log: vi.fn(),
+      }).sweepUnreferencedFiles({ olderThan: new Date(nowMs) });
+
+      const lookup = statements.find(({ sql }) =>
+        /^select "id" from "files" where \("files"\."storage_key" = \? or "files"\."path" = \?\) limit \?/.test(
+          sql
+        )
+      );
+      expect(lookup).toBeDefined();
+      const details = (
+        sqlite
+          .prepare(`EXPLAIN QUERY PLAN ${lookup!.sql}`)
+          .all(...lookup!.params) as Array<{ detail: string }>
+      ).map((row) => row.detail);
+      expect(
+        details.every((detail) => !/SCAN files/i.test(detail)),
+        details.join(' | ')
+      ).toBe(true);
+      for (const index of ['files_storage_key_idx', 'files_path_idx']) {
+        expect(
+          details.some((detail) => detail.includes(index)),
+          details.join(' | ')
+        ).toBe(true);
+      }
     });
 
     it('bounds one run to the limit; unreferenced rows beyond it wait for the next tick', async () => {

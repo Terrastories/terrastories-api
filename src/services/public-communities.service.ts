@@ -40,8 +40,7 @@ import {
 } from '../shared/schemas/public-communities.js';
 
 export type PublicCommunitiesResult<T> =
-  | { status: 200; body: T }
-  | { status: 400 | 404 | 500; body: V2ErrorResponse };
+  { status: 200; body: T } | { status: 400 | 404 | 500; body: V2ErrorResponse };
 
 export const NOT_FOUND_BODY: V2ErrorResponse = Object.freeze({
   error: 'Not found',

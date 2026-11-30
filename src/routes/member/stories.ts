@@ -111,11 +111,7 @@ export async function memberStoriesRoutes(
         const user = (request as AuthenticatedRequest).user;
         const userCommunityId = user.communityId;
         const userRole = user.role as
-          | 'super_admin'
-          | 'admin'
-          | 'editor'
-          | 'viewer'
-          | 'elder';
+          'super_admin' | 'admin' | 'editor' | 'viewer' | 'elder';
 
         if (!user || !userCommunityId) {
           return reply.code(401).send({
@@ -205,11 +201,7 @@ export async function memberStoriesRoutes(
         const user = (request as AuthenticatedRequest).user;
         const userCommunityId = user.communityId;
         const userRole = user.role as
-          | 'super_admin'
-          | 'admin'
-          | 'editor'
-          | 'viewer'
-          | 'elder';
+          'super_admin' | 'admin' | 'editor' | 'viewer' | 'elder';
 
         if (!user || !userCommunityId) {
           return reply.code(401).send({
@@ -336,11 +328,7 @@ export async function memberStoriesRoutes(
         const user = (request as AuthenticatedRequest).user;
         const userCommunityId = user.communityId;
         const userRole = user.role as
-          | 'super_admin'
-          | 'admin'
-          | 'editor'
-          | 'viewer'
-          | 'elder';
+          'super_admin' | 'admin' | 'editor' | 'viewer' | 'elder';
 
         if (!user || !userCommunityId) {
           return reply.code(401).send({
@@ -444,11 +432,7 @@ export async function memberStoriesRoutes(
         const user = (request as AuthenticatedRequest).user;
         const userCommunityId = user.communityId;
         const userRole = user.role as
-          | 'super_admin'
-          | 'admin'
-          | 'editor'
-          | 'viewer'
-          | 'elder';
+          'super_admin' | 'admin' | 'editor' | 'viewer' | 'elder';
 
         if (!user || !userCommunityId) {
           return reply.code(401).send({
@@ -527,11 +511,7 @@ export async function memberStoriesRoutes(
         const user = (request as AuthenticatedRequest).user;
         const userCommunityId = user.communityId;
         const userRole = user.role as
-          | 'super_admin'
-          | 'admin'
-          | 'editor'
-          | 'viewer'
-          | 'elder';
+          'super_admin' | 'admin' | 'editor' | 'viewer' | 'elder';
 
         if (!user || !userCommunityId) {
           return reply.code(401).send({

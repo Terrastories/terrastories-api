@@ -6,8 +6,7 @@ import {
 } from '../src/migration/v2/transform.js';
 
 export type ParsedTransformArgs =
-  | { help: true }
-  | ({ help: false } & TransformRailsOptions);
+  { help: true } | ({ help: false } & TransformRailsOptions);
 
 export function usage(): string {
   return `Rails migration transform (stage 2 of Rails -> V2 migration)

@@ -383,9 +383,8 @@ export async function createTestApp(
 
     // Add Swagger support for schema validation
     const swagger = (await import('@fastify/swagger')).default;
-    const { swaggerSchemas } = await import(
-      '../../src/shared/schemas/index.js'
-    );
+    const { swaggerSchemas } =
+      await import('../../src/shared/schemas/index.js');
 
     await app.register(swagger, {
       openapi: {

@@ -106,9 +106,8 @@ describe('Stories API error handling - Issue #135', () => {
    * PATCH/DELETE error handling, so the fixture is seeded directly instead.
    */
   const createStory = async (): Promise<number> => {
-    const { UserRepository } = await import(
-      '../../src/repositories/user.repository.js'
-    );
+    const { UserRepository } =
+      await import('../../src/repositories/user.repository.js');
     const users = new UserRepository(testDb.db as any);
     const author = await users.create({
       email: 'story-author@example.test',

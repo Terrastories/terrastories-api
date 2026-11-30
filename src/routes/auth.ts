@@ -105,9 +105,8 @@ export async function authRoutes(
   const config = getConfig();
 
   // Import middleware for data sovereignty protection
-  const { requireDataSovereignty } = await import(
-    '../shared/middleware/auth.middleware.js'
-  );
+  const { requireDataSovereignty } =
+    await import('../shared/middleware/auth.middleware.js');
 
   /**
    * User Registration Endpoint

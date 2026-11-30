@@ -162,9 +162,8 @@ describe('Database Test Helpers', () => {
   describe('Database Operations', () => {
     it('should support transactions', async () => {
       const database = await testDb.getDb();
-      const { communitiesSqlite } = await import(
-        '../../src/db/schema/index.js'
-      );
+      const { communitiesSqlite } =
+        await import('../../src/db/schema/index.js');
 
       // Test successful transaction (better-sqlite3 style)
       let result: any;
@@ -200,9 +199,8 @@ describe('Database Test Helpers', () => {
 
     it('should handle foreign key constraints', async () => {
       const database = await testDb.getDb();
-      const { communitiesSqlite, placesSqlite } = await import(
-        '../../src/db/schema/index.js'
-      );
+      const { communitiesSqlite, placesSqlite } =
+        await import('../../src/db/schema/index.js');
 
       // Create community first
       const [community] = await database

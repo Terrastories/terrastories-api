@@ -52,10 +52,7 @@ export type MediaTable = (typeof MEDIA_TABLES)[number];
 
 export type BlobDisposition = 'canonical' | 'archive' | 'not_selected';
 export type ArchiveReason =
-  | 'orphan'
-  | 'derived_variant'
-  | 'derived_preview'
-  | 'no_accepted_attachment';
+  'orphan' | 'derived_variant' | 'derived_preview' | 'no_accepted_attachment';
 
 export interface LedgerDestination {
   fileId: string;

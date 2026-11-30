@@ -243,8 +243,8 @@ export function canDiscoverCommunity(
   }
   return Boolean(
     viewer &&
-      viewer.role !== 'super_admin' &&
-      viewer.communityId === resourceCommunityId
+    viewer.role !== 'super_admin' &&
+    viewer.communityId === resourceCommunityId
   );
 }
 

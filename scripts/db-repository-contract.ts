@@ -26,27 +26,20 @@ export function assertValidDate(value: unknown, label: string): void {
 }
 
 export async function runRepositoryContract(database: unknown): Promise<void> {
-  const { CommunityRepository } = await import(
-    '../src/repositories/community.repository.js'
-  );
-  const { PlaceRepository } = await import(
-    '../src/repositories/place.repository.js'
-  );
-  const { UserRepository } = await import(
-    '../src/repositories/user.repository.js'
-  );
-  const { SpeakerRepository } = await import(
-    '../src/repositories/speaker.repository.js'
-  );
-  const { FileRepository } = await import(
-    '../src/repositories/file.repository.js'
-  );
-  const { StoryRepository } = await import(
-    '../src/repositories/story.repository.js'
-  );
-  const { ThemesRepository } = await import(
-    '../src/repositories/themes.repository.js'
-  );
+  const { CommunityRepository } =
+    await import('../src/repositories/community.repository.js');
+  const { PlaceRepository } =
+    await import('../src/repositories/place.repository.js');
+  const { UserRepository } =
+    await import('../src/repositories/user.repository.js');
+  const { SpeakerRepository } =
+    await import('../src/repositories/speaker.repository.js');
+  const { FileRepository } =
+    await import('../src/repositories/file.repository.js');
+  const { StoryRepository } =
+    await import('../src/repositories/story.repository.js');
+  const { ThemesRepository } =
+    await import('../src/repositories/themes.repository.js');
 
   const communities = new CommunityRepository(database as any);
   const places = new PlaceRepository(database as any);
@@ -515,9 +508,8 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
 
   // S2 (V2 read path): PublicContentRepository story ordering must be byte
   // order on both backends, exercised through the real query, not the helper.
-  const { PublicContentRepository } = await import(
-    '../src/repositories/public-content.repository.js'
-  );
+  const { PublicContentRepository } =
+    await import('../src/repositories/public-content.repository.js');
   const { tablesFor: orderTablesFor } = await import('../src/db/dialect.js');
   const orderTables: any = orderTablesFor(database as any);
   const publicOrderSlug = 'public-title-order';
@@ -2658,9 +2650,8 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
     createdAt: new Date(),
     updatedAt: new Date(),
   });
-  const { communityMediaPg, communityMediaSqlite } = await import(
-    '../src/db/schema/sessions.js'
-  );
+  const { communityMediaPg, communityMediaSqlite } =
+    await import('../src/db/schema/sessions.js');
   const tenantFkMedia =
     dialectOf(database) === 'postgresql'
       ? communityMediaPg
@@ -2793,9 +2784,8 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
   assert.equal(speakerWithV2Fields.affiliation, 'River Council');
   // Export quotas count failed reservations on every database dialect. Test
   // each quota independently, then prove a reclaimed writer stays retryable.
-  const { CommunityExportRepository } = await import(
-    '../src/repositories/community-export.repository.js'
-  );
+  const { CommunityExportRepository } =
+    await import('../src/repositories/community-export.repository.js');
   const exports = new CommunityExportRepository(database as any);
   const exportNow = Date.now();
   for (const [index, limits] of [

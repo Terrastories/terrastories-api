@@ -430,10 +430,7 @@ export class UserManagementService {
       username: body.username !== undefined ? body.username : target.username,
       email: body.email !== undefined ? body.email : target.email,
       role: (body.role ?? target.role) as
-        | 'viewer'
-        | 'member'
-        | 'editor'
-        | 'admin',
+        'viewer' | 'member' | 'editor' | 'admin',
       status: body.status ?? userStatusFromPhysical(target.isActive),
     };
     const identity = deriveUserIdentityColumns({

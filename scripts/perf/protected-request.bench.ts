@@ -69,9 +69,8 @@ const sovereignty = new CommunitySovereigntyRepository(db as never);
 const service = new HonoFoundationService(repository, {} as never);
 const now = new Date();
 const token = 'a'.repeat(64);
-const { tokenDigest } = await import(
-  '../../src/services/hono-foundation.service.js'
-);
+const { tokenDigest } =
+  await import('../../src/services/hono-foundation.service.js');
 const tokenHash = await tokenDigest(token);
 await repository.createSession({
   tokenHash,

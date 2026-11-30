@@ -61,8 +61,7 @@ export interface StoryUpdateInput {
 }
 
 export type StoryCreateOutcome =
-  | { status: 'created'; id: number }
-  | { status: 'invalid_reference' };
+  { status: 'created'; id: number } | { status: 'invalid_reference' };
 
 export type StoryUpdateOutcome = 'updated' | 'not_found' | 'invalid_reference';
 

@@ -87,9 +87,8 @@ async function createTestApp(): Promise<FastifyInstance> {
     },
     async (request: any, reply) => {
       const database = await testDb.getDb();
-      const { communitiesSqlite } = await import(
-        '../../src/db/schema/index.js'
-      );
+      const { communitiesSqlite } =
+        await import('../../src/db/schema/index.js');
 
       try {
         const now = new Date();

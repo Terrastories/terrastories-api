@@ -6,12 +6,7 @@ import type { Step } from '../runner.js';
 import type { PersonaFixture } from './journeys.js';
 
 type Role =
-  | 'anonymous'
-  | 'viewer'
-  | 'member'
-  | 'editor'
-  | 'admin'
-  | 'super_admin';
+  'anonymous' | 'viewer' | 'member' | 'editor' | 'admin' | 'super_admin';
 export const restrictionApplicability = {
   stories: 'isRestricted and privacyLevel hold/unknown states',
   places: 'isRestricted hold state; no independent unknown audience column',

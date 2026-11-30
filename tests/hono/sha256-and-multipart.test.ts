@@ -18,7 +18,7 @@ describe('StreamingSha256', () => {
       expect(singleShot).toBe(expected);
 
       const fragmented = new StreamingSha256();
-      for (let pos = 0; pos < payload.byteLength; ) {
+      for (let pos = 0; pos < payload.byteLength;) {
         const step = ((pos % 19) + 1) | 0;
         fragmented.update(payload.subarray(pos, pos + step));
         pos += step;

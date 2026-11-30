@@ -709,8 +709,7 @@ export class CommunitySovereigntyRepository {
       ]);
 
       const comm = commRows[0] as
-        | { id: number; deprovisionedAt: number | null }
-        | undefined;
+        { id: number; deprovisionedAt: number | null } | undefined;
       if (!comm || comm.deprovisionedAt !== null) {
         return { outcome: 'not_found' };
       }

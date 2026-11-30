@@ -136,8 +136,7 @@ export interface RailsCaptureManifest {
 }
 
 export type RailsBlobSource =
-  | { kind: 'disk'; blobRoot?: string }
-  | ({ kind: 's3' } & S3BlobSourceConfig);
+  { kind: 'disk'; blobRoot?: string } | ({ kind: 's3' } & S3BlobSourceConfig);
 
 export interface CaptureRailsOptions {
   sourceUrl: string;

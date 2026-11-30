@@ -91,10 +91,7 @@ export const PUBLIC_ASSOCIATED_MEDIA_ALLOWED =
 const FAIL_CLOSED_SQL: SQL = sql`1 = 0`;
 
 export type OwnCommunityReadViewer =
-  | 'own-viewer'
-  | 'own-member'
-  | 'own-editor'
-  | 'own-admin';
+  'own-viewer' | 'own-member' | 'own-editor' | 'own-admin';
 
 /** Map an authenticated session role to a `ReadRuleViewer` for own-community reads. */
 export function ownCommunityViewerForRole(

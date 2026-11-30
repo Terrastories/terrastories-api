@@ -273,12 +273,7 @@ export type AttachmentClassification =
   | {
       kind: 'canonical';
       ownerType:
-        | 'story'
-        | 'place'
-        | 'speaker'
-        | 'user'
-        | 'community'
-        | 'map_config';
+        'story' | 'place' | 'speaker' | 'user' | 'community' | 'map_config';
       role:
         | 'story_media'
         | 'place_photo'

@@ -635,20 +635,33 @@ describe('workflow permissions', () => {
     const workflow = readRepo('.github/workflows/api-comparison.yml');
     const block = workflowJobBlock(workflow, 'api-comparison');
     expect(block).not.toBe('');
-    // Job grants only read contents; no write scope (issues/pull-requests) creeps in.
-    expect(block).toMatch(/permissions:\s*\n\s*contents:\s*read/);
-    expect(block).not.toMatch(/\b(?:issues|pull-requests):\s*write/);
-    // The run step fails closed: no continue-on-error / always() masking.
+
+    // Parse the job's own permissions mapping (the indented lines under the
+    // job-level `permissions:` key, up to the next blank line) and assert it is
+    // exactly `contents: read` with no write scope. A text `not.toContain`
+    // would miss an added `issues: write`/`actions: write` sibling line.
+    const permMatch = block.match(/\n    permissions:\n((?:      .*\n)+)/);
+    expect(permMatch).not.toBeNull();
+    const permLines = permMatch[1]
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    expect(permLines).toEqual(['contents: read']);
+
+    // The run step fails closed: no continue-on-error masking.
     expect(block).not.toContain('continue-on-error');
+
     // Reporting is the read-only job summary plus the retained artifact.
     expect(block).toContain('GITHUB_STEP_SUMMARY');
     expect(block).toContain('actions/upload-artifact@');
-    // The summary step must be success-only (no `if: always()` that would
-    // publish a passing summary after a failed comparison).
-    const summaryStep = block.slice(
-      block.indexOf('Summarize comparison results')
-    );
-    expect(summaryStep).not.toMatch(/if:\s*always\(\)/);
+
+    // The summary step must be success-only: it carries no `if:` guard at all
+    // (an `if: always()`/`success()` override would publish a passing summary
+    // after a failed comparison). Inspect only the summary step's own lines.
+    const summaryStart = block.indexOf('Summarize comparison results');
+    expect(summaryStart).toBeGreaterThan(-1);
+    const summaryStep = block.slice(summaryStart);
+    expect(summaryStep).not.toMatch(/\n\s*if:/);
   });
 });
 

@@ -89,12 +89,23 @@ and roadmap Phase 9; this document does not declare a release ready.
    [`OPERATIONS-GOVERNANCE.md` §6.4](./OPERATIONS-GOVERNANCE.md#64-restore-hold-for-the-orphan-sweeper)
    for the full procedure and the exact hold semantics. If a run fails after a
    migration's guard, do not restore in place: follow
-   [`OPERATIONS-GOVERNANCE.md` §6.3-6.4](./OPERATIONS-GOVERNANCE.md) — restore
+   [`OPERATIONS-GOVERNANCE.md` §6.4-6.5](./OPERATIONS-GOVERNANCE.md#65-restore-drills-rporto-targets-and-rollback-policy)
+   — hold the orphan sweep, then restore
    into a fresh database (D1 Time Travel is always on: 7 days of history on
    Workers Free, 30 on Paid,
-   https://developers.cloudflare.com/d1/reference/time-travel/), run the
-   post-restore step (`scripts/ops/post-restore.ts`) to purge credentials and
-   replay account changes, reconcile against the out-of-band erasure records,
+   https://developers.cloudflare.com/d1/reference/time-travel/). On
+   SQLite, run the
+   post-restore step (`scripts/ops/post-restore.ts sqlite <restored-file>
+--replay-from <frozen-db>`) before serving to purge credentials and replay
+   account changes. On PostgreSQL, `post-restore.ts postgres` only purges
+   credentials; account and authority changes since the backup are reconciled
+   by hand against the frozen pre-restore database before it serves (the
+   automated `--replay-from` is SQLite-only). On D1 there is no `post-restore.ts`;
+   the equivalent credential revocation is the R1a emergency global
+   session/code/token revocation (OPERATIONS-GOVERNANCE §3, R1a) run against
+   the restored database, and account changes since the backup are reconciled by
+   hand against the frozen pre-restore copy before it serves traffic. Reconcile
+   against the out-of-band erasure records,
    and lift the hold only after the restored D1 and R2 agree with each other.
    See the header of `src/db/migrations/0005_composite_tenant_fks.sql`. Secrets are entered
    interactively or supplied from an approved

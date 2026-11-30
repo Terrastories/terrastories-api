@@ -41,11 +41,7 @@ export const MAX_METADATA_JSON_LENGTH = 4096;
  * - `document`: PDF / DOCX; download card only.
  */
 export type MediaCategory =
-  | 'image'
-  | 'image_download'
-  | 'document'
-  | 'audio'
-  | 'video';
+  'image' | 'image_download' | 'document' | 'audio' | 'video';
 
 export const DOCX_MIME =
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document';

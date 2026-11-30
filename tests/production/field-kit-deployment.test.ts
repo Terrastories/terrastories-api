@@ -949,14 +949,12 @@ describe('Field Kit Offline Deployment Validation - Phase 3', () => {
     // For field kit testing, we need to create test data and authenticate within the field kit context
     // First, create test data in the field kit database
     const { createTestData } = await import('../../tests/helpers/database.js');
-    const { hashPassword } = await import(
-      '../../src/services/password.service.js'
-    );
+    const { hashPassword } =
+      await import('../../src/services/password.service.js');
 
     // Create test user directly in field kit database using test database
-    const { communitiesSqlite, usersSqlite } = await import(
-      '../../src/db/schema/index.js'
-    );
+    const { communitiesSqlite, usersSqlite } =
+      await import('../../src/db/schema/index.js');
 
     // Insert test community using Drizzle ORM
     const now = new Date();

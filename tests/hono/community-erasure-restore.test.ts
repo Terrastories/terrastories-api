@@ -27,11 +27,7 @@ const T2 = '2026-11-22T00:00:00.000Z';
 const REQUESTED_AT = '2026-11-19T00:00:00.000Z';
 
 type RequestState =
-  | 'notice'
-  | 'requested'
-  | 'executing'
-  | 'completed'
-  | 'cancelled';
+  'notice' | 'requested' | 'executing' | 'completed' | 'cancelled';
 
 const openDbs: Sqlite.Database[] = [];
 afterEach(() => {

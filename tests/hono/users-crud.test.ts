@@ -505,9 +505,8 @@ describe('POST /v2/users (create)', () => {
 
   it('honours argon2id verifier material and can authenticate afterwards', async () => {
     const { makeVerifierSalt } = await import('./auth-test-utils.js');
-    const { ARGON2ID_PARAMS_JSON } = await import(
-      '../../src/shared/auth-policy.js'
-    );
+    const { ARGON2ID_PARAMS_JSON } =
+      await import('../../src/shared/auth-policy.js');
     const { sha256Hex } = await import('../../src/shared/auth-crypto.js');
     const derivedKey = makeDerivedKey();
     const username = `qa_withpw_${Date.now()}`;

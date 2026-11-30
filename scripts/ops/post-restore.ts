@@ -320,8 +320,7 @@ function deprovisionedSinceBackup(
       'SELECT id, is_active, deprovisioned_at FROM communities WHERE id = ?'
     )
   ).get(frozenRow.id) as
-    | { id: unknown; is_active: unknown; deprovisioned_at: unknown }
-    | undefined;
+    { id: unknown; is_active: unknown; deprovisioned_at: unknown } | undefined;
   if (
     !marks ||
     typeof marks.id !== 'bigint' ||

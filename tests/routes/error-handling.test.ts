@@ -109,9 +109,8 @@ describe('Individual Resource Endpoint Error Handling - Issue #113', () => {
       const fixtures = await testDb.seedTestData();
       const otherCommunityId = fixtures.communities[0].id; // Different community
 
-      const { speakersSqlite } = await import(
-        '../../src/db/schema/speakers.js'
-      );
+      const { speakersSqlite } =
+        await import('../../src/db/schema/speakers.js');
       const [otherCommunitySpeaker] = await testDb.db
         .insert(speakersSqlite)
         .values({

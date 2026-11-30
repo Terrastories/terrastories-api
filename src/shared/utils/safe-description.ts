@@ -817,8 +817,7 @@ export function descriptionPlainText(html: string): PlainText {
     let lastWasWhitespace = true;
 
     type StackItem =
-      | { kind: 'node'; node: HastRootContent }
-      | { kind: 'afterBlock' };
+      { kind: 'node'; node: HastRootContent } | { kind: 'afterBlock' };
 
     const stack: StackItem[] = [];
     for (let i = tree.children.length - 1; i >= 0; i--) {

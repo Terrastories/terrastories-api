@@ -7,8 +7,7 @@ import {
 } from '../src/migration/v2/load.js';
 
 export type ParsedLoadArgs =
-  | { help: true }
-  | ({ help: false } & Omit<LoadOptions, 'env' | 'fetchImpl'>);
+  { help: true } | ({ help: false } & Omit<LoadOptions, 'env' | 'fetchImpl'>);
 
 export function usage(): string {
   return [

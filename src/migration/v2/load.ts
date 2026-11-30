@@ -1128,10 +1128,10 @@ async function loadR2(
           response
             ? 'R2 ' + label + ' failed with status ' + response.status
             : 'R2 ' +
-              label +
-              ' failed (network error after ' +
-              String(attempt) +
-              ' attempts)'
+                label +
+                ' failed (network error after ' +
+                String(attempt) +
+                ' attempts)'
         );
       }
       await sleep(Math.min(baseDelay * 2 ** (attempt - 1), 8000));

@@ -15,8 +15,7 @@ export function resolvePostgresSsl(database: {
 }
 
 export type Database =
-  | ReturnType<typeof drizzleSqlite>
-  | ReturnType<typeof drizzlePostgres>;
+  ReturnType<typeof drizzleSqlite> | ReturnType<typeof drizzlePostgres>;
 
 /**
  * Session settings every application PostgreSQL connection must use.

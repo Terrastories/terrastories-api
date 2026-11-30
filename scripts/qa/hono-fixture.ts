@@ -1557,10 +1557,7 @@ export async function createFixture(
       ownerType: 'story' | 'place' | 'speaker',
       ownerId: number,
       role:
-        | 'story_media'
-        | 'place_photo'
-        | 'place_name_audio'
-        | 'speaker_photo',
+        'story_media' | 'place_photo' | 'place_name_audio' | 'speaker_photo',
       mimeType: string
     ): Promise<string> => {
       const id = crypto.randomUUID();
@@ -1871,8 +1868,7 @@ export async function createFixture(
         },
       };
       let freshAppPromise:
-        | Promise<ReturnType<typeof createHonoApp>>
-        | undefined;
+        Promise<ReturnType<typeof createHonoApp>> | undefined;
       const getFreshApp = () => {
         freshAppPromise ??= (async () => {
           const freshDb = await qa!.openFresh();
@@ -2259,9 +2255,7 @@ export async function createFixture(
     /** Place-row status derivation; the evidence argument is required. */
     const explorePlaceStatus = (
       association:
-        | 'via-readable-story'
-        | 'story-less'
-        | 'via-unreadable-stories-only',
+        'via-readable-story' | 'story-less' | 'via-unreadable-stories-only',
       privacyEvidence: ReadRulePrivacyEvidence
     ): number =>
       exploreStatusOf(

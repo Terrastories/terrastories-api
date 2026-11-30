@@ -15,11 +15,7 @@
  * - test: Testing environment with in-memory database
  */
 export type Environment =
-  | 'development'
-  | 'production'
-  | 'field-kit'
-  | 'offline'
-  | 'test';
+  'development' | 'production' | 'field-kit' | 'offline' | 'test';
 
 /**
  * Logging levels in order of severity

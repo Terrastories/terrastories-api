@@ -13,18 +13,18 @@ V2 ships an API only. The V2 frontend is not built ([V2-FRONTEND-HANDOFF.md](./V
 
 ## 1. Where everything lives
 
-| Artifact                                                                   | Location                                                                                                                                            |
+| Artifact | Location |
 | -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ------ |
-| Spec and contracts                                                         | `docs/SPEC-V2.md` (§10 migration, §13 phases), `docs/RAILS-MIGRATION.md`                                                                            |
-| Capture / transform / load tools                                           | `scripts/migrate-rails.ts`, `scripts/migrate-rails-transform.ts`, `scripts/migrate-rails-load.ts` (`npm run migrate:rails:capture                   | transform | load`) |
-| Staging kit                                                                | `scripts/staging/`: `provision.sh`, `load-community.sh`, `smoke.sh`, `cors-preflight.sh`, `guards.ts`, `r2-cors.json`, `verify-r2-part-checksum.ts` |
-| Staging env template                                                       | `wrangler.jsonc` `env.staging` (placeholders)                                                                                                       |
-| Walkthrough                                                                | `npm run walkthrough` (`scripts/walkthrough/`, `docs/WALKTHROUGHS.md`)                                                                              |
-| Stage-1 bundle, Stage-2 output, legacy archive                             | Trusted migration host only, owner-only permissions, encrypted when moved (SPEC-V2 §10.3, §10.4). Never in git, CI or public storage.               |
-| D1 SQL dump, `verify.sql`, `wipe-and-retry.sql`, `r2-upload-manifest.json` | Beside the Stage-2 output on the same host (`--sql-out`)                                                                                            |
-| Go/no-go evidence (walkthrough `summary.md`, CPU table, counts)            | Operator-private evidence folder; summaries hold counts only                                                                                        |
-| Heroku backup (`.dump`)                                                    | Same restricted store as the archive; part of archive custody                                                                                       |
-| Restore and orphan-sweep hold procedure                                    | `docs/CLOUDFLARE-STAGING.md`, `docs/OPERATIONS-GOVERNANCE.md` §6.4                                                                                  |
+| Spec and contracts | `docs/SPEC-V2.md` (§10 migration, §13 phases), `docs/RAILS-MIGRATION.md` |
+| Capture / transform / load tools | `scripts/migrate-rails.ts`, `scripts/migrate-rails-transform.ts`, `scripts/migrate-rails-load.ts` (`npm run migrate:rails:capture                   | transform | load`) |
+| Staging kit | `scripts/staging/`: `provision.sh`, `load-community.sh`, `smoke.sh`, `cors-preflight.sh`, `guards.ts`, `r2-cors.json`, `verify-r2-part-checksum.ts` |
+| Staging env template | `wrangler.jsonc` `env.staging` (placeholders) |
+| Walkthrough | `npm run walkthrough` (`scripts/walkthrough/`, `docs/WALKTHROUGHS.md`) |
+| Stage-1 bundle, Stage-2 output, legacy archive | Trusted migration host only, owner-only permissions, encrypted when moved (SPEC-V2 §10.3, §10.4). Never in git, CI or public storage. |
+| D1 SQL dump, `verify.sql`, `wipe-and-retry.sql`, `r2-upload-manifest.json` | Beside the Stage-2 output on the same host (`--sql-out`) |
+| Go/no-go evidence (walkthrough `summary.md`, CPU table, counts) | Operator-private evidence folder; summaries hold counts only |
+| Heroku backup (`.dump`) | Same restricted store as the archive; part of archive custody |
+| Restore and orphan-sweep hold procedure | `docs/CLOUDFLARE-STAGING.md`, `docs/OPERATIONS-GOVERNANCE.md` §6.4 |
 
 ## 2. Prerequisites (owner: operator unless noted)
 

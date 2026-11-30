@@ -6,8 +6,7 @@ import {
 } from '../src/migration/rails/capture.js';
 
 export type ParsedCliArgs =
-  | { help: true }
-  | ({ help: false } & CaptureRailsOptions);
+  { help: true } | ({ help: false } & CaptureRailsOptions);
 
 export function usage(): string {
   return `Rails migration capture (stage 1 of Rails -> V2 migration)

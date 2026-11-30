@@ -38,9 +38,7 @@ export interface LoginCodeRecord {
 }
 
 export type RecoveryCodeGenerationOutcome =
-  | 'generated'
-  | 'step_up_failed'
-  | 'authority_lost';
+  'generated' | 'step_up_failed' | 'authority_lost';
 
 export type RecoveryGenerationStepUp =
   | {

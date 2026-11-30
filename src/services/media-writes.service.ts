@@ -38,8 +38,7 @@ import type { V2ErrorResponse } from '../shared/schemas/public-communities.js';
 import { isDatabaseIdString } from '../shared/types/public.js';
 
 export type MediaWriteResult<T> =
-  | CommunityWriteResult<T>
-  | { status: 411 | 413 | 415; body: V2ErrorResponse };
+  CommunityWriteResult<T> | { status: 411 | 413 | 415; body: V2ErrorResponse };
 import {
   makeValidationErrorBody,
   type V2ValidationErrorResponse,

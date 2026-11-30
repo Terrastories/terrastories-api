@@ -900,10 +900,10 @@ export async function communityRoutes(
         // TODO: These fields should be stored in database schema in future
         const traditional_knowledge = Boolean(
           story.description?.includes('traditional knowledge') ||
-            story.title?.toLowerCase().includes('elder') ||
-            story.title?.toLowerCase().includes('traditional') ||
-            story.title?.toLowerCase().includes('knowledge') ||
-            story.title?.toLowerCase().includes('sacred')
+          story.title?.toLowerCase().includes('elder') ||
+          story.title?.toLowerCase().includes('traditional') ||
+          story.title?.toLowerCase().includes('knowledge') ||
+          story.title?.toLowerCase().includes('sacred')
         );
 
         return reply.status(200).send({

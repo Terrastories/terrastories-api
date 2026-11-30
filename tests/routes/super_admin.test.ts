@@ -858,9 +858,8 @@ describe('Super Admin API', () => {
       };
 
       // Import audit logger and add our mock
-      const { SuperAdminAuditLogger } = await import(
-        '../../src/shared/utils/audit-logger'
-      );
+      const { SuperAdminAuditLogger } =
+        await import('../../src/shared/utils/audit-logger');
       const auditLogger = SuperAdminAuditLogger.getInstance();
       auditLogger.addLogger(mockLogger);
 
@@ -903,9 +902,8 @@ describe('Super Admin API', () => {
       };
 
       // Import audit logger and add our mock
-      const { SuperAdminAuditLogger } = await import(
-        '../../src/shared/utils/audit-logger'
-      );
+      const { SuperAdminAuditLogger } =
+        await import('../../src/shared/utils/audit-logger');
       const auditLogger = SuperAdminAuditLogger.getInstance();
       auditLogger.addLogger(mockLogger);
 

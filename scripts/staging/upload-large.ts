@@ -596,10 +596,7 @@ async function disableCommunity(
 }
 
 export type DisableOutcome =
-  | 'disabled'
-  | 'already-disabled'
-  | 'not-found'
-  | 'failed';
+  'disabled' | 'already-disabled' | 'not-found' | 'failed';
 
 /** --disable-community <slug>: look the community up by exact slug, disable it. */
 export async function disableCommunityBySlug(

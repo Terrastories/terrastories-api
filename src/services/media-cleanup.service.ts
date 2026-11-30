@@ -208,12 +208,7 @@ export function buildOwnerUnreferencedFilesDelete(
   owner: {
     communityId: number | null;
     ownerType:
-      | 'story'
-      | 'place'
-      | 'speaker'
-      | 'user'
-      | 'community'
-      | 'map_config';
+      'story' | 'place' | 'speaker' | 'user' | 'community' | 'map_config';
     ownerId: number;
   },
   /** `EXISTS (owner row where the owner delete's WHERE holds)` as a condition. */

@@ -27,9 +27,8 @@ import {
 import { portableMigrationFixture as fixture } from '../tests/fixtures/db/portable-migration-fixture.js';
 
 const rootDir = process.cwd();
-const { runHonoFoundationContract } = await import(
-  './hono-foundation-contract.js'
-);
+const { runHonoFoundationContract } =
+  await import('./hono-foundation-contract.js');
 const schemaIndex = await import('../src/db/schema/index.js');
 const sqliteMigrations = path.join(rootDir, 'src/db/migrations');
 const postgresMigrations = path.join(sqliteMigrations, 'postgres');

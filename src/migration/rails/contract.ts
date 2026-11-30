@@ -354,20 +354,16 @@ export const REQUIRED_RAILS_COLUMN_TYPES_2025: Readonly<
 export type RequiredRailsTableName = keyof typeof REQUIRED_RAILS_TABLES;
 
 export type RailsContractProfile =
-  | 'rails-2024_04_10_210545'
-  | 'rails-2025_11_20_170000';
+  'rails-2024_04_10_210545' | 'rails-2025_11_20_170000';
 
 export interface RailsSourceContract {
   readonly profile: RailsContractProfile;
   readonly legacyCommit:
-    | typeof LEGACY_RAILS_COMMIT_2024
-    | typeof LEGACY_RAILS_COMMIT_2025;
+    typeof LEGACY_RAILS_COMMIT_2024 | typeof LEGACY_RAILS_COMMIT_2025;
   readonly railsSchemaVersion:
-    | typeof RAILS_SCHEMA_VERSION_2024
-    | typeof RAILS_SCHEMA_VERSION_2025;
+    typeof RAILS_SCHEMA_VERSION_2024 | typeof RAILS_SCHEMA_VERSION_2025;
   readonly migrationVersion:
-    | typeof RAILS_MIGRATION_VERSION_2024
-    | typeof RAILS_MIGRATION_VERSION_2025;
+    typeof RAILS_MIGRATION_VERSION_2024 | typeof RAILS_MIGRATION_VERSION_2025;
   readonly requiredTables: Readonly<Record<string, readonly string[]>>;
   readonly requiredColumnTypes: Readonly<
     Record<string, Readonly<Record<string, string>>>

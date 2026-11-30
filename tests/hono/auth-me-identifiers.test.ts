@@ -295,9 +295,8 @@ describe('PATCH /v2/auth/me login identifiers (self-edit)', () => {
       )
       .run();
     // Direct repository-level check of the anchor: a mismatched anchor is stale.
-    const { UserManagementRepository } = await import(
-      '../../src/repositories/user-management.repository.js'
-    );
+    const { UserManagementRepository } =
+      await import('../../src/repositories/user-management.repository.js');
     const repository = new UserManagementRepository(
       (await import('drizzle-orm/better-sqlite3')).drizzle(sqlite)
     );

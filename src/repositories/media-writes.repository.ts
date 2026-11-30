@@ -186,8 +186,7 @@ export function buildMediaAuditEntry(input: {
 export class MediaWritesRepository {
   readonly tables: DialectTables;
   private readonly communityMedia:
-    | typeof communityMediaPg
-    | typeof communityMediaSqlite;
+    typeof communityMediaPg | typeof communityMediaSqlite;
 
   constructor(readonly connection: Database | DrizzleD1Database) {
     this.tables = tablesFor(connection);

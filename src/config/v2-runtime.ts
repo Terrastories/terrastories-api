@@ -23,11 +23,7 @@ import {
 
 /** Modes that enforce the production rules; unset resolves to `production`. */
 export type V2RuntimeEnvironment =
-  | 'development'
-  | 'test'
-  | 'production'
-  | 'field-kit'
-  | 'offline';
+  'development' | 'test' | 'production' | 'field-kit' | 'offline';
 
 export const KNOWN_ENVIRONMENTS: readonly V2RuntimeEnvironment[] = [
   'development',

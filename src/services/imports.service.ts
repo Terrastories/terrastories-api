@@ -159,6 +159,16 @@ const IMPORT_MEDIA_MUST_BE_STAGED_BODY: V2ErrorResponse = Object.freeze({
 const AMBIGUOUS_STAGED_MEDIA_FILENAME_MESSAGE =
   'Ambiguous staged media filename: a CSV media column names a filename that more than one listed file has; reference these files by file id';
 
+/**
+ * More than one multipart media part of a request resolves to one filename
+ * (#282). A client is never told a part's file id, so no CSV media column can
+ * say which of the parts it means: the files have to be staged ahead of the
+ * request to be referenced by id. The filename stays out of the message for
+ * the same reason as above.
+ */
+const DUPLICATE_MULTIPART_MEDIA_FILENAME_MESSAGE =
+  'Duplicate staged media filename: more than one multipart media part has this filename, so a CSV media column cannot tell them apart; stage each media file with POST /v2/media and reference these files by file id';
+
 const TOO_MANY_OPEN_PREVIEWS_BODY: V2ErrorResponse = {
   error: `Too many open import previews (maximum ${MAX_OPEN_IMPORT_PREVIEWS_PER_COMMUNITY} per community). Commit or discard an existing preview before starting another.`,
   code: 'too_many_open_previews',
@@ -317,12 +327,44 @@ function* iterateListTokens(
  * stores `originalName` already sanitized (`café.png` is stored as
  * `caf-.png`), so a cell that spells the name as the uploader did only equals
  * the stored name after the same cleaning. Both sides of the comparison go
- * through it: cleaning is idempotent, so a stored name passes through
- * unchanged, and one stored before the sanitizer existed is still found. A
- * file id is never cleaned; it is matched exactly as written.
+ * through it: a stored name is cleaned again rather than trusted, and one
+ * stored before the sanitizer existed is still found. A file id is never
+ * cleaned; it is matched exactly as written.
+ *
+ * Cleaning is not idempotent at the sanitizer's 180-character limit (see
+ * `stagedMediaFilenames`), so the name an upload resolves to can differ from
+ * the name it is stored under.
  */
 function csvMediaName(name: string): string {
   return sanitizeUploadOriginalName(name);
+}
+
+/**
+ * The names a staged upload is sent and stored under: every filename is
+ * derived from these two.
+ */
+type StagedMediaNames = Pick<StagedMediaUpload, 'rawFilename' | 'originalName'>;
+
+/**
+ * Every filename a CSV media cell can name a staged upload by (#282): the
+ * name it was sent with and the name it is stored under, each spelled as
+ * `csvMediaName` spells it. The stored name is cleaned again on purpose: the
+ * sanitizer is not idempotent at its 180-character limit. It truncates after
+ * it trims, so it can return a name that ends in a space. A 179-character
+ * name ending in `.png`, with ` extra.png` appended, is stored as those 179
+ * characters plus a space; a second pass removes the space, so the stored
+ * name resolves to the shorter one and a CSV cell naming the shorter file
+ * matches both uploads.
+ *
+ * This is the one set of names an upload answers to. The resolver and every
+ * duplicate-name check read it, so two uploads a CSV media cell cannot tell
+ * apart are refused however the request orders them.
+ */
+function stagedMediaFilenames(upload: StagedMediaNames): ReadonlySet<string> {
+  return new Set([
+    csvMediaName(upload.rawFilename),
+    csvMediaName(upload.originalName),
+  ]);
 }
 
 /**
@@ -336,8 +378,9 @@ interface StagedMediaIndex {
   /** Uploads by filename as `csvMediaName` spells it. */
   byName: ReadonlyMap<string, readonly StagedMediaUpload[]>;
   /**
-   * Filenames of the request's multipart media parts. A client is never told
-   * their file ids, so only a CSV media cell's filename can name them.
+   * Every filename (`stagedMediaFilenames`) of the request's multipart media
+   * parts. A client is never told their file ids, so only a CSV media cell's
+   * filename can name them.
    */
   multipartNames: ReadonlySet<string>;
 }
@@ -350,21 +393,17 @@ function indexStagedMedia(input: {
 }): StagedMediaIndex {
   const byId = new Map<string, StagedMediaUpload>();
   const byName = new Map<string, readonly StagedMediaUpload[]>();
-  // A multipart part is named as it was sent and as it is stored.
-  const filenamesOf = (upload: StagedMediaUpload): Set<string> =>
-    new Set([
-      csvMediaName(upload.rawFilename),
-      csvMediaName(upload.originalName),
-    ]);
   const add = (upload: StagedMediaUpload) => {
-    for (const filename of filenamesOf(upload)) {
+    for (const filename of stagedMediaFilenames(upload)) {
       byName.set(filename, [...(byName.get(filename) ?? []), upload]);
     }
   };
   const multipartNames = new Set<string>();
   for (const upload of input.multipart) {
     add(upload);
-    for (const filename of filenamesOf(upload)) multipartNames.add(filename);
+    for (const filename of stagedMediaFilenames(upload)) {
+      multipartNames.add(filename);
+    }
   }
   for (const upload of input.declared) {
     byId.set(upload.fileId, upload);
@@ -836,6 +875,12 @@ export class ImportsService {
    * multipart media part has no id a client could name it by, so a listed
    * file may not share its filename at all.
    *
+   * The answer to an ambiguous filename names every upload that has it: a
+   * listed file by position, a multipart part as the `media` field. Two
+   * multipart parts never both reach this check under one filename (the
+   * second is refused as it arrives, before it is stored), but should they,
+   * the answer is still a field and never an empty list.
+   *
    * The returned index is the one the rows are resolved with, so a cell is
    * mapped exactly as it is checked here.
    */
@@ -892,7 +937,9 @@ export class ImportsService {
       ]);
 
     const sharesWithMultipart = files.findIndex((file) =>
-      staged.multipartNames.has(csvMediaName(file.originalName))
+      [...stagedMediaFilenames(file)].some((filename) =>
+        staged.multipartNames.has(filename)
+      )
     );
     if (sharesWithMultipart !== -1) {
       return {
@@ -906,7 +953,7 @@ export class ImportsService {
     }
 
     const referencedIds = new Set<string>();
-    /** Filenames a CSV media column shares between listed files. */
+    /** Filenames a CSV media column shares between staged uploads. */
     const ambiguousFilenames = new Set<string>();
     const addReference = (token: string) => {
       const named = stagedMediaNamedBy(staged, token);
@@ -923,14 +970,24 @@ export class ImportsService {
       }
     }
     if (ambiguousFilenames.size > 0) {
-      // One field per listed file that has such a filename, by position: the
-      // set of positions is the same whichever of them is listed first.
+      // One field per upload that has such a filename, so the answer is the
+      // same whichever of the uploads the request holds or lists first.
+      // Listed files are named by position; a multipart part has no id or
+      // position a client could name it by, so the parts share the `media`
+      // field. A filename is ambiguous only between uploads, so at least one
+      // field is always named.
+      const hasAmbiguousFilename = (upload: StagedMediaNames) =>
+        [...stagedMediaFilenames(upload)].some((filename) =>
+          ambiguousFilenames.has(filename)
+        );
+      const multipartIsAmbiguous =
+        input.multipartUploads.some(hasAmbiguousFilename);
       return {
         ok: false,
         status: 400,
-        body: makeValidationErrorBody(
-          files.flatMap((file, position) =>
-            ambiguousFilenames.has(csvMediaName(file.originalName))
+        body: makeValidationErrorBody([
+          ...files.flatMap((file, position) =>
+            hasAmbiguousFilename(file)
               ? [
                   {
                     path: `${IMPORT_STAGED_MEDIA_FIELD}[${position}]`,
@@ -938,8 +995,16 @@ export class ImportsService {
                   },
                 ]
               : []
-          )
-        ),
+          ),
+          ...(multipartIsAmbiguous
+            ? [
+                {
+                  path: 'media',
+                  message: DUPLICATE_MULTIPART_MEDIA_FILENAME_MESSAGE,
+                },
+              ]
+            : []),
+        ]),
       };
     }
 
@@ -1015,6 +1080,8 @@ export class ImportsService {
 
     const activeUploadedKeys = new Set<string>();
     const stagedMediaUploads: StagedMediaUpload[] = [];
+    // Every filename (`stagedMediaFilenames`) of the multipart media parts
+    // read so far: the resolver's own names, seen one part at a time.
     const seenMediaNames = new Set<string>();
 
     try {
@@ -1164,8 +1231,8 @@ export class ImportsService {
           }
 
           const rawBasename = part.filename.split(/[/\\]/).pop()?.trim() ?? '';
-          const sanitizedName = sanitizeUploadOriginalName(part.filename);
-          if (rawBasename === '' || sanitizedName === '') {
+          const storedName = sanitizeUploadOriginalName(part.filename);
+          if (rawBasename === '' || storedName === '') {
             throw new EarlyImportRejectionError(
               400,
               makeValidationErrorBody([
@@ -1173,19 +1240,28 @@ export class ImportsService {
               ])
             );
           }
-          if (
-            seenMediaNames.has(rawBasename) ||
-            seenMediaNames.has(sanitizedName)
-          ) {
+          // The names the part is stored and resolved under. This check reads
+          // the same filenames as the resolver does (`stagedMediaFilenames`),
+          // so two parts that a CSV media cell could not tell apart are
+          // refused here, before the second one is stored, whichever of them
+          // was sent first.
+          const partNames: StagedMediaNames = {
+            rawFilename: rawBasename,
+            originalName: storedName,
+          };
+          const partFilenames = stagedMediaFilenames(partNames);
+          if ([...partFilenames].some((name) => seenMediaNames.has(name))) {
             throw new EarlyImportRejectionError(
               400,
               makeValidationErrorBody([
-                { path: 'media', message: 'Duplicate staged media filename' },
+                {
+                  path: 'media',
+                  message: DUPLICATE_MULTIPART_MEDIA_FILENAME_MESSAGE,
+                },
               ])
             );
           }
-          seenMediaNames.add(rawBasename);
-          seenMediaNames.add(sanitizedName);
+          for (const name of partFilenames) seenMediaNames.add(name);
 
           const streamReader = part.stream.getReader();
           const initialChunks: Uint8Array[] = [];
@@ -1308,8 +1384,8 @@ export class ImportsService {
           const uploaded: StagedMediaUpload = {
             fileId,
             storageKey,
-            rawFilename: rawBasename,
-            originalName: headerCheck.originalName,
+            // The names the duplicate check already judged this part by.
+            ...partNames,
             mimeType: headerCheck.mimeType,
             category: headerCheck.rule.category,
             byteSize,

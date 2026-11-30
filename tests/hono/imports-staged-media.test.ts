@@ -42,6 +42,7 @@ import {
 } from '../../src/repositories/community-writes.repository.js';
 import { MediaWritesRepository } from '../../src/repositories/media-writes.repository.js';
 import { MediaCleanupCoordinator } from '../../src/services/media-cleanup.service.js';
+import { ImportsService } from '../../src/services/imports.service.js';
 import type { FoundationStorage } from '../../src/services/hono-foundation.service.js';
 import {
   ImportManifestDetailResponseSchema,
@@ -91,6 +92,19 @@ const sha256Hex = (bytes: Uint8Array) =>
 /** An id no upload can hold: UUID v4, fixed, never issued. */
 const MISSING_ID = '4d1e0000-0000-4000-8000-00000000dead';
 const NOT_FOUND = { error: 'Not found' };
+
+/**
+ * Two media filenames that differ as sent and once sanitized, but that the
+ * staged-media resolver knows under one name (#282): the upload sanitizer
+ * cuts a name at 180 characters, where it leaves a trailing space that only
+ * a second pass removes.
+ */
+const WHOLE_AT_LIMIT = `${'a'.repeat(175)}.png`;
+const CUT_AT_LIMIT = `${WHOLE_AT_LIMIT} extra.png`;
+
+/** Two multipart media parts that a CSV media column cannot tell apart. */
+const DUPLICATE_PART_MESSAGE =
+  'Duplicate staged media filename: more than one multipart media part has this filename, so a CSV media column cannot tell them apart; stage each media file with POST /v2/media and reference these files by file id';
 
 type MemEntry = { bytes: Uint8Array; contentType?: string; uploaded: Date };
 
@@ -1624,7 +1638,7 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
       error: 'Validation failed',
       code: 'validation_error',
       details: {
-        fields: [{ path: 'media', message: 'Duplicate staged media filename' }],
+        fields: [{ path: 'media', message: DUPLICATE_PART_MESSAGE }],
       },
     };
     for (const [names, cell] of [
@@ -1649,6 +1663,213 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
       expect(await res.json(), names.join(' + ')).toEqual(refused);
     }
     expect(await snapshotState()).toEqual(before);
+  });
+
+  // The early check compares each name a part can be sent and stored under
+  // with the names it has already seen, and so does the resolver: two parts
+  // that only the resolver can tell share a filename (`CUT_AT_LIMIT` is
+  // stored as `WHOLE_AT_LIMIT` plus a trailing space, which resolves back to
+  // `WHOLE_AT_LIMIT`) are refused as the second one arrives, whichever of
+  // them that is and wherever it sits in the request.
+  it('answers the same 400 in either part order when two multipart media parts resolve to one filename, and stores neither', async () => {
+    expect(WHOLE_AT_LIMIT).toHaveLength(179);
+    const before = await snapshotState();
+    const refused = {
+      error: 'Validation failed',
+      code: 'validation_error',
+      details: {
+        fields: [{ path: 'media', message: DUPLICATE_PART_MESSAGE }],
+      },
+    };
+    for (const mediaFirst of [false, true]) {
+      for (const names of [
+        [WHOLE_AT_LIMIT, CUT_AT_LIMIT],
+        [CUT_AT_LIMIT, WHOLE_AT_LIMIT],
+      ] as const) {
+        const order = `${names.map((name) => name.length).join(' + ')}, media first: ${mediaFirst}`;
+        const res = await postPreview(app, {
+          cookie: cookies.editor,
+          // A CSV media column names the shorter file.
+          csvText: `name,photo\nTruncated Part Place,${WHOLE_AT_LIMIT}\n`,
+          fields: { kind: 'places' },
+          mediaParts: names.map((filename) => ({
+            filename,
+            contentType: 'image/png',
+            bytes: PNG_BYTES,
+          })),
+          mediaFirst,
+        });
+        expect(res.status, order).toBe(400);
+        expect(await res.json(), order).toEqual(refused);
+      }
+    }
+    // Neither part was stored and no row was written for the place.
+    expect(await snapshotState()).toEqual(before);
+  });
+
+  it('refuses, rather than attaching either part, when a CSV media column names one of two multipart media parts that resolve to one filename', async () => {
+    const before = await snapshotState();
+    for (const [used, cell] of [
+      ['the shorter file', WHOLE_AT_LIMIT],
+      ['the longer file as sent', CUT_AT_LIMIT],
+    ] as const) {
+      const res = await postPreview(app, {
+        cookie: cookies.editor,
+        csvText: `name,photo\nTruncated Cell Place,${cell}\n`,
+        fields: { kind: 'places' },
+        mediaParts: [CUT_AT_LIMIT, WHOLE_AT_LIMIT].map((filename) => ({
+          filename,
+          contentType: 'image/png',
+          bytes: PNG_BYTES,
+        })),
+      });
+      expect(res.status, used).toBe(400);
+      const body = (await res.json()) as {
+        code: string;
+        details: { fields: unknown[] };
+      };
+      expect(body.code, used).toBe('validation_error');
+      expect(body.details.fields.length, used).toBeGreaterThan(0);
+    }
+    expect(await snapshotState()).toEqual(before);
+  });
+
+  // Staged ahead of the request, the same two names are two listed files. A
+  // media column cannot say which of them it means, so it is refused with a
+  // field for each file, whichever is listed first; by file id the two never
+  // conflict, and each row keeps the file its cell named.
+  it('refuses a CSV media column that names one of two listed files that resolve to one filename, and holds both when each is named by file id', async () => {
+    const wholeId = await stageMedia(cookies.editor, WHOLE_AT_LIMIT);
+    const cutId = await stageMedia(cookies.editor, CUT_AT_LIMIT);
+    // The longer name is stored cut to 180 characters, trailing space
+    // included: the cell's spelling of the shorter name matches both.
+    expect((await fileRow(wholeId))?.originalName).toBe(WHOLE_AT_LIMIT);
+    expect((await fileRow(cutId))?.originalName).toBe(`${WHOLE_AT_LIMIT} `);
+    const before = await snapshotState();
+    const ambiguous = {
+      error: 'Validation failed',
+      code: 'validation_error',
+      details: {
+        fields: [0, 1].map((index) => ({
+          path: `mediaFileIds[${index}]`,
+          message:
+            'Ambiguous staged media filename: a CSV media column names a filename that more than one listed file has; reference these files by file id',
+        })),
+      },
+    };
+    for (const order of [
+      [wholeId, cutId],
+      [cutId, wholeId],
+    ]) {
+      const res = await postPreview(app, {
+        cookie: cookies.editor,
+        csvText: `name,photo\nTruncated Id Place,${WHOLE_AT_LIMIT}\n`,
+        fields: { kind: 'places', ...declared(order) },
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual(ambiguous);
+    }
+    // Nothing was held for the refused previews.
+    expect(await snapshotState()).toEqual(before);
+
+    const byId = await postPreview(app, {
+      cookie: cookies.editor,
+      csvText: `name,photo\nBy Id ${wholeId},${wholeId}\nBy Id ${cutId},${cutId}\n`,
+      fields: { kind: 'places', ...declared([wholeId, cutId]) },
+    });
+    expect(byId.status).toBe(201);
+    const data = ImportManifestDetailResponseSchema.parse(
+      await byId.json()
+    ).data;
+    expect(data.canCommit).toBe(true);
+    expect(data.stagedMediaCount).toBe(2);
+    const committed = await commitManifest(cookies.editor, data.id);
+    expect(committed.status).toBe(200);
+    const attached = await db
+      .select({
+        place: tables.places.name,
+        fileId: tables.attachments.fileId,
+      })
+      .from(tables.attachments)
+      .innerJoin(
+        tables.places,
+        eq(tables.places.id, tables.attachments.ownerId)
+      )
+      .where(inArray(tables.attachments.fileId, [wholeId, cutId]));
+    expect(
+      Object.fromEntries(attached.map(({ place, fileId }) => [place, fileId]))
+    ).toEqual({
+      [`By Id ${wholeId}`]: wholeId,
+      [`By Id ${cutId}`]: cutId,
+    });
+  });
+
+  // The early check refuses a colliding part as it arrives, so the resolver
+  // never sees one. Its answer must not depend on that: an ambiguity is
+  // named on every upload that has the filename, on `media` for a multipart
+  // part and by position for a listed file, never on nothing.
+  it('names the multipart media field when the resolver alone is given two parts under one filename', async () => {
+    const service = new ImportsService(
+      new HonoFoundationRepository(db),
+      {
+        read: async () => null,
+        put: async () => ({ size: 0 }),
+        delete: async () => {},
+      },
+      {
+        deleteStorageBestEffort: async () => {},
+        deleteFilesBestEffort: async () => {},
+      } as unknown as MediaCleanupCoordinator,
+      {}
+    );
+    const part = (fileId: string, rawFilename: string, originalName: string) =>
+      ({
+        fileId,
+        storageKey: `communities/${ids.ownCommunity}/media/${fileId}`,
+        rawFilename,
+        originalName,
+        mimeType: 'image/png',
+        category: 'image',
+        byteSize: PNG_BYTES.byteLength,
+        checksum: sha256Hex(PNG_BYTES),
+      }) as const;
+    const multipartUploads = [
+      part(randomUUID(), WHOLE_AT_LIMIT, WHOLE_AT_LIMIT),
+      part(randomUUID(), CUT_AT_LIMIT, `${WHOLE_AT_LIMIT} `),
+    ];
+    const refused = {
+      ok: false,
+      status: 400,
+      body: {
+        error: 'Validation failed',
+        code: 'validation_error',
+        details: {
+          fields: [{ path: 'media', message: DUPLICATE_PART_MESSAGE }],
+        },
+      },
+    };
+    // A cell naming the shorter file matches both parts: refused, with the
+    // multipart media field named.
+    const ambiguous = await service['resolveDeclaredStagedMedia']({
+      communityId: ids.ownCommunity,
+      actorId: 0,
+      ids: [],
+      mediaTokens: new Set([WHOLE_AT_LIMIT]),
+      overLimitCells: [],
+      multipartUploads,
+    });
+    expect(ambiguous).toEqual(refused);
+
+    // One part under that filename is not ambiguous.
+    const unique = await service['resolveDeclaredStagedMedia']({
+      communityId: ids.ownCommunity,
+      actorId: 0,
+      ids: [],
+      mediaTokens: new Set([WHOLE_AT_LIMIT]),
+      overLimitCells: [],
+      multipartUploads: multipartUploads.slice(0, 1),
+    });
+    expect(unique.ok).toBe(true);
   });
 
   it('rejects malformed mediaFileIds and an ambiguous filename with a field error, rolling back any legacy multipart media', async () => {

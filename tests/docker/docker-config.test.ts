@@ -223,9 +223,9 @@ describe('Docker Configuration Tests', () => {
       const dockerfilePath = path.join(projectRoot, 'Dockerfile');
       const content = await fs.readFile(dockerfilePath, 'utf-8');
 
-      expect(content).toContain('FROM node:20.19.0-alpine AS development');
-      expect(content).toContain('FROM node:20.19.0-alpine AS builder');
-      expect(content).toContain('FROM node:20.19.0-alpine AS production');
+      expect(content).toContain('FROM node:26.13.1-alpine AS development');
+      expect(content).toContain('FROM node:26.13.1-alpine AS builder');
+      expect(content).toContain('FROM node:26.13.1-alpine AS production');
     });
 
     it('should use non-root user in production stage', async () => {

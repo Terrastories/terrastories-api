@@ -41,7 +41,7 @@ jobs:
 
     strategy:
       matrix:
-        node-version: [20.x]
+        node-version: [26.x]
         workflow-type:
           - super-admin-setup
           - community-admin-flow

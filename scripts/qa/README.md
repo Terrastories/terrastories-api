@@ -112,7 +112,7 @@ SQLite results do not establish PostgreSQL or Workers readiness.
 
 The `persona-qa-sqlite` job in `.github/workflows/ci.yml`, with check name
 **Persona QA gate (SQLite)**, runs `npm run qa:personas:sqlite` on Node
-20.19.0 with `QA_REPORT_PATH` set on every pull request and push to `main`.
+22.20.0 with `QA_REPORT_PATH` set on every pull request and push to `main`.
 The job uses no secrets and fails closed: any failed assertion or unreached
 endpoint exits nonzero. The `qa-report.json` it produces is uploaded as the
 `persona-qa-report` artifact on every run, including failed ones, and a
@@ -211,7 +211,7 @@ and `-postgres-hono` siblings of `QA_REPORT_PATH`, so parallel wrappers
 never race on one file.
 
 The `persona-qa-postgres` job in `.github/workflows/ci.yml`, with check name
-**Persona QA gate (PostgreSQL 13)**, runs this command on Node 20.19.0
+**Persona QA gate (PostgreSQL 13)**, runs this command on Node 22.20.0
 against a `postgres:13` service whose database, server and job time zones
 are deliberately non-UTC (`America/Sao_Paulo`), mirroring the PostgreSQL
 database gate. The job uses no secrets and fails closed: any failed
@@ -270,7 +270,7 @@ reason. It needs no services, no secrets and no network; when
 `-workers-hono.json`.
 
 The `persona-qa-workers` job in `.github/workflows/ci.yml`, with check name
-**Persona QA gate (Workers D1)**, runs this command on Node 20.19.0 with
+**Persona QA gate (Workers D1)**, runs this command on Node 22.20.0 with
 the same SHA-pinned actions as the SQLite gate. The job uses no secrets and
 fails closed: any failed assertion or unreached endpoint exits nonzero.
 The report is uploaded as the `persona-qa-report-workers` artifact on every

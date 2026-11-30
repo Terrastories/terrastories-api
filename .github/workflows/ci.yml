@@ -22,7 +22,7 @@ jobs:
 
     strategy:
       matrix:
-        node-version: [20.x, 22.x]
+        node-version: [22.x, 26.x]
 
     steps:
       - name: Install system dependencies (self-hosted only)
@@ -73,9 +73,9 @@ jobs:
       - name: Enforce dependency audit baseline
         run: npm run audit:baseline
 
-  # The 20.x matrix leg floats to the newest 20.x release, so it cannot prove
-  # the declared minimum. This job runs exactly package.json engines.node and
-  # starts the built app, so ERR_REQUIRE_ESM-class load failures fail CI.
+  # The floating 22.x matrix leg cannot prove the declared minimum. This job
+  # runs exactly package.json engines.node and starts the built app, so
+  # ERR_REQUIRE_ESM-class load failures fail CI.
   minimum-runtime:
     name: Minimum Node runtime smoke
     runs-on: ubuntu-latest
@@ -88,7 +88,7 @@ jobs:
       - name: Use the declared minimum Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 20.19.0
+          node-version: 22.20.0
           cache: 'npm'
 
       - name: Install dependencies
@@ -109,10 +109,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Use Node.js 20.x
+      - name: Use Node.js 26.x
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 20.x
+          node-version: 26.x
           cache: 'npm'
 
       - name: Install dependencies
@@ -128,7 +128,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 20.x
+          node-version: 26.x
           cache: 'npm'
       - name: Install dependencies
         run: npm ci --legacy-peer-deps
@@ -168,7 +168,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 20.x
+          node-version: 26.x
           cache: 'npm'
       - name: Install dependencies
         run: npm ci --legacy-peer-deps
@@ -209,7 +209,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 20.x
+          node-version: 26.x
           cache: 'npm'
       - name: Install dependencies
         run: npm ci --legacy-peer-deps
@@ -255,7 +255,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 20.19.0
+          node-version: 22.20.0
           cache: 'npm'
       - name: Install dependencies
         run: npm ci --legacy-peer-deps
@@ -321,7 +321,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 20.19.0
+          node-version: 22.20.0
           cache: 'npm'
       - name: Install dependencies
         run: npm ci --legacy-peer-deps
@@ -364,7 +364,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 20.19.0
+          node-version: 22.20.0
           cache: 'npm'
       - name: Install dependencies
         run: npm ci --legacy-peer-deps

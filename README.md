@@ -78,7 +78,7 @@ The production-readiness backlog is organized in GitHub with:
 
 ## Development
 
-Requirements are Node.js 20.19+ and npm 9+.
+Requirements are Node.js 22.20+ and npm 9+.
 
 ```bash
 npm install

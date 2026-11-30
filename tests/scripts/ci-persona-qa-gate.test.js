@@ -203,7 +203,7 @@ describe('persona QA CI release gate', () => {
 
     const setupNode = stepUsing(job.steps, 'actions/setup-node');
     const setupNodeWith = stepParent(setupNode, 'with');
-    expect(valueOf(setupNodeWith, 'node-version')).toBe('20.19.0');
+    expect(valueOf(setupNodeWith, 'node-version')).toBe('22.20.0');
     expect(valueOf(setupNodeWith, 'cache')).toBe("'npm'");
   });
 
@@ -351,7 +351,7 @@ describe('PostgreSQL persona QA CI release gate', () => {
 
     const setupNode = stepUsing(job.steps, 'actions/setup-node');
     const setupNodeWith = stepParent(setupNode, 'with');
-    expect(valueOf(setupNodeWith, 'node-version')).toBe('20.19.0');
+    expect(valueOf(setupNodeWith, 'node-version')).toBe('22.20.0');
     expect(valueOf(setupNodeWith, 'cache')).toBe("'npm'");
   });
 
@@ -452,7 +452,7 @@ describe('Workers persona QA CI release gate', () => {
 
     const setupNode = stepUsing(job.steps, 'actions/setup-node');
     const setupNodeWith = stepParent(setupNode, 'with');
-    expect(valueOf(setupNodeWith, 'node-version')).toBe('20.19.0');
+    expect(valueOf(setupNodeWith, 'node-version')).toBe('22.20.0');
     expect(valueOf(setupNodeWith, 'cache')).toBe("'npm'");
   });
 

@@ -36,6 +36,7 @@ updates:
       interval: 'weekly'
     open-pull-requests-limit: 1
     ignore:
-      # Node odd/early majors are not LTS; only follow LTS image lines.
+      # TEMPORARY: cap the docker Node image at the 26 LTS line. Node 27+
+      # enters LTS from Oct 2027 (annual cadence); revisit/remove this cap then.
       - dependency-name: 'node'
         versions: ['>=27']

@@ -9,6 +9,14 @@
  * the `files` row first must win: the loser rolls back everything it wrote
  * and leaves the upload held by exactly one preview, attached to nothing.
  *
+ * #326: the same row lock, the other way round. A preview may also name an
+ * upload by UUID in a media cell without listing it, and nothing holds the
+ * upload until the manifest is written. The unreferenced-file sweep may
+ * reach the row before the preview's transaction does — the preview is then
+ * refused, having persisted nothing — or after it has locked the row, in
+ * which case the sweep waits and, once the manifest is committed, keeps the
+ * upload.
+ *
  * Gated like the persona wrappers: it resets the shared test database, so it
  * runs only under `npm run qa:personas:postgres` against a ready target.
  */
@@ -21,6 +29,7 @@ import {
 import { tablesFor } from '../../../src/db/dialect.js';
 import { createHonoApp } from '../../../src/hono-app.js';
 import { HonoFoundationRepository } from '../../../src/repositories/hono-foundation.repository.js';
+import { ImportsRepository } from '../../../src/repositories/imports.repository.js';
 import { MediaWritesRepository } from '../../../src/repositories/media-writes.repository.js';
 import { MediaCleanupCoordinator } from '../../../src/services/media-cleanup.service.js';
 import type { FoundationStorage } from '../../../src/services/hono-foundation.service.js';
@@ -47,6 +56,16 @@ const CLIENT_ORIGIN = 'https://app.example.test';
 const APP_NOW = new Date('2026-06-15T12:00:00.000Z');
 const DERIVED_KEY = makeDerivedKey();
 const NOT_FOUND = { error: 'Not found' };
+
+/** #326: a media cell names an upload that was reclaimed before the preview kept it. */
+const NAMED_FILE_UNAVAILABLE = {
+  error:
+    'A media file referenced in the CSV is no longer available. Upload it again and start a new preview.',
+  code: 'import_referenced_media_unavailable',
+};
+
+/** Past every upload's age: a sweep under it considers retention only. */
+const SWEEP_OLDER_THAN = new Date('2030-01-01T00:00:00.000Z');
 
 const PNG_BYTES = Uint8Array.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49,
@@ -153,6 +172,126 @@ async function postAttach(
       role: 'place_photo',
     }),
   });
+}
+
+/**
+ * `POST /v2/imports/preview` with one place whose photo cell names `fileId`
+ * by UUID, without the preview listing the upload in `mediaFileIds` (#326):
+ * the preview keeps the upload through its normalized rows alone.
+ */
+function postNamedPreview(
+  app: App,
+  cookie: string,
+  csvFilename: string,
+  placeName: string,
+  fileId: string
+): Promise<Response> {
+  const boundary = `pg-named-${Math.random().toString(16).slice(2)}`;
+  const enc = new TextEncoder();
+  const body = new Uint8Array(
+    Buffer.concat([
+      enc.encode(
+        `--${boundary}\r\nContent-Disposition: form-data; name="kind"\r\n\r\nplaces\r\n`
+      ),
+      enc.encode(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${csvFilename}"\r\nContent-Type: text/csv\r\n\r\n`
+      ),
+      enc.encode(`name,photo\n${placeName},${fileId}\n`),
+      enc.encode(`\r\n--${boundary}--\r\n`),
+    ])
+  );
+  return app.request(`${API_ORIGIN}/v2/imports/preview`, {
+    method: 'POST',
+    headers: {
+      'content-type': `multipart/form-data; boundary=${boundary}`,
+      origin: CLIENT_ORIGIN,
+      cookie,
+    },
+    body,
+  });
+}
+
+/**
+ * A fresh database with one community, its editor and the editor's own
+ * unattached upload, and an app over it: the upload a CSV media cell may
+ * name by UUID. The caller closes `qa`.
+ */
+async function openNamedUploadScene(description: string) {
+  const qa = await openPersonaQaDatabase();
+  const db = qa.db;
+  const tables = tablesFor(db);
+  const [community] = await db
+    .insert(tables.communities)
+    .values({
+      name: 'PG Named Import',
+      description,
+      slug: `pg-named-import-${Date.now()}`,
+      publicStories: false,
+      locale: 'en',
+      isActive: true,
+      createdAt: APP_NOW,
+      updatedAt: APP_NOW,
+    })
+    .returning({ id: tables.communities.id, slug: tables.communities.slug });
+  const email = 'pg-named-editor@example.test';
+  const username = 'pg_named_editor';
+  await db.insert(tables.users).values({
+    email,
+    username,
+    displayName: 'PG Named',
+    ...deriveUserIdentityColumns({ email, username }),
+    ...(await argon2Seed(DERIVED_KEY)),
+    firstName: 'PG',
+    lastName: 'Named',
+    role: 'editor',
+    communityId: community!.id,
+    isActive: true,
+  });
+  const mem = createRacingMemoryStorage(async () => undefined);
+  const app = createHonoApp({
+    repository: new HonoFoundationRepository(db),
+    storage: mem.storage,
+    mediaCleanup: new MediaCleanupCoordinator(db, mem.storage, {
+      now: () => APP_NOW,
+    }),
+    publicOrigin: API_ORIGIN,
+    corsOrigins: [CLIENT_ORIGIN],
+    secureCookies: false,
+    serverSecret: makeServerSecret(),
+    now: () => APP_NOW,
+  });
+  const login = await app.request(`${API_ORIGIN}/v2/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      identifier: email,
+      communitySlug: community!.slug,
+      derivedKey: DERIVED_KEY,
+    }),
+  });
+  expect(login.status).toBe(200);
+  const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]!;
+
+  const upload = rawUploadRequest({
+    filename: 'named-pic.png',
+    contentType: 'image/png',
+    bytes: PNG_BYTES,
+  });
+  const staged = await app.request(`${API_ORIGIN}/v2/media${upload.search}`, {
+    method: 'POST',
+    headers: { ...upload.headers, cookie, origin: CLIENT_ORIGIN },
+    body: upload.body,
+  });
+  expect(staged.status).toBe(201);
+  const namedId = MediaUploadResponseSchema.parse(await staged.json()).data.id;
+
+  /** The unreferenced-file sweep over the same database and bytes. */
+  const sweep = (fileIds: string[]) =>
+    new MediaCleanupCoordinator(db, mem.storage, {
+      now: () => APP_NOW,
+    }).sweepUnreferencedFiles({ fileIds, olderThan: SWEEP_OLDER_THAN });
+
+  return { qa, db, tables, app, store: mem.store, cookie, namedId, sweep };
 }
 
 describe(
@@ -537,6 +676,242 @@ describe(
           resume();
           readSpy.mockRestore();
           await attach?.catch(() => undefined);
+          await qa.close();
+        }
+      },
+      120000
+    );
+
+    // #326, sweep first. The preview resolved the upload as active staging and
+    // authorizes it in this read; the unreferenced-file sweep takes the
+    // upload in between, before the preview's transaction. The lock the
+    // preview takes on the row then finds nothing, and the preview must be
+    // refused with nothing persisted.
+    it.skipIf(!decision.run)(
+      'refuses a preview that named an upload the unreferenced-file sweep reclaimed before its transaction (#326)',
+      async () => {
+        if (decision.target.status !== 'ready')
+          throw new Error(
+            `qa:personas:postgres requires a PostgreSQL target: ${decision.target.reason}`
+          );
+        const scene = await openNamedUploadScene(
+          'Import preview against the unreferenced-file sweep'
+        );
+        const { qa, db, tables } = scene;
+        const authorizeReuse =
+          MediaWritesRepository.prototype.authorizeAttachReuse;
+        let swept: Promise<{ deletedCount: number; failedCount: number }>;
+        const readSpy = vi
+          .spyOn(MediaWritesRepository.prototype, 'authorizeAttachReuse')
+          .mockImplementation(async function (
+            this: MediaWritesRepository,
+            input
+          ) {
+            const verdict = await authorizeReuse.call(this, input);
+            // Fires once, for the named upload: this is the preview's last
+            // read of it.
+            if (input.file.id === scene.namedId && !swept) {
+              swept = scene.sweep([scene.namedId]);
+              await swept;
+            }
+            return verdict;
+          });
+        try {
+          const keysWithUpload = scene.store.size;
+          const preview = await postNamedPreview(
+            scene.app,
+            scene.cookie,
+            'swept.csv',
+            'Swept Place',
+            scene.namedId
+          );
+
+          // The sweep did take the upload, row and bytes: nothing held it yet.
+          expect(await swept!).toEqual({ deletedCount: 1, failedCount: 0 });
+          expect(scene.store.size).toBe(0);
+
+          // The preview was refused and told to upload the file again ...
+          expect(preview.status).toBe(409);
+          expect(await preview.json()).toEqual(NAMED_FILE_UNAVAILABLE);
+
+          // ... and nothing of it was persisted: no source CSV row, no
+          // manifest, no audit entry, and no bytes.
+          expect(
+            await db.select({ id: tables.files.id }).from(tables.files)
+          ).toEqual([]);
+          expect(
+            await db
+              .select({ id: tables.importManifests.id })
+              .from(tables.importManifests)
+          ).toEqual([]);
+          expect(
+            await db
+              .select({ id: tables.auditEntries.id })
+              .from(tables.auditEntries)
+              .where(eq(tables.auditEntries.action, 'import.preview'))
+          ).toEqual([]);
+          expect(scene.store.size).toBe(keysWithUpload - 1);
+        } finally {
+          readSpy.mockRestore();
+          await qa.close();
+        }
+      },
+      120000
+    );
+
+    // #326, preview first. The preview's transaction has locked the upload's
+    // row and re-checks the upload under that lock, before it writes the
+    // manifest: that re-check is the only read of the upload made with a
+    // transaction executor. The preview is held exactly there, after its lock
+    // and before its write, while the sweep reaches the same row. The sweep
+    // must wait on the lock and, once the manifest is committed, see it and
+    // keep the upload.
+    it.skipIf(!decision.run)(
+      'keeps an upload a preview names by UUID when the sweep reaches its row while the preview holds it (#326)',
+      async () => {
+        if (decision.target.status !== 'ready')
+          throw new Error(
+            `qa:personas:postgres requires a PostgreSQL target: ${decision.target.reason}`
+          );
+        const scene = await openNamedUploadScene(
+          'Import preview holding an upload against the unreferenced-file sweep'
+        );
+        const { qa, db, tables } = scene;
+        const recheck = ImportsRepository.prototype.findCommunityFilesByIds;
+        let paused = false;
+        let resume!: () => void;
+        let hasLocked!: () => void;
+        const beforeTheWrite = new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+        const afterTheLock = new Promise<void>((resolve) => {
+          hasLocked = resolve;
+        });
+        // Fires once, inside the preview's transaction.
+        const recheckSpy = vi
+          .spyOn(ImportsRepository.prototype, 'findCommunityFilesByIds')
+          .mockImplementation(async function (
+            this: ImportsRepository,
+            communityId: number,
+            fileIds: ReadonlyArray<string>,
+            executor?: unknown
+          ) {
+            const found = await recheck.call(
+              this,
+              communityId,
+              fileIds,
+              executor
+            );
+            if (executor && !paused) {
+              paused = true;
+              hasLocked();
+              await beforeTheWrite;
+            }
+            return found;
+          });
+        let pending: Promise<Response> | undefined;
+        let sweeping:
+          Promise<{ deletedCount: number; failedCount: number }> | undefined;
+        try {
+          pending = postNamedPreview(
+            scene.app,
+            scene.cookie,
+            'locked.csv',
+            'Locked Place',
+            scene.namedId
+          );
+          // The preview holds the row and is waiting, transaction open, before
+          // its write. A preview that never gets there fails at once instead
+          // of timing out.
+          await Promise.race([
+            afterTheLock,
+            new Promise<never>((_, reject) => {
+              pending!.then(
+                (response) =>
+                  reject(
+                    new Error(
+                      `the preview finished with ${response.status} before its write`
+                    )
+                  ),
+                () => undefined
+              );
+            }),
+          ]);
+          const keysWithUpload = scene.store.size;
+
+          // The sweep reaches the upload meanwhile. It must not finish while
+          // the preview holds the row.
+          let settled = false;
+          sweeping = scene.sweep([scene.namedId]).then((result) => {
+            settled = true;
+            return result;
+          });
+          await new Promise((resolve) => setTimeout(resolve, 750));
+          expect(settled).toBe(false);
+
+          resume();
+          const preview = await pending;
+          expect(paused).toBe(true);
+          expect(preview.status).toBe(201);
+
+          // The sweep waited for the lock, and once the manifest was committed
+          // it found the upload named and kept it, row and bytes.
+          expect(await sweeping).toEqual({ deletedCount: 0, failedCount: 0 });
+          const [named] = await db
+            .select({
+              isActive: tables.files.isActive,
+              path: tables.files.path,
+            })
+            .from(tables.files)
+            .where(eq(tables.files.id, scene.namedId));
+          expect(named?.isActive).toBe(true);
+          expect(scene.store.size).toBe(keysWithUpload + 1);
+          expect(scene.store.has(named!.path)).toBe(true);
+          const detail = ImportManifestDetailResponseSchema.parse(
+            await preview.json()
+          ).data;
+          expect(detail.stagedMediaCount).toBe(0);
+          expect(detail.mediaSummary.existingReferencedCount).toBe(1);
+          const [manifest] = await db
+            .select({
+              status: tables.importManifests.status,
+              stagedFileIds: tables.importManifests.stagedFileIds,
+              normalizedRows: tables.importManifests.normalizedRows,
+            })
+            .from(tables.importManifests)
+            .where(eq(tables.importManifests.id, detail.id));
+          expect(manifest?.status).toBe('previewed');
+          expect(JSON.stringify(manifest?.normalizedRows)).toContain(
+            scene.namedId
+          );
+
+          // Positive control: once the preview is discarded its hold ends, and
+          // the next sweep takes the upload with its bytes.
+          const discarded = await scene.app.request(
+            `${API_ORIGIN}/v2/imports/${detail.id}`,
+            {
+              method: 'DELETE',
+              headers: { cookie: scene.cookie, origin: CLIENT_ORIGIN },
+            }
+          );
+          expect(discarded.status).toBe(200);
+          expect(await scene.sweep([scene.namedId])).toEqual({
+            deletedCount: 1,
+            failedCount: 0,
+          });
+          expect(
+            await db
+              .select({ id: tables.files.id })
+              .from(tables.files)
+              .where(eq(tables.files.id, scene.namedId))
+          ).toEqual([]);
+          expect(scene.store.has(named!.path)).toBe(false);
+        } finally {
+          // Never leave the paused transaction or the waiting sweep behind.
+          resume();
+          recheckSpy.mockRestore();
+          await pending?.catch(() => undefined);
+          await sweeping?.catch(() => undefined);
           await qa.close();
         }
       },

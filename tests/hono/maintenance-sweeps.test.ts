@@ -32,6 +32,10 @@ import {
 } from '../../src/services/maintenance-sweeps.js';
 import { HonoAuthRepository } from '../../src/repositories/hono-auth.repository.js';
 import { scrubExpiredAuditNetworkMetadata } from '../../src/repositories/audit-entry.repository.js';
+import {
+  ImportsRepository,
+  type CreatePreviewManifestInput,
+} from '../../src/repositories/imports.repository.js';
 import { tablesFor } from '../../src/db/dialect.js';
 import {
   ORPHAN_SWEEP_HOLD_KEY,
@@ -612,6 +616,57 @@ describe('runMaintenanceSweeps', () => {
     /** One stored object that more than one `files` row can resolve to. */
     const SHARED_OBJECT = 'communities/1/media/shared-object';
 
+    /** A drizzle instance for `sqlite` that takes the given backend's branch. */
+    const connectAs = (backend: 'SQLite' | 'D1', sqlite: Sqlite.Database) =>
+      backend === 'SQLite'
+        ? drizzle(sqlite)
+        : drizzleD1(
+            d1ClientOver(sqlite) as unknown as Parameters<typeof drizzleD1>[0]
+          );
+
+    /**
+     * What `POST /v2/imports/preview` stores when a CSV media cell names an
+     * existing file the preview did not list in `mediaFileIds`: a `places`
+     * row whose only attachment reference is `fileId`, `stagedByManifest:
+     * false`. `staged_file_ids` never names it.
+     */
+    function rowsNaming(fileId: string): StoredNormalizedImportData {
+      return {
+        kind: 'places',
+        rows: [
+          {
+            rowNumber: 1,
+            name: 'Named Place',
+            normalizedName: 'named place',
+            description: null,
+            descriptionPlain: null,
+            typeOfPlace: null,
+            region: null,
+            latitude: null,
+            longitude: null,
+            attachments: [
+              {
+                fileId,
+                role: 'place_photo',
+                ordinal: 0,
+                stagedByManifest: false,
+              },
+            ],
+          },
+        ],
+        relatedPlacesToCreate: [],
+        relatedSpeakersToCreate: [],
+        skippedDuplicates: 0,
+        audienceCounts: null,
+        validRowCount: 1,
+        mediaCounts: { stagedCount: 0, existingCount: 1, totalRefs: 1 },
+      };
+    }
+
+    /** A timestamp comfortably past the retention window at `nowMs`. */
+    const past = (nowMs: number) =>
+      nowMs - UNREFERENCED_FILE_RETENTION_MS - 60_000;
+
     /**
      * A `files` row that no relation references is not always garbage. An
      * open import preview can name it by UUID, and another row can resolve to
@@ -619,15 +674,7 @@ describe('runMaintenanceSweeps', () => {
      * SQLite or on the D1 batch path.
      */
     describe.each(['SQLite', 'D1'] as const)('on %s', (backend) => {
-      const connect = (sqlite: Sqlite.Database) =>
-        backend === 'SQLite'
-          ? drizzle(sqlite)
-          : drizzleD1(
-              d1ClientOver(sqlite) as unknown as Parameters<typeof drizzleD1>[0]
-            );
-      /** A timestamp comfortably past the retention window at `nowMs`. */
-      const past = (nowMs: number) =>
-        nowMs - UNREFERENCED_FILE_RETENTION_MS - 60_000;
+      const connect = (sqlite: Sqlite.Database) => connectAs(backend, sqlite);
 
       /**
        * An open (`previewed`) import manifest of community 1 whose places
@@ -637,38 +684,6 @@ describe('runMaintenanceSweeps', () => {
         sqlite: Sqlite.Database,
         input: { sourceFileId: string; fileId: string; createdAtMs: number }
       ): void {
-        // What POST /v2/imports/preview stores when a CSV media cell names an
-        // existing file the preview did not list in `mediaFileIds`.
-        const normalizedRows: StoredNormalizedImportData = {
-          kind: 'places',
-          rows: [
-            {
-              rowNumber: 1,
-              name: 'Named Place',
-              normalizedName: 'named place',
-              description: null,
-              descriptionPlain: null,
-              typeOfPlace: null,
-              region: null,
-              latitude: null,
-              longitude: null,
-              attachments: [
-                {
-                  fileId: input.fileId,
-                  role: 'place_photo',
-                  ordinal: 0,
-                  stagedByManifest: false,
-                },
-              ],
-            },
-          ],
-          relatedPlacesToCreate: [],
-          relatedSpeakersToCreate: [],
-          skippedDuplicates: 0,
-          audienceCounts: null,
-          validRowCount: 1,
-          mediaCounts: { stagedCount: 0, existingCount: 1, totalRefs: 1 },
-        };
         sqlite
           .prepare(
             `INSERT INTO import_manifests(community_id,kind,status,created_by,source_file_name,source_file_id,mappings,normalized_rows,row_count,row_errors,staged_file_ids,result_summary,committed_at,created_at)
@@ -676,7 +691,7 @@ describe('runMaintenanceSweeps', () => {
           )
           .run(
             input.sourceFileId,
-            JSON.stringify(normalizedRows),
+            JSON.stringify(rowsNaming(input.fileId)),
             input.createdAtMs
           );
       }
@@ -841,6 +856,282 @@ describe('runMaintenanceSweeps', () => {
         expect(objects.has(SHARED_OBJECT)).toBe(false);
       });
     });
+
+    /**
+     * The other side of that hold: the write that opens the preview. A
+     * preview resolves the upload a media cell names by UUID before it
+     * persists its rows, and nothing names the upload until the manifest
+     * exists. The write itself must find every named file still in place, or
+     * refuse without persisting anything. On SQLite the check runs inside the
+     * preview's synchronous transaction; on D1 it is a guard on the batch's
+     * file-row statements, where a statement that matches no row is no error.
+     */
+    describe.each(['SQLite', 'D1'] as const)(
+      'a preview that names an upload by UUID, persisted on %s (#326)',
+      (backend) => {
+        const NAMED_ID = '7c1d2e3f-0a4b-4c5d-8e6f-708192a3b4c5';
+        const DECLARED_ID = '9a8b7c6d-5e4f-4032-8171-625364a5b4c3';
+        const SOURCE_ID = 'source-csv';
+        const EDITOR_ID = 2;
+
+        /** An editor of community 1: a role that may create a preview. */
+        function seedEditor(sqlite: Sqlite.Database): void {
+          const nowMs = Date.now();
+          sqlite
+            .prepare(
+              `INSERT INTO users(id,email,password_hash,first_name,last_name,role,community_id,created_at,updated_at)
+               VALUES(${EDITOR_ID},'sweep-editor@example.test','anchor-hash','Sweep','Editor','editor',1,?,?)`
+            )
+            .run(nowMs, nowMs);
+        }
+
+        /**
+         * An upload a preview may hold as declared staged media: active,
+         * checksummed, uploaded by the editor and attached to nothing.
+         */
+        function seedDeclaredUpload(
+          sqlite: Sqlite.Database,
+          createdAtMs: number
+        ): string {
+          const key = `communities/1/media/${DECLARED_ID}`;
+          sqlite
+            .prepare(
+              `INSERT INTO files(id,filename,original_name,path,storage_key,url,mime_type,size,byte_size,checksum,community_id,uploaded_by,is_active,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,'image/png',3,3,'declared-checksum',1,${EDITOR_ID},1,?,?)`
+            )
+            .run(
+              DECLARED_ID,
+              DECLARED_ID,
+              'declared.png',
+              key,
+              key,
+              `/v2/media/${DECLARED_ID}`,
+              createdAtMs,
+              createdAtMs
+            );
+          return key;
+        }
+
+        function setup() {
+          const { sqlite, nowMs } = seed();
+          const createdAtMs = past(nowMs);
+          seedEditor(sqlite);
+          const keys = {
+            named: seedFile(sqlite, { id: NAMED_ID, createdAtMs }),
+            declared: seedDeclaredUpload(sqlite, createdAtMs),
+          };
+          const { objects, storage } = createByteStorage();
+          for (const key of Object.values(keys)) {
+            objects.set(key, Uint8Array.from([1]));
+          }
+          const repository = new ImportsRepository(connectAs(backend, sqlite));
+          return {
+            sqlite,
+            nowMs,
+            keys,
+            objects,
+            repository,
+            cleanup: new MediaCleanupCoordinator(
+              repository.connection,
+              storage,
+              { log: vi.fn() }
+            ),
+          };
+        }
+
+        /**
+         * What the service passes to persist a preview whose one row names
+         * `NAMED_ID`.
+         */
+        function previewInput(
+          fixture: ReturnType<typeof setup>,
+          extra: Partial<CreatePreviewManifestInput> = {}
+        ): CreatePreviewManifestInput {
+          return {
+            communityId: 1,
+            actorId: EDITOR_ID,
+            kind: 'places',
+            sourceFileName: 'rows.csv',
+            sourceFile: {
+              id: SOURCE_ID,
+              storageKey: `communities/1/imports/${SOURCE_ID}`,
+              originalName: 'rows.csv',
+              mimeType: 'text/csv',
+              byteSize: 3,
+              checksum: 'source-checksum',
+            },
+            stagedMediaFiles: [],
+            mappings: {
+              headerMappings: { name: 'name', photo: 'photo' },
+              unmappedHeaders: [],
+              duplicateStrategy: 'error',
+            },
+            normalizedRows: rowsNaming(NAMED_ID),
+            rowCount: 1,
+            rowErrors: [],
+            stagedFileIds: [],
+            now: new Date(fixture.nowMs),
+            dailyLimitWindow: null,
+            namedExistingFileIds: [NAMED_ID],
+            ...extra,
+          };
+        }
+
+        /** Rows only a persisted preview writes. */
+        function previewWrites(sqlite: Sqlite.Database) {
+          const count = (query: string) =>
+            (sqlite.prepare(query).get() as { n: number }).n;
+          return {
+            // Its source CSV file row ...
+            csvRows: count(
+              `SELECT COUNT(*) AS n FROM files WHERE id = '${SOURCE_ID}'`
+            ),
+            // ... its manifest ...
+            manifests: count('SELECT COUNT(*) AS n FROM import_manifests'),
+            // ... and its `import.preview` audit entry.
+            audits: count(
+              "SELECT COUNT(*) AS n FROM audit_entries WHERE action = 'import.preview'"
+            ),
+          };
+        }
+
+        const NOTHING_PERSISTED = { csvRows: 0, manifests: 0, audits: 0 };
+
+        /** The sweep under `fixture`, for these files only. */
+        function sweep(fixture: ReturnType<typeof setup>, fileIds: string[]) {
+          return fixture.cleanup.sweepUnreferencedFiles({
+            fileIds,
+            olderThan: new Date(fixture.nowMs),
+          });
+        }
+
+        it('opens on the named upload, which the sweep then keeps with its bytes', async () => {
+          const fixture = setup();
+          expect(
+            await fixture.repository.createPreviewManifest(
+              previewInput(fixture)
+            )
+          ).toMatchObject({ status: 'created' });
+
+          // The manifest is what holds the upload from now on: past the
+          // retention window, the sweep keeps its row and its bytes.
+          expect(await sweep(fixture, [NAMED_ID, SOURCE_ID])).toEqual({
+            deletedCount: 0,
+            failedCount: 0,
+          });
+          expect(fileIds(fixture.sqlite)).toEqual(
+            [NAMED_ID, SOURCE_ID, DECLARED_ID].sort()
+          );
+          expect([...fixture.objects.keys()].sort()).toEqual(
+            Object.values(fixture.keys).sort()
+          );
+        });
+
+        it('is refused and persists nothing when the sweep reclaimed the named upload before the write', async () => {
+          const fixture = setup();
+          // After the preview resolved the upload and before its write. No
+          // manifest names the upload yet, so the sweep takes it, row and
+          // bytes.
+          expect(await sweep(fixture, [NAMED_ID])).toEqual({
+            deletedCount: 1,
+            failedCount: 0,
+          });
+
+          expect(
+            await fixture.repository.createPreviewManifest(
+              previewInput(fixture)
+            )
+          ).toEqual({ status: 'named_file_unavailable' });
+
+          // No manifest names a file that is gone, and nothing else was
+          // written either: no source CSV row and no audit entry.
+          expect(previewWrites(fixture.sqlite)).toEqual(NOTHING_PERSISTED);
+          expect(fileIds(fixture.sqlite)).toEqual([DECLARED_ID]);
+          expect([...fixture.objects.keys()]).toEqual([fixture.keys.declared]);
+        });
+
+        // Still there, but no longer an existing file of this community that
+        // a preview may name.
+        it.each([
+          [
+            'claimed by another preview',
+            (sqlite: Sqlite.Database) =>
+              sqlite
+                .prepare('UPDATE files SET is_active = 0 WHERE id = ?')
+                .run(NAMED_ID),
+          ],
+          [
+            'restricted',
+            (sqlite: Sqlite.Database) =>
+              sqlite
+                .prepare(
+                  `UPDATE files SET cultural_restrictions = '{"accessLevel":"family"}' WHERE id = ?`
+                )
+                .run(NAMED_ID),
+          ],
+          [
+            'moved to another community',
+            (sqlite: Sqlite.Database) => {
+              const nowMs = Date.now();
+              sqlite
+                .prepare(
+                  `INSERT INTO communities(id,name,slug,created_at,updated_at) VALUES(2,'Sweep Other Nation','sweep-other-nation',?,?)`
+                )
+                .run(nowMs, nowMs);
+              sqlite
+                .prepare('UPDATE files SET community_id = 2 WHERE id = ?')
+                .run(NAMED_ID);
+            },
+          ],
+        ])(
+          'is refused and persists nothing when the named upload was %s before the write',
+          async (_changed, change) => {
+            const fixture = setup();
+            change(fixture.sqlite);
+
+            expect(
+              await fixture.repository.createPreviewManifest(
+                previewInput(fixture)
+              )
+            ).toEqual({ status: 'named_file_unavailable' });
+            expect(previewWrites(fixture.sqlite)).toEqual(NOTHING_PERSISTED);
+          }
+        );
+
+        // A declared upload is held by the same write. A D1 batch commits
+        // what ran before a statement that matches no row, so the hold must
+        // depend on the same verdict as the file rows: held here, it would
+        // belong to a manifest that was never written.
+        it('holds no declared upload either when a named upload is gone: the write is all or nothing', async () => {
+          const fixture = setup();
+          expect(await sweep(fixture, [NAMED_ID])).toEqual({
+            deletedCount: 1,
+            failedCount: 0,
+          });
+
+          expect(
+            await fixture.repository.createPreviewManifest(
+              previewInput(fixture, {
+                adoptedMediaFileIds: [DECLARED_ID],
+                stagedFileIds: [DECLARED_ID],
+              })
+            )
+          ).toEqual({ status: 'named_file_unavailable' });
+
+          expect(previewWrites(fixture.sqlite)).toEqual(NOTHING_PERSISTED);
+          // The declared upload is exactly as it was: still the editor's
+          // active staging upload, held by nothing.
+          expect(fileIds(fixture.sqlite)).toEqual([DECLARED_ID]);
+          expect(
+            (
+              fixture.sqlite
+                .prepare('SELECT is_active FROM files WHERE id = ?')
+                .get(DECLARED_ID) as { is_active: number }
+            ).is_active
+          ).toBe(1);
+        });
+      }
+    );
 
     it('looks the rows that still resolve to an object up through the storage_key and path indexes, never a scan of files', async () => {
       // One lookup runs per swept file. A scan of `files` there would read the

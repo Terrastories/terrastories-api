@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { runRuntimeSmoke } from '../../scripts/runtime-smoke.mjs';
 
-const packageJson = { engines: { node: '>=20.19.0' } };
+const packageJson = { engines: { node: '>=22.0.0' } };
 const fastifyUrl = pathToFileURL(
   createRequire(import.meta.url).resolve('fastify')
 ).href;
@@ -50,12 +50,12 @@ describe('runtime smoke', () => {
       runRuntimeSmoke({
         packageJson,
         appModuleUrl: stubAppModule({ body: healthy }),
-        runningNode: '20.19.0',
+        runningNode: '22.0.0',
         requireEngineMinimum: true,
         env,
       })
     ).resolves.toBe(
-      'Runtime smoke passed on Node 20.19.0 (declared minimum 20.19.0)'
+      'Runtime smoke passed on Node 22.0.0 (declared minimum 22.0.0)'
     );
     expect(env.NODE_ENV).toBe('production');
     expect(env.JWT_SECRET).toMatch(/^[0-9a-f]{64}$/);
@@ -93,12 +93,12 @@ describe('runtime smoke', () => {
       runRuntimeSmoke({
         packageJson,
         appModuleUrl: stubAppModule({ body: healthy }),
-        runningNode: '20.19.1',
+        runningNode: '22.0.1',
         requireEngineMinimum: true,
         env: {},
       })
     ).rejects.toThrow(
-      'Expected exactly the declared minimum Node 20.19.0; running 20.19.1'
+      'Expected exactly the declared minimum Node 22.0.0; running 22.0.1'
     );
   });
 });

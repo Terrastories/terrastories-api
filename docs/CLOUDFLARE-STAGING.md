@@ -96,7 +96,7 @@ and roadmap Phase 9; this document does not declare a release ready.
    https://developers.cloudflare.com/d1/reference/time-travel/). On
    SQLite, run the
    post-restore step (`scripts/ops/post-restore.ts sqlite <restored-file>
---replay-from <frozen-db>`) before serving to purge credentials and replay
+--replay-from <frozen-db> --after-audit-id <n>`) before serving to purge credentials and replay
    account changes. On PostgreSQL, `post-restore.ts postgres` only purges
    credentials; account and authority changes since the backup are reconciled
    by hand against the frozen pre-restore database before it serves (the

@@ -108,16 +108,16 @@ describe('GitHub Actions supply-chain policy', () => {
     expect(supplyChain).toContain('/v2/bootstrap');
   });
 
-  it('declares Node 22.0.0 as the minimum runtime (require(esm) unflagged)', () => {
-    // require(esm) is unflagged from Node 20.19.0; the V2 floor is 22 LTS.
+  it('declares Node 22.20.0 as the minimum runtime (require(esm) unflagged)', () => {
+    // require(esm) is unflagged from Node 20.19.0; the V2 floor is 22.20.0 LTS.
     // @fastify/static (via @fastify/swagger-ui) is CommonJS and requires the
     // ESM-only content-disposition 3; that needs require(esm). Sharp 0.35 needs
     // ^20.9.0, so 22 also keeps Sharp supported.
     const packageJson = JSON.parse(readRepo('package.json'));
     const lockfile = JSON.parse(readRepo('package-lock.json'));
-    expect(packageJson.engines.node).toBe('>=22.0.0');
-    expect(lockfile.packages[''].engines.node).toBe('>=22.0.0');
-    expect(declaredMinimumNode(packageJson)).toBe('22.0.0');
+    expect(packageJson.engines.node).toBe('>=22.20.0');
+    expect(lockfile.packages[''].engines.node).toBe('>=22.20.0');
+    expect(declaredMinimumNode(packageJson)).toBe('22.20.0');
     expect(readRepo('README.md')).toContain('Node.js 22+');
     expect(readRepo('CONTRIBUTING.md')).toContain('Node.js 22+');
     for (const stage of ['development', 'builder', 'production']) {
@@ -154,10 +154,10 @@ describe('GitHub Actions supply-chain policy', () => {
   });
 
   it('parses only an exact ">=X.Y.Z" engines.node minimum', () => {
-    expect(declaredMinimumNode({ engines: { node: '>=22.0.0' } })).toBe(
-      '22.0.0'
+    expect(declaredMinimumNode({ engines: { node: '>=22.20.0' } })).toBe(
+      '22.20.0'
     );
-    for (const range of ['^22.0.0', '>=22.0', '22.x', undefined]) {
+    for (const range of ['^22.20.0', '>=22.20', '22.x', undefined]) {
       expect(() => declaredMinimumNode({ engines: { node: range } })).toThrow(
         'package.json engines.node must be ">=X.Y.Z"'
       );

@@ -35,7 +35,7 @@ export interface MapConfigUpsertInput {
    * atomically (omitted from the conflict SET); `null`/value overwrites.
    * `exposeMapboxCredentials: true` is coerced to false in SQL when the
    * community is private. A merged style/token pair mismatch makes the
-   * conflict update a no-op (returns null).
+   * conflict update a no-op (`pair_rejected`).
    */
   mapboxStyleUrl?: string | null;
   mapboxAccessToken?: string | null;
@@ -56,6 +56,18 @@ export interface MapConfigUpsertInput {
   projection: string | null;
   staticMapFileId: string | null;
 }
+
+/**
+ * Outcome of `upsertCommunityMapConfig`. `static_map_unavailable` means the
+ * save named a static map file that was not, at the write itself, an active,
+ * unrestricted file of the community any more (#282): typically an import
+ * preview held the upload after the caller's own check. Nothing is written
+ * for either refusal, not even the success audit.
+ */
+export type MapConfigUpsertOutcome =
+  | { status: 'saved'; config: PublicMapConfigRow }
+  | { status: 'pair_rejected' }
+  | { status: 'static_map_unavailable' };
 
 function buildVisibilityAuditEntry(
   communityId: number,
@@ -428,6 +440,24 @@ export class CommunityWritesRepository {
     });
   }
 
+  /**
+   * A `files` row a map configuration may point at as its static map
+   * (#282): an active, unrestricted file of the map's own community. An
+   * import preview holds a staged upload by deactivating its row, so a held
+   * upload never satisfies this. `findCommunityFile` answers the question
+   * before a save; `upsertCommunityMapConfig` asks it again at the write
+   * itself, because a preview can hold the upload in between.
+   */
+  private staticMapFileCondition(fileId: string, communityId: number) {
+    const files = this.tables.files;
+    return and(
+      eq(files.id, fileId),
+      eq(files.communityId, communityId),
+      eq(files.isActive, true),
+      isNull(files.culturalRestrictions)
+    );
+  }
+
   async findCommunityFile(
     communityId: number,
     fileId: string
@@ -435,16 +465,40 @@ export class CommunityWritesRepository {
     const rows = await this.db
       .select({ id: this.tables.files.id })
       .from(this.tables.files)
-      .where(
-        and(
-          eq(this.tables.files.id, fileId),
-          eq(this.tables.files.communityId, communityId),
-          eq(this.tables.files.isActive, true),
-          isNull(this.tables.files.culturalRestrictions)
-        )
-      )
+      .where(this.staticMapFileCondition(fileId, communityId))
       .limit(1);
     return rows[0] ?? null;
+  }
+
+  /**
+   * PostgreSQL only: take the static map file's `files` row `FOR UPDATE`,
+   * exactly as an attach does, then judge the file again under that lock.
+   * A preview that holds the upload locks the same row first, so this save
+   * waits and, once the preview has committed, reads the row as held. A save
+   * that takes the row first makes the preview wait instead, and the
+   * preview's own hold guard then refuses the upload, because this map names
+   * it. Returns whether the file is usable now that no other writer can
+   * change it before this transaction ends.
+   */
+  private async lockStaticMapFile(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    tx: any,
+    fileId: string,
+    communityId: number
+  ): Promise<boolean> {
+    const files = this.tables.files;
+    const locked = (await tx
+      .select({ id: files.id })
+      .from(files)
+      .where(eq(files.id, fileId))
+      .for('update')) as Array<{ id: string }>;
+    if (locked.length === 0) return false;
+    const [staging] = (await tx
+      .select({ id: files.id })
+      .from(files)
+      .where(this.staticMapFileCondition(fileId, communityId))
+      .limit(1)) as Array<{ id: string }>;
+    return staging !== undefined;
   }
 
   /** Stored Mapbox/Protomaps fields, used to preserve omitted keys on PUT. */
@@ -479,18 +533,38 @@ export class CommunityWritesRepository {
     };
   }
 
+  /**
+   * Save the community's map configuration and its success audit as one
+   * write on every backend.
+   *
+   * A save that names a static map file (`staticMapFileId`) may write only
+   * while that file is still an active, unrestricted file of this community
+   * (`staticMapFileCondition`). The service answers that before the save, and
+   * the save answers it again itself: an import preview can hold the upload
+   * in between, by deactivating its row (#282). A map that pointed at held
+   * media would serve unreachable media, and its foreign key would keep the
+   * held row from being deleted when the preview is discarded. The check is
+   * made the way an attachment makes it (`createAttachment`): under the
+   * `files` row lock on PostgreSQL, inside the transaction on SQLite, and
+   * inside every statement of the batch on D1, where a statement that matches
+   * no row is no error and undoes nothing.
+   *
+   * A save that omits `staticMapFileId` keeps the stored file: it changes no
+   * file reference and is not checked.
+   */
   async upsertCommunityMapConfig(
     communityId: number,
     actorId: number,
     input: MapConfigUpsertInput,
     updatedFieldNames: readonly string[],
     now: Date = new Date()
-  ): Promise<PublicMapConfigRow | null> {
+  ): Promise<MapConfigUpsertOutcome> {
     const { communityMapConfigs, communities } = this.tables;
     // Private community => false, evaluated in the same statement as the write.
     // The subquery yields the physical public flag in the column's own encoding.
+    const exposeSql = sql`(select ${communities.publicStories} from ${communities} where ${communities.id} = ${communityId})`;
     const exposeValue = (input.exposeMapboxCredentials === true
-      ? sql`(select ${communities.publicStories} from ${communities} where ${communities.id} = ${communityId})`
+      ? exposeSql
       : false) as unknown as boolean;
     // Merged (stored + incoming) style/token must be both set or both null.
     const nullTest = (
@@ -505,100 +579,116 @@ export class CommunityWritesRepository {
           ? sql`(1 = 1)`
           : sql`(1 = 0)`;
     const pairGuard = sql`(${nullTest(input.mapboxStyleUrl, communityMapConfigs.mapboxStyleUrl)} = ${nullTest(input.mapboxAccessToken, communityMapConfigs.mapboxAccessToken)})`;
+    const rowValues = {
+      communityId,
+      styleUrl: input.styleUrl,
+      basemapStyle: input.basemapStyle,
+      mapboxStyleUrl: input.mapboxStyleUrl ?? null,
+      mapboxAccessToken: input.mapboxAccessToken ?? null,
+      exposeMapboxCredentials: exposeValue,
+      mapbox3d: input.mapbox3d ?? false,
+      protomapsApiKey: input.protomapsApiKey ?? null,
+      protomapsBasemapStyle: input.protomapsBasemapStyle ?? null,
+      centerLatitude: input.centerLatitude,
+      centerLongitude: input.centerLongitude,
+      southWestLatitude: input.southWestLatitude,
+      southWestLongitude: input.southWestLongitude,
+      northEastLatitude: input.northEastLatitude,
+      northEastLongitude: input.northEastLongitude,
+      zoom: input.zoom,
+      pitch: input.pitch,
+      bearing: input.bearing,
+      threeDimensional: input.threeDimensional,
+      projection: input.projection,
+      staticMapFileId: input.staticMapFileId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const conflictUpdate = {
+      target: this.tables.communityMapConfigs.communityId,
+      setWhere: pairGuard,
+      set: {
+        styleUrl: input.styleUrl,
+        basemapStyle: input.basemapStyle,
+        ...(input.mapboxStyleUrl !== undefined && {
+          mapboxStyleUrl: input.mapboxStyleUrl,
+        }),
+        ...(input.mapboxAccessToken !== undefined && {
+          mapboxAccessToken: input.mapboxAccessToken,
+        }),
+        ...(input.exposeMapboxCredentials !== undefined && {
+          exposeMapboxCredentials: exposeValue,
+        }),
+        ...(input.mapbox3d !== undefined && { mapbox3d: input.mapbox3d }),
+        ...(input.protomapsApiKey !== undefined && {
+          protomapsApiKey: input.protomapsApiKey,
+        }),
+        ...(input.protomapsBasemapStyle !== undefined && {
+          protomapsBasemapStyle: input.protomapsBasemapStyle,
+        }),
+        centerLatitude: input.centerLatitude,
+        centerLongitude: input.centerLongitude,
+        southWestLatitude: input.southWestLatitude,
+        southWestLongitude: input.southWestLongitude,
+        northEastLatitude: input.northEastLatitude,
+        northEastLongitude: input.northEastLongitude,
+        zoom: input.zoom,
+        pitch: input.pitch,
+        bearing: input.bearing,
+        threeDimensional: input.threeDimensional,
+        projection: input.projection,
+        staticMapFileId: input.staticMapFileId,
+        updatedAt: now,
+      },
+    };
+    const returningColumns = {
+      communityId: this.tables.communityMapConfigs.communityId,
+      styleUrl: this.tables.communityMapConfigs.styleUrl,
+      basemapStyle: this.tables.communityMapConfigs.basemapStyle,
+      mapboxStyleUrl: this.tables.communityMapConfigs.mapboxStyleUrl,
+      mapboxAccessToken: this.tables.communityMapConfigs.mapboxAccessToken,
+      exposeMapboxCredentials:
+        this.tables.communityMapConfigs.exposeMapboxCredentials,
+      mapbox3d: this.tables.communityMapConfigs.mapbox3d,
+      protomapsApiKey: this.tables.communityMapConfigs.protomapsApiKey,
+      protomapsBasemapStyle:
+        this.tables.communityMapConfigs.protomapsBasemapStyle,
+      centerLatitude: this.tables.communityMapConfigs.centerLatitude,
+      centerLongitude: this.tables.communityMapConfigs.centerLongitude,
+      southWestLatitude: this.tables.communityMapConfigs.southWestLatitude,
+      southWestLongitude: this.tables.communityMapConfigs.southWestLongitude,
+      northEastLatitude: this.tables.communityMapConfigs.northEastLatitude,
+      northEastLongitude: this.tables.communityMapConfigs.northEastLongitude,
+      zoom: this.tables.communityMapConfigs.zoom,
+      pitch: this.tables.communityMapConfigs.pitch,
+      bearing: this.tables.communityMapConfigs.bearing,
+      threeDimensional: this.tables.communityMapConfigs.threeDimensional,
+      projection: this.tables.communityMapConfigs.projection,
+      staticMapFileId: this.tables.communityMapConfigs.staticMapFileId,
+      createdAt: this.tables.communityMapConfigs.createdAt,
+      updatedAt: this.tables.communityMapConfigs.updatedAt,
+    };
     const buildUpsertQuery = (executor: typeof this.db) =>
       executor
         .insert(this.tables.communityMapConfigs)
-        .values({
-          communityId,
-          styleUrl: input.styleUrl,
-          basemapStyle: input.basemapStyle,
-          mapboxStyleUrl: input.mapboxStyleUrl ?? null,
-          mapboxAccessToken: input.mapboxAccessToken ?? null,
-          exposeMapboxCredentials: exposeValue,
-          mapbox3d: input.mapbox3d ?? false,
-          protomapsApiKey: input.protomapsApiKey ?? null,
-          protomapsBasemapStyle: input.protomapsBasemapStyle ?? null,
-          centerLatitude: input.centerLatitude,
-          centerLongitude: input.centerLongitude,
-          southWestLatitude: input.southWestLatitude,
-          southWestLongitude: input.southWestLongitude,
-          northEastLatitude: input.northEastLatitude,
-          northEastLongitude: input.northEastLongitude,
-          zoom: input.zoom,
-          pitch: input.pitch,
-          bearing: input.bearing,
-          threeDimensional: input.threeDimensional,
-          projection: input.projection,
-          staticMapFileId: input.staticMapFileId,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: this.tables.communityMapConfigs.communityId,
-          setWhere: pairGuard,
-          set: {
-            styleUrl: input.styleUrl,
-            basemapStyle: input.basemapStyle,
-            ...(input.mapboxStyleUrl !== undefined && {
-              mapboxStyleUrl: input.mapboxStyleUrl,
-            }),
-            ...(input.mapboxAccessToken !== undefined && {
-              mapboxAccessToken: input.mapboxAccessToken,
-            }),
-            ...(input.exposeMapboxCredentials !== undefined && {
-              exposeMapboxCredentials: exposeValue,
-            }),
-            ...(input.mapbox3d !== undefined && { mapbox3d: input.mapbox3d }),
-            ...(input.protomapsApiKey !== undefined && {
-              protomapsApiKey: input.protomapsApiKey,
-            }),
-            ...(input.protomapsBasemapStyle !== undefined && {
-              protomapsBasemapStyle: input.protomapsBasemapStyle,
-            }),
-            centerLatitude: input.centerLatitude,
-            centerLongitude: input.centerLongitude,
-            southWestLatitude: input.southWestLatitude,
-            southWestLongitude: input.southWestLongitude,
-            northEastLatitude: input.northEastLatitude,
-            northEastLongitude: input.northEastLongitude,
-            zoom: input.zoom,
-            pitch: input.pitch,
-            bearing: input.bearing,
-            threeDimensional: input.threeDimensional,
-            projection: input.projection,
-            staticMapFileId: input.staticMapFileId,
-            updatedAt: now,
-          },
-        })
-        .returning({
-          communityId: this.tables.communityMapConfigs.communityId,
-          styleUrl: this.tables.communityMapConfigs.styleUrl,
-          basemapStyle: this.tables.communityMapConfigs.basemapStyle,
-          mapboxStyleUrl: this.tables.communityMapConfigs.mapboxStyleUrl,
-          mapboxAccessToken: this.tables.communityMapConfigs.mapboxAccessToken,
-          exposeMapboxCredentials:
-            this.tables.communityMapConfigs.exposeMapboxCredentials,
-          mapbox3d: this.tables.communityMapConfigs.mapbox3d,
-          protomapsApiKey: this.tables.communityMapConfigs.protomapsApiKey,
-          protomapsBasemapStyle:
-            this.tables.communityMapConfigs.protomapsBasemapStyle,
-          centerLatitude: this.tables.communityMapConfigs.centerLatitude,
-          centerLongitude: this.tables.communityMapConfigs.centerLongitude,
-          southWestLatitude: this.tables.communityMapConfigs.southWestLatitude,
-          southWestLongitude:
-            this.tables.communityMapConfigs.southWestLongitude,
-          northEastLatitude: this.tables.communityMapConfigs.northEastLatitude,
-          northEastLongitude:
-            this.tables.communityMapConfigs.northEastLongitude,
-          zoom: this.tables.communityMapConfigs.zoom,
-          pitch: this.tables.communityMapConfigs.pitch,
-          bearing: this.tables.communityMapConfigs.bearing,
-          threeDimensional: this.tables.communityMapConfigs.threeDimensional,
-          projection: this.tables.communityMapConfigs.projection,
-          staticMapFileId: this.tables.communityMapConfigs.staticMapFileId,
-          createdAt: this.tables.communityMapConfigs.createdAt,
-          updatedAt: this.tables.communityMapConfigs.updatedAt,
-        });
+        .values(rowValues)
+        .onConflictDoUpdate(conflictUpdate)
+        .returning(returningColumns);
+
+    const staticMapFileId = input.staticMapFileId ?? null;
+    /**
+     * "The named static map file is usable right now", to splice into the
+     * WHERE of a D1 statement. Undefined when the save names no file.
+     */
+    const staticMapFileGuard =
+      staticMapFileId === null
+        ? undefined
+        : exists(
+            this.db
+              .select({ one: sql`1` })
+              .from(this.tables.files)
+              .where(this.staticMapFileCondition(staticMapFileId, communityId))
+          );
 
     const auditInput = {
       communityId,
@@ -660,39 +750,130 @@ export class CommunityWritesRepository {
           .where(
             and(
               eq(communities.id, communityId),
-              or(notExists(existingConfig), exists(guardedConfig))
+              or(notExists(existingConfig), exists(guardedConfig)),
+              staticMapFileGuard
             )
           )
       );
-      const [, upsertedRows] = await this.db.batch([
+      // A save that names a static map file cannot use the plain upsert: its
+      // `values` row has no WHERE to carry the guard. The row is selected from
+      // the community instead, under the guard, so an upload that a preview
+      // held after the caller's read produces no row at all. `rowValues` in
+      // the table's column order; booleans and timestamps as they are stored.
+      const guardedUpsert = this.db
+        .insert(this.tables.communityMapConfigs)
+        .select(
+          this.db
+            .select({
+              communityId: sql`${communityId}`,
+              styleUrl: sql`${input.styleUrl}`,
+              basemapStyle: sql`${input.basemapStyle}`,
+              centerLatitude: sql`${input.centerLatitude}`,
+              centerLongitude: sql`${input.centerLongitude}`,
+              southWestLatitude: sql`${input.southWestLatitude}`,
+              southWestLongitude: sql`${input.southWestLongitude}`,
+              northEastLatitude: sql`${input.northEastLatitude}`,
+              northEastLongitude: sql`${input.northEastLongitude}`,
+              zoom: sql`${input.zoom}`,
+              pitch: sql`${input.pitch}`,
+              bearing: sql`${input.bearing}`,
+              threeDimensional: sql`${
+                input.threeDimensional === null
+                  ? null
+                  : input.threeDimensional
+                    ? 1
+                    : 0
+              }`,
+              projection: sql`${input.projection}`,
+              staticMapFileId: sql`${staticMapFileId}`,
+              createdAt: sql`${now.getTime()}`,
+              updatedAt: sql`${now.getTime()}`,
+              mapboxStyleUrl: sql`${input.mapboxStyleUrl ?? null}`,
+              mapboxAccessToken: sql`${input.mapboxAccessToken ?? null}`,
+              exposeMapboxCredentials:
+                input.exposeMapboxCredentials === true ? exposeSql : sql`0`,
+              mapbox3d: sql`${input.mapbox3d ? 1 : 0}`,
+              protomapsApiKey: sql`${input.protomapsApiKey ?? null}`,
+              protomapsBasemapStyle: sql`${input.protomapsBasemapStyle ?? null}`,
+            })
+            .from(communities)
+            .where(and(eq(communities.id, communityId), staticMapFileGuard))
+        )
+        .onConflictDoUpdate(conflictUpdate)
+        .returning(returningColumns);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const statements: any[] = [
         insertAudit,
-        buildUpsertQuery(this.db),
-      ]);
-      const rows = Array.isArray(upsertedRows)
-        ? (upsertedRows as PublicMapConfigRow[])
+        staticMapFileGuard === undefined
+          ? buildUpsertQuery(this.db)
+          : guardedUpsert,
+      ];
+      // When the file guard refuses, the batch writes nothing, and nothing in
+      // that result tells the file guard from the pair guard. So the batch
+      // also reads the file guard itself, in the same transaction: that
+      // answer is the state the two writes were judged on, not a later one.
+      const fileGuardIndex =
+        staticMapFileGuard === undefined ? -1 : statements.length;
+      if (staticMapFileGuard !== undefined) {
+        statements.push(
+          this.db
+            .select({ usable: sql<number>`count(*)` })
+            .from(this.tables.files)
+            .where(this.staticMapFileCondition(staticMapFileId!, communityId))
+        );
+      }
+      const results = await this.db.batch(statements);
+      const rows = Array.isArray(results[1])
+        ? (results[1] as PublicMapConfigRow[])
         : [];
-      return normalizeRow(rows[0]);
+      const saved = normalizeRow(rows[0]);
+      if (saved) return { status: 'saved', config: saved };
+      if (staticMapFileGuard !== undefined) {
+        const probed = Array.isArray(results[fileGuardIndex])
+          ? (results[fileGuardIndex][0] as { usable: unknown } | undefined)
+          : undefined;
+        if (Number(probed?.usable ?? 0) !== 1) {
+          return { status: 'static_map_unavailable' };
+        }
+      }
+      return { status: 'pair_rejected' };
     }
 
     if (dialectOf(this.connection) === 'postgresql') {
       return this.db.transaction(async (tx: typeof this.db) => {
+        if (
+          staticMapFileId !== null &&
+          !(await this.lockStaticMapFile(tx, staticMapFileId, communityId))
+        ) {
+          return { status: 'static_map_unavailable' };
+        }
         const rows = (await buildUpsertQuery(tx)) as PublicMapConfigRow[];
         const saved = normalizeRow(rows[0]);
-        if (saved) {
-          await buildAuditEntryInsert(tx, auditInput, now);
-        }
-        return saved;
+        if (!saved) return { status: 'pair_rejected' };
+        await buildAuditEntryInsert(tx, auditInput, now);
+        return { status: 'saved', config: saved };
       });
     }
 
     // better-sqlite3 transactions are synchronous
     return this.db.transaction((tx: typeof this.db) => {
+      if (staticMapFileId !== null) {
+        // The service's read ran outside this transaction, so a preview may
+        // have held the upload in between (#282): the hold deactivates the
+        // row, and a held upload is no static map of this community.
+        const usable = tx
+          .select({ id: this.tables.files.id })
+          .from(this.tables.files)
+          .where(this.staticMapFileCondition(staticMapFileId, communityId))
+          .limit(1)
+          .all();
+        if (usable.length === 0) return { status: 'static_map_unavailable' };
+      }
       const rows = buildUpsertQuery(tx).all() as PublicMapConfigRow[];
       const saved = normalizeRow(rows[0]);
-      if (saved) {
-        buildAuditEntryInsert(tx, auditInput, now).run();
-      }
-      return saved;
+      if (!saved) return { status: 'pair_rejected' };
+      buildAuditEntryInsert(tx, auditInput, now).run();
+      return { status: 'saved', config: saved };
     });
   }
 

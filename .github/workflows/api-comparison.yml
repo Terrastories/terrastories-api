@@ -32,7 +32,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: write
 
     steps:
       - name: Checkout code
@@ -68,24 +67,11 @@ jobs:
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           path: api-comparison-report.html
 
-      - name: Comment PR with results
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
-        with:
-          script: |
-            const reportContent = [
-              '## 🔄 API Comparison Test Results',
-              '',
-              '✅ API comparison suite and report generation passed.',
-              '',
-              'PostgreSQL migration validation is tracked separately in #135; V2 does not depend on PostGIS.',
-              '',
-              `📊 [Download detailed report](../../actions/runs/${context.runId})`,
-            ].join('\n');
-
-            await github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: reportContent,
-            });
+      - name: Summarize comparison results
+        run: |
+          {
+            echo '## API comparison test results'
+            echo 'API comparison suite and report generation passed.'
+            echo 'V2 database migration validation runs separately; see #135.'
+            printf '[Detailed report and exact run](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          } >> "$GITHUB_STEP_SUMMARY"

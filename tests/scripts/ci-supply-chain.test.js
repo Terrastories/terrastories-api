@@ -631,11 +631,42 @@ describe('workflow permissions', () => {
     );
   });
 
-  it('lets only the api-comparison job write PR comments', () => {
+  it('keeps API comparison read-only and reports via the job summary', () => {
     const workflow = readRepo('.github/workflows/api-comparison.yml');
     const block = workflowJobBlock(workflow, 'api-comparison');
     expect(block).not.toBe('');
-    expect(block).toContain('pull-requests: write');
+
+    // Parse the job's own permissions mapping and assert it is exactly
+    // `contents: read` with no write scope. Capture from the job-level
+    // `permissions:` key up to the next job-level key (a non-blank line at the
+    // 4-space job indent), so a blank line or an added `issues:`/`actions:`
+    // write sibling cannot hide from the check.
+    const permMatch = block.match(/\n {4}permissions:\n([\s\S]*?)\n {4}\S/);
+    expect(permMatch).not.toBeNull();
+    const permLines = (
+      permMatch[1].match(/^ {6}[A-Za-z0-9_-]+:\s*\S.*$/gm) || []
+    ).map((l) => l.trim());
+    expect(permLines).toEqual(['contents: read']);
+
+    // The run step fails closed: no continue-on-error masking.
+    expect(block).not.toContain('continue-on-error');
+
+    // Reporting is the read-only job summary plus the retained artifact.
+    expect(block).toContain('GITHUB_STEP_SUMMARY');
+    expect(block).toContain('actions/upload-artifact@');
+
+    // The summary step must be success-only: its own lines carry no `if:` guard
+    // (an `if: always()`/`success()` override would publish a passing summary
+    // after a failed comparison). Scope the check to the summary step only, up
+    // to the next step (`      - `, named or not) so a separately guarded later
+    // step is not misattributed to the summary.
+    const summaryStart = block.indexOf('Summarize comparison results');
+    expect(summaryStart).toBeGreaterThan(-1);
+    const afterSummary = block.slice(summaryStart);
+    const nextStep = afterSummary.slice(1).search(/\n {6}- /);
+    const summaryStep =
+      nextStep === -1 ? afterSummary : afterSummary.slice(0, nextStep + 1);
+    expect(summaryStep).not.toMatch(/\n {6,}if:/);
   });
 });
 

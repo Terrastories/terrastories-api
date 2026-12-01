@@ -137,6 +137,7 @@
   "engineStrict": false,
   "overrides": {
     "js-yaml": "^4.3.2",
+    "cross-spawn": "7.1.2",
     "@fastify/static": {
       "glob": "14.0.7"
     },

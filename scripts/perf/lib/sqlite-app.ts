@@ -19,12 +19,26 @@ import { CommunitySovereigntyRepository } from '../../../src/repositories/commun
 import { HonoFoundationService } from '../../../src/services/hono-foundation.service.js';
 import { communitiesSqlite } from '../../../src/db/schema/communities.js';
 import { usersSqlite } from '../../../src/db/schema/users.js';
+import { storiesSqlite } from '../../../src/db/schema/stories.js';
 import { sessionLifetime } from '../../../src/shared/session-policy.js';
 import { createJsonLogger } from '../../../src/shared/observability/log.js';
 import {
   argon2Seed,
   makeDerivedKey,
 } from '../../../tests/hono/auth-test-utils.js';
+
+/**
+ * Fixed size of the seeded story dataset the `story-read` scenario measures.
+ *
+ * The load harness must measure the SAME read workload regardless of `--warmup`.
+ * Stories are therefore seeded here as a constant baseline BEFORE the warm-up
+ * loop, and the warm-up loop never runs the `story-write` scenario (see
+ * `scripts/perf/load.ts`), so warm-up can never grow the dataset the measured
+ * `story-read` sees. Keep this at or below the default page limit (10, see
+ * `DEFAULT_PUBLIC_PAGE_LIMIT`) so a single unpaginated `GET /v2/stories` returns
+ * the whole seeded set.
+ */
+export const SEEDED_STORY_COUNT = 10;
 
 export interface SqliteAppHarness {
   sqlite: Sqlite.Database;
@@ -76,6 +90,20 @@ export async function createSqliteAppHarness(): Promise<SqliteAppHarness> {
       isActive: true,
     } as never)
     .returning();
+  // Fixed story dataset for the `story-read` scenario. Seeded here, before any
+  // warm-up, so the measured read workload is a constant independent of
+  // `--warmup` (see SEEDED_STORY_COUNT). Public, non-restricted stories in the
+  // seeded community are readable by the seeded admin session.
+  await db.insert(storiesSqlite).values(
+    Array.from({ length: SEEDED_STORY_COUNT }, (_, index) => ({
+      title: `Seeded story ${index + 1}`,
+      slug: `seeded-story-${index + 1}`,
+      communityId: community!.id,
+      createdBy: user!.id,
+      privacyLevel: 'public',
+      isRestricted: false,
+    }))
+  );
   const repository = new HonoFoundationRepository(db as never);
   const sovereignty = new CommunitySovereigntyRepository(db as never);
   const storage = { read: async () => null };

@@ -14,6 +14,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { parseArgs } from '../../../scripts/perf/load.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '../../..');
@@ -93,5 +94,108 @@ describe('perf load CLI', () => {
       expect(scenario.count).toBe(3);
       expect(scenario.duration).not.toBeNull();
     }
+  });
+
+  // Finding 3: the whole malformed/unknown-argument class must fail CLOSED —
+  // non-zero exit, a clear message, and NOTHING on stdout.
+  const malformed: Array<{ args: string[]; message: RegExp }> = [
+    { args: ['--enforce=bogus'], message: /invalid --enforce value "bogus"/ },
+    {
+      args: ['--profile=node-postgresql'],
+      message: /unsupported --profile "node-postgresql"/,
+    },
+    { args: ['--profile'], message: /missing value for --profile/ },
+    { args: ['--iterations'], message: /missing value for --iterations/ },
+    { args: ['--unknown'], message: /unknown argument "--unknown"/ },
+    { args: ['--enfore'], message: /unknown argument "--enfore"/ },
+    { args: ['--warmup', ''], message: /empty value for --warmup/ },
+    { args: ['--iterations', ''], message: /empty value for --iterations/ },
+    { args: ['--concurrency', 'nope'], message: /invalid --concurrency/ },
+    { args: ['--iterations', '0'], message: /invalid --iterations/ },
+    { args: ['--iterations', '-1'], message: /invalid --iterations/ },
+    { args: ['--concurrency', '0'], message: /invalid --concurrency/ },
+  ];
+
+  for (const { args, message } of malformed) {
+    it(`fails closed on ${JSON.stringify(args)}`, () => {
+      const result = runCli(args);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toMatch(message);
+      expect(result.stdout.trim()).toBe('');
+    });
+  }
+
+  it('honors --enforce=true as an explicit boolean (not silently ignored)', () => {
+    // A run with an explicit =true must be recognized (no parse error) and
+    // must actually enforce: it emits a report and, on a threshold breach,
+    // exits non-zero. The key regression is that =true is NOT silently dropped.
+    const result = runCli([
+      '--enforce=true',
+      '--iterations',
+      '2',
+      '--concurrency',
+      '2',
+      '--warmup',
+      '0',
+    ]);
+    expect(result.stderr).not.toMatch(/invalid --enforce|unknown argument/);
+    const report = JSON.parse(result.stdout) as { profile: string };
+    expect(report.profile).toBe('node-sqlite');
+  });
+
+  it('honors --profile=node-sqlite and --iterations=2 =value forms', () => {
+    const result = runCli([
+      '--profile=node-sqlite',
+      '--iterations=2',
+      '--concurrency=2',
+      '--warmup=0',
+    ]);
+    expect(result.status).toBe(0);
+    const report = JSON.parse(result.stdout) as { iterations: number };
+    expect(report.iterations).toBe(2);
+  });
+});
+
+describe('parseArgs', () => {
+  it('parses --flag=value and --flag value forms', () => {
+    expect(parseArgs(['--profile=node-sqlite', '--iterations=2'])).toEqual({
+      profile: 'node-sqlite',
+      iterations: 2,
+    });
+    expect(
+      parseArgs(['--profile', 'node-sqlite', '--iterations', '2'])
+    ).toEqual({ profile: 'node-sqlite', iterations: 2 });
+  });
+
+  it('recognizes --enforce, --enforce=true, and --enforce=false', () => {
+    expect(parseArgs(['--enforce']).enforce).toBe(true);
+    expect(parseArgs(['--enforce=true']).enforce).toBe(true);
+    expect(parseArgs(['--enforce=false']).enforce).toBe(false);
+  });
+
+  it('throws on --enforce=bogus', () => {
+    expect(() => parseArgs(['--enforce=bogus'])).toThrow(
+      /invalid --enforce value "bogus"/
+    );
+  });
+
+  it('throws on unknown flags and trailing value flags', () => {
+    expect(() => parseArgs(['--unknown'])).toThrow(/unknown argument/);
+    expect(() => parseArgs(['--enfore'])).toThrow(/unknown argument/);
+    expect(() => parseArgs(['--profile'])).toThrow(
+      /missing value for --profile/
+    );
+    expect(() => parseArgs(['--iterations'])).toThrow(
+      /missing value for --iterations/
+    );
+  });
+
+  it('throws on blank/whitespace-only values before numeric coercion', () => {
+    expect(() => parseArgs(['--warmup', ''])).toThrow(
+      /empty value for --warmup/
+    );
+    expect(() => parseArgs(['--iterations', '   '])).toThrow(
+      /empty value for --iterations/
+    );
   });
 });

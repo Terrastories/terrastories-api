@@ -14,7 +14,10 @@
  */
 import { execSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { createSqliteAppHarness } from './lib/sqlite-app.js';
+import {
+  createSqliteAppHarness,
+  SEEDED_STORY_COUNT,
+} from './lib/sqlite-app.js';
 import {
   resourceDelta,
   resourceSnapshot,
@@ -67,6 +70,12 @@ export interface LoadReport {
   iterations: number;
   concurrency: number;
   warmup: number;
+  /**
+   * Size of the fixed seeded story dataset the `story-read` scenario measures.
+   * Constant across runs and independent of `--warmup`, so `story-read`
+   * percentiles are comparable across runs.
+   */
+  seededStories: number;
   scenarios: ScenarioSummary[];
   resources: { cpu: ResourceSnapshot; memory: ResourceSnapshot };
   breaches: Breach[];
@@ -170,7 +179,12 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
 
   try {
     // Warm-up: not measured, just primes the JIT, the pool and SQLite pages.
-    for (const scenario of scenarios)
+    // It must NOT change the dataset the measured scenarios read: the
+    // `story-write` scenario is skipped here so the seeded story set (see
+    // SEEDED_STORY_COUNT) stays constant and `story-read` measures the same
+    // workload for `--warmup 0` and `--warmup 10` alike.
+    for (const scenario of scenarios) {
+      if (scenario.name === 'story-write') continue;
       for (let i = 0; i < warmup; i++) {
         const request = scenario.buildRequest(ctx, i);
         const response = await ctx.request(request.path, {
@@ -180,6 +194,7 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
         });
         await response.arrayBuffer();
       }
+    }
 
     const cpuStart = resourceSnapshot();
     const results: ScenarioResult[] = [];
@@ -228,6 +243,7 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
       iterations,
       concurrency,
       warmup,
+      seededStories: SEEDED_STORY_COUNT,
       scenarios: summaries,
       resources: {
         cpu: resourceDelta(cpuStart, cpuEnd),
@@ -245,33 +261,90 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
   }
 }
 
-function parseArgs(argv: readonly string[]): LoadOptions {
+/**
+ * Parse CLI arguments, failing CLOSED on anything malformed.
+ *
+ * Accepted forms (both `--flag value` and `--flag=value`):
+ *   --enforce            boolean flag, true
+ *   --enforce=true|false boolean flag with explicit value
+ *   --profile <p>        string (must be a supported profile, checked later)
+ *   --iterations <n>     integer >= 1 (validated later)
+ *   --concurrency <n>    integer >= 1 (validated later)
+ *   --warmup <n>         integer >= 0 (validated later)
+ *
+ * Any UNKNOWN flag, a value-taking flag with no value, a blank/whitespace-only
+ * value, or a non-boolean `--enforce=` value throws. The raw string is validated
+ * for blankness BEFORE numeric coercion (`Number('') === 0`, which would
+ * otherwise silently pass). A malformed argument must never silently change the
+ * meaning of `--enforce` or `--profile`; the CLI turns a throw into a non-zero
+ * exit that prints NOTHING to stdout.
+ */
+export function parseArgs(argv: readonly string[]): LoadOptions {
   const options: LoadOptions = {};
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
+  const takeValue = (
+    arg: string,
+    inline: string | undefined,
+    i: number
+  ): { raw: string; next: number } => {
+    if (inline !== undefined) return { raw: inline, next: i };
     const value = argv[i + 1];
-    switch (arg) {
-      case '--enforce':
-        options.enforce = true;
+    if (value === undefined)
+      throw new Error(
+        `missing value for ${arg}: expected "--${arg.slice(2)} <value>"`
+      );
+    return { raw: value, next: i + 1 };
+  };
+  const requireNonBlank = (arg: string, raw: string): string => {
+    if (raw.trim() === '')
+      throw new Error(`empty value for ${arg}: expected a non-blank value`);
+    return raw;
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    const eq = arg.indexOf('=');
+    const name = eq === -1 ? arg : arg.slice(0, eq);
+    const inline = eq === -1 ? undefined : arg.slice(eq + 1);
+    switch (name) {
+      case '--enforce': {
+        if (inline === undefined) {
+          options.enforce = true;
+        } else if (inline === 'true') {
+          options.enforce = true;
+        } else if (inline === 'false') {
+          options.enforce = false;
+        } else {
+          throw new Error(
+            `invalid --enforce value "${inline}": expected "true" or "false"`
+          );
+        }
         break;
-      case '--profile':
-        options.profile = value;
-        i++;
+      }
+      case '--profile': {
+        const { raw, next } = takeValue(arg, inline, i);
+        options.profile = requireNonBlank(arg, raw);
+        i = next;
         break;
-      case '--iterations':
-        options.iterations = Number(value);
-        i++;
+      }
+      case '--iterations': {
+        const { raw, next } = takeValue(arg, inline, i);
+        options.iterations = Number(requireNonBlank(arg, raw));
+        i = next;
         break;
-      case '--concurrency':
-        options.concurrency = Number(value);
-        i++;
+      }
+      case '--concurrency': {
+        const { raw, next } = takeValue(arg, inline, i);
+        options.concurrency = Number(requireNonBlank(arg, raw));
+        i = next;
         break;
-      case '--warmup':
-        options.warmup = Number(value);
-        i++;
+      }
+      case '--warmup': {
+        const { raw, next } = takeValue(arg, inline, i);
+        options.warmup = Number(requireNonBlank(arg, raw));
+        i = next;
         break;
+      }
       default:
-        break;
+        throw new Error(`unknown argument "${arg}"`);
     }
   }
   return options;

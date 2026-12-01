@@ -9,8 +9,10 @@
  *
  * Coverage of this slice: a public read, a logged-in story read, a story
  * write, and the password-check login path. The login scenario runs at low
- * concurrency and treats a throttled `429` as an EXPECTED status (never
- * bypassed with `X-Forwarded-For`); every other status is an error.
+ * concurrency and expects only `200`: the v2 login route answers `401` for
+ * EVERY rejected attempt (bad credentials and throttled attempts alike), so a
+ * `401` is an UNEXPECTED error here and must never be masked as a pass. A
+ * `429` only appears behind an HTTP/edge rate limiter in a later slice.
  */
 import { perfRouteTable } from '../lib/route-table.js';
 
@@ -110,9 +112,11 @@ export const scenarios: Scenario[] = [
     thresholdKey: 'login/password',
     method: 'POST',
     path: requireRoute('POST', '/v2/auth/login'),
-    // A throttled login answers 429; that is the documented throttle, not an
-    // error, so it is expected here and must not be bypassed.
-    expectedStatuses: [200, 429],
+    // The v2 login route answers 401 for every rejection, including throttled
+    // attempts (a 429 only appears behind an HTTP/edge rate limiter in a later
+    // slice). This is the successful-login scenario, so it expects only 200; a
+    // 401 (bad credentials) is an UNEXPECTED error and must never be masked.
+    expectedStatuses: [200],
     maxConcurrency: 2,
     buildRequest: (ctx) => ({
       method: 'POST',

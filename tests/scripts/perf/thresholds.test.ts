@@ -43,7 +43,7 @@ describe('listBreaches', () => {
     expect(breaches.map((b) => b.metric)).toEqual(['p99']);
   });
 
-  it('flags an unexpected-error breach even when 429s are expected', () => {
+  it('flags an unexpected-error breach on the login scenario', () => {
     const results: ScenarioResult[] = [
       {
         profile: 'node-sqlite',
@@ -111,5 +111,89 @@ describe('listBreaches', () => {
       'reads',
       'story-write',
     ]);
+  });
+
+  it('treats a null p95 against an enforced numeric row as a breach', () => {
+    const results: ScenarioResult[] = [
+      {
+        profile: 'node-sqlite',
+        scenario: 'reads',
+        p95Ms: null,
+        p99Ms: 100,
+        unexpectedErrorRate: 0,
+      },
+    ];
+    const breaches = listBreaches(results);
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0]).toMatchObject({
+      scenario: 'reads',
+      metric: 'p95',
+      threshold: 50,
+      actual: null,
+      missing: true,
+    });
+  });
+
+  it('treats a NaN p99 against an enforced numeric row as a breach', () => {
+    const results: ScenarioResult[] = [
+      {
+        profile: 'node-sqlite',
+        scenario: 'reads',
+        p95Ms: 40,
+        p99Ms: Number.NaN,
+        unexpectedErrorRate: 0,
+      },
+    ];
+    const breaches = listBreaches(results);
+    expect(breaches.map((b) => b.metric)).toEqual(['p99']);
+    expect(breaches[0]).toMatchObject({ actual: null, missing: true });
+  });
+
+  it('does not breach when the row has no numeric p95 bound', () => {
+    const results: ScenarioResult[] = [
+      {
+        profile: 'workers-free',
+        scenario: 'all',
+        p95Ms: null,
+        p99Ms: null,
+        unexpectedErrorRate: 0,
+      },
+    ];
+    // workers-free is not enforced, so nothing breaches regardless.
+    expect(listBreaches(results)).toEqual([]);
+  });
+
+  it('treats a NaN unexpectedErrorRate against an enforced row as a breach', () => {
+    const results: ScenarioResult[] = [
+      {
+        profile: 'node-sqlite',
+        scenario: 'reads',
+        p95Ms: 40,
+        p99Ms: 120,
+        unexpectedErrorRate: Number.NaN,
+      },
+    ];
+    const breaches = listBreaches(results);
+    expect(breaches.map((b) => b.metric)).toEqual(['unexpectedErrorRate']);
+    expect(breaches[0]).toMatchObject({ actual: null, missing: true });
+  });
+
+  it('flags a normal over-threshold value with missing: false', () => {
+    const results: ScenarioResult[] = [
+      {
+        profile: 'node-sqlite',
+        scenario: 'reads',
+        p95Ms: 60,
+        p99Ms: 100,
+        unexpectedErrorRate: 0,
+      },
+    ];
+    const breaches = listBreaches(results);
+    expect(breaches).toHaveLength(1);
+    expect(breaches[0]).toMatchObject({
+      metric: 'p95',
+      actual: 60,
+      missing: false,
+    });
   });
 });

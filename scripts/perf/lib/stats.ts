@@ -6,9 +6,9 @@
  * percentile-p element is at zero-based index `ceil(N * p) - 1`, clamped to
  * `[0, N-1]`. An empty sample has no percentile (`null`).
  *
- * Expected statuses (for example a throttled login `429`) are counted apart
- * from unexpected errors, so a scenario can treat a documented `429` as a
- * pass while still failing on a real `5xx`.
+ * Expected statuses (the statuses a scenario declares as a pass) are counted
+ * apart from unexpected errors, so a scenario can treat a documented status as
+ * a pass while still failing on a real `5xx`.
  */
 
 /** One timed request: the HTTP status and the wall-clock duration in ms. */

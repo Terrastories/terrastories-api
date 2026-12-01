@@ -8,7 +8,12 @@
  */
 import { describe, expect, it } from 'vitest';
 import { runLoad } from '../../../scripts/perf/load.js';
+import {
+  createSqliteAppHarness,
+  SEEDED_STORY_COUNT,
+} from '../../../scripts/perf/lib/sqlite-app.js';
 import { perfRouteTable } from '../../../scripts/perf/lib/route-table.js';
+import { summarize } from '../../../scripts/perf/lib/stats.js';
 import {
   SCENARIO_VERSION,
   scenarios,
@@ -51,5 +56,62 @@ describe('perf load smoke', () => {
     );
     for (const scenario of scenarios)
       expect(known.has(`${scenario.method} ${scenario.path}`)).toBe(true);
+  });
+
+  it('seeds a fixed story dataset that GET /v2/stories returns non-empty', async () => {
+    const harness = await createSqliteAppHarness();
+    try {
+      const response = await harness.app.request('http://test/v2/stories', {
+        headers: { Cookie: `ts_session=${harness.token}` },
+      });
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as {
+        data: { stories: unknown[] };
+        meta: { total: number };
+      };
+      expect(body.data.stories.length).toBe(SEEDED_STORY_COUNT);
+      expect(body.meta.total).toBe(SEEDED_STORY_COUNT);
+      expect(body.data.stories.length).toBeGreaterThan(0);
+    } finally {
+      harness.sqlite.close();
+    }
+  });
+
+  it('story-read measures the SAME non-empty dataset for --warmup 0 and --warmup 5', async () => {
+    const zero = await runLoad({ iterations: 2, concurrency: 2, warmup: 0 });
+    const five = await runLoad({ iterations: 2, concurrency: 2, warmup: 5 });
+
+    // The dataset size is a fixed fact, identical across warm-up settings.
+    expect(zero.seededStories).toBe(SEEDED_STORY_COUNT);
+    expect(five.seededStories).toBe(SEEDED_STORY_COUNT);
+    expect(zero.seededStories).toBe(five.seededStories);
+    expect(zero.seededStories).toBeGreaterThan(0);
+
+    // Both runs read successfully (no unexpected statuses) — not an empty read.
+    const readZero = zero.scenarios.find((s) => s.name === 'story-read')!;
+    const readFive = five.scenarios.find((s) => s.name === 'story-read')!;
+    expect(readZero.errorCount).toBe(0);
+    expect(readFive.errorCount).toBe(0);
+    expect(readZero.statusCounts).toMatchObject({ 200: 2 });
+    expect(readFive.statusCounts).toMatchObject({ 200: 2 });
+  });
+
+  it('login scenario expects only 200 and classifies a 401 as unexpected', () => {
+    const login = scenarios.find((s) => s.name === 'login')!;
+    expect(login.expectedStatuses).toEqual([200]);
+
+    // A rejected login (401) must be an UNEXPECTED error, never a pass.
+    const summary = summarize(
+      [
+        { status: 200, durationMs: 1 },
+        { status: 401, durationMs: 1 },
+      ],
+      login.expectedStatuses,
+      2
+    );
+    expect(summary.expectedCount).toBe(1);
+    expect(summary.errorCount).toBe(1);
+    expect(summary.statusCounts).toMatchObject({ 200: 1, 401: 1 });
+    expect(summary.unexpectedErrorRate).toBe(0.5);
   });
 });

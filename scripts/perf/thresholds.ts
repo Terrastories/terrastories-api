@@ -55,7 +55,8 @@ export const THRESHOLDS: ThresholdRow[] = [
     p95Ms: 500,
     p99Ms: 1000,
     maxUnexpectedErrorRate: 0,
-    budget: '429 from the login throttle is expected, not an error',
+    budget:
+      'login rejects answer 401 (200 expected for this successful-login scenario)',
     enforced: true,
   },
   {
@@ -128,14 +129,28 @@ export interface Breach {
   scenario: string;
   metric: 'p95' | 'p99' | 'unexpectedErrorRate';
   threshold: number;
-  actual: number;
+  /**
+   * The measured value, or `null` when the measurement was missing
+   * (`null`/`NaN`). A missing measurement against an enforced numeric bound is
+   * itself a breach (`missing: true`); it must never count as a pass.
+   */
+  actual: number | null;
+  /** True when `actual` is `null` because the measurement was null/NaN. */
+  missing: boolean;
+}
+
+/** A measurement is missing when it is `null` or `NaN` (never a usable number). */
+function isMissingMeasurement(value: number | null | undefined): boolean {
+  return value === null || value === undefined || Number.isNaN(value);
 }
 
 /**
  * Compare measured results to the enforced threshold rows. A result breaches
- * when its p95/p99 exceeds the bound or its unexpected-error fraction exceeds
- * the allowed rate. Non-enforced rows and results with no matching row are
- * ignored.
+ * when its p95/p99 exceeds the bound, when a required percentile/error-rate
+ * measurement is missing (`null`/`NaN`) against an enforced numeric bound, or
+ * when its unexpected-error fraction exceeds the allowed rate. A `null` bound on
+ * the row means "no numeric gate for that metric" and never breaches. Non-
+ * enforced rows and results with no matching row are ignored.
  */
 export function listBreaches(
   results: readonly ScenarioResult[],
@@ -150,29 +165,63 @@ export function listBreaches(
         candidate.scenario === result.scenario
     );
     if (!row) continue;
-    if (row.p95Ms !== null && result.p95Ms !== null && result.p95Ms > row.p95Ms)
+    if (row.p95Ms !== null) {
+      if (isMissingMeasurement(result.p95Ms))
+        breaches.push({
+          profile: result.profile,
+          scenario: result.scenario,
+          metric: 'p95',
+          threshold: row.p95Ms,
+          actual: null,
+          missing: true,
+        });
+      else if (result.p95Ms! > row.p95Ms)
+        breaches.push({
+          profile: result.profile,
+          scenario: result.scenario,
+          metric: 'p95',
+          threshold: row.p95Ms,
+          actual: result.p95Ms!,
+          missing: false,
+        });
+    }
+    if (row.p99Ms !== null) {
+      if (isMissingMeasurement(result.p99Ms))
+        breaches.push({
+          profile: result.profile,
+          scenario: result.scenario,
+          metric: 'p99',
+          threshold: row.p99Ms,
+          actual: null,
+          missing: true,
+        });
+      else if (result.p99Ms! > row.p99Ms)
+        breaches.push({
+          profile: result.profile,
+          scenario: result.scenario,
+          metric: 'p99',
+          threshold: row.p99Ms,
+          actual: result.p99Ms!,
+          missing: false,
+        });
+    }
+    if (isMissingMeasurement(result.unexpectedErrorRate))
       breaches.push({
         profile: result.profile,
         scenario: result.scenario,
-        metric: 'p95',
-        threshold: row.p95Ms,
-        actual: result.p95Ms,
+        metric: 'unexpectedErrorRate',
+        threshold: row.maxUnexpectedErrorRate,
+        actual: null,
+        missing: true,
       });
-    if (row.p99Ms !== null && result.p99Ms !== null && result.p99Ms > row.p99Ms)
-      breaches.push({
-        profile: result.profile,
-        scenario: result.scenario,
-        metric: 'p99',
-        threshold: row.p99Ms,
-        actual: result.p99Ms,
-      });
-    if (result.unexpectedErrorRate > row.maxUnexpectedErrorRate)
+    else if (result.unexpectedErrorRate > row.maxUnexpectedErrorRate)
       breaches.push({
         profile: result.profile,
         scenario: result.scenario,
         metric: 'unexpectedErrorRate',
         threshold: row.maxUnexpectedErrorRate,
         actual: result.unexpectedErrorRate,
+        missing: false,
       });
   }
   return breaches;

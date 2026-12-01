@@ -255,8 +255,8 @@ describe('runtime write parity with the forced full pipeline', () => {
     ['just under max length', 'x'.repeat(MAX - 1)],
     ['at max length', 'x'.repeat(MAX)],
     ['over max length', 'x'.repeat(MAX + 1)],
-    ['at max code points with astral chars', '😀'.repeat(MAX / 2)],
-    ['over max code points with astral chars', '😀'.repeat(MAX / 2 + 1)],
+    ['at max code points with astral chars', '😀'.repeat(MAX)],
+    ['over max code points with astral chars', '😀'.repeat(MAX + 1)],
   ];
 
   it.each(CASES)('matches for %s', (_label, input) => {

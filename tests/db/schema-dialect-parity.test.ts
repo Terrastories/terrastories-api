@@ -23,6 +23,7 @@ import {
   pgTable,
   text as pgText,
   integer as pgInteger,
+  bigint as pgBigint,
   boolean as pgBoolean,
   index as pgIndex,
   check as pgCheck,
@@ -64,17 +65,21 @@ function makeDrift(
 }
 
 // ---------------------------------------------------------------------------
-// Column default-kind classification
+// Column default SHAPE classification + canonical literal serialization
 // ---------------------------------------------------------------------------
 //
-// A column's default is exactly one of `none` | `sql` | `app`:
-//   - `app`  when the column carries a JS `$defaultFn` (Drizzle `defaultFn`).
-//   - `sql`  when the column carries ANY Drizzle `default` expression. That is
-//            either a LITERAL primitive (`.default(true)` / `.default(0)` /
-//            `.default('active')` — stored as a raw boolean/number/string, NOT
-//            an object) or a SQL expression object with `queryChunks`
-//            (`.defaultNow()` / `.defaultRandom()`).
-//   - `none` otherwise.
+// `column.default` is not the only automatic-value mechanism, and it has more
+// than one shape. We classify the DEFAULT SURFACE into exactly one of four
+// shapes so that a constant default on one side and a timestamp default on the
+// other can never both bucket to the same coarse kind:
+//   - `app`     when the column carries a JS `$defaultFn` (Drizzle `defaultFn`).
+//   - `none`    when `column.default` is `undefined` / `null` (no default).
+//   - `sqlExpr` when `column.default` is a SQL expression object — an object
+//               with an array `queryChunks` (`.defaultNow()` /
+//               `.defaultRandom()` / `.default(sql\`...\`)`).
+//   - `literal` otherwise: a raw boolean / number / string / array / plain
+//               object (`.default(true)` / `.default(0)` / `.default('active')`
+//               / `.default([])`).
 //
 // Beware: on SQLite, `integer('x').primaryKey()` ALWAYS reports
 // `hasDefault === true` (it is a rowid alias) — `drizzle-orm/sqlite-core/
@@ -82,32 +87,66 @@ function makeDrift(
 // Drizzle representation artifact, NOT a logical default, so it classifies as
 // `none`. Never use `hasDefault` here: the rowid artifact has `default ===
 // undefined`, so classifying on `column.default` alone keeps it at `none`.
-function defaultKind(column: any): 'none' | 'sql' | 'app' {
+type DefaultShape = 'none' | 'literal' | 'sqlExpr' | 'app';
+
+function defaultShape(column: any): DefaultShape {
   if (typeof column.defaultFn === 'function') return 'app';
   const def = column.default;
-  if (def !== undefined && def !== null) return 'sql';
-  return 'none';
+  if (def === undefined || def === null) return 'none';
+  if (typeof def === 'object' && Array.isArray((def as any).queryChunks)) {
+    return 'sqlExpr';
+  }
+  return 'literal';
 }
 
-// A LITERAL default is a raw primitive (boolean/number/string) — NOT a SQL
-// expression object and NOT a `$defaultFn`. Returns a dialect-independent
-// canonical string for comparison, or `undefined` when the column has no
-// literal default (no default, a `$defaultFn`, or a SQL expression object).
-//
-// `JSON.stringify` of the raw primitive keeps types distinct: `1` -> `"1"`,
-// `true` -> `"true"`, `'active'` -> `"\"active\""`, so a pg integer default `1`
-// and a pg boolean default `true` never collide, while a pg boolean `true` and
-// a sqlite boolean `true` compare EQUAL. SQL-expression defaults
+// A canonical, TOTAL (never throws) and type-distinct serialization of a
+// LITERAL default value. Requirements:
+//   - `true` and `1` must NOT compare equal  -> `boolean:true` vs `number:1`.
+//   - a bigint must be representable without throwing -> `bigint:10`
+//     (`JSON.stringify(10n)` throws; we stringify bigints explicitly).
+//   - an array / plain-object literal must be representable -> `json:[]`.
+// The explicit type tag keeps the drift line self-describing.
+function canonicalLiteral(def: any): string {
+  if (def === null) return 'null';
+  switch (typeof def) {
+    case 'boolean':
+      return `boolean:${def}`;
+    case 'number':
+      return `number:${def}`;
+    case 'string':
+      return `string:${def}`;
+    case 'bigint':
+      return `bigint:${def.toString()}`;
+    case 'object': {
+      // Arrays and plain objects. A bigint nested inside is rendered as a
+      // tagged string so stringify never throws.
+      const json = JSON.stringify(def, (_k, v) =>
+        typeof v === 'bigint' ? `bigint:${v.toString()}` : v
+      );
+      return `json:${json}`;
+    }
+    default:
+      return `${typeof def}:${String(def)}`;
+  }
+}
+
+// The canonical literal for a column, or `undefined` when the column has no
+// LITERAL default (shape `none`, `app`, or `sqlExpr`). SQL-expression defaults
 // (`.defaultNow()`, `.defaultRandom()`) are intentionally NOT compared — their
 // SQL text is dialect-specific.
 function literalDefault(column: any): string | undefined {
-  if (typeof column.defaultFn === 'function') return undefined;
-  const def = column.default;
-  if (def === undefined || def === null) return undefined;
-  if (typeof def === 'object' && Array.isArray((def as any).queryChunks)) {
-    return undefined;
-  }
-  return JSON.stringify(def);
+  if (defaultShape(column) !== 'literal') return undefined;
+  return canonicalLiteral(column.default);
+}
+
+// `autoIncrement` is an automatic-value mechanism too. pg expresses it as
+// `serial(...)` (columnType `PgSerial`, `autoIncrement` left undefined) while
+// SQLite expresses it as `integer(...).primaryKey({ autoIncrement: true })`.
+// Both mean "auto-generate the integer key on insert", so we compare the
+// NORMALIZED semantic — a naive presence check would report 15 false drifts.
+function isAutoIncrement(column: any): boolean {
+  if (column.autoIncrement === true) return true;
+  return String(column.columnType ?? '').includes('Serial');
 }
 
 // ---------------------------------------------------------------------------
@@ -261,20 +300,53 @@ function comparePair(table: string, pgConfig: any, sqliteConfig: any): Drift[] {
     if (pgEnum !== liteEnum) {
       drifts.push(makeDrift(table, `${name}.enumValues`, '', pgEnum, liteEnum));
     }
-    const pgDef = defaultKind(pg);
-    const liteDef = defaultKind(lite);
-    if (pgDef !== liteDef) {
-      drifts.push(makeDrift(table, `${name}.default`, '', pgDef, liteDef));
-    } else if (pgDef === 'sql') {
-      // Both sides carry a default. When BOTH are LITERAL primitives, their
-      // values must match too — a kind-only comparison would miss e.g.
-      // pg `.default(true)` vs sqlite `.default(false)` (both `sql`). SQL
-      // expression defaults (`.defaultNow()`, `.defaultRandom()`) have no
-      // comparable literal value and stay kind-only.
+    const pgShape = defaultShape(pg);
+    const liteShape = defaultShape(lite);
+    if (pgShape !== liteShape) {
+      // A `literal` vs `sqlExpr` (or any other shape) difference is real
+      // app-visible semantic drift (SPEC-V2 §8): a constant default on one
+      // side and a timestamp default on the other must be reported.
+      drifts.push(makeDrift(table, `${name}.default`, '', pgShape, liteShape));
+    } else if (pgShape === 'literal') {
+      // Both sides carry a LITERAL default. Their canonical values must match
+      // too — a shape-only comparison would miss e.g. pg `.default(true)` vs
+      // sqlite `.default(false)` (both `literal`).
       const pgLit = literalDefault(pg);
       const liteLit = literalDefault(lite);
-      if (pgLit !== undefined && liteLit !== undefined && pgLit !== liteLit) {
-        drifts.push(makeDrift(table, `${name}.default`, '', pgLit, liteLit));
+      if (pgLit !== liteLit) {
+        drifts.push(makeDrift(table, `${name}.default`, '', pgLit!, liteLit!));
+      }
+    }
+    if (isAutoIncrement(pg) !== isAutoIncrement(lite)) {
+      drifts.push(
+        makeDrift(
+          table,
+          `${name}.autoIncrement`,
+          '',
+          String(isAutoIncrement(pg)),
+          String(isAutoIncrement(lite))
+        )
+      );
+    }
+    // Presence of the other automatic-value / value-constraint mechanisms.
+    // Presence-only: function bodies and SQL text are not comparable.
+    for (const surface of [
+      'onUpdateFn',
+      'generated',
+      'generatedIdentity',
+    ] as const) {
+      const pgHas = pg[surface] !== undefined && pg[surface] !== null;
+      const liteHas = lite[surface] !== undefined && lite[surface] !== null;
+      if (pgHas !== liteHas) {
+        drifts.push(
+          makeDrift(
+            table,
+            `${name}.${surface}`,
+            '',
+            pgHas ? 'present' : '<missing>',
+            liteHas ? 'present' : '<missing>'
+          )
+        );
       }
     }
   }
@@ -403,7 +475,7 @@ const timestampDefaultRule = (drift: Drift): boolean => {
   // timestamp column: both produce "now" via the dialect-appropriate mechanism.
   const m = /^(.*)\.(created_at|updated_at)\.default$/.exec(drift.key);
   if (!m) return false;
-  return /pg=sql sqlite=app$/.test(drift.line);
+  return /pg=sqlExpr sqlite=app$/.test(drift.line);
 };
 
 const KNOWN_DIFFERENCES: KnownDifference[] = [
@@ -424,7 +496,7 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
   {
     id: 'files.created_at.default',
     reason:
-      'pg default kind none (NOT NULL, no default; caller must supply) vs sqlite app ($defaultFn). Fix is a JS-only $defaultFn on the pg column while keeping PG column_default IS NULL (required by scripts/test-postgres-migration-regressions.ts).',
+      'pg default shape none (NOT NULL, no default; caller must supply) vs sqlite app ($defaultFn). Fix is a JS-only $defaultFn on the pg column while keeping PG column_default IS NULL (required by scripts/test-postgres-migration-regressions.ts).',
     issue: '#192',
     match: (d) => d.key === 'files.created_at.default',
   },
@@ -438,7 +510,7 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
   {
     id: 'files.id.default',
     reason:
-      'pg default kind sql (uuid defaultRandom()) vs sqlite app (JS $defaultFn UUID). Same class as the timestamp defaults. Separately, the sqlite variant builds the UUID from Math.random() (src/db/schema/files.ts) instead of a CSPRNG — a known weakness tracked for a later slice, not this task.',
+      'pg default shape sqlExpr (uuid defaultRandom()) vs sqlite app (JS $defaultFn UUID). Same class as the timestamp defaults. Separately, the sqlite variant builds the UUID from Math.random() (src/db/schema/files.ts) instead of a CSPRNG — a known weakness tracked for a later slice, not this task.',
     issue: '#192',
     match: (d) => d.key === 'files.id.default',
   },
@@ -579,7 +651,7 @@ describe('schema dialect parity (#192)', () => {
       expect(column).toBeDefined();
       expect(column!.hasDefault).toBe(true);
       expect(column!.default).toBeUndefined();
-      expect(defaultKind(column)).toBe('none');
+      expect(defaultShape(column)).toBe('none');
     }
   });
 });
@@ -728,7 +800,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
     );
     expect(
       drifts.some(
-        (d) => d.key === 'neg.a.default' && /pg=sql sqlite=none/.test(d.line)
+        (d) =>
+          d.key === 'neg.a.default' && /pg=literal sqlite=none/.test(d.line)
       )
     ).toBe(true);
   });
@@ -745,7 +818,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
     );
     expect(
       drifts.some(
-        (d) => d.key === 'neg.a.default' && /pg=none sqlite=sql/.test(d.line)
+        (d) =>
+          d.key === 'neg.a.default' && /pg=none sqlite=literal/.test(d.line)
       )
     ).toBe(true);
   });
@@ -764,7 +838,9 @@ describe('schema dialect parity comparator (negative controls)', () => {
     );
     expect(
       drifts.some(
-        (d) => d.key === 'neg.a.default' && /pg=true sqlite=false/.test(d.line)
+        (d) =>
+          d.key === 'neg.a.default' &&
+          /pg=boolean:true sqlite=boolean:false/.test(d.line)
       )
     ).toBe(true);
   });
@@ -784,7 +860,9 @@ describe('schema dialect parity comparator (negative controls)', () => {
     // must be present too with the distinct stringified values.
     expect(
       drifts.some(
-        (d) => d.key === 'neg.a.default' && /pg=1 sqlite=true/.test(d.line)
+        (d) =>
+          d.key === 'neg.a.default' &&
+          /pg=number:1 sqlite=boolean:true/.test(d.line)
       )
     ).toBe(true);
   });
@@ -809,7 +887,151 @@ describe('schema dialect parity comparator (negative controls)', () => {
     ).toBe(true);
     expect(
       drifts.some(
-        (d) => d.key === 'neg.a.default' && /pg=none sqlite=sql/.test(d.line)
+        (d) =>
+          d.key === 'neg.a.default' && /pg=none sqlite=literal/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects a pg LITERAL default vs a sqlite SQL-expression default (item 1)', () => {
+    // The core bug this slice closes: a constant default on one side and a
+    // timestamp/expression default on the other. Under the OLD 3-value bucket
+    // both classified `sql` and NO drift was reported. Under the 4-value shape
+    // they are `literal` vs `sqlExpr` and MUST be detected.
+    const pg = pgTable('neg_lit_vs_expr', { a: pgBoolean('a').default(true) });
+    const lite = sqliteTable('neg_lit_vs_expr', {
+      a: sqliteText('a').default(sql`'now'`),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key === 'neg.a.default' && /pg=literal sqlite=sqlExpr/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects a sqlite LITERAL default vs a pg SQL-expression default (item 1 mirror)', () => {
+    const pg = pgTable('neg_expr_vs_lit', {
+      a: pgText('a').default(sql`'now'`),
+    });
+    const lite = sqliteTable('neg_expr_vs_lit', {
+      a: sqliteInteger('a').default(0),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key === 'neg.a.default' && /pg=sqlExpr sqlite=literal/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects a bigint literal default and does NOT throw (item 2)', () => {
+    // `JSON.stringify(10n)` throws; the canonical serializer must be total.
+    // Both sides are literal so the value comparison (and bigint canonical-
+    // ization) actually runs. `bigint:10` vs `number:10` must be distinct.
+    const pg = pgTable('neg_bigint', {
+      a: pgBigint('a', { mode: 'bigint' }).default(10n),
+    });
+    const lite = sqliteTable('neg_bigint', {
+      a: sqliteInteger('a').default(10),
+    });
+    let drifts: ReturnType<typeof comparePair>;
+    expect(() => {
+      drifts = comparePair('neg', pgTableConfig(pg), sqliteTableConfig(lite));
+    }).not.toThrow();
+    expect(
+      drifts!.some(
+        (d) =>
+          d.key === 'neg.a.default' &&
+          /pg=bigint:10 sqlite=number:10/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects an array literal default present on pg but absent on sqlite (item 2)', () => {
+    const pg = pgTable('neg_arr', { a: pgText('a').array().default([]) });
+    const lite = sqliteTable('neg_arr', { a: sqliteText('a') });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key === 'neg.a.default' && /pg=literal sqlite=none/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects $onUpdateFn present on pg but absent on sqlite (item 3)', () => {
+    const pg = pgTable('neg_onupdate', {
+      a: pgText('a').$onUpdateFn(() => 'x'),
+    });
+    const lite = sqliteTable('neg_onupdate', { a: sqliteText('a') });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key === 'neg.a.onUpdateFn' &&
+          /pg=present sqlite=<missing>/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects a generated column present on one side only (item 3)', () => {
+    const pg = pgTable('neg_generated', {
+      a: pgText('a'),
+      b: pgText('b').generatedAlwaysAs(sql`'x'`),
+    });
+    const lite = sqliteTable('neg_generated', {
+      a: sqliteText('a'),
+      b: sqliteText('b'),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key === 'neg.b.generated' &&
+          /pg=present sqlite=<missing>/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects an autoIncrement (serial vs plain integer) difference (item 3)', () => {
+    // pg `serial` auto-generates; a plain sqlite integer does not. The
+    // normalized semantic must surface the mismatch.
+    const pg = pgTable('neg_autoinc', { a: pgInteger('a').primaryKey() });
+    const lite = sqliteTable('neg_autoinc', {
+      a: sqliteInteger('a').primaryKey({ autoIncrement: true }),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key === 'neg.a.autoIncrement' && /pg=false sqlite=true/.test(d.line)
       )
     ).toBe(true);
   });

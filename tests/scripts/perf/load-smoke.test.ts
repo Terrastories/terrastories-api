@@ -96,6 +96,27 @@ describe('perf load smoke', () => {
     expect(readFive.statusCounts).toMatchObject({ 200: 2 });
   });
 
+  it('warms the write route but keeps the measured read set identical across --warmup 0/5/10', async () => {
+    const zero = await runLoad({ iterations: 2, concurrency: 2, warmup: 0 });
+    const five = await runLoad({ iterations: 2, concurrency: 2, warmup: 5 });
+    const ten = await runLoad({ iterations: 2, concurrency: 2, warmup: 10 });
+
+    // The write route IS exercised during warm-up: a non-zero warm-up issues
+    // write requests, and `--warmup 0` issues none. This is an observable
+    // counter, not a timing inference.
+    expect(zero.warmupWrites).toBe(0);
+    expect(five.warmupWrites).toBe(5);
+    expect(ten.warmupWrites).toBe(10);
+    expect(five.warmupWrites).toBeGreaterThan(0);
+
+    // The measured read set is exactly the seeded set — same non-empty ids, in
+    // the same order — for every warm-up value (not merely the same count).
+    expect(zero.measuredStoryIds.length).toBe(SEEDED_STORY_COUNT);
+    expect(five.measuredStoryIds).toEqual(zero.measuredStoryIds);
+    expect(ten.measuredStoryIds).toEqual(zero.measuredStoryIds);
+    expect(new Set(zero.measuredStoryIds).size).toBe(SEEDED_STORY_COUNT);
+  });
+
   it('login scenario expects only 200 and classifies a 401 as unexpected', () => {
     const login = scenarios.find((s) => s.name === 'login')!;
     expect(login.expectedStatuses).toEqual([200]);

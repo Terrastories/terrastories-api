@@ -32,11 +32,12 @@ import {
  *
  * The load harness must measure the SAME read workload regardless of `--warmup`.
  * Stories are therefore seeded here as a constant baseline BEFORE the warm-up
- * loop, and the warm-up loop never runs the `story-write` scenario (see
- * `scripts/perf/load.ts`), so warm-up can never grow the dataset the measured
- * `story-read` sees. Keep this at or below the default page limit (10, see
- * `DEFAULT_PUBLIC_PAGE_LIMIT`) so a single unpaginated `GET /v2/stories` returns
- * the whole seeded set.
+ * loop. The warm-up loop DOES exercise the `story-write` route (so the first
+ * measured write is not cold), but `scripts/perf/load.ts` deletes the stories
+ * warm-up created before the measured phase, so warm-up can never grow the
+ * dataset the measured `story-read` sees. Keep this at or below the default
+ * page limit (10, see `DEFAULT_PUBLIC_PAGE_LIMIT`) so a single unpaginated
+ * `GET /v2/stories` returns the whole seeded set.
  */
 export const SEEDED_STORY_COUNT = 10;
 

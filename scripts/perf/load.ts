@@ -12,12 +12,14 @@
  * CPU/memory) to stdout. Exits non-zero ONLY when `--enforce` is passed AND a
  * threshold breaks; thresholds are not enforced in CI yet.
  */
+import { notInArray } from 'drizzle-orm';
 import { execSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import {
   createSqliteAppHarness,
   SEEDED_STORY_COUNT,
 } from './lib/sqlite-app.js';
+import { storiesSqlite } from '../../src/db/schema/stories.js';
 import {
   resourceDelta,
   resourceSnapshot,
@@ -76,6 +78,20 @@ export interface LoadReport {
    * percentiles are comparable across runs.
    */
   seededStories: number;
+  /**
+   * Number of `story-write` requests issued during the (unmeasured) warm-up
+   * phase. `0` when `--warmup 0`. A non-zero value proves the write route was
+   * exercised before the measured phase, so the first measured `story-write`
+   * request never pays cold-start cost.
+   */
+  warmupWrites: number;
+  /**
+   * Ids of the stories the FIRST measured `story-read` request returned, in the
+   * order the route returned them. Warm-up writes are removed before the
+   * measured phase (see `runLoad`), so this is exactly the seeded dataset and
+   * is identical for every `--warmup` value.
+   */
+  measuredStoryIds: number[];
   scenarios: ScenarioSummary[];
   resources: { cpu: ResourceSnapshot; memory: ResourceSnapshot };
   breaches: Breach[];
@@ -93,15 +109,31 @@ function gitSha(): string {
   }
 }
 
+/**
+ * Pull the ordered story ids out of a `GET /v2/stories` response body
+ * (`{ data: { stories: [{ id, ... }] }, meta }`). Returns `[]` for any shape
+ * that does not match, so a capture never throws inside the measured loop.
+ */
+function extractStoryIds(body: unknown): number[] {
+  const stories = (body as { data?: { stories?: unknown } } | undefined)?.data
+    ?.stories;
+  if (!Array.isArray(stories)) return [];
+  return stories
+    .map((story) => (story as { id?: unknown } | undefined)?.id)
+    .filter((id): id is number => typeof id === 'number');
+}
+
 /** Run one scenario's `total` requests across `concurrency` parallel loops. */
 async function runScenario(
   ctx: HarnessContext,
   scenario: Scenario,
   total: number,
-  concurrency: number
+  concurrency: number,
+  onFirstResponse?: (body: unknown) => void
 ): Promise<{ summary: SampleSummary; concurrency: number }> {
   const samples: Sample[] = [];
   let next = 0;
+  let captured = false;
   const started = performance.now();
   const worker = async () => {
     for (;;) {
@@ -116,7 +148,17 @@ async function runScenario(
       });
       const durationMs = performance.now() - requestStarted;
       // Drain the body so keep-alive and timing reflect a full round-trip.
-      await response.arrayBuffer();
+      const buffer = await response.arrayBuffer();
+      // Capture the first measured response body for observability (all
+      // `story-read` responses are identical, so any first sample is the set).
+      if (onFirstResponse && !captured) {
+        captured = true;
+        try {
+          onFirstResponse(JSON.parse(new TextDecoder().decode(buffer)));
+        } catch {
+          // A non-JSON body just means nothing to capture; never fail the run.
+        }
+      }
       samples.push({ status: response.status, durationMs });
     }
   };
@@ -179,12 +221,16 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
 
   try {
     // Warm-up: not measured, just primes the JIT, the pool and SQLite pages.
-    // It must NOT change the dataset the measured scenarios read: the
-    // `story-write` scenario is skipped here so the seeded story set (see
-    // SEEDED_STORY_COUNT) stays constant and `story-read` measures the same
-    // workload for `--warmup 0` and `--warmup 10` alike.
+    // It DOES exercise the `story-write` route (so the first measured write is
+    // not paying cold-start cost), but the stories it creates are removed again
+    // before the measured phase (see below). That keeps the dataset the
+    // measured `story-read` sees EXACTLY the seeded set (SEEDED_STORY_COUNT)
+    // for every `--warmup` value, so read percentiles stay comparable.
+    const seededIds = (
+      await harness.db.select({ id: storiesSqlite.id }).from(storiesSqlite)
+    ).map((row) => row.id);
+    let warmupWrites = 0;
     for (const scenario of scenarios) {
-      if (scenario.name === 'story-write') continue;
       for (let i = 0; i < warmup; i++) {
         const request = scenario.buildRequest(ctx, i);
         const response = await ctx.request(request.path, {
@@ -193,19 +239,34 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
           body: request.body,
         });
         await response.arrayBuffer();
+        if (scenario.name === 'story-write') warmupWrites += 1;
       }
+    }
+    // Approach (c): drop every story the warm-up created so the measured read
+    // set is exactly the seeded dataset again. `seededIds` is non-empty (the
+    // harness always seeds SEEDED_STORY_COUNT stories), so `notInArray` is safe.
+    if (warmupWrites > 0 && seededIds.length > 0) {
+      await harness.db
+        .delete(storiesSqlite)
+        .where(notInArray(storiesSqlite.id, seededIds));
     }
 
     const cpuStart = resourceSnapshot();
     const results: ScenarioResult[] = [];
     const summaries: ScenarioSummary[] = [];
+    let measuredStoryIds: number[] = [];
     for (const scenario of scenarios) {
       const effective = Math.min(concurrency, scenario.maxConcurrency);
       const { summary, concurrency: used } = await runScenario(
         ctx,
         scenario,
         iterations,
-        effective
+        effective,
+        scenario.name === 'story-read'
+          ? (body) => {
+              measuredStoryIds = extractStoryIds(body);
+            }
+          : undefined
       );
       summaries.push({
         name: scenario.name,
@@ -244,6 +305,8 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
       concurrency,
       warmup,
       seededStories: SEEDED_STORY_COUNT,
+      warmupWrites,
+      measuredStoryIds,
       scenarios: summaries,
       resources: {
         cpu: resourceDelta(cpuStart, cpuEnd),

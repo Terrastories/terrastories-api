@@ -13,7 +13,8 @@
     "scripts/openapi/**/*",
     "scripts/perf/**/*",
     "tests/openapi/**/*",
-    "tests/scripts/perf/**/*"
+    "tests/scripts/perf/**/*",
+    "tests/db/schema-dialect-parity.test.ts"
   ],
   "exclude": ["node_modules", "dist"]
 }

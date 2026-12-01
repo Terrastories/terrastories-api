@@ -790,7 +790,14 @@ export function validateDescriptionForWrite(
     );
   }
 
-  const plainText = descriptionPlainText(html);
+  // When the sanitiser took its plain-text fast path, the input contains no
+  // markup or character entities, so the plain-text projection is `html`
+  // itself (already length-checked above). Skip the parse5/HAST projection
+  // parser entirely; the decision mirrors `runSanitiser`'s predicate exactly.
+  const plainText =
+    !changed && html === input && isPlainTextDescription(input)
+      ? (html as PlainText)
+      : descriptionPlainText(html);
   return { html, plainText, changed };
 }
 

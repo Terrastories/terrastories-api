@@ -127,6 +127,22 @@ Owner decision and any payment method change: **REQUIRES HUMAN APPROVAL**. Recor
 
 Upload routes must stay within the Free CPU budget (about 10 ms per invocation). If section 5 measurements fail, the options are Workers Paid or a design change; either needs approval. The Workers Paid switch plan (triggers, config, cost, rollback) is in [`WORKERS-PAID-PROFILE.md`](WORKERS-PAID-PROFILE.md); the operator checklist is under [Workers Paid go-live](#workers-paid-go-live) in section 5.
 
+### C. Capacity envelopes
+
+Recorded 2026-12-01, before benchmarking. The offline harness `npm run perf:load:sqlite` (`scripts/perf/load.ts`, scenarios `scripts/perf/scenarios/v1.ts`, thresholds `scripts/perf/thresholds.ts`) runs in-process on Node+SQLite with no network or staging and writes a JSON report. It exits non-zero only with `--enforce`, which CI does not pass yet. Node numbers are proposals; throughput floors and the field-kit hardware owner are TBD. The Workers rows restate section 5 / `SPEC-V2.md` §12.
+
+| Profile         | Scenario             | p95    | p99                | Unexpected errors | Budget                                                          |
+| --------------- | -------------------- | ------ | ------------------ | ----------------- | --------------------------------------------------------------- |
+| Node+SQLite     | reads                | 50 ms  | 150 ms             | 0%                | memory <= 512 MB; field-kit HW: owner TBD                       |
+| Node+SQLite     | story write          | 100 ms | 300 ms             | 0%                | same                                                            |
+| Node+SQLite     | login/password       | 500 ms | 1000 ms            | 0% (429 separate) | —                                                               |
+| Node+PostgreSQL | same                 | same   | same               | 0%                | memory <= 1 GB; pool size                                       |
+| Workers Free    | all                  | —      | CPU<10 ms, no 1102 | 0%                | 128 MB, D1 500 MB, 100k writes/day                              |
+| Workers Paid    | routes+crons         | —      | CPU< half limit    | no CPU-limit hits | [`WORKERS-PAID-PROFILE.md`](WORKERS-PAID-PROFILE.md)            |
+| All             | upload/bundle/export | owner  | owner              | 0%                | [`src/shared/export-policy.ts`](../src/shared/export-policy.ts) |
+
+A login `429` from the auth throttle is an EXPECTED status, counted apart from errors; the harness never bypasses it with `X-Forwarded-For`.
+
 ## 5. Go/no-go checklist
 
 All must be true on the final rehearsal, with evidence attached. A single NO is a NO-GO. One exception: on Workers Paid with claim option (a), the claim evidence is checked inside the window, before the traffic switch (section 7 step 7).

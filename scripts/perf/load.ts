@@ -35,6 +35,13 @@ import {
   type ScenarioResult,
 } from './thresholds.js';
 
+/**
+ * The only profile this slice can actually run. The report's `profile` field
+ * and the threshold lookup are BOTH bound to this constant, so a user-supplied
+ * `--profile` label can never diverge from what actually executed.
+ */
+export const SUPPORTED_PROFILE = 'node-sqlite';
+
 export interface LoadOptions {
   profile?: string;
   iterations?: number;
@@ -112,12 +119,45 @@ async function runScenario(
   };
 }
 
+/** A provided CLI option is invalid if it is not a finite integer >= min. */
+function isInvalidInteger(value: number | undefined, min: number): boolean {
+  if (value === undefined) return false; // not provided -> default applies
+  return !Number.isFinite(value) || !Number.isInteger(value) || value < min;
+}
+
+/**
+ * Validate every numeric option BEFORE any fixture/app is built. A NaN, 0,
+ * negative or non-integer must never reach the runner (it would create zero
+ * workers/iterations and produce null percentiles + a 0% error rate that looks
+ * like a pass). Throws a clear error the CLI turns into a non-zero exit.
+ */
+function validateOptions(options: LoadOptions): void {
+  if (isInvalidInteger(options.iterations, 1))
+    throw new Error(
+      `invalid --iterations: expected an integer >= 1, got ${String(options.iterations)}`
+    );
+  if (isInvalidInteger(options.concurrency, 1))
+    throw new Error(
+      `invalid --concurrency: expected an integer >= 1, got ${String(options.concurrency)}`
+    );
+  if (isInvalidInteger(options.warmup, 0))
+    throw new Error(
+      `invalid --warmup: expected an integer >= 0, got ${String(options.warmup)}`
+    );
+  if (options.profile !== undefined && options.profile !== SUPPORTED_PROFILE)
+    throw new Error(
+      `unsupported --profile "${options.profile}": this slice only supports "${SUPPORTED_PROFILE}"`
+    );
+}
+
 /** Execute the full warm-up + measured load and return the JSON report. */
 export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
-  const iterations = Math.max(1, Math.floor(options.iterations ?? 50));
-  const concurrency = Math.max(1, Math.floor(options.concurrency ?? 4));
-  const warmup = Math.max(0, Math.floor(options.warmup ?? 10));
-  const profile = options.profile ?? 'node-sqlite';
+  validateOptions(options);
+  const iterations = options.iterations ?? 50;
+  const concurrency = options.concurrency ?? 4;
+  const warmup = options.warmup ?? 10;
+  // Bound to the one profile that actually ran; never a user-supplied label.
+  const profile = SUPPORTED_PROFILE;
 
   const harness = await createSqliteAppHarness();
   const ctx: HarnessContext = {
@@ -169,6 +209,15 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
       });
     }
     const cpuEnd = resourceSnapshot();
+
+    // Defensive: a zero-iteration/zero-worker run would yield null percentiles
+    // and a 0% error rate that looks like a pass. Validation above prevents it;
+    // assert it here too so no such report can ever be emitted.
+    for (const summary of summaries)
+      if (summary.count < 1 || summary.duration === null)
+        throw new Error(
+          `scenario ${summary.name} produced no samples; refusing to emit a pass-like report`
+        );
 
     return {
       scenarioVersion: SCENARIO_VERSION,
@@ -230,6 +279,9 @@ function parseArgs(argv: readonly string[]): LoadOptions {
 
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2));
+  // Validate before building the fixture/app so an invalid numeric option or an
+  // unsupported profile exits non-zero WITHOUT running any load.
+  validateOptions(options);
   const report = await runLoad(options);
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   if (options.enforce && report.breaches.length > 0) process.exitCode = 1;
@@ -237,7 +289,7 @@ async function main(): Promise<void> {
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   main().catch((error: unknown) => {
-    console.error(error);
+    console.error(error instanceof Error ? error.message : error);
     process.exitCode = 1;
   });
 }

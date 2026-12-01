@@ -10,5 +10,10 @@
  * by the orphan sweep, and `ORPHAN_SWEEP_PAUSED` deliberately does not pause
  * them (it is the storage-restore hold for byte deletion). Rows beyond the
  * cap wait for the next hourly tick.
+ *
+ * The unreferenced-file sweep (`maintenance-sweeps.ts`, #326) borrows the
+ * same cap on Node as `UNREFERENCED_FILE_SWEEP_LIMIT`, but it is not one of
+ * these three jobs: each row it removes is a storage delete, so Workers
+ * gives it its own smaller limit and the restore hold pauses it.
  */
 export const MAINTENANCE_SWEEP_ROW_LIMIT = 500;

@@ -93,6 +93,16 @@ const sha256Hex = (bytes: Uint8Array) =>
 const MISSING_ID = '4d1e0000-0000-4000-8000-00000000dead';
 const NOT_FOUND = { error: 'Not found' };
 
+/** #326: a media cell names an upload that was reclaimed before the preview kept it. */
+const NAMED_FILE_UNAVAILABLE = {
+  error:
+    'A media file referenced in the CSV is no longer available. Upload it again and start a new preview.',
+  code: 'import_referenced_media_unavailable',
+};
+
+/** Past every upload's age: a sweep under it considers retention only. */
+const SWEEP_OLDER_THAN = new Date('2030-01-01T00:00:00.000Z');
+
 /**
  * Two media filenames that differ as sent and once sanitized, but that the
  * staged-media resolver knows under one name (#282): the upload sanitizer
@@ -933,6 +943,186 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
       totalAttachmentRefs: 1,
     });
   });
+
+  it('keeps an unattached upload that a preview names by UUID without listing it, and reclaims it once that preview is discarded (#326)', async () => {
+    // The same existing-file reference for an upload nothing has attached:
+    // the uploader's own staging upload.
+    const namedId = await stageMedia(cookies.editor, 'named-pic.png');
+    const res = await postPreview(app, {
+      cookie: cookies.editor,
+      csvText: `name,photo\nNamed Place,${namedId}\n`,
+      fields: { kind: 'places' },
+    });
+    expect(res.status).toBe(201);
+    const data = ImportManifestDetailResponseSchema.parse(
+      await res.json()
+    ).data;
+    const [manifestRow] = await db
+      .select({
+        stagedFileIds: tables.importManifests.stagedFileIds,
+        normalizedRows: tables.importManifests.normalizedRows,
+      })
+      .from(tables.importManifests)
+      .where(eq(tables.importManifests.id, data.id));
+    // The preview keeps this upload through its normalized rows alone: it is
+    // neither declared staged media nor attached, so no relation names it.
+    expect(manifestRow!.stagedFileIds).toEqual([]);
+    expect(JSON.stringify(manifestRow!.normalizedRows).includes(namedId)).toBe(
+      true
+    );
+    const namedKey = (await fileRow(namedId))?.storageKey!;
+    expect(memStore.has(namedKey)).toBe(true);
+
+    // Positive control: an upload of the same age that no preview names.
+    const unheldId = await stageMedia(cookies.editor, 'unheld-pic.png');
+    const unheldKey = (await fileRow(unheldId))?.storageKey!;
+    const olderThan = new Date('2030-01-01T00:00:00.000Z');
+
+    // Past the retention window, the unreferenced-file sweep reclaims the
+    // upload no preview holds and leaves the named one, row and bytes.
+    expect(
+      await cleanup.sweepUnreferencedFiles({
+        fileIds: [namedId, unheldId],
+        olderThan,
+      })
+    ).toEqual({ deletedCount: 1, failedCount: 0 });
+    expect(await fileRow(unheldId)).toBeUndefined();
+    expect(memStore.has(unheldKey)).toBe(false);
+    expect((await fileRow(namedId))?.isActive).toBe(true);
+    expect(memStore.has(namedKey)).toBe(true);
+
+    // Discarding the preview ends its hold: the next sweep reclaims the
+    // upload with its bytes.
+    const discarded = await app.request(`${API_ORIGIN}/v2/imports/${data.id}`, {
+      method: 'DELETE',
+      headers: { cookie: cookies.editor, origin: CLIENT_ORIGIN },
+    });
+    expect(discarded.status).toBe(200);
+    expect(await fileRow(namedId)).toBeDefined();
+    expect(memStore.has(namedKey)).toBe(true);
+    expect(
+      await cleanup.sweepUnreferencedFiles({ fileIds: [namedId], olderThan })
+    ).toEqual({ deletedCount: 1, failedCount: 0 });
+    expect(await fileRow(namedId)).toBeUndefined();
+    expect(memStore.has(namedKey)).toBe(false);
+  });
+
+  // The other side of that hold. A preview resolves and authorizes the upload
+  // a media cell names by UUID before it uploads its source CSV, and persists
+  // its rows later. Until the manifest exists nothing names the upload, so in
+  // between the unreferenced-file sweep takes an unattached one, row and
+  // bytes. The sweep is placed after the preview's last read of the upload:
+  // only the write itself can notice, and it must refuse, or the preview
+  // opens on a reference nothing can resolve.
+  it('refuses a preview that names an upload the unreferenced-file sweep reclaimed before the preview was persisted (#326)', async () => {
+    const namedId = await stageMedia(cookies.editor, 'swept-pic.png');
+    const namedKey = (await fileRow(namedId))?.storageKey!;
+    const authorizeReuse = MediaWritesRepository.prototype.authorizeAttachReuse;
+    let swept: Promise<{ deletedCount: number; failedCount: number }>;
+    let afterSweep: Awaited<ReturnType<typeof snapshotState>>;
+    const reuse = vi
+      .spyOn(MediaWritesRepository.prototype, 'authorizeAttachReuse')
+      .mockImplementation(async function (this: MediaWritesRepository, input) {
+        const verdict = await authorizeReuse.call(this, input);
+        // Fires once, for the named upload.
+        if (input.file.id === namedId && !swept) {
+          swept = cleanup.sweepUnreferencedFiles({
+            fileIds: [namedId],
+            olderThan: SWEEP_OLDER_THAN,
+          });
+          await swept;
+          afterSweep = await snapshotState();
+        }
+        return verdict;
+      });
+    let preview: Response;
+    try {
+      preview = await postPreview(app, {
+        cookie: cookies.editor,
+        csvText: `name,photo\nSwept Place,${namedId}\n`,
+        fields: { kind: 'places' },
+      });
+    } finally {
+      reuse.mockRestore();
+    }
+
+    // The sweep did take the upload, row and bytes: nothing held it yet.
+    expect(await swept!).toEqual({ deletedCount: 1, failedCount: 0 });
+    expect(await fileRow(namedId)).toBeUndefined();
+    expect(memStore.has(namedKey)).toBe(false);
+
+    // The preview was refused and told to upload the file again ...
+    expect(preview!.status).toBe(409);
+    expect(await preview!.json()).toEqual(NAMED_FILE_UNAVAILABLE);
+
+    // ... and nothing of it was persisted: no manifest, no source CSV row,
+    // no audit entry, and no stored bytes beyond what the sweep left.
+    expect(await snapshotState()).toEqual(afterSweep!);
+  });
+
+  // The same refusal for an upload that is still there but no longer an
+  // existing file this preview may name: another preview claimed it, or it
+  // was restricted, after this preview resolved it.
+  it.each([
+    ['held by another preview', false],
+    ['restricted', true],
+  ] as const)(
+    'refuses a preview that names an upload that was %s before the preview was persisted (#326)',
+    async (_changed, restrict) => {
+      const namedId = await stageMedia(cookies.editor, 'changed-pic.png');
+      const authorizeReuse =
+        MediaWritesRepository.prototype.authorizeAttachReuse;
+      let fired = false;
+      let afterChange: Awaited<ReturnType<typeof snapshotState>>;
+      const reuse = vi
+        .spyOn(MediaWritesRepository.prototype, 'authorizeAttachReuse')
+        .mockImplementation(async function (
+          this: MediaWritesRepository,
+          input
+        ) {
+          const verdict = await authorizeReuse.call(this, input);
+          // Fires once, for the named upload.
+          if (input.file.id === namedId && !fired) {
+            fired = true;
+            if (restrict) {
+              await db
+                .update(tables.files)
+                .set({
+                  culturalRestrictions: JSON.stringify({
+                    accessLevel: 'family',
+                  }),
+                })
+                .where(eq(tables.files.id, namedId));
+            } else {
+              // A second preview lists the upload, which it then holds.
+              const holding = await postPreview(app, {
+                cookie: cookies.editor,
+                csvText: `name,photo\nHolding Place,${namedId}\n`,
+                fields: { kind: 'places', ...declared([namedId]) },
+              });
+              expect(holding.status).toBe(201);
+            }
+            afterChange = await snapshotState();
+          }
+          return verdict;
+        });
+      let preview: Response;
+      try {
+        preview = await postPreview(app, {
+          cookie: cookies.editor,
+          csvText: `name,photo\nChanged Place,${namedId}\n`,
+          fields: { kind: 'places' },
+        });
+      } finally {
+        reuse.mockRestore();
+      }
+
+      expect(preview!.status).toBe(409);
+      expect(await preview!.json()).toEqual(NAMED_FILE_UNAVAILABLE);
+      // The other preview's hold, or the restriction, is exactly as it was.
+      expect(await snapshotState()).toEqual(afterChange!);
+    }
+  );
 
   it('answers the same 404 for a missing id and for an upload deleted before the preview', async () => {
     const missing = await postPreview(app, {
@@ -2662,6 +2852,115 @@ describe('POST /v2/imports/preview staged media on the D1 batch path (#282)', ()
       expect(d1Mem.store.size).toBe(
         keysWithUploads + MAX_OPEN_IMPORT_PREVIEWS_PER_COMMUNITY
       );
+    } finally {
+      d1.sqlite.close();
+    }
+  });
+
+  it('keeps an unattached upload that a preview names by UUID without listing it, and reclaims it once that preview is discarded (#326)', async () => {
+    // The preview's normalized rows are what the sweep reads, on the D1 batch
+    // path too: the D1 branch deletes in a batch with its surviving-row
+    // lookup, and must keep the upload while the preview is open.
+    const { d1, d1Tables, d1Mem, d1App, cookie } = await setupD1App();
+    try {
+      const namedId = await stageOnD1(d1App, cookie, 'named-pic.png');
+      const preview = await postPreview(d1App, {
+        cookie,
+        csvText: `name,photo\nNamed Place,${namedId}\n`,
+        fields: { kind: 'places' },
+      });
+      expect(preview.status).toBe(201);
+      const namedKey = `communities/1/media/${namedId}`;
+      expect(d1Mem.store.has(namedKey)).toBe(true);
+      const unheldId = await stageOnD1(d1App, cookie, 'unheld-pic.png');
+      const unheldKey = `communities/1/media/${unheldId}`;
+      const cleanup = new MediaCleanupCoordinator(d1.db, d1Mem.storage);
+      const olderThan = new Date('2030-01-01T00:00:00.000Z');
+      const fileRow = async (fileId: string) =>
+        (
+          await d1.db
+            .select({ id: d1Tables.files.id })
+            .from(d1Tables.files)
+            .where(eq(d1Tables.files.id, fileId))
+        )[0];
+
+      expect(
+        await cleanup.sweepUnreferencedFiles({
+          fileIds: [namedId, unheldId],
+          olderThan,
+        })
+      ).toEqual({ deletedCount: 1, failedCount: 0 });
+      expect(await fileRow(unheldId)).toBeUndefined();
+      expect(d1Mem.store.has(unheldKey)).toBe(false);
+      expect(await fileRow(namedId)).toBeDefined();
+      expect(d1Mem.store.has(namedKey)).toBe(true);
+
+      const data = ImportManifestDetailResponseSchema.parse(
+        await preview.json()
+      ).data;
+      const discarded = await d1App.request(
+        `${API_ORIGIN}/v2/imports/${data.id}`,
+        {
+          method: 'DELETE',
+          headers: { cookie, origin: CLIENT_ORIGIN },
+        }
+      );
+      expect(discarded.status).toBe(200);
+      expect(await fileRow(namedId)).toBeDefined();
+      expect(
+        await cleanup.sweepUnreferencedFiles({ fileIds: [namedId], olderThan })
+      ).toEqual({ deletedCount: 1, failedCount: 0 });
+      expect(await fileRow(namedId)).toBeUndefined();
+      expect(d1Mem.store.has(namedKey)).toBe(false);
+    } finally {
+      d1.sqlite.close();
+    }
+  });
+
+  // The other side of that hold. A preview resolves the upload a media cell
+  // names by UUID before its batch runs, and no manifest names the upload
+  // until the batch commits: the unreferenced-file sweep takes an unattached
+  // one in between. A statement that matches no row is no error in a D1
+  // batch, so the refusal has to come from the batch's own guard: the sweep
+  // runs after the preview's last read and before the batch.
+  it('writes nothing and answers 409 when the sweep reclaims an upload the preview names before the preview’s batch (#326)', async () => {
+    const context = await setupD1AppWithBatchMutation();
+    const { d1, d1Mem, d1App, cookie, state, beforePreviewBatch } = context;
+    try {
+      const namedId = await stageOnD1(d1App, cookie, 'swept-pic.png');
+      const namedKey = `communities/1/media/${namedId}`;
+      const keysWithUploads = d1Mem.store.size;
+      beforePreviewBatch(async () => {
+        expect(
+          await new MediaCleanupCoordinator(
+            d1.db,
+            d1Mem.storage
+          ).sweepUnreferencedFiles({
+            fileIds: [namedId],
+            olderThan: SWEEP_OLDER_THAN,
+          })
+        ).toEqual({ deletedCount: 1, failedCount: 0 });
+      });
+
+      const preview = await postPreview(d1App, {
+        cookie,
+        csvText: `name,photo\nSwept Place,${namedId}\n`,
+        fields: { kind: 'places' },
+      });
+      expect(state.mutated).toBe(true);
+      expect(preview.status).toBe(409);
+      expect(await preview.json()).toEqual(NAMED_FILE_UNAVAILABLE);
+
+      // The sweep took the upload with its bytes, and the preview persisted
+      // nothing that names it: no source CSV row, manifest or audit entry.
+      expect(d1Mem.store.has(namedKey)).toBe(false);
+      expect(await previewWrites(context)).toEqual({
+        csvRows: [],
+        manifests: [],
+        audits: [],
+      });
+      // The preview's own source CSV bytes were not kept either.
+      expect(d1Mem.store.size).toBe(keysWithUploads - 1);
     } finally {
       d1.sqlite.close();
     }

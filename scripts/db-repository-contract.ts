@@ -5,6 +5,8 @@
  * same application-level behavior.
  */
 import assert from 'node:assert/strict';
+import type { CreatePreviewManifestInput } from '../src/repositories/imports.repository.js';
+import type { StoredNormalizedImportData } from '../src/shared/schemas/imports.js';
 
 /**
  * Assert a timestamp read back from a repository is a real, usable Date:
@@ -2905,4 +2907,446 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
       maxBytes: 64 * 1024 * 1024,
     })
   );
+
+  // 17. #326: the unreferenced-file sweep keeps a files row that an open
+  // import preview names by UUID in its normalized rows — a reference that
+  // has no relation row — and keeps the bytes of a row it removes while
+  // another files row still resolves to the same stored object, under
+  // storage_key or the legacy path. Both holds are query semantics each
+  // backend spells differently (jsonb containment and a FOR UPDATE
+  // transaction; json_each and a synchronous transaction), so both prove them.
+  const { inArray } = await import('drizzle-orm');
+  const { MediaCleanupCoordinator } =
+    await import('../src/services/media-cleanup.service.js');
+  const sweepCommunity = await communities.create({
+    name: 'Unreferenced File Sweep Community',
+  });
+  const sweepAt = new Date('2026-05-01T00:00:00.000Z');
+  const sweepIds = {
+    source: crypto.randomUUID(),
+    named: crypto.randomUUID(),
+    staleDuplicate: crypto.randomUUID(),
+    attached: crypto.randomUUID(),
+    stale: crypto.randomUUID(),
+  };
+  const sweepKeys = {
+    named: `communities/${sweepCommunity.id}/media/named`,
+    stale: `communities/${sweepCommunity.id}/media/stale`,
+    // One stored object behind two files rows; the attached one is a legacy
+    // row that resolves to it through `path` alone.
+    shared: `communities/${sweepCommunity.id}/media/shared-object`,
+  };
+  const sweepSourceKey = `communities/${sweepCommunity.id}/imports/${sweepIds.source}`;
+  const insertSweepFile = async (
+    id: string,
+    values: {
+      path: string;
+      storageKey: string | null;
+      mimeType?: string;
+      isActive?: boolean;
+    }
+  ) => {
+    await (database as any).insert(dialectTables.files).values({
+      id,
+      filename: id,
+      originalName: `${id}.png`,
+      url: `/v2/media/${id}`,
+      mimeType: 'image/png',
+      size: 3,
+      communityId: sweepCommunity.id,
+      uploadedBy: null,
+      isActive: true,
+      // PostgreSQL deliberately has no database default for the timestamps.
+      createdAt: sweepAt,
+      updatedAt: sweepAt,
+      ...values,
+    });
+  };
+  await insertSweepFile(sweepIds.source, {
+    path: sweepSourceKey,
+    storageKey: sweepSourceKey,
+    mimeType: 'text/csv',
+    isActive: false,
+  });
+  await insertSweepFile(sweepIds.named, {
+    path: sweepKeys.named,
+    storageKey: sweepKeys.named,
+  });
+  await insertSweepFile(sweepIds.staleDuplicate, {
+    path: sweepKeys.shared,
+    storageKey: sweepKeys.shared,
+  });
+  await insertSweepFile(sweepIds.attached, {
+    path: sweepKeys.shared,
+    storageKey: null,
+  });
+  await insertSweepFile(sweepIds.stale, {
+    path: sweepKeys.stale,
+    storageKey: sweepKeys.stale,
+  });
+  await (database as any).insert(dialectTables.attachments).values({
+    communityId: sweepCommunity.id,
+    fileId: sweepIds.attached,
+    ownerType: 'story',
+    ownerId: tenantFkStory.id,
+    role: 'story_media',
+    ordinal: 0,
+    createdAt: sweepAt,
+  });
+  // An open preview whose media cell names an upload by UUID without the
+  // preview listing it as staged media.
+  await (database as any).insert(dialectTables.importManifests).values({
+    communityId: sweepCommunity.id,
+    kind: 'places',
+    status: 'previewed',
+    createdBy: null,
+    sourceFileName: 'rows.csv',
+    sourceFileId: sweepIds.source,
+    mappings: {},
+    normalizedRows: {
+      kind: 'places',
+      rows: [
+        {
+          rowNumber: 1,
+          name: 'Named Place',
+          normalizedName: 'named place',
+          attachments: [
+            {
+              fileId: sweepIds.named,
+              role: 'place_photo',
+              ordinal: 0,
+              stagedByManifest: false,
+            },
+          ],
+        },
+      ],
+    },
+    rowCount: 1,
+    rowErrors: [],
+    stagedFileIds: [],
+    resultSummary: null,
+    committedAt: null,
+    createdAt: sweepAt.getTime(),
+  });
+  const deletedBytes: string[] = [];
+  const sweep = new MediaCleanupCoordinator(
+    database as any,
+    {
+      read: async () => null,
+      delete: async (key: string) => {
+        deletedBytes.push(key);
+      },
+    } as any
+  );
+  const sweepFileIds = Object.values(sweepIds);
+  const sweepOlderThan = new Date('2026-05-02T00:00:00.000Z');
+  const sweepRemaining = async () =>
+    (
+      await (database as any)
+        .select({ id: dialectTables.files.id })
+        .from(dialectTables.files)
+        .where(inArray(dialectTables.files.id, sweepFileIds))
+    )
+      .map((row: any) => row.id)
+      .sort();
+
+  // Only the upload nothing holds goes, with its bytes. The named upload
+  // keeps its row; the shared object keeps its bytes for the attached row.
+  assert.deepEqual(
+    await sweep.sweepUnreferencedFiles({
+      fileIds: sweepFileIds,
+      olderThan: sweepOlderThan,
+    }),
+    { deletedCount: 1, failedCount: 0 },
+    'the sweep must delete exactly the unheld upload and its bytes'
+  );
+  assert.deepEqual(
+    await sweepRemaining(),
+    [sweepIds.attached, sweepIds.named, sweepIds.source].sort(),
+    'the preview-named upload, the attached row and the source CSV must stay'
+  );
+  assert.deepEqual(deletedBytes, [sweepKeys.stale]);
+
+  // The preview closes without committing: its hold ends with it.
+  await (database as any)
+    .update(dialectTables.importManifests)
+    .set({ status: 'discarded' })
+    .where(eq(dialectTables.importManifests.sourceFileId, sweepIds.source));
+  assert.deepEqual(
+    await sweep.sweepUnreferencedFiles({
+      fileIds: sweepFileIds,
+      olderThan: sweepOlderThan,
+    }),
+    { deletedCount: 1, failedCount: 0 },
+    'a closed preview no longer holds its named upload'
+  );
+  assert.deepEqual(
+    await sweepRemaining(),
+    [sweepIds.attached, sweepIds.source].sort()
+  );
+  assert.deepEqual(deletedBytes, [sweepKeys.stale, sweepKeys.named]);
+
+  // The attached row is the last one resolving to the shared object: once its
+  // relation is gone the sweep removes it and takes the bytes.
+  await (database as any)
+    .delete(dialectTables.attachments)
+    .where(eq(dialectTables.attachments.fileId, sweepIds.attached));
+  assert.deepEqual(
+    await sweep.sweepUnreferencedFiles({
+      fileIds: sweepFileIds,
+      olderThan: sweepOlderThan,
+    }),
+    { deletedCount: 1, failedCount: 0 },
+    'the last row resolving to an object takes its bytes with it'
+  );
+  assert.deepEqual(await sweepRemaining(), [sweepIds.source]);
+  assert.deepEqual(deletedBytes, [
+    sweepKeys.stale,
+    sweepKeys.named,
+    sweepKeys.shared,
+  ]);
+
+  // 18. #326: the write that opens a preview finds every existing file its
+  // rows name by UUID still in place. A preview resolves those files before
+  // it persists its rows, and the sweep above may take an unattached one in
+  // between; persisted on a file that is gone, the preview would open on a
+  // reference nothing can resolve. PostgreSQL re-checks under a FOR UPDATE
+  // lock on the named rows and SQLite inside its synchronous transaction, so
+  // both must reach the same outcome here: refused, and nothing written.
+  const { ImportsRepository } =
+    await import('../src/repositories/imports.repository.js');
+  const namedCommunity = await communities.create({
+    name: 'Named File Preview Community',
+  });
+  const namedEditor = await users.create({
+    email: 'named-preview@example.test',
+    passwordHash: 'repository-contract-hash',
+    firstName: 'Named',
+    lastName: 'Editor',
+    role: 'editor',
+    communityId: namedCommunity.id,
+  });
+  const previewAt = new Date('2026-05-03T00:00:00.000Z');
+  const previewOlderThan = new Date('2026-05-04T00:00:00.000Z');
+  const previewIds = {
+    source: crypto.randomUUID(),
+    named: crypto.randomUUID(),
+    declared: crypto.randomUUID(),
+    inactive: crypto.randomUUID(),
+    kept: crypto.randomUUID(),
+  };
+  const previewFileKey = (id: string) =>
+    `communities/${namedCommunity.id}/media/${id}`;
+  const insertPreviewFile = async (
+    id: string,
+    values: { isActive?: boolean; checksum?: string } = {}
+  ) => {
+    await (database as any).insert(dialectTables.files).values({
+      id,
+      filename: id,
+      originalName: `${id}.png`,
+      path: previewFileKey(id),
+      storageKey: previewFileKey(id),
+      url: `/v2/media/${id}`,
+      mimeType: 'image/png',
+      size: 3,
+      byteSize: 3,
+      communityId: namedCommunity.id,
+      uploadedBy: namedEditor.id,
+      isActive: true,
+      // PostgreSQL deliberately has no database default for the timestamps.
+      createdAt: previewAt,
+      updatedAt: previewAt,
+      ...values,
+    });
+  };
+  await insertPreviewFile(previewIds.named);
+  // Adoptable as declared staged media: checksummed, the editor's own, and
+  // attached to nothing.
+  await insertPreviewFile(previewIds.declared, {
+    checksum: 'preview-declared-checksum',
+  });
+  await insertPreviewFile(previewIds.inactive, { isActive: false });
+  await insertPreviewFile(previewIds.kept);
+  const previewRows = (fileId: string): StoredNormalizedImportData => ({
+    kind: 'places',
+    rows: [
+      {
+        rowNumber: 1,
+        name: 'Named Place',
+        normalizedName: 'named place',
+        description: null,
+        descriptionPlain: null,
+        typeOfPlace: null,
+        region: null,
+        latitude: null,
+        longitude: null,
+        attachments: [
+          {
+            fileId,
+            role: 'place_photo',
+            ordinal: 0,
+            stagedByManifest: false,
+          },
+        ],
+      },
+    ],
+    relatedPlacesToCreate: [],
+    relatedSpeakersToCreate: [],
+    skippedDuplicates: 0,
+    audienceCounts: null,
+    validRowCount: 1,
+    mediaCounts: { stagedCount: 0, existingCount: 1, totalRefs: 1 },
+  });
+  const previewInput = (
+    namedFileId: string,
+    extra: Partial<CreatePreviewManifestInput> = {}
+  ): CreatePreviewManifestInput => ({
+    communityId: namedCommunity.id,
+    actorId: namedEditor.id,
+    kind: 'places',
+    sourceFileName: 'rows.csv',
+    sourceFile: {
+      id: previewIds.source,
+      storageKey: `communities/${namedCommunity.id}/imports/${previewIds.source}`,
+      originalName: 'rows.csv',
+      mimeType: 'text/csv',
+      byteSize: 3,
+      checksum: 'preview-source-checksum',
+    },
+    stagedMediaFiles: [],
+    mappings: {
+      headerMappings: { name: 'name', photo: 'photo' },
+      unmappedHeaders: [],
+      duplicateStrategy: 'error',
+    },
+    normalizedRows: previewRows(namedFileId),
+    rowCount: 1,
+    rowErrors: [],
+    stagedFileIds: [],
+    now: previewAt,
+    dailyLimitWindow: null,
+    namedExistingFileIds: [namedFileId],
+    ...extra,
+  });
+  /** Rows only a persisted preview writes: its source CSV row, its manifest and its audit entry. */
+  const previewWrites = async () => ({
+    sourceRows: (
+      await (database as any)
+        .select({ id: dialectTables.files.id })
+        .from(dialectTables.files)
+        .where(eq(dialectTables.files.id, previewIds.source))
+    ).length,
+    manifests: (
+      await (database as any)
+        .select({ id: dialectTables.importManifests.id })
+        .from(dialectTables.importManifests)
+        .where(
+          eq(dialectTables.importManifests.sourceFileId, previewIds.source)
+        )
+    ).length,
+    audits: (
+      await (database as any)
+        .select({ id: dialectTables.auditEntries.id })
+        .from(dialectTables.auditEntries)
+        .where(
+          and(
+            eq(dialectTables.auditEntries.communityId, namedCommunity.id),
+            eq(dialectTables.auditEntries.action, 'import.preview')
+          )
+        )
+    ).length,
+  });
+  const imports = new ImportsRepository(database as any);
+  const previewSweep = new MediaCleanupCoordinator(
+    database as any,
+    // Bytes only have to be deletable here.
+    { read: async () => null, delete: async () => undefined } as any
+  );
+  const previewFileIsActive = async (fileId: string) =>
+    (
+      await (database as any)
+        .select({ isActive: dialectTables.files.isActive })
+        .from(dialectTables.files)
+        .where(eq(dialectTables.files.id, fileId))
+    )[0]?.isActive;
+
+  // The sweep took the named upload after the preview resolved it and before
+  // the write. The preview is refused; a declared upload of the same preview
+  // is not held either, or nothing would ever release it.
+  assert.deepEqual(
+    await previewSweep.sweepUnreferencedFiles({
+      fileIds: [previewIds.named],
+      olderThan: previewOlderThan,
+    }),
+    { deletedCount: 1, failedCount: 0 },
+    'the named upload is reclaimable while no preview names it'
+  );
+  assert.deepEqual(
+    await imports.createPreviewManifest(
+      previewInput(previewIds.named, {
+        adoptedMediaFileIds: [previewIds.declared],
+        stagedFileIds: [previewIds.declared],
+      })
+    ),
+    { status: 'named_file_unavailable' },
+    'a preview must not be written on an upload that was reclaimed'
+  );
+  assert.deepEqual(await previewWrites(), {
+    sourceRows: 0,
+    manifests: 0,
+    audits: 0,
+  });
+  assert.equal(
+    await previewFileIsActive(previewIds.declared),
+    true,
+    'the declared upload must stay the editor’s active staging upload'
+  );
+
+  // A named file that is still there but no longer active is as unusable.
+  assert.deepEqual(
+    await imports.createPreviewManifest(previewInput(previewIds.inactive)),
+    { status: 'named_file_unavailable' },
+    'a preview must not name an inactive file'
+  );
+  assert.deepEqual(await previewWrites(), {
+    sourceRows: 0,
+    manifests: 0,
+    audits: 0,
+  });
+
+  // In place, the upload opens the preview, and the manifest then keeps it.
+  const keptPreview = await imports.createPreviewManifest(
+    previewInput(previewIds.kept)
+  );
+  assert.equal(keptPreview.status, 'created');
+  assert.deepEqual(await previewWrites(), {
+    sourceRows: 1,
+    manifests: 1,
+    audits: 1,
+  });
+  assert.deepEqual(
+    await previewSweep.sweepUnreferencedFiles({
+      fileIds: [previewIds.kept, previewIds.source],
+      olderThan: previewOlderThan,
+    }),
+    { deletedCount: 0, failedCount: 0 },
+    'an open preview keeps the upload it names by UUID'
+  );
+  assert.equal(await previewFileIsActive(previewIds.kept), true);
+
+  // The preview closes without committing: its hold ends with it.
+  await (database as any)
+    .update(dialectTables.importManifests)
+    .set({ status: 'discarded' })
+    .where(eq(dialectTables.importManifests.sourceFileId, previewIds.source));
+  assert.deepEqual(
+    await previewSweep.sweepUnreferencedFiles({
+      fileIds: [previewIds.kept, previewIds.source],
+      olderThan: previewOlderThan,
+    }),
+    { deletedCount: 1, failedCount: 0 },
+    'a closed preview no longer holds the upload it named'
+  );
+  assert.equal(await previewFileIsActive(previewIds.kept), undefined);
 }

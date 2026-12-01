@@ -152,6 +152,19 @@ const IMPORT_MEDIA_MUST_BE_STAGED_BODY: V2ErrorResponse = Object.freeze({
 });
 
 /**
+ * A media cell names an existing file by UUID that was there when the preview
+ * resolved it and is gone when the preview persists its rows (#326): the
+ * scheduled reclaim of unreferenced uploads may take an unattached one in
+ * between. The preview is refused rather than opened on a reference nothing
+ * can resolve; the client uploads the file again and starts a new preview.
+ */
+const NAMED_FILE_UNAVAILABLE_BODY: V2ErrorResponse = Object.freeze({
+  error:
+    'A media file referenced in the CSV is no longer available. Upload it again and start a new preview.',
+  code: 'import_referenced_media_unavailable',
+});
+
+/**
  * A CSV media column names a staged file by a filename that more than one
  * listed file has (#282). The filename itself stays out of the message:
  * filenames are never leaked in error envelopes.
@@ -1632,6 +1645,21 @@ export class ImportsService {
           authorizedExistingFiles,
         });
 
+      // Existing files the accepted rows name by UUID. The preview keeps them
+      // through its normalized rows alone, so the write that persists those
+      // rows must find every one of them still in place (#326): the
+      // unreferenced-file sweep may take an unattached one in between, while
+      // no manifest names it yet.
+      const namedExistingFileIds = Array.from(
+        new Set(
+          normalizedData.rows.flatMap((row) =>
+            row.attachments
+              .filter((att) => !att.stagedByManifest)
+              .map((att) => att.fileId)
+          )
+        )
+      ).sort();
+
       // Immediately clean up any uploaded media part not referenced by accepted rows.
       const keptMediaFiles: StagedFileInsertInput[] = [];
       const keptStagedIds: string[] = [];
@@ -1743,6 +1771,7 @@ export class ImportsService {
           },
           stagedMediaFiles: keptMediaFiles,
           adoptedMediaFileIds: heldStagedMediaIds,
+          namedExistingFileIds,
           mappings: storedMappings,
           normalizedRows: normalizedData,
           rowCount: csvUpload.parsed.rows.length,
@@ -1846,6 +1875,16 @@ export class ImportsService {
           activeUploadedKeys
         );
         return { status: 404, body: NOT_FOUND_BODY };
+      }
+      if (outcome.status === 'named_file_unavailable') {
+        // A file the rows name by UUID was removed after the preview resolved
+        // it; nothing was persisted, and the file has to be uploaded again.
+        await this.cleanupUploadedStorageKeys(
+          [...activeUploadedKeys],
+          'upload_rollback',
+          activeUploadedKeys
+        );
+        return { status: 409, body: NAMED_FILE_UNAVAILABLE_BODY };
       }
 
       activeUploadedKeys.clear();

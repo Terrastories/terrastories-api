@@ -314,7 +314,13 @@ function comparePair(table: string, pgConfig: any, sqliteConfig: any): Drift[] {
       const pgLit = literalDefault(pg);
       const liteLit = literalDefault(lite);
       if (pgLit !== liteLit) {
-        drifts.push(makeDrift(table, `${name}.default`, '', pgLit!, liteLit!));
+        // Distinct key from the SHAPE drift above (`.default`): a literal-VALUE
+        // drift must live under `.defaultValue` so a key-only allowlist entry
+        // scoped to `.default` (which justifies a shape drift) can never mask a
+        // future value drift on the same column. See finding 1.
+        drifts.push(
+          makeDrift(table, `${name}.defaultValue`, '', pgLit!, liteLit!)
+        );
       }
     }
     if (isAutoIncrement(pg) !== isAutoIncrement(lite)) {
@@ -473,10 +479,23 @@ interface KnownDifference {
 const timestampDefaultRule = (drift: Drift): boolean => {
   // pg `.defaultNow()` (SQL now()) vs sqlite `$defaultFn(() => new Date())` on a
   // timestamp column: both produce "now" via the dialect-appropriate mechanism.
+  // The key regex is intentionally table-agnostic (`.*` prefix) so the rule
+  // covers every table's created_at/updated_at; the `\.default$` anchor means a
+  // literal-VALUE drift (now keyed `.defaultValue`) can never match it, and the
+  // line regex pins the shape pair (sqlExpr vs app) as a second guard.
   const m = /^(.*)\.(created_at|updated_at)\.default$/.exec(drift.key);
   if (!m) return false;
   return /pg=sqlExpr sqlite=app$/.test(drift.line);
 };
+
+// Exactly the four themes indexes the `themes.indexes` reason names. A fifth
+// pg-only themes index must FAIL the gate, not be silently accepted.
+const THEMES_INDEX_KEYS = new Set<string>([
+  'themes.index.idx_themes_community_id|community_id',
+  'themes.index.idx_themes_active|active',
+  'themes.index.idx_themes_name|name',
+  'themes.index.idx_themes_community_active|community_id,active',
+]);
 
 const KNOWN_DIFFERENCES: KnownDifference[] = [
   {
@@ -484,42 +503,58 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
     reason:
       'pg jsonb (app receives an object) vs sqlite text (app receives a JSON string). V1 file.service writes JSON strings and file.repository reads them back as strings; text({mode:"json"}) would double-encode V1 writes and historical rows. Keep raw text + a shared repository codec.',
     issue: '#192',
-    match: (d) => d.key === 'files.metadata.dataType',
+    match: (d) =>
+      d.key === 'files.metadata.dataType' &&
+      /pg=json sqlite=string$/.test(d.line),
   },
   {
     id: 'files.cultural_restrictions.dataType',
     reason:
       'Same shape and reason as files.metadata: pg jsonb object vs sqlite text JSON string; a shared repository codec is required to avoid double-encoding V1 writes and historical rows.',
     issue: '#192',
-    match: (d) => d.key === 'files.cultural_restrictions.dataType',
+    match: (d) =>
+      d.key === 'files.cultural_restrictions.dataType' &&
+      /pg=json sqlite=string$/.test(d.line),
   },
   {
     id: 'files.created_at.default',
     reason:
       'pg default shape none (NOT NULL, no default; caller must supply) vs sqlite app ($defaultFn). Fix is a JS-only $defaultFn on the pg column while keeping PG column_default IS NULL (required by scripts/test-postgres-migration-regressions.ts).',
     issue: '#192',
-    match: (d) => d.key === 'files.created_at.default',
+    // Pin the SHAPE pair (none vs app): this entry justifies a shape drift only.
+    // A literal-VALUE drift on this column now lives under `.defaultValue` and
+    // MUST NOT be matched here.
+    match: (d) =>
+      d.key === 'files.created_at.default' &&
+      /pg=none sqlite=app$/.test(d.line),
   },
   {
     id: 'files.updated_at.default',
     reason:
       'Same class as files.created_at.default: pg none vs sqlite app timestamp default; later slice adds a JS-only $defaultFn to the pg column.',
     issue: '#192',
-    match: (d) => d.key === 'files.updated_at.default',
+    match: (d) =>
+      d.key === 'files.updated_at.default' &&
+      /pg=none sqlite=app$/.test(d.line),
   },
   {
     id: 'files.id.default',
     reason:
       'pg default shape sqlExpr (uuid defaultRandom()) vs sqlite app (JS $defaultFn UUID). Same class as the timestamp defaults. Separately, the sqlite variant builds the UUID from Math.random() (src/db/schema/files.ts) instead of a CSPRNG — a known weakness tracked for a later slice, not this task.',
     issue: '#192',
-    match: (d) => d.key === 'files.id.default',
+    // Pin the SHAPE pair (sqlExpr vs app): a value drift under `.defaultValue`
+    // must not be masked by this entry.
+    match: (d) =>
+      d.key === 'files.id.default' && /pg=sqlExpr sqlite=app$/.test(d.line),
   },
   {
     id: 'themes.indexes',
     reason:
       'themesSqlite declares no indexes; themesPg has idx_themes_community_id, idx_themes_active, idx_themes_name, idx_themes_community_active. Performance/semantics gap, not a correctness bug; needs an additive SQLite migration (later slice).',
     issue: '#192',
-    match: (d) => /^themes\.index\./.test(d.key),
+    // Match EXACTLY the four index keys the reason names — never a `themes.index.*`
+    // prefix, which would silently accept a fifth, un-justified pg-only index.
+    match: (d) => THEMES_INDEX_KEYS.has(d.key),
   },
   {
     id: 'timestamp.default.sql-vs-app',
@@ -839,7 +874,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       drifts.some(
         (d) =>
-          d.key === 'neg.a.default' &&
+          d.key === 'neg.a.defaultValue' &&
           /pg=boolean:true sqlite=boolean:false/.test(d.line)
       )
     ).toBe(true);
@@ -861,7 +896,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       drifts.some(
         (d) =>
-          d.key === 'neg.a.default' &&
+          d.key === 'neg.a.defaultValue' &&
           /pg=number:1 sqlite=boolean:true/.test(d.line)
       )
     ).toBe(true);
@@ -952,7 +987,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       drifts!.some(
         (d) =>
-          d.key === 'neg.a.default' &&
+          d.key === 'neg.a.defaultValue' &&
           /pg=bigint:10 sqlite=number:10/.test(d.line)
       )
     ).toBe(true);
@@ -1034,5 +1069,136 @@ describe('schema dialect parity comparator (negative controls)', () => {
           d.key === 'neg.a.autoIncrement' && /pg=false sqlite=true/.test(d.line)
       )
     ).toBe(true);
+  });
+
+  it('does NOT mask a literal-VALUE drift under a key-only `.default` entry (finding 1)', () => {
+    // Regression for finding 1: the `files.id.default` entry justifies a SHAPE
+    // drift (sqlExpr vs app) and is now pinned to that shape pair. A future
+    // literal-VALUE drift on the same column is emitted under `.defaultValue`
+    // and MUST be reported as UNMATCHED (i.e. it would fail the gate).
+    const valueDrift: Drift = {
+      key: 'files.id.defaultValue',
+      line: '[SCHEMA DRIFT] files.id.defaultValue: pg=string:aaaaaaaa-1111 sqlite=string:bbbbbbbb-2222',
+    };
+    const filesIdEntry = KNOWN_DIFFERENCES.find(
+      (k) => k.id === 'files.id.default'
+    )!;
+    expect(filesIdEntry.match(valueDrift)).toBe(false);
+    // And no allowlist entry at all may claim it.
+    expect(KNOWN_DIFFERENCES.some((k) => k.match(valueDrift))).toBe(false);
+  });
+
+  it('does NOT mask a fifth, un-named themes index (finding 2)', () => {
+    // The `themes.indexes` entry names exactly four indexes. A fifth pg-only
+    // index must NOT be matched by it.
+    const fifthDrift: Drift = {
+      key: 'themes.index.idx_themes_created_at|created_at',
+      line: '[SCHEMA DRIFT] themes.index.idx_themes_created_at|created_at: pg=present sqlite=<missing>',
+    };
+    const themesEntry = KNOWN_DIFFERENCES.find(
+      (k) => k.id === 'themes.indexes'
+    )!;
+    expect(themesEntry.match(fifthDrift)).toBe(false);
+
+    // And the comparator actually emits the extra drift for a synthetic themes
+    // pair that carries a fifth pg-only index, while still matching the four
+    // named ones.
+    const pg = pgTable(
+      'themes',
+      {
+        id: pgText('id').primaryKey(),
+        community_id: pgText('community_id'),
+        active: pgText('active'),
+        name: pgText('name'),
+        created_at: pgText('created_at'),
+      },
+      (t) => [
+        pgIndex('idx_themes_community_id').on(t.community_id),
+        pgIndex('idx_themes_active').on(t.active),
+        pgIndex('idx_themes_name').on(t.name),
+        pgIndex('idx_themes_community_active').on(t.community_id, t.active),
+        pgIndex('idx_themes_created_at').on(t.created_at),
+      ]
+    );
+    const lite = sqliteTable('themes', {
+      id: sqliteText('id').primaryKey(),
+      community_id: sqliteText('community_id'),
+      active: sqliteText('active'),
+      name: sqliteText('name'),
+      created_at: sqliteText('created_at'),
+    });
+    const drifts = comparePair(
+      'themes',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const fifth = drifts.find(
+      (d) => d.key === 'themes.index.idx_themes_created_at|created_at'
+    );
+    expect(fifth).toBeDefined();
+    expect(themesEntry.match(fifth!)).toBe(false);
+    // The four named indexes are still matched by the entry.
+    for (const key of THEMES_INDEX_KEYS) {
+      const d = drifts.find((x) => x.key === key);
+      expect(d).toBeDefined();
+      expect(themesEntry.match(d!)).toBe(true);
+    }
+  });
+
+  it('emits a value-drift key DISTINCT from the shape-drift key (finding 1)', () => {
+    // Same table+column, both literal but with different values -> value drift.
+    // Its key must be `.defaultValue`, never the shape key `.default`.
+    const pg = pgTable('neg_key_distinct', { a: pgBoolean('a').default(true) });
+    const lite = sqliteTable('neg_key_distinct', {
+      a: sqliteInteger('a', { mode: 'boolean' }).default(false),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const valueDrift = drifts.find((d) =>
+      /pg=boolean:true sqlite=boolean:false/.test(d.line)
+    );
+    expect(valueDrift).toBeDefined();
+    expect(valueDrift!.key).toBe('neg.a.defaultValue');
+    expect(valueDrift!.key).not.toBe('neg.a.default');
+
+    // A pure shape drift on the same column keeps the `.default` key.
+    const pg2 = pgTable('neg_key_shape', { a: pgBoolean('a').default(true) });
+    const lite2 = sqliteTable('neg_key_shape', { a: sqliteInteger('a') });
+    const shapeDrifts = comparePair(
+      'neg',
+      pgTableConfig(pg2),
+      sqliteTableConfig(lite2)
+    );
+    const shapeDrift = shapeDrifts.find((d) =>
+      /pg=literal sqlite=none/.test(d.line)
+    );
+    expect(shapeDrift).toBeDefined();
+    expect(shapeDrift!.key).toBe('neg.a.default');
+    expect(shapeDrift!.key).not.toBe(valueDrift!.key);
+  });
+
+  it('timestamp rule ignores a `.defaultValue` line but fires on the shape line', () => {
+    // The table-agnostic timestamp rule must not match a literal-VALUE drift
+    // (now keyed `.defaultValue`) and must still match the sqlExpr-vs-app shape
+    // drift for any table's created_at/updated_at.
+    const valueDrift: Drift = {
+      key: 'communities.created_at.defaultValue',
+      line: '[SCHEMA DRIFT] communities.created_at.defaultValue: pg=string:x sqlite=string:y',
+    };
+    const shapeDrift: Drift = {
+      key: 'communities.created_at.default',
+      line: '[SCHEMA DRIFT] communities.created_at.default: pg=sqlExpr sqlite=app',
+    };
+    expect(timestampDefaultRule(valueDrift)).toBe(false);
+    expect(timestampDefaultRule(shapeDrift)).toBe(true);
+    // A non-timestamp column can never match the rule.
+    const otherCol: Drift = {
+      key: 'communities.locale.default',
+      line: '[SCHEMA DRIFT] communities.locale.default: pg=sqlExpr sqlite=app',
+    };
+    expect(timestampDefaultRule(otherCol)).toBe(false);
   });
 });

@@ -23,6 +23,7 @@ import {
   pgTable,
   text as pgText,
   integer as pgInteger,
+  boolean as pgBoolean,
   index as pgIndex,
   check as pgCheck,
 } from 'drizzle-orm/pg-core';
@@ -68,28 +69,45 @@ function makeDrift(
 //
 // A column's default is exactly one of `none` | `sql` | `app`:
 //   - `app`  when the column carries a JS `$defaultFn` (Drizzle `defaultFn`).
-//   - `sql`  when the column carries a Drizzle SQL `default` expression (an
-//            object with `queryChunks`, e.g. `defaultRandom()` / `defaultNow()`).
+//   - `sql`  when the column carries ANY Drizzle `default` expression. That is
+//            either a LITERAL primitive (`.default(true)` / `.default(0)` /
+//            `.default('active')` — stored as a raw boolean/number/string, NOT
+//            an object) or a SQL expression object with `queryChunks`
+//            (`.defaultNow()` / `.defaultRandom()`).
 //   - `none` otherwise.
 //
 // Beware: on SQLite, `integer('x').primaryKey()` ALWAYS reports
 // `hasDefault === true` (it is a rowid alias) — `drizzle-orm/sqlite-core/
 // columns/integer.js` sets `hasDefault = true` inside `primaryKey()`. That is a
 // Drizzle representation artifact, NOT a logical default, so it classifies as
-// `none`. A real SQL default is detected structurally (a `queryChunks` object),
-// never by `hasDefault` alone, which is why the rowid artifact never leaks here.
+// `none`. Never use `hasDefault` here: the rowid artifact has `default ===
+// undefined`, so classifying on `column.default` alone keeps it at `none`.
 function defaultKind(column: any): 'none' | 'sql' | 'app' {
   if (typeof column.defaultFn === 'function') return 'app';
   const def = column.default;
-  if (
-    def !== undefined &&
-    def !== null &&
-    typeof def === 'object' &&
-    Array.isArray((def as any).queryChunks)
-  ) {
-    return 'sql';
-  }
+  if (def !== undefined && def !== null) return 'sql';
   return 'none';
+}
+
+// A LITERAL default is a raw primitive (boolean/number/string) — NOT a SQL
+// expression object and NOT a `$defaultFn`. Returns a dialect-independent
+// canonical string for comparison, or `undefined` when the column has no
+// literal default (no default, a `$defaultFn`, or a SQL expression object).
+//
+// `JSON.stringify` of the raw primitive keeps types distinct: `1` -> `"1"`,
+// `true` -> `"true"`, `'active'` -> `"\"active\""`, so a pg integer default `1`
+// and a pg boolean default `true` never collide, while a pg boolean `true` and
+// a sqlite boolean `true` compare EQUAL. SQL-expression defaults
+// (`.defaultNow()`, `.defaultRandom()`) are intentionally NOT compared — their
+// SQL text is dialect-specific.
+function literalDefault(column: any): string | undefined {
+  if (typeof column.defaultFn === 'function') return undefined;
+  const def = column.default;
+  if (def === undefined || def === null) return undefined;
+  if (typeof def === 'object' && Array.isArray((def as any).queryChunks)) {
+    return undefined;
+  }
+  return JSON.stringify(def);
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +265,17 @@ function comparePair(table: string, pgConfig: any, sqliteConfig: any): Drift[] {
     const liteDef = defaultKind(lite);
     if (pgDef !== liteDef) {
       drifts.push(makeDrift(table, `${name}.default`, '', pgDef, liteDef));
+    } else if (pgDef === 'sql') {
+      // Both sides carry a default. When BOTH are LITERAL primitives, their
+      // values must match too — a kind-only comparison would miss e.g.
+      // pg `.default(true)` vs sqlite `.default(false)` (both `sql`). SQL
+      // expression defaults (`.defaultNow()`, `.defaultRandom()`) have no
+      // comparable literal value and stay kind-only.
+      const pgLit = literalDefault(pg);
+      const liteLit = literalDefault(lite);
+      if (pgLit !== undefined && liteLit !== undefined && pgLit !== liteLit) {
+        drifts.push(makeDrift(table, `${name}.default`, '', pgLit, liteLit));
+      }
     }
   }
 
@@ -521,7 +550,9 @@ describe('schema dialect parity (#192)', () => {
     // communityArchiveCustody.community_id, installationBootstrap.id all report
     // hasDefault=true on the SQLite side (rowid alias). Under the primaryKey()
     // -> none classification rule they must NOT appear as drift, and must NOT be
-    // in the known-differences list.
+    // in the known-differences list. Assert BOTH: no drift key, AND the SQLite
+    // column classifies as `none` (its `default` is undefined; only `hasDefault`
+    // is true — the Drizzle representation artifact).
     const drifts = collectRealDrifts();
     const artifactKeys = [
       'communityMapConfigs.community_id.default',
@@ -531,6 +562,24 @@ describe('schema dialect parity (#192)', () => {
     ];
     for (const key of artifactKeys) {
       expect(drifts.some((d) => d.key === key)).toBe(false);
+    }
+
+    // Independently confirm the artifact columns classify as `none` on the
+    // SQLite side even though `hasDefault === true`.
+    const pairs = realPairs();
+    const artifactColumns: [string, string][] = [
+      ['communityMapConfigs', 'community_id'],
+      ['communityStewards', 'community_id'],
+      ['communityArchiveCustody', 'community_id'],
+      ['installationBootstrap', 'id'],
+    ];
+    for (const [table, col] of artifactColumns) {
+      const sqliteCfg = sqliteTableConfig(pairs.get(table)!.sqlite);
+      const column = sqliteCfg.columns.find((c: any) => c.name === col);
+      expect(column).toBeDefined();
+      expect(column!.hasDefault).toBe(true);
+      expect(column!.default).toBeUndefined();
+      expect(defaultKind(column)).toBe('none');
     }
   });
 });
@@ -661,6 +710,106 @@ describe('schema dialect parity comparator (negative controls)', () => {
         (d) =>
           d.key === 'neg.check.neg_ck_a_check' &&
           /pg=present sqlite=<missing>/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects a literal default present on pg but absent on sqlite', () => {
+    // Regression for the false negative fixed in this slice: a LITERAL default
+    // (`.default(true)`) is stored as a raw boolean, not a `queryChunks` object.
+    // Under the old object-only rule BOTH sides classified `none` and no drift
+    // was reported. It MUST now be detected.
+    const pg = pgTable('neg_lit_pg', { a: pgBoolean('a').default(true) });
+    const lite = sqliteTable('neg_lit_pg', { a: sqliteInteger('a') });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) => d.key === 'neg.a.default' && /pg=sql sqlite=none/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects a literal default present on sqlite but absent on pg', () => {
+    const pg = pgTable('neg_lit_lite', { a: pgInteger('a') });
+    const lite = sqliteTable('neg_lit_lite', {
+      a: sqliteInteger('a').default(0),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) => d.key === 'neg.a.default' && /pg=none sqlite=sql/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects different literal default VALUES on the two sides', () => {
+    // Both sides are `sql` kind, so a kind-only comparison would MISS this.
+    // The literal-value comparison must surface it with both values shown.
+    const pg = pgTable('neg_lit_val', { a: pgBoolean('a').default(true) });
+    const lite = sqliteTable('neg_lit_val', {
+      a: sqliteInteger('a', { mode: 'boolean' }).default(false),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) => d.key === 'neg.a.default' && /pg=true sqlite=false/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('does not treat a pg integer default 1 and a pg boolean default true as equal', () => {
+    // Type-distinct primitives must not collide: `1` vs `true`.
+    const pg = pgTable('neg_lit_type', { a: pgInteger('a').default(1) });
+    const lite = sqliteTable('neg_lit_type', {
+      a: sqliteInteger('a', { mode: 'boolean' }).default(true),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    // dataType also differs (number vs boolean), but the default-value drift
+    // must be present too with the distinct stringified values.
+    expect(
+      drifts.some(
+        (d) => d.key === 'neg.a.default' && /pg=1 sqlite=true/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects a literal default on the nullable side even when notNull also differs', () => {
+    // The literal-default path must not be short-circuited by other drift on
+    // the same column: notNull differs AND the nullable (sqlite) side carries a
+    // literal default. BOTH lines must be reported.
+    const pg = pgTable('neg_lit_nn', { a: pgText('a').notNull() });
+    const lite = sqliteTable('neg_lit_nn', {
+      a: sqliteText('a').default('x'),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) => d.key === 'neg.a.notNull' && /pg=true sqlite=false/.test(d.line)
+      )
+    ).toBe(true);
+    expect(
+      drifts.some(
+        (d) => d.key === 'neg.a.default' && /pg=none sqlite=sql/.test(d.line)
       )
     ).toBe(true);
   });

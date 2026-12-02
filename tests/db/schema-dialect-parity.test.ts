@@ -27,12 +27,24 @@ import {
   boolean as pgBoolean,
   index as pgIndex,
   check as pgCheck,
+  unique as pgUnique,
+  uniqueIndex as pgUniqueIndex,
+  primaryKey as pgPrimaryKey,
+  timestamp as pgTimestamp,
+  numeric as pgNumeric,
+  decimal as pgDecimal,
+  uuid as pgUuid,
 } from 'drizzle-orm/pg-core';
 import {
   getTableConfig as sqliteTableConfig,
   sqliteTable,
   text as sqliteText,
   integer as sqliteInteger,
+  real as sqliteReal,
+  index as sqliteIndex,
+  uniqueIndex as sqliteUniqueIndex,
+  primaryKey as sqlitePrimaryKey,
+  check as sqliteCheck,
 } from 'drizzle-orm/sqlite-core';
 import { sql } from 'drizzle-orm';
 import * as schema from '../../src/db/schema/index.js';
@@ -150,6 +162,38 @@ function isAutoIncrement(column: any): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// SQL-expression renderer
+// ---------------------------------------------------------------------------
+//
+// A SQL expression is an object graph of `queryChunks`. The pg and sqlite
+// dialects build DIFFERENT column chunk classes (`ExtraConfigColumn` vs
+// `SQLiteText`/`SQLiteInteger`) for the same concept, so a chunk is recognised
+// as a COLUMN structurally — never by class name — and rendered by SQL NAME.
+// `renderSql` is TOTAL: it must never throw on any chunk shape.
+
+function isColumnChunk(v: any): boolean {
+  return (
+    !!v &&
+    typeof v === 'object' &&
+    typeof v.name === 'string' &&
+    'columnType' in v &&
+    'keyAsName' in v
+  );
+}
+
+function renderSql(v: any): string {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  if (Array.isArray(v)) return v.map(renderSql).join('');
+  if (isColumnChunk(v)) return `«${v.name}»`;
+  if (Array.isArray(v.queryChunks))
+    return v.queryChunks.map(renderSql).join('');
+  if (v.value !== undefined) return String(v.value);
+  return `<${v?.constructor?.name ?? 'unknown'}>`;
+}
+
+// ---------------------------------------------------------------------------
 // Table config -> comparable surfaces
 // ---------------------------------------------------------------------------
 
@@ -157,29 +201,98 @@ function columnNames(config: any): string[] {
   return config.columns.map((c: any) => c.name).sort();
 }
 
+// `asc` / `nulls` live in the index column's `indexConfig` (pg:
+// `{ order: 'asc', nulls: 'last' }`); sqlite's plain column has no such config.
+// pg defaults to `order: 'asc', nulls: 'last'`; sqlite's default ordering is
+// the same, so an absent config normalizes to the SAME tokens as pg's default —
+// never to a dialect-specific spelling.
+function sortToken(value: any): string {
+  if (value === undefined || value === null) return 'default';
+  return String(value);
+}
+
+function indexOrderToken(col: any): string {
+  // pg ALWAYS materializes `indexConfig` (default `{ order: 'asc', nulls:
+  // 'last' }`); sqlite's plain column has none. pg's default ordering and
+  // sqlite's default ordering are the same, so both normalize to `default`.
+  const cfg = col?.indexConfig;
+  const order =
+    cfg && typeof cfg === 'object' && cfg.order !== undefined
+      ? cfg.order
+      : undefined;
+  const nulls =
+    cfg && typeof cfg === 'object' && cfg.nulls !== undefined
+      ? cfg.nulls
+      : undefined;
+  const orderTok = order === 'asc' ? 'default' : sortToken(order);
+  const nullsTok = nulls === 'last' ? 'default' : sortToken(nulls);
+  return `asc=${orderTok}|nulls=${nullsTok}`;
+}
+
+/** One index column, comparable across dialects. */
+function indexColumnToken(col: any): string {
+  if (typeof col?.name === 'string') {
+    return `${col.name}|${indexOrderToken(col)}`;
+  }
+  // An expression column (`sql\`lower(x)\``) has no `name`: render the chunk.
+  return `expr(${renderSql(col)})`;
+}
+
+function indexColumnsToken(columns: any[]): string {
+  return (columns ?? []).map(indexColumnToken).join(',');
+}
+
+function whereToken(where: any): string {
+  // A unique CONSTRAINT cannot be partial, so an absent predicate is ''.
+  return where === undefined || where === null ? '' : renderSql(where);
+}
+
 function uniqueKeys(config: any): Set<string> {
-  // PostgreSQL `unique()` lands in `uniqueConstraints`; SQLite `uniqueIndex()`
-  // lands in `indexes` with `config.unique === true`. Merge BOTH buckets.
+  // Identity: `name|cols|where=<rendered|''>|nnd=<bool>`. The predicate and
+  // `nullsNotDistinct` are app-visible (a partial unique index on sqlite vs a
+  // full unique constraint on pg accepts different inserts), so they are part
+  // of the identity, not decoration.
   const set = new Set<string>();
   for (const u of config.uniqueConstraints ?? []) {
-    set.add(`${u.name}|${u.columns.map((c: any) => c.name).join(',')}`);
+    set.add(
+      `${u.name}|${indexColumnsToken(u.columns)}|where=|nnd=${
+        u.nullsNotDistinct === true
+      }`
+    );
   }
   for (const i of config.indexes ?? []) {
     if (i.config.unique === true) {
       set.add(
-        `${i.config.name}|${i.config.columns.map((c: any) => c.name).join(',')}`
+        `${i.config.name}|${indexColumnsToken(
+          i.config.columns
+        )}|where=${whereToken(i.config.where)}|nnd=${
+          i.config.nullsNotDistinct === true
+        }`
       );
+    }
+  }
+  // Drizzle's COLUMN-level `.unique()` produces NEITHER a unique constraint nor
+  // a unique index: it sets `isUnique` on the column. Folding it in under its
+  // `uniqueName` closes the blind spot where removing `.unique()` from one side
+  // left the gate green.
+  for (const c of config.columns ?? []) {
+    if (c.isUnique === true) {
+      set.add(`${c.uniqueName}|${c.name}|asc=default|nulls=default||false`);
     }
   }
   return set;
 }
 
 function nonUniqueIndexes(config: any): Set<string> {
+  // Identity: `name|cols|where=<rendered>` — a differing predicate on a plain
+  // index is just as invisible without it.
   const set = new Set<string>();
   for (const i of config.indexes ?? []) {
     if (i.config.unique !== true) {
       set.add(
-        `${i.config.name}|${i.config.columns.map((c: any) => c.name).join(',')}`
+        `${i.config.name}|${indexColumnsToken(
+          i.config.columns
+        )}|where=${whereToken(i.config.where)}`
       );
     }
   }
@@ -221,10 +334,60 @@ function foreignKeys(config: any): Set<string> {
   return set;
 }
 
-function checkNames(config: any): Set<string> {
-  // Compare by constraint NAME parity only: the CHECK expression is built from
-  // different column objects per dialect and is not comparable as a string.
-  return new Set((config.checks ?? []).map((c: any) => c.name));
+function checkKeys(config: any): Set<string> {
+  // Identity: `<name>|<rendered expression>`. Comparing the NAME alone would let
+  // two different expressions sharing a name pass. The expression is rendered
+  // through the dialect-agnostic chunk renderer (column chunks render by SQL
+  // NAME), so the same logical predicate compares equal across dialects.
+  const set = new Set<string>();
+  for (const c of config.checks ?? []) {
+    set.add(`${c.name}|${renderSql(c.value)}`);
+  }
+  return set;
+}
+
+// ---------------------------------------------------------------------------
+// Normalized TYPE SIGNATURE (replaces the coarse `dataType` comparison)
+// ---------------------------------------------------------------------------
+//
+// `dataType` collapses pg `integer` and sqlite `real` to `number`, and pg
+// `uuid` and sqlite `text` to `string`; declared precision is invisible. A
+// signature keeps the dialect's declared type AND its precision, so the pair —
+// not the coarse kind — is what gets compared.
+
+function pgTypeSignature(column: any): string {
+  const columnType = String(column.columnType ?? '');
+  if (columnType.startsWith('PgNumeric')) {
+    return `${columnType}:numeric(${column.precision},${column.scale})`;
+  }
+  if (columnType === 'PgTimestamp') {
+    const base =
+      column.precision === 3 ? 'ts(ms)' : `ts(p=${column.precision})`;
+    return column.withTimezone === true ? `${base}+tz` : base;
+  }
+  if (columnType === 'PgVarchar' || columnType === 'PgChar') {
+    return `${columnType}:varchar(${column.length})`;
+  }
+  return columnType;
+}
+
+function sqliteTypeSignature(column: any): string {
+  const columnType = String(column.columnType ?? '');
+  if (columnType === 'SQLiteTimestamp') {
+    if (column.mode === 'timestamp_ms') return 'ts(ms)';
+    if (column.mode === 'timestamp') return 'ts(s)';
+    return `ts(${column.mode})`;
+  }
+  return columnType;
+}
+
+// A composite primary key is an ORDERED sequence of column names.
+function primaryKeyKeys(config: any): Set<string> {
+  const set = new Set<string>();
+  for (const pk of config.primaryKeys ?? []) {
+    set.add((pk.columns ?? []).map((c: any) => c.name).join(','));
+  }
+  return set;
 }
 
 // ---------------------------------------------------------------------------
@@ -284,16 +447,18 @@ function comparePair(table: string, pgConfig: any, sqliteConfig: any): Drift[] {
         )
       );
     }
-    if (pg.dataType !== lite.dataType) {
-      drifts.push(
-        makeDrift(
-          table,
-          `${name}.dataType`,
-          '',
-          String(pg.dataType),
-          String(lite.dataType)
-        )
-      );
+    // TYPE SIGNATURE replaces the coarse `dataType` comparison: each signature
+    // maps to exactly one dataType, so keeping both surfaces would report the
+    // same drift twice.
+    const pgSig = pgTypeSignature(pg);
+    const liteSig = sqliteTypeSignature(lite);
+    if (pgSig !== liteSig) {
+      // Only a pair that is NOT in the bidirectional allowed list is drift: an
+      // allowed pair is an expected, justified difference (it would otherwise
+      // emit 300+ lines and drown the real drift).
+      if (!ALLOWED_TYPE_SIGNATURE_PAIRS.has(`${pgSig} <=> ${liteSig}`)) {
+        drifts.push(makeDrift(table, `${name}.typeSig`, '', pgSig, liteSig));
+      }
     }
     const pgEnum = JSON.stringify(pg.enumValues ?? null);
     const liteEnum = JSON.stringify(lite.enumValues ?? null);
@@ -381,8 +546,15 @@ function comparePair(table: string, pgConfig: any, sqliteConfig: any): Drift[] {
   compareSet(
     table,
     'check',
-    checkNames(pgConfig),
-    checkNames(sqliteConfig),
+    checkKeys(pgConfig),
+    checkKeys(sqliteConfig),
+    drifts
+  );
+  compareSet(
+    table,
+    'primaryKey',
+    primaryKeyKeys(pgConfig),
+    primaryKeyKeys(sqliteConfig),
     drifts
   );
 
@@ -476,45 +648,116 @@ interface KnownDifference {
   match: (drift: Drift) => boolean;
 }
 
+// Exactly the 21 `<table>.<created_at|updated_at>.default` keys that carry the
+// pg `sqlExpr` vs sqlite `app` timestamp default today. An EXACT set, not a
+// `^(.*)\.` wildcard: a NEW table's timestamp default difference must FAIL the
+// gate, not be silently accepted (same fix already applied to the themes
+// indexes). Shrink-only — adding a table to the schema without adding it here
+// fails the gate until the entry is justified.
+const TIMESTAMP_DEFAULT_KEYS = new Set<string>([
+  'attachments.created_at.default',
+  'auditEntries.created_at.default',
+  'communities.created_at.default',
+  'communities.updated_at.default',
+  'communityMapConfigs.created_at.default',
+  'communityMapConfigs.updated_at.default',
+  'externalMediaLinks.created_at.default',
+  'places.created_at.default',
+  'places.updated_at.default',
+  'speakers.created_at.default',
+  'speakers.updated_at.default',
+  'stories.created_at.default',
+  'stories.updated_at.default',
+  'storyPlaces.created_at.default',
+  'storyPlaces.updated_at.default',
+  'storySpeakers.created_at.default',
+  'storySpeakers.updated_at.default',
+  'themes.created_at.default',
+  'themes.updated_at.default',
+  'users.created_at.default',
+  'users.updated_at.default',
+]);
+
 const timestampDefaultRule = (drift: Drift): boolean => {
   // pg `.defaultNow()` (SQL now()) vs sqlite `$defaultFn(() => new Date())` on a
   // timestamp column: both produce "now" via the dialect-appropriate mechanism.
-  // The key regex is intentionally table-agnostic (`.*` prefix) so the rule
-  // covers every table's created_at/updated_at; the `\.default$` anchor means a
-  // literal-VALUE drift (now keyed `.defaultValue`) can never match it, and the
-  // line regex pins the shape pair (sqlExpr vs app) as a second guard.
-  const m = /^(.*)\.(created_at|updated_at)\.default$/.exec(drift.key);
-  if (!m) return false;
+  // The key set is EXACT (see TIMESTAMP_DEFAULT_KEYS); the `\.default$` anchor
+  // means a literal-VALUE drift (now keyed `.defaultValue`) can never match it,
+  // and the line regex pins the shape pair (sqlExpr vs app) as a second guard.
+  if (!TIMESTAMP_DEFAULT_KEYS.has(drift.key)) return false;
   return /pg=sqlExpr sqlite=app$/.test(drift.line);
 };
 
 // Exactly the four themes indexes the `themes.indexes` reason names. A fifth
 // pg-only themes index must FAIL the gate, not be silently accepted.
+// Keys carry the NEW identity format: `name|cols|where=<rendered>`.
 const THEMES_INDEX_KEYS = new Set<string>([
-  'themes.index.idx_themes_community_id|community_id',
-  'themes.index.idx_themes_active|active',
-  'themes.index.idx_themes_name|name',
-  'themes.index.idx_themes_community_active|community_id,active',
+  'themes.index.idx_themes_community_id|community_id|asc=default|nulls=default|where=',
+  'themes.index.idx_themes_active|active|asc=default|nulls=default|where=',
+  'themes.index.idx_themes_name|name|asc=default|nulls=default|where=',
+  'themes.index.idx_themes_community_active|community_id|asc=default|nulls=default,active|asc=default|nulls=default|where=',
 ]);
+
+// ---------------------------------------------------------------------------
+// Allowed TYPE-SIGNATURE pairs (bidirectional, shrink-only)
+// ---------------------------------------------------------------------------
+//
+// A pair occurring today that is NOT listed -> FAIL. A listed pair that no
+// longer occurs -> FAIL (the list can only shrink). Enumerated explicitly:
+// never a prefix or pattern. Derived from the runtime inventory (302 columns).
+const ALLOWED_TYPE_SIGNATURE_PAIRS = new Set<string>([
+  'PgBigInt53 <=> SQLiteInteger',
+  'PgBoolean <=> SQLiteBoolean',
+  'PgDoublePrecision <=> SQLiteReal',
+  'PgInteger <=> SQLiteInteger',
+  'PgJsonb <=> SQLiteTextJson',
+  // Senior-justified (Opus, 2026-12-02): app-visible, not definition-only.
+  // A validator-accepted 12.3456789 round-trips as 12.345679 on pg and
+  // 12.3456789 on sqlite. Allowed in slice 1 with an explicit follow-up:
+  // fix in #192 slice 2 via a shared repository codec rounding to 6 decimals
+  // before writing on BOTH dialects (no sqlite schema change needed).
+  'PgNumericNumber:numeric(10,6) <=> SQLiteReal',
+  'PgSerial <=> SQLiteInteger',
+  'PgText <=> SQLiteText',
+  'PgUUID <=> SQLiteText',
+  'ts(ms) <=> ts(ms)',
+]);
+
+// The type-signature pairs that occur today and are NOT in the allowed list —
+// i.e. the known, deliberately-unlisted drift (the `files.*` jsonb-vs-text
+// columns). Derived from the comparator: the pairs of the real drifts whose
+// surface is `typeSig` and whose pair is absent from the allowed list.
+function observedUnlistedTypeSigPairs(): string[] {
+  const out = new Set<string>();
+  for (const d of collectRealDrifts()) {
+    if (!d.key.endsWith('.typeSig')) continue;
+    const m = /pg=(.+) sqlite=(.+)$/.exec(d.line);
+    if (!m) continue;
+    if (!ALLOWED_TYPE_SIGNATURE_PAIRS.has(`${m[1]} <=> ${m[2]}`)) {
+      out.add(`${m[1]} <=> ${m[2]}`);
+    }
+  }
+  return [...out].sort();
+}
 
 const KNOWN_DIFFERENCES: KnownDifference[] = [
   {
-    id: 'files.metadata.dataType',
+    id: 'files.metadata.typeSig',
     reason:
-      'pg jsonb (app receives an object) vs sqlite text (app receives a JSON string). V1 file.service writes JSON strings and file.repository reads them back as strings; text({mode:"json"}) would double-encode V1 writes and historical rows. Keep raw text + a shared repository codec.',
+      'pg jsonb (app receives an object) vs sqlite text (app receives a JSON string). V1 file.service writes JSON strings and file.repository reads them back as strings; text({mode:"json"}) would double-encode V1 writes and historical rows. Keep raw text + a shared repository codec. Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText).',
     issue: '#192',
     match: (d) =>
-      d.key === 'files.metadata.dataType' &&
-      /pg=json sqlite=string$/.test(d.line),
+      d.key === 'files.metadata.typeSig' &&
+      /pg=PgJsonb sqlite=SQLiteText$/.test(d.line),
   },
   {
-    id: 'files.cultural_restrictions.dataType',
+    id: 'files.cultural_restrictions.typeSig',
     reason:
-      'Same shape and reason as files.metadata: pg jsonb object vs sqlite text JSON string; a shared repository codec is required to avoid double-encoding V1 writes and historical rows.',
+      'Same shape and reason as files.metadata: pg jsonb object vs sqlite text JSON string; a shared repository codec is required to avoid double-encoding V1 writes and historical rows. Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText).',
     issue: '#192',
     match: (d) =>
-      d.key === 'files.cultural_restrictions.dataType' &&
-      /pg=json sqlite=string$/.test(d.line),
+      d.key === 'files.cultural_restrictions.typeSig' &&
+      /pg=PgJsonb sqlite=SQLiteText$/.test(d.line),
   },
   {
     id: 'files.created_at.default',
@@ -620,20 +863,76 @@ describe('schema dialect parity (#192)', () => {
     expect(missing).toEqual([]);
   });
 
+  it('pins the type-signature pair inventory (bidirectional, shrink-only)', () => {
+    // Enumerate the pair of every real column. The set of pairs that occur must
+    // equal the allowed list PLUS the known-unlisted drift, and the unlisted set
+    // must be exactly the two files.* columns. A new pair (not listed) or a
+    // listed pair that no longer occurs both fail here.
+    const seen = new Map<string, number>();
+    for (const [base, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      const pgCols = new Map<string, any>(
+        pgTableConfig(pg).columns.map((c: any) => [c.name, c])
+      );
+      for (const lite of sqliteTableConfig(sqlite).columns as any[]) {
+        const p = pgCols.get(lite.name);
+        if (!p) continue;
+        const pair = `${pgTypeSignature(p)} <=> ${sqliteTypeSignature(lite)}`;
+        seen.set(pair, (seen.get(pair) ?? 0) + 1);
+      }
+    }
+    const seenPairs = new Set(seen.keys());
+    const unlisted = [...seenPairs].filter(
+      (p) => !ALLOWED_TYPE_SIGNATURE_PAIRS.has(p)
+    );
+    const staleAllowed = [...ALLOWED_TYPE_SIGNATURE_PAIRS].filter(
+      (p) => !seenPairs.has(p)
+    );
+    expect({
+      unlisted: unlisted.filter((p) => p !== 'PgJsonb <=> SQLiteText').sort(),
+      staleAllowed: staleAllowed.sort(),
+    }).toEqual({ unlisted: [], staleAllowed: [] });
+    // The unlisted pairs must be exactly the known jsonb-vs-text drift.
+    expect(observedUnlistedTypeSigPairs()).toEqual(['PgJsonb <=> SQLiteText']);
+    expect(unlisted.sort()).toEqual(['PgJsonb <=> SQLiteText']);
+    // 302 columns compared.
+    const total = [...seen.values()].reduce((a, b) => a + b, 0);
+    expect(total).toBe(302);
+    expect(seenPairs.size).toBe(
+      ALLOWED_TYPE_SIGNATURE_PAIRS.size + unlisted.length
+    );
+  });
+
   it('reports no drift outside the pinned known-differences list, and no stale list entry', () => {
     const drifts = collectRealDrifts();
     const registry = registryDrifts();
+    // A type-signature drift whose pair IS in the bidirectional allowed list is
+    // an EXPECTED difference, not new drift — the pair list is the allowlist for
+    // the `typeSig` surface. Anything else on that surface is new drift.
+    const isAllowedTypeSig = (d: Drift): boolean => {
+      if (!d.key.endsWith('.typeSig')) return false;
+      const m = /pg=(.+) sqlite=(.+)$/.exec(d.line);
+      return !!m && ALLOWED_TYPE_SIGNATURE_PAIRS.has(`${m[1]} <=> ${m[2]}`);
+    };
     const all = [...drifts, ...registry];
 
     const unmatched = all.filter(
-      (d) => !KNOWN_DIFFERENCES.some((k) => k.match(d))
+      (d) => !isAllowedTypeSig(d) && !KNOWN_DIFFERENCES.some((k) => k.match(d))
     );
     const stale = KNOWN_DIFFERENCES.filter(
       (k) => !all.some((d) => k.match(d))
     ).map((k) => k.id);
 
+    const schemaLines = drifts.length;
+    const registryLines = registry.length;
+    const allowedTypeSigLines = drifts.filter(isAllowedTypeSig).length;
+    const allowlistedLines = drifts.filter((d) =>
+      KNOWN_DIFFERENCES.some((k) => k.match(d))
+    ).length;
+
     const report = [
-      `Compared ${realPairs().size} table pairs; ${drifts.length} schema drift line(s), ${registry.length} registry drift line(s).`,
+      `Compared ${realPairs().size} table pairs; ${schemaLines} schema drift line(s), ${registryLines} registry drift line(s).`,
+      `typeSig pairs allowed: ${allowedTypeSigLines}; allowlisted: ${allowlistedLines}; unmatched: ${unmatched.length}; stale: ${stale.length}.`,
       unmatched.length
         ? `NEW DRIFT (not allowlisted):\n${unmatched.map((d) => d.line).join('\n')}`
         : '',
@@ -650,6 +949,18 @@ describe('schema dialect parity (#192)', () => {
     });
     // Fail with the full deterministic report.
     if (unmatched.length || stale.length) throw new Error(report);
+    // Pin the counts the brief requires (30 schema + 1 registry, 0/0).
+    expect({
+      schemaLines,
+      registryLines,
+      allowedTypeSigLines,
+      allowlistedLines,
+    }).toEqual({
+      schemaLines: 30,
+      registryLines: 1,
+      allowedTypeSigLines: 0,
+      allowlistedLines: 30,
+    });
   });
 
   it('confirms the SQLite integer-primary-key hasDefault artifact does NOT surface as drift', () => {
@@ -728,7 +1039,9 @@ describe('schema dialect parity comparator (negative controls)', () => {
     ).toBe(true);
   });
 
-  it('detects a dataType difference', () => {
+  it('detects a typeSig difference', () => {
+    // pg text vs sqlite integer: `PgText <=> SQLiteInteger` is NOT an allowed
+    // pair, so the signature comparison reports it.
     const pg = pgTable('neg_dt', { a: pgText('a') });
     const lite = sqliteTable('neg_dt', { a: sqliteInteger('a') });
     const drifts = comparePair(
@@ -739,9 +1052,143 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       drifts.some(
         (d) =>
-          d.key === 'neg.a.dataType' && /pg=string sqlite=number/.test(d.line)
+          d.key === 'neg.a.typeSig' &&
+          /pg=PgText sqlite=SQLiteInteger/.test(d.line)
       )
     ).toBe(true);
+    // The coarse `dataType` surface is GONE (replaced, not duplicated).
+    expect(drifts.some((d) => d.key === 'neg.a.dataType')).toBe(false);
+  });
+
+  it('does NOT report an ALLOWED type-signature pair as drift (shrink-only list)', () => {
+    // `PgText <=> SQLiteText` is in the allowed list: an expected difference,
+    // never drift. The list is what makes the typeSig surface bidirectional.
+    const pg = pgTable('neg_sig_ok', { a: pgText('a') });
+    const lite = sqliteTable('neg_sig_ok', { a: sqliteText('a') });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(drifts.some((d) => d.key === 'neg.a.typeSig')).toBe(false);
+  });
+
+  it('detects a pg numeric(10,3) vs sqlite real pair (precision is visible)', () => {
+    const pg = pgTable('neg_num', {
+      a: pgDecimal('a', { precision: 10, scale: 3, mode: 'number' }),
+    });
+    const lite = sqliteTable('neg_num', { a: sqliteReal('a') });
+    const pgSig = pgTypeSignature(pgTableConfig(pg).columns[0] as any);
+    const liteSig = sqliteTypeSignature(
+      sqliteTableConfig(lite).columns[0] as any
+    );
+    // The declared precision is part of the signature: (10,3) != (10,6).
+    expect(pgSig).toBe('PgNumericNumber:numeric(10,3)');
+    expect(`${pgSig} <=> ${liteSig}`).not.toBe(
+      'PgNumericNumber:numeric(10,6) <=> SQLiteReal'
+    );
+    expect(ALLOWED_TYPE_SIGNATURE_PAIRS.has(`${pgSig} <=> ${liteSig}`)).toBe(
+      false
+    );
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key === 'neg.a.typeSig' &&
+          /pg=PgNumericNumber:numeric\(10,3\) sqlite=SQLiteReal/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects a pg timestamp(6) vs sqlite ts(ms) pair', () => {
+    const pg = pgTable('neg_tsprec', {
+      a: pgTimestamp('a', { precision: 6 }),
+    });
+    const lite = sqliteTable('neg_tsprec', {
+      a: sqliteInteger('a', { mode: 'timestamp_ms' }),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key === 'neg.a.typeSig' &&
+          /pg=ts\(p=6\) sqlite=ts\(ms\)/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects a sqlite seconds timestamp vs pg ts(ms)', () => {
+    const pg = pgTable('neg_tssec', {
+      a: pgTimestamp('a', { precision: 3 }),
+    });
+    const lite = sqliteTable('neg_tssec', {
+      a: sqliteInteger('a', { mode: 'timestamp' }),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key === 'neg.a.typeSig' && /pg=ts\(ms\) sqlite=ts\(s\)/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('detects a pg integer vs sqlite real pair (same coarse dataType)', () => {
+    // Both are `number` under the old `dataType` comparison — invisible there.
+    const pg = pgTable('neg_intreal', { a: pgInteger('a') });
+    const lite = sqliteTable('neg_intreal', { a: sqliteReal('a') });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key === 'neg.a.typeSig' &&
+          /pg=PgInteger sqlite=SQLiteReal/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('classifies a pg uuid vs sqlite text pair by signature, not coarse dataType', () => {
+    // Both are `string` under the old `dataType` comparison — invisible there.
+    // The SIGNATURE distinguishes them (`PgUUID` vs `SQLiteText`); the pair is
+    // in the allowed list because the difference is engine-level (report-only
+    // for slice 2, item 12), so the comparator suppresses it — but only via
+    // that explicit, justified list entry, never by coarse dataType equality.
+    const pg = pgTable('neg_uuid', { a: pgUuid('a') });
+    const lite = sqliteTable('neg_uuid', { a: sqliteText('a') });
+    const pgCol = pgTableConfig(pg).columns[0] as any;
+    const liteCol = sqliteTableConfig(lite).columns[0] as any;
+    expect(pgCol.dataType).toBe(liteCol.dataType); // coarse kinds are equal
+    const pgSig = pgTypeSignature(pgCol);
+    const liteSig = sqliteTypeSignature(liteCol);
+    expect(pgSig).toBe('PgUUID');
+    expect(liteSig).toBe('SQLiteText');
+    expect(pgSig).not.toBe(liteSig); // the signature distinguishes them
+    expect(ALLOWED_TYPE_SIGNATURE_PAIRS.has(`${pgSig} <=> ${liteSig}`)).toBe(
+      true
+    );
+    // And with the pair removed from the list the comparator WOULD report it.
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(drifts.some((d) => d.key === 'neg.a.typeSig')).toBe(false);
   });
 
   it('detects a missing index', () => {
@@ -757,7 +1204,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       drifts.some(
         (d) =>
-          d.key === 'neg.index.neg_idx_a|a' &&
+          d.key === 'neg.index.neg_idx_a|a|asc=default|nulls=default|where=' &&
           /pg=present sqlite=<missing>/.test(d.line)
       )
     ).toBe(true);
@@ -815,7 +1262,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       drifts.some(
         (d) =>
-          d.key === 'neg.check.neg_ck_a_check' &&
+          d.key === `neg.check.neg_ck_a_check|«a» in ('x')` &&
           /pg=present sqlite=<missing>/.test(d.line)
       )
     ).toBe(true);
@@ -860,8 +1307,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
   });
 
   it('detects different literal default VALUES on the two sides', () => {
-    // Both sides are `sql` kind, so a kind-only comparison would MISS this.
-    // The literal-value comparison must surface it with both values shown.
+    // Both sides are `literal` shape, so a shape-only comparison would MISS
+    // this. The literal-value comparison must surface it with both values shown.
     const pg = pgTable('neg_lit_val', { a: pgBoolean('a').default(true) });
     const lite = sqliteTable('neg_lit_val', {
       a: sqliteInteger('a', { mode: 'boolean' }).default(false),
@@ -1092,8 +1539,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
     // The `themes.indexes` entry names exactly four indexes. A fifth pg-only
     // index must NOT be matched by it.
     const fifthDrift: Drift = {
-      key: 'themes.index.idx_themes_created_at|created_at',
-      line: '[SCHEMA DRIFT] themes.index.idx_themes_created_at|created_at: pg=present sqlite=<missing>',
+      key: 'themes.index.idx_themes_created_at|created_at|asc=default|nulls=default|where=',
+      line: '[SCHEMA DRIFT] themes.index.idx_themes_created_at|created_at|asc=default|nulls=default|where=: pg=present sqlite=<missing>',
     };
     const themesEntry = KNOWN_DIFFERENCES.find(
       (k) => k.id === 'themes.indexes'
@@ -1133,7 +1580,9 @@ describe('schema dialect parity comparator (negative controls)', () => {
       sqliteTableConfig(lite)
     );
     const fifth = drifts.find(
-      (d) => d.key === 'themes.index.idx_themes_created_at|created_at'
+      (d) =>
+        d.key ===
+        'themes.index.idx_themes_created_at|created_at|asc=default|nulls=default|where='
     );
     expect(fifth).toBeDefined();
     expect(themesEntry.match(fifth!)).toBe(false);
@@ -1181,9 +1630,9 @@ describe('schema dialect parity comparator (negative controls)', () => {
   });
 
   it('timestamp rule ignores a `.defaultValue` line but fires on the shape line', () => {
-    // The table-agnostic timestamp rule must not match a literal-VALUE drift
+    // The exact-key timestamp rule must not match a literal-VALUE drift
     // (now keyed `.defaultValue`) and must still match the sqlExpr-vs-app shape
-    // drift for any table's created_at/updated_at.
+    // drift for a listed table's created_at/updated_at.
     const valueDrift: Drift = {
       key: 'communities.created_at.defaultValue',
       line: '[SCHEMA DRIFT] communities.created_at.defaultValue: pg=string:x sqlite=string:y',
@@ -1200,5 +1649,495 @@ describe('schema dialect parity comparator (negative controls)', () => {
       line: '[SCHEMA DRIFT] communities.locale.default: pg=sqlExpr sqlite=app',
     };
     expect(timestampDefaultRule(otherCol)).toBe(false);
+  });
+
+  it('item 6: a NEW table timestamp default is NOT matched (exact key set)', () => {
+    // The rule is an EXACT key set, not a `^(.*)\.` wildcard: a brand-new
+    // table's created_at sqlExpr-vs-app drift must be UNMATCHED (new drift).
+    const newTable: Drift = {
+      key: 'brandNewTable.created_at.default',
+      line: '[SCHEMA DRIFT] brandNewTable.created_at.default: pg=sqlExpr sqlite=app',
+    };
+    expect(timestampDefaultRule(newTable)).toBe(false);
+    expect(KNOWN_DIFFERENCES.some((k) => k.match(newTable))).toBe(false);
+    // All 21 real keys still match.
+    for (const key of TIMESTAMP_DEFAULT_KEYS) {
+      const d: Drift = {
+        key,
+        line: `[SCHEMA DRIFT] ${key}: pg=sqlExpr sqlite=app`,
+      };
+      expect(timestampDefaultRule(d)).toBe(true);
+    }
+    expect(TIMESTAMP_DEFAULT_KEYS.size).toBe(21);
+  });
+
+  // -------------------------------------------------------------------------
+  // Item 1: column-level `.unique()`
+  // -------------------------------------------------------------------------
+
+  it('item 1: a one-sided column-level `.unique()` is detected (pg only)', () => {
+    // Drizzle's column `.unique()` sets `isUnique`, producing NEITHER a unique
+    // constraint nor a unique index. Removing it from one side must be drift.
+    const pg = pgTable('neg_coluniq_pg', {
+      a: pgText('a').unique(),
+    });
+    const lite = sqliteTable('neg_coluniq_pg', { a: sqliteText('a') });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key.startsWith('neg.unique.') &&
+          /pg=present sqlite=<missing>/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('item 1: a one-sided column-level `.unique()` is detected (sqlite only)', () => {
+    const pg = pgTable('neg_coluniq_lite', { a: pgText('a') });
+    const lite = sqliteTable('neg_coluniq_lite', {
+      a: sqliteText('a').unique(),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key.startsWith('neg.unique.') &&
+          /pg=<missing> sqlite=present/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('item 1: both real column-level uniques fold in with the SAME uniqueName (0 new drift)', () => {
+    // communities.slug and sessions.token_hash carry `.unique()` on BOTH sides
+    // with the same `uniqueName`; folding them in must add no drift. Also prove
+    // the committed comparator sees them (the old uniqueKeys() did not).
+    const pairs = realPairs();
+    let folded = 0;
+    for (const [base, { pg, sqlite }] of pairs) {
+      if (!pg || !sqlite) continue;
+      const pc = pgTableConfig(pg);
+      const lc = sqliteTableConfig(sqlite);
+      const pgU = uniqueKeys(pc);
+      const liteU = uniqueKeys(lc);
+      const pgColU = (pc.columns as any[]).filter((c) => c.isUnique === true);
+      const liteColU = (lc.columns as any[]).filter((c) => c.isUnique === true);
+      for (const c of pgColU) {
+        const key = `${c.uniqueName}|${c.name}|asc=default|nulls=default||false`;
+        expect(pgU.has(key)).toBe(true);
+        expect(liteU.has(key)).toBe(true);
+        folded++;
+      }
+      expect(pgColU.length).toBe(liteColU.length);
+      void base;
+    }
+    // Exactly the two real column-level uniques (communities.slug,
+    // sessions.token_hash) exist and both sides agree.
+    expect(folded).toBe(2);
+  });
+
+  // -------------------------------------------------------------------------
+  // Item 2: unique/index identity includes `where` and `nullsNotDistinct`
+  // -------------------------------------------------------------------------
+
+  it('item 2: a differing `where` on a NON-unique index is detected', () => {
+    const pg = pgTable('neg_where_idx', { a: pgText('a') }, (t) => [
+      pgIndex('neg_where_idx_a')
+        .on(t.a)
+        .where(sql`${t.a} is not null`),
+    ]);
+    const lite = sqliteTable('neg_where_idx', { a: sqliteText('a') }, (t) => [
+      sqliteIndex('neg_where_idx_a')
+        .on(t.a)
+        .where(sql`${t.a} is not empty`),
+    ]);
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.index.'));
+    expect(hit.length).toBe(2);
+    expect(hit.some((d) => /pg=present sqlite=<missing>/.test(d.line))).toBe(
+      true
+    );
+    expect(hit.some((d) => /pg=<missing> sqlite=present/.test(d.line))).toBe(
+      true
+    );
+  });
+
+  it('item 2: a differing `where` on a UNIQUE index is detected', () => {
+    const pg = pgTable('neg_where_uq', { a: pgText('a') }, (t) => [
+      pgUniqueIndex('neg_where_uq_a')
+        .on(t.a)
+        .where(sql`${t.a} is not null`),
+    ]);
+    const lite = sqliteTable('neg_where_uq', { a: sqliteText('a') }, (t) => [
+      sqliteUniqueIndex('neg_where_uq_a')
+        .on(t.a)
+        .where(sql`${t.a} is not empty`),
+    ]);
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.unique.'));
+    expect(hit.length).toBe(2);
+  });
+
+  it('item 2: a pg unique CONSTRAINT vs a sqlite PARTIAL unique index (same name+cols) is detected', () => {
+    // The exact hole Opus named: pg would reject inserts sqlite accepts.
+    const pg = pgTable('neg_partial', { a: pgText('a') }, (t) => [
+      pgUnique('neg_partial_a').on(t.a),
+    ]);
+    const lite = sqliteTable('neg_partial', { a: sqliteText('a') }, (t) => [
+      sqliteUniqueIndex('neg_partial_a')
+        .on(t.a)
+        .where(sql`${t.a} is not null`),
+    ]);
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.unique.'));
+    expect(hit.length).toBe(2);
+    // The pg side has an empty predicate; the sqlite side carries one.
+    expect(
+      hit.some(
+        (d) => d.key.includes('where=|nnd=false') && /pg=present/.test(d.line)
+      )
+    ).toBe(true);
+    expect(
+      hit.some(
+        (d) =>
+          d.key.includes('where=«a» is not null') &&
+          /sqlite=present/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('item 2: a differing `nullsNotDistinct` is detected', () => {
+    const pg = pgTable('neg_nnd', { a: pgText('a') }, (t) => [
+      pgUnique('neg_nnd_a').on(t.a).nullsNotDistinct(),
+    ]);
+    const lite = sqliteTable('neg_nnd', { a: sqliteText('a') }, (t) => [
+      sqliteUniqueIndex('neg_nnd_a').on(t.a),
+    ]);
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.unique.'));
+    expect(hit.length).toBe(2);
+    expect(hit.some((d) => d.key.includes('nnd=true'))).toBe(true);
+    expect(hit.some((d) => d.key.includes('nnd=false'))).toBe(true);
+  });
+
+  it('item 2: all 9 real partial indexes still compare equal today', () => {
+    const pairs = realPairs();
+    let partialSeen = 0;
+    for (const [, { pg, sqlite }] of pairs) {
+      if (!pg || !sqlite) continue;
+      const pc = pgTableConfig(pg);
+      const lc = sqliteTableConfig(sqlite);
+      const liteIdx = lc.indexes ?? [];
+      for (const i of pc.indexes ?? []) {
+        if (i.config.where) {
+          partialSeen++;
+          const key = `${i.config.name}|${indexColumnsToken(
+            i.config.columns
+          )}|where=${whereToken(i.config.where)}`;
+          const inLite = liteIdx.some(
+            (j: any) =>
+              j.config.unique === i.config.unique &&
+              `${j.config.name}|${indexColumnsToken(
+                j.config.columns
+              )}|where=${whereToken(j.config.where)}` === key
+          );
+          expect(inLite).toBe(true);
+        }
+      }
+    }
+    expect(partialSeen).toBe(9);
+  });
+
+  // -------------------------------------------------------------------------
+  // Item 3: CHECK compared by name AND rendered expression
+  // -------------------------------------------------------------------------
+
+  it('item 3: a same-name/different-expression CHECK is detected', () => {
+    const pg = pgTable(
+      'neg_ck_expr',
+      { a: pgText('a'), b: pgText('b') },
+      (t) => [pgCheck('same_name', sql`${t.a} in ('x')`)]
+    );
+    const lite = sqliteTable(
+      'neg_ck_expr',
+      { a: sqliteText('a'), b: sqliteText('b') },
+      (t) => [sqliteCheck('same_name', sql`${t.b} in ('x')`)]
+    );
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.check.'));
+    expect(hit.length).toBe(2);
+    expect(hit.some((d) => d.key.includes('«a» in'))).toBe(true);
+    expect(hit.some((d) => d.key.includes('«b» in'))).toBe(true);
+  });
+
+  it('item 3: all 30 real CHECKs still compare equal today', () => {
+    const pairs = realPairs();
+    let seen = 0;
+    for (const [, { pg, sqlite }] of pairs) {
+      if (!pg || !sqlite) continue;
+      const pgChecks = checkKeys(pgTableConfig(pg));
+      const liteChecks = checkKeys(sqliteTableConfig(sqlite));
+      expect([...pgChecks].sort()).toEqual([...liteChecks].sort());
+      seen += pgChecks.size;
+    }
+    expect(seen).toBe(30);
+  });
+
+  // -------------------------------------------------------------------------
+  // Item 4: composite primary keys compared as an ORDERED sequence
+  // -------------------------------------------------------------------------
+
+  it('item 4: a composite-PK column ORDER difference is detected', () => {
+    const pg = pgTable('neg_pk', { a: pgText('a'), b: pgText('b') }, (t) => [
+      pgPrimaryKey({ columns: [t.a, t.b] }),
+    ]);
+    const lite = sqliteTable(
+      'neg_pk',
+      { a: sqliteText('a'), b: sqliteText('b') },
+      (t) => [sqlitePrimaryKey({ columns: [t.b, t.a] })]
+    );
+    const pgKeys = primaryKeyKeys(pgTableConfig(pg));
+    const liteKeys = primaryKeyKeys(sqliteTableConfig(lite));
+    // The composite PK is an ORDERED sequence: [a,b] != [b,a].
+    expect([...pgKeys]).toEqual(['a,b']);
+    expect([...liteKeys]).toEqual(['b,a']);
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.primaryKey.'));
+    expect(hit.length).toBe(2);
+    expect(
+      hit.some(
+        (d) => d.key === 'neg.primaryKey.a,b' && /pg=present/.test(d.line)
+      )
+    ).toBe(true);
+    expect(
+      hit.some(
+        (d) => d.key === 'neg.primaryKey.b,a' && /sqlite=present/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  // -------------------------------------------------------------------------
+  // Item 7: index column sort order + nulls
+  // -------------------------------------------------------------------------
+
+  it('item 7: an asc-vs-desc index column difference is detected', () => {
+    const pg = pgTable('neg_sort', { a: pgText('a') }, (t) => [
+      pgIndex('neg_sort_a').on(t.a.desc()),
+    ]);
+    const lite = sqliteTable('neg_sort', { a: sqliteText('a') }, (t) => [
+      sqliteIndex('neg_sort_a').on(t.a),
+    ]);
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.index.'));
+    expect(hit.length).toBe(2);
+    expect(hit.some((d) => d.key.includes('asc=desc'))).toBe(true);
+    expect(hit.some((d) => d.key.includes('asc=default'))).toBe(true);
+  });
+
+  it('item 7: a `nulls: last` difference is detected', () => {
+    const pg = pgTable('neg_nulls', { a: pgText('a') }, (t) => [
+      pgIndex('neg_nulls_a').on(t.a.nullsFirst()),
+    ]);
+    // sqlite has no per-column nulls ordering; emulate an explicit `last` by
+    // pinning the pg side to its default and the sqlite side to a non-default
+    // indexConfig via a raw SQL expression is not possible, so assert the
+    // normalized tokens directly: pg `nullsFirst()` -> nulls=first, unset ->
+    // nulls=default.
+    const pgDefault = pgTable('neg_nulls_d', { a: pgText('a') }, (t) => [
+      pgIndex('neg_nulls_d_a').on(t.a),
+    ]);
+    const lite = sqliteTable('neg_nulls', { a: sqliteText('a') }, (t) => [
+      sqliteIndex('neg_nulls_a').on(t.a),
+    ]);
+    expect(
+      indexColumnToken(
+        (pgTableConfig(pgDefault).indexes[0] as any).config.columns[0]
+      )
+    ).toBe('a|asc=default|nulls=default');
+    expect(
+      indexColumnToken((pgTableConfig(pg).indexes[0] as any).config.columns[0])
+    ).toBe('a|asc=default|nulls=first');
+    expect(
+      indexColumnToken(
+        (sqliteTableConfig(lite).indexes[0] as any).config.columns[0]
+      )
+    ).toBe('a|asc=default|nulls=default');
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.index.'));
+    expect(hit.length).toBe(2);
+    expect(hit.some((d) => d.key.includes('nulls=first'))).toBe(true);
+    expect(hit.some((d) => d.key.includes('nulls=default'))).toBe(true);
+  });
+
+  // -------------------------------------------------------------------------
+  // Item 8: expression index columns
+  // -------------------------------------------------------------------------
+
+  it('item 8: two different SQL-expression index columns are detected', () => {
+    const pg = pgTable(
+      'neg_expr_idx',
+      { a: pgText('a'), b: pgText('b') },
+      (t) => [pgIndex('neg_expr_idx_ab').on(sql`lower(${t.a})`)]
+    );
+    const lite = sqliteTable(
+      'neg_expr_idx',
+      { a: sqliteText('a'), b: sqliteText('b') },
+      (t) => [sqliteIndex('neg_expr_idx_ab').on(sql`upper(${t.a})`)]
+    );
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.index.'));
+    expect(hit.length).toBe(2);
+    expect(hit.some((d) => d.key.includes('lower(«a»)'))).toBe(true);
+    expect(hit.some((d) => d.key.includes('upper(«a»)'))).toBe(true);
+    // The old `name|undefined` collision is gone: neither key renders undefined.
+    expect(hit.some((d) => d.key.includes('undefined'))).toBe(false);
+  });
+
+  // -------------------------------------------------------------------------
+  // Item 9: missing negative controls (primary / enumValues / registry)
+  // -------------------------------------------------------------------------
+
+  it('item 9: a `primary` difference is detected', () => {
+    const pg = pgTable('neg_primary', {
+      a: pgText('a').primaryKey(),
+      b: pgText('b'),
+    });
+    const lite = sqliteTable('neg_primary', {
+      a: sqliteText('a'),
+      b: sqliteText('b'),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) => d.key === 'neg.a.primary' && /pg=true sqlite=false/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('item 9: an `enumValues` difference is detected', () => {
+    const pg = pgTable('neg_enum', {
+      a: pgText('a', { enum: ['x', 'y'] }),
+    });
+    const lite = sqliteTable('neg_enum', {
+      a: sqliteText('a', { enum: ['x', 'z'] }),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key === 'neg.a.enumValues' &&
+          /pg=\["x","y"\] sqlite=\["x","z"\]/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('item 9: registry drift is detected for a table pair missing from the registry', () => {
+    // A synthetic pair name that is not in the dialect registry must surface as
+    // a registry drift. `registryDrifts` enumerates realPairs(), so simulate the
+    // same shape the real check produces.
+    const drift: Drift = {
+      key: 'registry.syntheticMissing.registered',
+      line: '[SCHEMA DRIFT] registry.syntheticMissing.registered: pg=<missing> sqlite=<missing>',
+    };
+    expect(
+      KNOWN_DIFFERENCES.some(
+        (k) => k.id === 'registry.communityMedia' && k.match(drift)
+      )
+    ).toBe(false);
+    // And the real registry check still reports exactly the one known drift.
+    expect(registryDrifts().map((d) => d.key)).toEqual([
+      'registry.communityMedia.registered',
+    ]);
+  });
+
+  // -------------------------------------------------------------------------
+  // Item 10: `onUpdateFn` presence (already covered) — verify only
+  // -------------------------------------------------------------------------
+
+  it('item 10: $onUpdateFn presence is already compared (both directions)', () => {
+    const pg = pgTable('neg_onupdate2', {
+      a: pgText('a').$onUpdateFn(() => 'x'),
+    });
+    const lite = sqliteTable('neg_onupdate2', { a: sqliteText('a') });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.some(
+        (d) =>
+          d.key === 'neg.a.onUpdateFn' &&
+          /pg=present sqlite=<missing>/.test(d.line)
+      )
+    ).toBe(true);
+
+    const pg2 = pgTable('neg_onupdate3', { a: pgText('a') });
+    const lite2 = sqliteTable('neg_onupdate3', {
+      a: sqliteText('a').$onUpdateFn(() => 'x'),
+    });
+    const drifts2 = comparePair(
+      'neg',
+      pgTableConfig(pg2),
+      sqliteTableConfig(lite2)
+    );
+    expect(
+      drifts2.some(
+        (d) =>
+          d.key === 'neg.a.onUpdateFn' &&
+          /pg=<missing> sqlite=present/.test(d.line)
+      )
+    ).toBe(true);
   });
 });

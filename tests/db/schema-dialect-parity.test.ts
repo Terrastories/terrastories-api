@@ -310,11 +310,24 @@ function uniqueKeys(config: any): Set<string> {
   //     `communities_slug_unique|slug|…` — a FALSE POSITIVE on the exact
   //     form-difference this branch exists to absorb.
   //   - `where=` is empty because a column-level `.unique()` can never be partial.
-  //   - `nnd=false` because Drizzle's column-level `.unique()` cannot express
-  //     `NULLS NOT DISTINCT`.
+  //   - the `nnd` slot is read from `column.uniqueType`, which Drizzle copies
+  //     from the column builder's `config.uniqueType`
+  //     (`drizzle-orm/pg-core/columns/common.js` sets
+  //     `this.config.uniqueType = config?.nulls`, and `drizzle-orm/column.js`
+  //     copies it onto the column object). PostgreSQL's column-level
+  //     `.unique(name?, { nulls?: 'distinct' | 'not distinct' })` therefore
+  //     carries the NULL rule here: `'not distinct'` -> `nnd=true`, anything
+  //     else (`undefined` / `'distinct'`) -> `nnd=false`. SQLite CANNOT express
+  //     the option at all (`drizzle-orm/sqlite-core/columns/common.d.ts`
+  //     declares `unique(name?: string): this` with no config parameter), so
+  //     `uniqueType` is always `undefined` on the sqlite side — a one-sided
+  //     `nnd=true` is exactly the product-semantics asymmetry SPEC-V2 §8
+  //     forbids (pg `NULLS NOT DISTINCT` rejects a repeated NULL, sqlite's
+  //     plain `UNIQUE` accepts it), so it MUST surface as a `unique` drift.
   for (const c of config.columns ?? []) {
     if (c.isUnique === true) {
-      set.add(`${c.uniqueName}|${c.name}|where=|nnd=false`);
+      const nnd = c.uniqueType === 'not distinct';
+      set.add(`${c.uniqueName}|${c.name}|where=|nnd=${nnd}`);
     }
   }
   return set;
@@ -975,9 +988,18 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
   {
     id: 'registry.communityMedia',
     reason:
-      'communityMedia (communityMediaPg/communityMediaSqlite) is not registered in the sqliteTables/postgresTables maps in src/db/dialect.ts; six repositories select it by hand. Registering it and removing the hand-rolled selections is a later slice.',
+      'communityMedia (communityMediaPg/communityMediaSqlite) is not registered in the sqliteTables/postgresTables maps in src/db/dialect.ts; six repositories select it by hand. Registering it and removing the hand-rolled selections is a later slice. This entry pins ONLY the accepted state pg=<missing> sqlite=<missing> (missing from BOTH maps, exactly as this reason says): a ONE-SIDED registration (present on one dialect, missing on the other) is a product-semantics asymmetry SPEC-V2 §8 forbids and MUST NOT be accepted here. When communityMedia is registered on BOTH sides registryDrifts() emits no drift and this entry goes stale (reported by the per-entry staleness pass).',
     issue: '#192',
-    match: (d) => d.key === 'registry.communityMedia.registered',
+    // The KEY alone (`registry.communityMedia.registered`) is identical for every
+    // value combination, so a key-only match accepted a one-sided registration
+    // that merely REPLACED the accepted state. The value part is therefore
+    // anchored at END of line (`$`): only `pg=<missing> sqlite=<missing>` is
+    // accepted; `pg=present sqlite=<missing>` and `pg=<missing> sqlite=present`
+    // are both rejected. The `$` anchor also means a different key can never
+    // satisfy the pattern.
+    match: (d) =>
+      d.key === 'registry.communityMedia.registered' &&
+      /pg=<missing> sqlite=<missing>$/.test(d.line),
   },
 ];
 
@@ -2197,6 +2219,101 @@ describe('schema dialect parity comparator (negative controls)', () => {
   });
 
   // -------------------------------------------------------------------------
+  // FIX A: a column-level `nulls: 'not distinct'` unique is DETECTED
+  // (previously the column-level branch hardcoded `nnd=false`, so a pg
+  // column-level `.unique({ nulls: 'not distinct' })` vs an ordinary sqlite
+  // column-level `.unique()` compared EQUAL).
+  // -------------------------------------------------------------------------
+
+  it('FIX A.1: a pg column-level `nulls: not distinct` unique vs an ordinary sqlite one IS a drift (same explicit name)', () => {
+    // The exact blind spot. BOTH sides use the SAME explicit unique name and
+    // column-level `.unique(name)` form, so the ONLY thing that can explain a
+    // drift is the NULL RULE (`uniqueType`), never a name difference.
+    const pg = pgTable('neg_uq_nnd', {
+      a: pgText('a').unique('neg_uq_nnd', { nulls: 'not distinct' }),
+    });
+    const lite = sqliteTable('neg_uq_nnd', {
+      a: sqliteText('a').unique('neg_uq_nnd'),
+    });
+    const pc = pgTableConfig(pg);
+    const lc = sqliteTableConfig(lite);
+    // The pg side carries the rule; the sqlite side cannot express it.
+    expect((pc.columns[0] as any).uniqueType).toBe('not distinct');
+    expect((lc.columns[0] as any).uniqueType).toBeUndefined();
+    const drifts = comparePair('neg', pc, lc);
+    const hit = drifts.filter((d) => d.key.startsWith('neg.unique.'));
+    expect(hit.length).toBe(2);
+    // The pg identity carries nnd=true, the sqlite identity nnd=false.
+    expect(
+      hit.some((d) => d.key.includes('nnd=true') && /pg=present/.test(d.line))
+    ).toBe(true);
+    expect(
+      hit.some(
+        (d) => d.key.includes('nnd=false') && /sqlite=present/.test(d.line)
+      )
+    ).toBe(true);
+    // Same explicit name on BOTH sides, so the drift is carried by nnd only.
+    const names = hit.map((d) => d.key.split('.unique.')[1].split('|')[0]);
+    expect(new Set(names)).toEqual(new Set(['neg_uq_nnd']));
+  });
+
+  it('FIX A.2: two ORDINARY column-level uniques (same explicit name) are NOT a drift', () => {
+    // Control 2 — no false positive. Both sides ordinary -> both nnd=false.
+    const pg = pgTable('neg_uq_ord', {
+      a: pgText('a').unique('neg_uq_ord'),
+    });
+    const lite = sqliteTable('neg_uq_ord', {
+      a: sqliteText('a').unique('neg_uq_ord'),
+    });
+    const pc = pgTableConfig(pg);
+    const lc = sqliteTableConfig(lite);
+    expect((pc.columns[0] as any).uniqueType).toBeUndefined();
+    expect((lc.columns[0] as any).uniqueType).toBeUndefined();
+    expect([...uniqueKeys(pc)]).toEqual(['neg_uq_ord|a|where=|nnd=false']);
+    expect([...uniqueKeys(lc)]).toEqual(['neg_uq_ord|a|where=|nnd=false']);
+    expect(
+      comparePair('neg', pc, lc).filter((d) => d.key.startsWith('neg.unique.'))
+    ).toEqual([]);
+  });
+
+  it('FIX A.3: SQLite cannot express the null rule (uniqueType is undefined on both ordinary sides)', () => {
+    // Control 3 — documents WHY a one-sided drift is the correct outcome and
+    // not a gate bug: the sqlite column-level `.unique()` builder has no config
+    // parameter, so `uniqueType` is ALWAYS undefined there; the pg ordinary
+    // `.unique()` also leaves it undefined. Only the pg `not distinct` variant
+    // sets it.
+    const pgOrd = pgTable('neg_uq_probe_ord', {
+      a: pgText('a').unique('neg_uq_probe_ord'),
+    });
+    const liteOrd = sqliteTable('neg_uq_probe_ord', {
+      a: sqliteText('a').unique('neg_uq_probe_ord'),
+    });
+    expect((pgTableConfig(pgOrd).columns[0] as any).uniqueType).toBeUndefined();
+    expect(
+      (sqliteTableConfig(liteOrd).columns[0] as any).uniqueType
+    ).toBeUndefined();
+    // And the pg not-distinct variant is the ONLY one that sets it.
+    const pgNnd = pgTable('neg_uq_probe_nnd', {
+      a: pgText('a').unique('neg_uq_probe_nnd', { nulls: 'not distinct' }),
+    });
+    expect((pgTableConfig(pgNnd).columns[0] as any).uniqueType).toBe(
+      'not distinct'
+    );
+    // No real column-level unique carries the option: every real uniqueType is
+    // undefined, so the pinned drift counts do not move (asserted here and by
+    // the pinned 30/1/0/0 counts in the gate).
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      for (const c of pgTableConfig(pg).columns as any[]) {
+        if (c.isUnique === true) expect(c.uniqueType).toBeUndefined();
+      }
+      for (const c of sqliteTableConfig(sqlite).columns as any[]) {
+        if (c.isUnique === true) expect(c.uniqueType).toBeUndefined();
+      }
+    }
+  });
+
+  // -------------------------------------------------------------------------
   // FIX 2 (corrected): the column-level `.unique()` identity uses
   // `column.uniqueName` in the leading name slot, NOT the column name
   // -------------------------------------------------------------------------
@@ -2765,6 +2882,52 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(registryDrifts().map((d) => d.key)).toEqual([
       'registry.communityMedia.registered',
     ]);
+  });
+
+  // -------------------------------------------------------------------------
+  // FIX B: the `registry.communityMedia` exception accepts ONLY the
+  // both-missing state, never a one-sided registration
+  // -------------------------------------------------------------------------
+
+  it('FIX B.1: the real both-missing registry drift still matches the exception', () => {
+    // The live accepted state: communityMedia is missing from BOTH maps. The
+    // exception must still match it so it does not go stale and the pinned
+    // counts do not move.
+    const live = registryDrifts().find(
+      (d) => d.key === 'registry.communityMedia.registered'
+    );
+    expect(live).toBeDefined();
+    expect(live!.line).toBe(
+      '[SCHEMA DRIFT] registry.communityMedia.registered: pg=<missing> sqlite=<missing>'
+    );
+    const entry = KNOWN_DIFFERENCES.find(
+      (k) => k.id === 'registry.communityMedia'
+    )!;
+    expect(entry.match(live!)).toBe(true);
+  });
+
+  it('FIX B.2: a one-sided PG registration is NOT accepted', () => {
+    // Same key, but pg=present sqlite=<missing>: a product-semantics asymmetry
+    // the exception must reject (it only pins both-missing).
+    const oneSidedPg: Drift = {
+      key: 'registry.communityMedia.registered',
+      line: '[SCHEMA DRIFT] registry.communityMedia.registered: pg=present sqlite=<missing>',
+    };
+    const entry = KNOWN_DIFFERENCES.find(
+      (k) => k.id === 'registry.communityMedia'
+    )!;
+    expect(entry.match(oneSidedPg)).toBe(false);
+  });
+
+  it('FIX B.3: a one-sided SQLITE registration is NOT accepted', () => {
+    const oneSidedSqlite: Drift = {
+      key: 'registry.communityMedia.registered',
+      line: '[SCHEMA DRIFT] registry.communityMedia.registered: pg=<missing> sqlite=present',
+    };
+    const entry = KNOWN_DIFFERENCES.find(
+      (k) => k.id === 'registry.communityMedia'
+    )!;
+    expect(entry.match(oneSidedSqlite)).toBe(false);
   });
 
   // -------------------------------------------------------------------------

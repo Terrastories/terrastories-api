@@ -4021,8 +4021,14 @@ describe('schema dialect parity comparator (negative controls)', () => {
   it('B.2: a synthetic map with the WRONG object for a base produces the identity drift', () => {
     // Copy the real maps, then put the SQLITE table object into the pg map for
     // `themes` (the copy-paste hazard the `DialectTables` cast cannot catch).
-    const sqliteMap = tablesFor({}) as Record<string, unknown>;
-    const pgMap = tablesFor(new FakePgDatabase()) as Record<string, unknown>;
+    // The copy is REQUIRED: `tablesFor()` returns the SHARED module-level
+    // object (`src/db/dialect.ts:135`), so assigning into it would permanently
+    // corrupt the real registry for every later assertion in this file.
+    const sqliteMap = { ...tablesFor({}) } as Record<string, unknown>;
+    const pgMap = { ...tablesFor(new FakePgDatabase()) } as Record<
+      string,
+      unknown
+    >;
     const realThemes = realPairs().get('themes')!;
     pgMap.themes = realThemes.sqlite; // WRONG object (sqlite in the pg map)
     const drifts = registryDriftsFor(sqliteMap, pgMap);
@@ -4039,8 +4045,14 @@ describe('schema dialect parity comparator (negative controls)', () => {
   });
 
   it('B.3: a synthetic map with an EXTRA key produces the extra-keys drift', () => {
-    const sqliteMap = tablesFor({}) as Record<string, unknown>;
-    const pgMap = tablesFor(new FakePgDatabase()) as Record<string, unknown>;
+    // Copy the real maps — `tablesFor()` returns the SHARED module-level object,
+    // so adding a key to it would corrupt the real registry for every later
+    // assertion in this file.
+    const sqliteMap = { ...tablesFor({}) } as Record<string, unknown>;
+    const pgMap = { ...tablesFor(new FakePgDatabase()) } as Record<
+      string,
+      unknown
+    >;
     pgMap.bogusExtra = pgMap.themes; // a key that is not a realPairs() base
     const drifts = registryDriftsFor(sqliteMap, pgMap);
     const extra = drifts.find((d) => d.key === 'registry.extraKeys');
@@ -4048,6 +4060,31 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(extra!.line).toBe(
       '[SCHEMA DRIFT] registry.extraKeys: pg=bogusExtra sqlite='
     );
+  });
+
+  it('B.5: the registry controls never mutate the shared table maps', () => {
+    // `tablesFor()` returns the SHARED module-level maps
+    // (`src/db/dialect.ts:135` returns `postgresTables` / `sqliteTables`, not a
+    // copy), so a control that assigns into them corrupts the real registry for
+    // every later assertion in this file. The suite then passes only by accident
+    // of declaration order — proven with Vitest's shuffle flag. B.2 and B.3
+    // therefore operate on COPIES; this control is the regression tripwire that
+    // the shared maps are still pristine.
+    const pairs = realPairs();
+    const pgShared = tablesFor(new FakePgDatabase()) as Record<string, unknown>;
+    const sqliteShared = tablesFor({}) as Record<string, unknown>;
+    // `communityMedia` is deliberately NOT registered (it is the one known
+    // registry drift), so the registered bases are the pair bases minus it.
+    const expectedBases = [...pairs.keys()]
+      .filter((b) => b !== 'communityMedia')
+      .sort();
+    expect(Object.keys(pgShared).sort()).toEqual(expectedBases);
+    expect(Object.keys(sqliteShared).sort()).toEqual(expectedBases);
+    for (const [base, { pg, sqlite }] of pairs) {
+      if (base === 'communityMedia') continue;
+      expect(pgShared[base]).toBe(pg);
+      expect(sqliteShared[base]).toBe(sqlite);
+    }
   });
 
   it('B.4: the live communityMedia both-missing drift still matches its exception', () => {

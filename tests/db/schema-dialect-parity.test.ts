@@ -711,11 +711,18 @@ const ALLOWED_TYPE_SIGNATURE_PAIRS = new Set<string>([
   'PgDoublePrecision <=> SQLiteReal',
   'PgInteger <=> SQLiteInteger',
   'PgJsonb <=> SQLiteTextJson',
-  // Senior-justified (Opus, 2026-12-02): app-visible, not definition-only.
-  // A validator-accepted 12.3456789 round-trips as 12.345679 on pg and
-  // 12.3456789 on sqlite. Allowed in slice 1 with an explicit follow-up:
-  // fix in #192 slice 2 via a shared repository codec rounding to 6 decimals
-  // before writing on BOTH dialects (no sqlite schema change needed).
+  // Senior-justified (Opus, 2026-12-02). DEFINITION-ONLY, not app-visible:
+  // pg declares an exact decimal numeric(10,6) and sqlite a float `real`,
+  // but both backends receive the SAME value because ThemesRepository
+  // .roundCoordinate() (src/repositories/themes.repository.ts:123) rounds all
+  // six theme coordinates to 6 decimals on EVERY write. That helper was added
+  // on 2026-11-06 (commit 35b6833) with exactly this intent: "Round in the
+  // application on every write so both backends store and return the same
+  // value." The pair stays pinned so that a change to the DECLARED precision
+  // (e.g. numeric(10,3)) FAILS the gate.
+  // Slice-2 follow-up (data question, not a schema-definition one): theme rows
+  // written before 2026-11-06 may hold more than 6 decimals on sqlite, since
+  // pg rounds at the column level and sqlite's `real` did not.
   'PgNumericNumber:numeric(10,6) <=> SQLiteReal',
   'PgSerial <=> SQLiteInteger',
   'PgText <=> SQLiteText',

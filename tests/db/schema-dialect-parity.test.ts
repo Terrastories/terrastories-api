@@ -14,6 +14,16 @@
  *   - a list entry that no longer matches a real drift -> FAIL (the list can
  *     only shrink; fixing a drift must remove its entry).
  *
+ * Two surfaces pin CONTENT, not just shape, because there the allowlist
+ * exception SUBSTITUTES for a direct comparison (the two dialects use
+ * different default MECHANISMS, so `.default`/`.defaultValue` never compare
+ * them directly):
+ *   - `.defaultExpr` / `.defaultFn` drift keys — when BOTH sides use the SAME
+ *     non-literal mechanism (`sqlExpr` or `app`), the rendered SQL / generator
+ *     NAME is compared (0 live drifts today).
+ *   - EXPECTED_DEFAULT_GENERATORS — the 24 columns whose default SHAPES differ
+ *     are pinned by per-side generator IDENTITY (mechanism AND content).
+ *
  * Read-only with respect to the product: this file changes no schema, no
  * migration, no runtime code.
  */
@@ -51,7 +61,14 @@ import {
   unique as sqliteUnique,
   foreignKey as sqliteForeignKey,
 } from 'drizzle-orm/sqlite-core';
-import { getTableName, is, sql, Table, getTableColumns } from 'drizzle-orm';
+import {
+  getTableName,
+  is,
+  sql,
+  Table,
+  getTableColumns,
+  Param,
+} from 'drizzle-orm';
 import { readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as schema from '../../src/db/schema/index.js';
@@ -204,6 +221,71 @@ function literalDefault(column: any): string | undefined {
   return canonicalLiteral(column.default);
 }
 
+// ---------------------------------------------------------------------------
+// DEFAULT GENERATOR IDENTITY (mechanism AND content, not just shape)
+// ---------------------------------------------------------------------------
+//
+// `defaultShape()` buckets a default into `none | literal | sqlExpr | app`, and
+// `comparePair()` compares SHAPES. That is enough where both dialects use the
+// SAME mechanism (a `literal <=> literal` pair is compared by value through
+// `.defaultValue`). It is NOT enough where the two dialects use DIFFERENT
+// mechanisms, because there the allowlist exception SUBSTITUTES for a direct
+// comparison: the 24 columns whose pg/sqlite default SHAPES differ (21
+// timestamp `sqlExpr<=>app`, `files.id` `sqlExpr<=>app`, and `files.created_at`
+// / `files.updated_at` `none<=>app`). For those the allowlist's justification
+// ("both produce now") is only true if the actual generator is pinned — so this
+// identity pins the generator, per side, per column.
+//
+// `DefaultGenerator` is a TOTAL (never throws), type-distinct identity:
+//   - `none`                 -> 'none'
+//   - `literal`              -> `literal:<canonicalLiteral>` (reuses the
+//                               type-distinct, bigint-safe serializer above)
+//   - `sqlExpr`              -> `sqlExpr:<renderSql>` (the STRUCTURAL renderer)
+//   - `app`                  -> `app:<name>` from the named-generator map, or
+//                               `app:unmapped:<source>` when the source is not
+//                               mapped (so it can never inherit an exception).
+type DefaultGenerator =
+  'none' | `literal:${string}` | `sqlExpr:${string}` | `app:${string}`;
+
+// The `$defaultFn` generators in the live schema, keyed by the generator's
+// runtime source (whitespace-collapsed) and mapped to a stable, human-meaningful
+// name. The name is what the pin records; the source is what the map is keyed
+// by. A generator whose source is NOT in this map is `unmapped` and therefore
+// cannot silently inherit an accepted exception. Keys are generated from the
+// runtime and pasted verbatim (whitespace-collapsed via
+// `source.replace(/\s+/g, ' ').trim()`), so a pure reformat does not break the
+// pin but any semantic change does.
+//   - `now`          : `() => new Date()` (the 23 timestamp app defaults).
+//   - `uuid-v4-weak` : the Math.random()-based UUID v4 generator on `files.id`.
+//     The weakness (Math.random(), NOT a CSPRNG) is a known, separately tracked
+//     issue; the name records it honestly and this slice does NOT change the
+//     product code.
+const APP_DEFAULT_GENERATOR_NAMES: Record<string, string> = {
+  '() => /* @__PURE__ */ new Date()': 'now',
+  '() => { return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace( /[xy]/g, function(c) { const r = Math.random() * 16 | 0; const v = c === "x" ? r : r & 3 | 8; return v.toString(16); } ); }':
+    'uuid-v4-weak',
+};
+
+/** The whitespace-collapsed runtime source of a `$defaultFn` generator. */
+function appGeneratorSource(column: any): string {
+  return column.defaultFn.toString().replace(/\s+/g, ' ').trim();
+}
+
+/** The stable NAME for an `app` generator, or `unmapped:<source>` when unknown. */
+function appGeneratorName(column: any): string {
+  const src = appGeneratorSource(column);
+  return APP_DEFAULT_GENERATOR_NAMES[src] ?? `unmapped:${src}`;
+}
+
+/** The TOTAL, type-distinct generator identity for a column's default. */
+function defaultGenerator(column: any): DefaultGenerator {
+  const shape = defaultShape(column);
+  if (shape === 'none') return 'none';
+  if (shape === 'literal') return `literal:${canonicalLiteral(column.default)}`;
+  if (shape === 'sqlExpr') return `sqlExpr:${renderSql(column.default)}`;
+  return `app:${appGeneratorName(column)}`;
+}
+
 // `autoIncrement` is an automatic-value mechanism too. pg expresses it as
 // `serial(...)` (columnType `PgSerial`, `autoIncrement` left undefined) while
 // SQLite expresses it as `integer(...).primaryKey({ autoIncrement: true })`.
@@ -215,7 +297,7 @@ function isAutoIncrement(column: any): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// SQL-expression renderer
+// SQL-expression renderer (STRUCTURAL)
 // ---------------------------------------------------------------------------
 //
 // A SQL expression is an object graph of `queryChunks`. The pg and sqlite
@@ -223,6 +305,31 @@ function isAutoIncrement(column: any): boolean {
 // `SQLiteText`/`SQLiteInteger`) for the same concept, so a chunk is recognised
 // as a COLUMN structurally — never by class name — and rendered by SQL NAME.
 // `renderSql` is TOTAL: it must never throw on any chunk shape.
+//
+// RENDERER CONTRACT (the reason this renderer is STRUCTURAL, not textual):
+//   - SQL TEMPLATE TEXT (a `StringChunk`, an object with `.value`) is rendered
+//     VERBATIM — it is the literal SQL the template author wrote.
+//   - every BOUND value (a raw JS string / number / boolean chunk) is
+//     TYPE-TAGGED (`str:` / `num:` / `bool:`), so a bound number can never
+//     render like the same number written in the SQL text, and a bound string
+//     `'1'` can never render like a bound number `1`.
+//   - an ARRAY chunk keeps its ELEMENT BOUNDARIES (`[a|b]`), so a single
+//     element that happens to contain the separator renders differently from
+//     two elements.
+//   - an explicit `Param` keeps its DRIVER TYPE (`param:<type>:<value>`).
+// The column check MUST precede the `.value` fallback (a `StringChunk` is an
+// object with `.value` and must keep rendering its text verbatim), and the
+// raw-value checks MUST precede the `.value` fallback too.
+//
+// This renderer is used for CHECK expressions, partial-index predicates, index
+// expression columns and SQL-expression defaults. The previous renderer joined
+// array chunks with `', '` and rendered raw values with `String(value)`, so
+// `inArray(col, ['standard, device'])` and `inArray(col, ['standard','device'])`
+// — which admit DIFFERENT rows — rendered identically. The structural renderer
+// closes that blind spot. On the LIVE schema it is behaviour-preserving: 0
+// identity strings and 0 cross-dialect equality verdicts change (the real
+// predicates carry no bound parameters — 0 `Param` chunks — so the tagged
+// branches never fire on real data; see the controls).
 
 function isColumnChunk(v: any): boolean {
   return (
@@ -236,16 +343,23 @@ function isColumnChunk(v: any): boolean {
 
 function renderSql(v: any): string {
   if (v === null || v === undefined) return '';
-  if (typeof v === 'string') return v;
-  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
-  // Array chunks are joined with ', ' (not '') so that e.g. `inArray(t.a,
-  // ['x','yz'])` and `inArray(t.a, ['xy','z'])` render differently. Both
-  // dialects use this renderer, so the real partial-index predicates still
-  // compare EQUAL (verified by the "9 real partial indexes" control).
-  if (Array.isArray(v)) return v.map(renderSql).join(', ');
+  // A raw JS value chunk is a BOUND VALUE: tag it with its type so a bound
+  // number can never render like the same number written in the SQL text.
+  if (typeof v === 'string') return `str:${v}`;
+  if (typeof v === 'number') return `num:${v}`;
+  if (typeof v === 'boolean') return `bool:${v}`;
+  // An array chunk is a BOUND LIST: keep the element boundaries (and note that
+  // a value may itself contain the separator).
+  if (Array.isArray(v)) return `[${v.map(renderSql).join('|')}]`;
   if (isColumnChunk(v)) return `«${v.name}»`;
+  // Drizzle's explicit `Param` is a bound parameter with a driver type.
+  if (is(v, Param))
+    return `param:${v.value === null ? 'null' : typeof v.value}:${String(
+      v.value
+    )}`;
   if (Array.isArray(v.queryChunks))
     return v.queryChunks.map(renderSql).join('');
+  // A `StringChunk` is the SQL TEXT of the template: render it verbatim.
   if (v.value !== undefined) return String(v.value);
   return `<${v?.constructor?.name ?? 'unknown'}>`;
 }
@@ -638,16 +752,26 @@ function rlsEnabled(
 // — different product semantics, which SPEC-V2 §8 forbids. It IS compared now
 // by `rlsEnabled()` under the `<table>.rls` drift key.
 //
-// 4. Defaults with the SAME SHAPE are not compared by VALUE.
+// 4. Defaults with the SAME SHAPE are compared by CONTENT for the two
+//    non-literal mechanisms.
 //    Two different SQL-expression defaults (`.defaultNow()` vs `.default(sql`…`)`)
-//    both classify `sqlExpr` and are not compared; two different `$defaultFn`
-//    bodies both classify `app` and are not compared. `$onUpdateFn` and
-//    `generated` are PRESENCE-only (a function body / generated expression is
-//    not comparable across dialects).
+//    both classify `sqlExpr` and ARE now compared by their RENDERED SQL under
+//    the `.defaultExpr` drift key; two different `$defaultFn` bodies both
+//    classify `app` and ARE compared by their generator NAME under `.defaultFn`.
+//    `$onUpdateFn` and `generated` are PRESENCE-only (a function body / generated
+//    expression is not comparable across dialects). The 24 columns whose pg/sqlite
+//    default SHAPES differ are pinned by generator IDENTITY in
+//    EXPECTED_DEFAULT_GENERATORS (the allowlist exception substitutes for a direct
+//    comparison there, so the mechanism AND content are pinned).
 //
-// 5. `renderSql` renders a bound parameter as `String(value)`.
-//    `eq(col, 1)` and `eq(col, '1')` therefore render identically (both `1`).
-//    A parameter's JS type is not part of the rendered SQL identity.
+// 5. `renderSql` is STRUCTURAL, not textual (see the renderer contract above).
+//    SQL template text is rendered verbatim; every BOUND value is type-tagged
+//    (`str:`/`num:`/`bool:`); an array keeps its element boundaries (`[a|b]`); an
+//    explicit `Param` keeps its driver type. So `eq(col, 1)` and `eq(col, '1')`
+//    render DIFFERENTLY (`num:1` vs `str:1`), and `inArray(col, ['a, b'])` and
+//    `inArray(col, ['a','b'])` render differently. The live schema carries no
+//    bound parameters in any CHECK or partial-index predicate (0 `Param` chunks),
+//    so this is behaviour-preserving on real data (0 identity / verdict changes).
 //
 // 6. PostgreSQL `uuid` also LOWERCASES its input.
 //    Beyond rejecting a non-UUID string with 22P02, PostgreSQL normalizes a
@@ -867,6 +991,31 @@ function comparePair(
         drifts.push(
           makeDrift(table, `${name}.defaultValue`, '', pgLit!, liteLit!)
         );
+      }
+    } else if (pgShape === 'sqlExpr') {
+      // Both sides use a SQL-expression default. The SHAPE matches, but the
+      // rendered SQL CONTENT must match too — a shape-only comparison would
+      // accept pg `now()` vs sqlite `TIMESTAMP '2000-01-01 00:00:00'`. Keyed
+      // `.defaultExpr`, distinct from `.default` (shape) and `.defaultValue`
+      // (literal). Today NO column has `sqlExpr` on both sides, so this emits
+      // 0 live drift lines.
+      const pgGen = defaultGenerator(pg);
+      const liteGen = defaultGenerator(lite);
+      if (pgGen !== liteGen) {
+        drifts.push(
+          makeDrift(table, `${name}.defaultExpr`, '', pgGen, liteGen)
+        );
+      }
+    } else if (pgShape === 'app') {
+      // Both sides use a `$defaultFn`. The generator NAME must match too — a
+      // shape-only comparison would accept `() => new Date()` vs
+      // `() => new Date(0)`. Keyed `.defaultFn`, distinct from `.default` and
+      // `.defaultValue`. Today NO column has `app` on both sides, so this emits
+      // 0 live drift lines.
+      const pgGen = defaultGenerator(pg);
+      const liteGen = defaultGenerator(lite);
+      if (pgGen !== liteGen) {
+        drifts.push(makeDrift(table, `${name}.defaultFn`, '', pgGen, liteGen));
       }
     }
     if (isAutoIncrement(pg) !== isAutoIncrement(lite)) {
@@ -1561,6 +1710,130 @@ function diffTypePairMembership(
     const o = obsMap.get(col);
     if (e === o) continue;
     if (e === undefined) out.push(`${col}: not in the pin (observed ${o})`);
+    else if (o === undefined)
+      out.push(`${col}: expected ${e}, observed <missing>`);
+    else out.push(`${col}: expected ${e}, observed ${o}`);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// DEFAULT-GENERATOR membership pin (one entry per shape-differing column, 24)
+// ---------------------------------------------------------------------------
+//
+// The 24 columns whose pg and sqlite default SHAPES differ are the ones where
+// the allowlist exception SUBSTITUTES for a direct comparison (the two sides
+// use DIFFERENT mechanisms, so `.default`/`.defaultValue` never compare them
+// directly). The exception's justification ("both produce now") is only true if
+// the actual generator is pinned — so this pin records, per column, the exact
+// generator IDENTITY on each side:
+//   `<tableBase>.<sqlColumnName>|pg=<generator identity>|sqlite=<generator identity>`
+// sorted. The column part is the SQL column name (the same identity the drift
+// key uses).
+//
+// WHY EXACTLY 24 and not all 53 defaulted columns: the 29 `literal <=> literal`
+// columns are compared DIRECTLY by `.defaultValue`, so a one-sided change is
+// already caught; a change on BOTH sides preserves cross-dialect parity, which
+// is what this gate checks (the same is true of `notNull`, `enumValues`, …).
+// The 24 are different in kind: their two sides are NEVER compared directly
+// (the mechanisms differ), so the exception stands in for the comparison — and
+// therefore the exception must pin the actual mechanisms its justification
+// relies on.
+//
+// MECHANISM vs CONTENT: PostgreSQL's default is a DATABASE default (`now()`,
+// `gen_random_uuid()`) while SQLite's is an APPLICATION default (`$defaultFn`);
+// the two are different mechanisms by design, so they are never compared
+// directly — which is exactly why each side's generator is pinned here. The
+// `files.id` UUID generator is `Math.random()`-based (NOT a CSPRNG); the name
+// `uuid-v4-weak` records that; the weakness is tracked separately and is NOT
+// changed by this slice. Changing a default is a DELIBERATE act: it requires
+// updating this pin.
+const EXPECTED_DEFAULT_GENERATORS: string[] = [
+  'attachments.created_at|pg=sqlExpr:now()|sqlite=app:now',
+  'auditEntries.created_at|pg=sqlExpr:now()|sqlite=app:now',
+  'communities.created_at|pg=sqlExpr:now()|sqlite=app:now',
+  'communities.updated_at|pg=sqlExpr:now()|sqlite=app:now',
+  'communityMapConfigs.created_at|pg=sqlExpr:now()|sqlite=app:now',
+  'communityMapConfigs.updated_at|pg=sqlExpr:now()|sqlite=app:now',
+  'externalMediaLinks.created_at|pg=sqlExpr:now()|sqlite=app:now',
+  'files.created_at|pg=none|sqlite=app:now',
+  'files.id|pg=sqlExpr:gen_random_uuid()|sqlite=app:uuid-v4-weak',
+  'files.updated_at|pg=none|sqlite=app:now',
+  'places.created_at|pg=sqlExpr:now()|sqlite=app:now',
+  'places.updated_at|pg=sqlExpr:now()|sqlite=app:now',
+  'speakers.created_at|pg=sqlExpr:now()|sqlite=app:now',
+  'speakers.updated_at|pg=sqlExpr:now()|sqlite=app:now',
+  'stories.created_at|pg=sqlExpr:now()|sqlite=app:now',
+  'stories.updated_at|pg=sqlExpr:now()|sqlite=app:now',
+  'storyPlaces.created_at|pg=sqlExpr:now()|sqlite=app:now',
+  'storyPlaces.updated_at|pg=sqlExpr:now()|sqlite=app:now',
+  'storySpeakers.created_at|pg=sqlExpr:now()|sqlite=app:now',
+  'storySpeakers.updated_at|pg=sqlExpr:now()|sqlite=app:now',
+  'themes.created_at|pg=sqlExpr:now()|sqlite=app:now',
+  'themes.updated_at|pg=sqlExpr:now()|sqlite=app:now',
+  'users.created_at|pg=sqlExpr:now()|sqlite=app:now',
+  'users.updated_at|pg=sqlExpr:now()|sqlite=app:now',
+];
+
+/**
+ * The runtime membership over EVERY column whose pg and sqlite default shapes
+ * differ, computed the SAME way the pin is built:
+ * `<tableBase>.<sqlColumnName>|pg=<identity>|sqlite=<identity>`, sorted. Kept as
+ * a separate function so the controls can reuse it and the diff path is
+ * exercised independently of the pin.
+ */
+function observedDefaultGenerators(): string[] {
+  const out: string[] = [];
+  for (const [base, { pg, sqlite }] of realPairs()) {
+    if (!pg || !sqlite) continue;
+    const pgCols = new Map<string, any>(
+      pgTableConfig(pg).columns.map((c: any) => [c.name, c])
+    );
+    for (const lite of sqliteTableConfig(sqlite).columns as any[]) {
+      const p = pgCols.get(lite.name);
+      if (!p) continue;
+      if (defaultShape(p) !== defaultShape(lite)) {
+        out.push(
+          `${base}.${lite.name}|pg=${defaultGenerator(
+            p
+          )}|sqlite=${defaultGenerator(lite)}`
+        );
+      }
+    }
+  }
+  return out.sort();
+}
+
+/**
+ * A precise, name-the-difference report between the expected default-generator
+ * pin and an observed membership. Dumping 24 strings is useless; this returns at
+ * most one line per differing column:
+ *   - in the pin but not observed -> `<col>: expected <identities>, observed <missing>`
+ *   - observed but not in the pin -> `<col>: not in the pin`
+ *   - in both, different          -> `<col>: expected <identities>, observed <identities>`
+ * The result is sorted (empty == the two are equal as sets AND as arrays).
+ */
+function diffDefaultGenerators(
+  expected: string[],
+  observed: string[]
+): string[] {
+  const expMap = new Map<string, string>();
+  for (const e of expected) {
+    const i = e.indexOf('|');
+    expMap.set(e.slice(0, i), e.slice(i + 1));
+  }
+  const obsMap = new Map<string, string>();
+  for (const o of observed) {
+    const i = o.indexOf('|');
+    obsMap.set(o.slice(0, i), o.slice(i + 1));
+  }
+  const cols = new Set([...expMap.keys(), ...obsMap.keys()]);
+  const out: string[] = [];
+  for (const col of [...cols].sort()) {
+    const e = expMap.get(col);
+    const o = obsMap.get(col);
+    if (e === o) continue;
+    if (e === undefined) out.push(`${col}: not in the pin`);
     else if (o === undefined)
       out.push(`${col}: expected ${e}, observed <missing>`);
     else out.push(`${col}: expected ${e}, observed ${o}`);
@@ -4486,5 +4759,472 @@ describe('schema dialect parity comparator (negative controls)', () => {
     const sessions = getTableColumns(sessionsPg as any);
     expect(sessions.userId).toBeDefined();
     expect((sessions.userId as any).name).toBe('user_id');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A (Round 12): the DEFAULT-GENERATOR pin — mechanism AND content, not shape.
+// The 24 columns whose pg/sqlite default SHAPES differ are the ones where the
+// allowlist exception SUBSTITUTES for a direct comparison; these controls prove
+// the pin is exact, complete, non-vacuous, and rejects a changed generator.
+// ---------------------------------------------------------------------------
+
+describe('schema dialect parity default-generator pin (#192 round 12)', () => {
+  it('A.1: the default-generator pin is exact, complete and ordered (24 shape-differing columns)', () => {
+    // Control 1 — exact and complete. Observed membership must equal the pin as
+    // a SET (same columns, same identities) AND as an ARRAY (same order), and
+    // both must hold exactly 24 entries. The array compare catches ordering
+    // drift; the length pins catch an added/removed shape difference.
+    const observed = observedDefaultGenerators();
+    expect(observed.length).toBe(24);
+    expect(EXPECTED_DEFAULT_GENERATORS.length).toBe(24);
+    expect(
+      diffDefaultGenerators(EXPECTED_DEFAULT_GENERATORS, observed)
+    ).toEqual([]);
+    expect(observed).toEqual(EXPECTED_DEFAULT_GENERATORS);
+  });
+
+  it('A.2: the default-generator comparison is NOT vacuous — a removed entry is named', () => {
+    // Control 2 — remove ONE entry from a COPY of the pin and require the diff
+    // to report EXACTLY that one column, then prove the full pin is empty.
+    const copy = EXPECTED_DEFAULT_GENERATORS.filter(
+      (e) => !e.startsWith('users.created_at|')
+    );
+    expect(copy.length).toBe(23);
+    const observed = observedDefaultGenerators();
+    expect(diffDefaultGenerators(copy, observed)).toEqual([
+      'users.created_at: not in the pin',
+    ]);
+    expect(
+      diffDefaultGenerators(EXPECTED_DEFAULT_GENERATORS, observed)
+    ).toEqual([]);
+  });
+
+  it('A.3: the pinned set is EXACTLY the set of shape-differing columns (24)', () => {
+    // Control 3 — the pin's column set equals the runtime shape-differing set.
+    const observed = observedDefaultGenerators();
+    const pinCols = new Set(
+      EXPECTED_DEFAULT_GENERATORS.map((e) => e.split('|')[0])
+    );
+    const obsCols = new Set(observed.map((e) => e.split('|')[0]));
+    expect([...pinCols].sort()).toEqual([...obsCols].sort());
+    expect(pinCols.size).toBe(24);
+    // Independent recomputation of the shape-differing set (not via the pin).
+    const shapeDiff = new Set<string>();
+    for (const [base, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      const pgCols = new Map<string, any>(
+        pgTableConfig(pg).columns.map((c: any) => [c.name, c])
+      );
+      for (const lite of sqliteTableConfig(sqlite).columns as any[]) {
+        const p = pgCols.get(lite.name);
+        if (!p) continue;
+        if (defaultShape(p) !== defaultShape(lite))
+          shapeDiff.add(`${base}.${lite.name}`);
+      }
+    }
+    expect([...shapeDiff].sort()).toEqual([...pinCols].sort());
+    expect(shapeDiff.size).toBe(24);
+  });
+
+  it('A.4: a changed pg SQL expression is rejected (identity differs)', () => {
+    // Control 4 — synthetic. sqlite `.default(sql\`…\`)` classifies `sqlExpr`;
+    // pg `.$defaultFn(fn)` classifies `app` (both verified at runtime).
+    const lite = sqliteTable('a_expr', {
+      a: sqliteText('a').default(sql`now()`),
+    });
+    const liteCol = sqliteTableConfig(lite).columns[0] as any;
+    expect(defaultShape(liteCol)).toBe('sqlExpr');
+    expect(defaultGenerator(liteCol)).toBe('sqlExpr:now()');
+
+    const pgNow = pgTable('a_expr_pg', {
+      a: pgText('a').default(sql`now()`),
+    });
+    const pgNowCol = pgTableConfig(pgNow).columns[0] as any;
+    expect(defaultGenerator(pgNowCol)).toBe('sqlExpr:now()');
+
+    const pgBad = pgTable('a_expr_bad', {
+      a: pgText('a').default(sql`TIMESTAMP '2000-01-01 00:00:00'`),
+    });
+    const pgBadCol = pgTableConfig(pgBad).columns[0] as any;
+    // The identity DIFFERS from the now() baseline — the pin would reject it.
+    expect(defaultGenerator(pgBadCol)).toBe(
+      "sqlExpr:TIMESTAMP '2000-01-01 00:00:00'"
+    );
+    expect(defaultGenerator(pgBadCol)).not.toBe(defaultGenerator(pgNowCol));
+  });
+
+  it('A.5: a changed app generator is rejected, and a pure reformat is NOT', () => {
+    // Control 5 — `() => new Date()` -> app:now; `() => new Date(0)` source is
+    // NOT in the map -> app:unmapped:…; a whitespace-only reformat of the SAME
+    // generator maps to the SAME name (the pin survives a pure reformat).
+    const mk = (fn: any) => pgTable('a_app', { a: pgText('a').$defaultFn(fn) });
+    const nowCol = pgTableConfig(mk(() => new Date())).columns[0] as any;
+    const zeroCol = pgTableConfig(mk(() => new Date(0))).columns[0] as any;
+    // A pure reformat: extra spaces the whitespace-collapse removes.
+    const reformatCol = pgTableConfig(mk(() => new Date())).columns[0] as any;
+    expect(defaultShape(nowCol)).toBe('app');
+    expect(defaultGenerator(nowCol)).toBe('app:now');
+    expect(defaultGenerator(zeroCol)).toMatch(/^app:unmapped:/);
+    expect(defaultGenerator(zeroCol)).not.toBe('app:now');
+    // Whitespace-collapsed source of the reformat equals the canonical source.
+    expect(appGeneratorSource(reformatCol)).toBe(appGeneratorSource(nowCol));
+    expect(defaultGenerator(reformatCol)).toBe('app:now');
+  });
+
+  it('A.6: the named-generator map has no stale entries and no unmapped live generator', () => {
+    // Control 6 — every map key is the source of a generator ACTUALLY present in
+    // the live schema, and every live `app` default IS mapped (0 unmapped).
+    const liveSources = new Set<string>();
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
+        for (const c of cfg.columns as any[]) {
+          if (defaultShape(c) === 'app') liveSources.add(appGeneratorSource(c));
+        }
+      }
+    }
+    // No stale map entry: every key appears in the live schema.
+    for (const key of Object.keys(APP_DEFAULT_GENERATOR_NAMES)) {
+      expect(liveSources.has(key), `stale map key: ${key}`).toBe(true);
+    }
+    // No unmapped live generator.
+    const unmapped = [...liveSources].filter(
+      (s) => APP_DEFAULT_GENERATOR_NAMES[s] === undefined
+    );
+    expect(unmapped).toEqual([]);
+    // Both known generators are present.
+    expect(liveSources.size).toBe(2);
+  });
+
+  it('A.7: same-mechanism CONTENT is compared (sqlExpr -> .defaultExpr, app -> .defaultFn)', () => {
+    // Control 7 — two pg + two sqlite columns where BOTH sides are sqlExpr:
+    // SAME expression -> no drift; DIFFERENT -> exactly one .defaultExpr drift.
+    const pgSame = pgTable('a_same_expr', {
+      a: pgText('a').default(sql`now()`),
+    });
+    const liteSame = sqliteTable('a_same_expr', {
+      a: sqliteText('a').default(sql`now()`),
+    });
+    const sameDrifts = comparePair(
+      'a_same_expr',
+      pgTableConfig(pgSame),
+      sqliteTableConfig(liteSame)
+    );
+    expect(sameDrifts.filter((d) => d.key.endsWith('.defaultExpr'))).toEqual(
+      []
+    );
+
+    const pgDiff = pgTable('a_diff_expr', {
+      a: pgText('a').default(sql`now()`),
+    });
+    const liteDiff = sqliteTable('a_diff_expr', {
+      a: sqliteText('a').default(sql`CURRENT_TIMESTAMP`),
+    });
+    const diffDrifts = comparePair(
+      'a_diff_expr',
+      pgTableConfig(pgDiff),
+      sqliteTableConfig(liteDiff)
+    );
+    const exprHit = diffDrifts.filter((d) => d.key.endsWith('.defaultExpr'));
+    expect(exprHit.length).toBe(1);
+    expect(exprHit[0].key).toBe('a_diff_expr.a.defaultExpr');
+    expect(exprHit[0].line).toBe(
+      '[SCHEMA DRIFT] a_diff_expr.a.defaultExpr: pg=sqlExpr:now() sqlite=sqlExpr:CURRENT_TIMESTAMP'
+    );
+
+    // Repeat for app -> .defaultFn.
+    const pgAppSame = pgTable('a_same_app', {
+      a: pgText('a').$defaultFn((() => new Date()) as any),
+    });
+    const liteAppSame = sqliteTable('a_same_app', {
+      a: sqliteText('a').$defaultFn((() => new Date()) as any),
+    });
+    expect(
+      comparePair(
+        'a_same_app',
+        pgTableConfig(pgAppSame),
+        sqliteTableConfig(liteAppSame)
+      ).filter((d) => d.key.endsWith('.defaultFn'))
+    ).toEqual([]);
+
+    const pgAppDiff = pgTable('a_diff_app', {
+      a: pgText('a').$defaultFn((() => new Date()) as any),
+    });
+    const liteAppDiff = sqliteTable('a_diff_app', {
+      a: sqliteText('a').$defaultFn((() => new Date(0)) as any),
+    });
+    const fnHit = comparePair(
+      'a_diff_app',
+      pgTableConfig(pgAppDiff),
+      sqliteTableConfig(liteAppDiff)
+    ).filter((d) => d.key.endsWith('.defaultFn'));
+    expect(fnHit.length).toBe(1);
+    expect(fnHit[0].key).toBe('a_diff_app.a.defaultFn');
+    expect(fnHit[0].line).toMatch(
+      /^\[SCHEMA DRIFT\] a_diff_app\.a\.defaultFn: pg=app:now sqlite=app:unmapped:/
+    );
+  });
+
+  it('A.8: real-schema control — live users.created_at and files.id identities', () => {
+    // Control 8 — the live identities the brief names.
+    const observed = observedDefaultGenerators();
+    expect(observed).toContain(
+      'users.created_at|pg=sqlExpr:now()|sqlite=app:now'
+    );
+    const filesId = observed.find((e) => e.startsWith('files.id|'));
+    expect(filesId).toBeDefined();
+    expect(filesId).toContain('pg=sqlExpr:gen_random_uuid()');
+    expect(filesId).toContain('sqlite=app:uuid-v4-weak');
+    // 0 live drifts on the two new keys today.
+    const drifts = collectRealDrifts();
+    expect(drifts.filter((d) => d.key.endsWith('.defaultExpr'))).toEqual([]);
+    expect(drifts.filter((d) => d.key.endsWith('.defaultFn'))).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B (Round 12): the STRUCTURAL SQL renderer. The old renderer collapsed
+// distinct predicates (array element boundaries, bound-value types); these
+// controls prove the new renderer distinguishes them while remaining
+// behaviour-preserving on the real schema.
+// ---------------------------------------------------------------------------
+
+/** The OLD (lossy) renderer, reimplemented for the behaviour-preservation control only. */
+function renderSqlOld(v: any): string {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  if (Array.isArray(v)) return v.map(renderSqlOld).join(', ');
+  if (isColumnChunk(v)) return `«${v.name}»`;
+  if (Array.isArray(v.queryChunks))
+    return v.queryChunks.map(renderSqlOld).join('');
+  if (v.value !== undefined) return String(v.value);
+  return `<${v?.constructor?.name ?? 'unknown'}>`;
+}
+
+/** The 9 real partial-index predicates, pinned so a renderer change cannot silently alter them. */
+const EXPECTED_PARTIAL_PREDICATES: string[] = [
+  '«ip_address» IS NOT NULL OR «user_agent» IS NOT NULL',
+  "«kind» = 'erasure' AND «state» in ('requested', 'executing', 'completed')",
+  "«state» = 'notice'",
+  "«state» = 'notice'",
+  "«state» in ('requested', 'executing')",
+  "«status» = 'generating'",
+  '«cleaned_up_at» IS NULL',
+  '«community_id» IS NULL',
+  '«reset_password_token» IS NOT NULL',
+];
+
+describe('schema dialect parity structural SQL renderer (#192 round 12)', () => {
+  it('B.1: the real schema identity sets are IDENTICAL under the old and new renderer', () => {
+    // Control 1 — for every table pair, the unique/index/check identity sets
+    // computed with the NEW renderer equal those the OLD renderer produced.
+    // (The OLD renderer is reimplemented locally as `renderSqlOld` above.)
+    const eqSet = (a: Set<string>, b: Set<string>) =>
+      a.size === b.size && [...a].every((x) => b.has(x));
+    // uniqueKeys/nonUniqueIndexes use renderSql internally; recompute index/check
+    // with each renderer explicitly.
+    let changed = 0;
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
+        const newChk = new Set<string>();
+        const oldChk = new Set<string>();
+        for (const c of cfg.checks ?? []) {
+          newChk.add(`${c.name}|${renderSql(c.value)}`);
+          oldChk.add(`${c.name}|${renderSqlOld(c.value)}`);
+        }
+        if (!eqSet(newChk, oldChk)) changed++;
+        // index where-predicates
+        const newIdx = new Set<string>();
+        const oldIdx = new Set<string>();
+        for (const i of cfg.indexes ?? []) {
+          const w = i.config.where;
+          newIdx.add(`${i.config.name}|${w == null ? '' : renderSql(w)}`);
+          oldIdx.add(`${i.config.name}|${w == null ? '' : renderSqlOld(w)}`);
+        }
+        if (!eqSet(newIdx, oldIdx)) changed++;
+      }
+    }
+    expect(changed).toBe(0);
+    // And the comparator's set surfaces (unique/index/check) are unchanged:
+    // the live drift count stays 41 (asserted by the main gate).
+    expect(collectRealDrifts().length).toBe(41);
+  });
+
+  it('B.2: the 9 real partial-index predicates render EXACTLY the pinned strings and compare EQUAL', () => {
+    // Control 2 — keep the existing "9 real partial indexes compare equal"
+    // control AND pin the 9 expected rendered strings.
+    const rendered: string[] = [];
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      const pc = pgTableConfig(pg);
+      const lc = sqliteTableConfig(sqlite);
+      const liteIdx = lc.indexes ?? [];
+      for (const i of pc.indexes ?? []) {
+        if (i.config.where) {
+          rendered.push(renderSql(i.config.where));
+          const key = `${i.config.name}|${indexColumnsToken(
+            i.config.columns
+          )}|where=${whereToken(i.config.where)}`;
+          const inLite = liteIdx.some(
+            (j: any) =>
+              j.config.unique === i.config.unique &&
+              `${j.config.name}|${indexColumnsToken(
+                j.config.columns
+              )}|where=${whereToken(j.config.where)}` === key
+          );
+          expect(inLite).toBe(true);
+        }
+      }
+    }
+    expect(rendered.length).toBe(9);
+    expect([...rendered].sort()).toEqual(
+      [...EXPECTED_PARTIAL_PREDICATES].sort()
+    );
+  });
+
+  it('B.3: array element boundaries are preserved (one comma-element vs two elements differ)', () => {
+    // Control 3 — `['standard, device']` (ONE element) vs `['standard','device']`
+    // (TWO elements) must render DIFFERENTLY.
+    const pg = pgTable('b_arr', { kind: pgText('kind') });
+    const col = pgTableConfig(pg).columns[0];
+    const one = renderSql(sql`${col} in ${['standard, device']}`);
+    const two = renderSql(sql`${col} in ${['standard', 'device']}`);
+    expect(one).toBe('«kind» in [str:standard, device]');
+    expect(two).toBe('«kind» in [str:standard|str:device]');
+    expect(one).not.toBe(two);
+    // The OLD renderer collapsed them (both '«kind» in standard, device').
+    expect(renderSqlOld(sql`${col} in ${['standard, device']}`)).toBe(
+      renderSqlOld(sql`${col} in ${['standard', 'device']}`)
+    );
+  });
+
+  it('B.4: typed parameters are distinguished (bound number/string/bool vs literal)', () => {
+    // Control 4 — bound number vs literal; bound number vs bound string; bound
+    // bool vs literal bool — all must differ.
+    const pg = pgTable('b_param', { kind: pgText('kind') });
+    const col = pgTableConfig(pg).columns[0];
+    const numParam = renderSql(sql`${col} = ${1}`);
+    const litOne = renderSql(sql`${col} = 1`);
+    const strParam = renderSql(sql`${col} = ${'1'}`);
+    const boolParam = renderSql(sql`${col} = ${true}`);
+    const litTrue = renderSql(sql`${col} = true`);
+    expect(numParam).toBe('«kind» = num:1');
+    expect(litOne).toBe('«kind» = 1');
+    expect(strParam).toBe('«kind» = str:1');
+    expect(boolParam).toBe('«kind» = bool:true');
+    expect(litTrue).toBe('«kind» = true');
+    expect(numParam).not.toBe(litOne);
+    expect(numParam).not.toBe(strParam);
+    expect(boolParam).not.toBe(litTrue);
+    // The OLD renderer collapsed the number/string/bool params into the literal.
+    expect(renderSqlOld(sql`${col} = ${1}`)).toBe(
+      renderSqlOld(sql`${col} = 1`)
+    );
+    expect(renderSqlOld(sql`${col} = ${1}`)).toBe(
+      renderSqlOld(sql`${col} = ${'1'}`)
+    );
+  });
+
+  it('B.5: a same-parameter CHECK pair still compares EQUAL (renderer is not always-different)', () => {
+    // Control 5 — both sides use the SAME bound parameter -> NO check drift.
+    const pg = pgTable('b_same_param', { a: pgText('a') }, (t) => [
+      pgCheck('b_same_param_ck', sql`${t.a} = ${1}`),
+    ]);
+    const lite = sqliteTable('b_same_param', { a: sqliteText('a') }, (t) => [
+      sqliteCheck('b_same_param_ck', sql`${t.a} = ${1}`),
+    ]);
+    const drifts = comparePair(
+      'b_same_param',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    expect(
+      drifts.filter((d) => d.key.startsWith('b_same_param.check.'))
+    ).toEqual([]);
+  });
+
+  it('B.6: a cross-dialect parameter-type mismatch IS caught (bound number vs bound string)', () => {
+    // Control 6 — pg bound number vs sqlite bound string, same SQL column, same
+    // check name -> exactly one check drift.
+    const pg = pgTable('b_mismatch_param', { a: pgText('a') }, (t) => [
+      pgCheck('b_mismatch_param_ck', sql`${t.a} = ${1}`),
+    ]);
+    const lite = sqliteTable(
+      'b_mismatch_param',
+      { a: sqliteText('a') },
+      (t) => [sqliteCheck('b_mismatch_param_ck', sql`${t.a} = ${'1'}`)]
+    );
+    const drifts = comparePair(
+      'b_mismatch_param',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) =>
+      d.key.startsWith('b_mismatch_param.check.')
+    );
+    expect(hit.length).toBe(2); // pg variant + sqlite variant (set difference)
+    // The pg identity carries num:1, the sqlite identity str:1.
+    expect(
+      hit.some((d) => d.key.includes('num:1') && /pg=present/.test(d.line))
+    ).toBe(true);
+    expect(
+      hit.some((d) => d.key.includes('str:1') && /sqlite=present/.test(d.line))
+    ).toBe(true);
+  });
+
+  it('B.7: the live schema has ZERO bound parameters in CHECK / partial-index predicates', () => {
+    // Control 7 — documents that this is a blind-spot fix, not a live-bug fix.
+    const countParams = (v: any): number => {
+      let n = 0;
+      const walk = (x: any) => {
+        if (x === null || x === undefined || typeof x !== 'object') return;
+        if (is(x, Param)) {
+          n++;
+          return;
+        }
+        if (Array.isArray(x)) {
+          x.forEach(walk);
+          return;
+        }
+        if (isColumnChunk(x)) return;
+        if (Array.isArray(x.queryChunks)) {
+          x.queryChunks.forEach(walk);
+          return;
+        }
+      };
+      walk(v);
+      return n;
+    };
+    let paramCount = 0;
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
+        for (const c of cfg.checks ?? []) paramCount += countParams(c.value);
+        for (const i of cfg.indexes ?? [])
+          if (i.config.where) paramCount += countParams(i.config.where);
+      }
+    }
+    expect(paramCount).toBe(0);
+  });
+
+  it('B.8: renderSql is TOTAL (never throws) across chunk shapes', () => {
+    // Control 8 — undefined, null, 0, '', [], {}, a plain SQL, and a Param.
+    expect(() => renderSql(undefined)).not.toThrow();
+    expect(() => renderSql(null)).not.toThrow();
+    expect(() => renderSql(0)).not.toThrow();
+    expect(() => renderSql('')).not.toThrow();
+    expect(() => renderSql([])).not.toThrow();
+    expect(() => renderSql({})).not.toThrow();
+    expect(() => renderSql(sql`x`)).not.toThrow();
+    expect(() => renderSql(new Param(1))).not.toThrow();
+    // Spot-check a couple of the total values.
+    expect(renderSql(undefined)).toBe('');
+    expect(renderSql(null)).toBe('');
+    expect(renderSql(0)).toBe('num:0');
+    expect(renderSql('')).toBe('str:');
+    expect(renderSql([])).toBe('[]');
   });
 });

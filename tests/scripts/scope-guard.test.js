@@ -21,11 +21,24 @@ const scope328 = {
 };
 
 describe('scope-guard acceptance: replay of the #340 drift incident', () => {
-  it('resolves the incident target to #340 (as resolvePrRefs would supply)', () => {
-    // The merge target is supplied via --ref (bare number); resolvePrRefs turns
-    // the PR into its real referenced issues. Here the target's refs = [340].
-    const refs = [340];
-    expect(refs).toEqual([340]);
+  it('close-issue treats the target issue itself as the reference', () => {
+    // close-issue has no PR to resolve; the closed issue's own number is the
+    // ref. An in-scope issue is allowed (subject to the human grant); an
+    // out-of-scope issue is blocked.
+    const inScope = decide({
+      action: 'close-issue',
+      scope: scope328,
+      refs: [338],
+    });
+    expect(inScope.needsGrant).toBe(true); // irreversible, no grant yet
+
+    const outOfScope = decide({
+      action: 'close-issue',
+      scope: scope328,
+      refs: [340],
+    });
+    expect(outOfScope.allowed).toBe(false);
+    expect(outOfScope.reason).toContain('#340');
   });
 
   it('blocks an agent merging #340 (out of scope) and names #340 + goal/#328', () => {
@@ -151,6 +164,11 @@ describe('reference extraction', () => {
 
   it('reads a trailer-only line', () => {
     expect(extractRefs({ trailers: 'Part of #328' })).toEqual([328]);
+    expect(extractRefs({ trailers: 'Refs #338, #339' })).toEqual([338, 339]);
+  });
+
+  it('does NOT treat a keyword mid-prose as a trailer', () => {
+    expect(extractRefs({ trailers: 'prose Refs #340 here' })).toEqual([]);
   });
 });
 

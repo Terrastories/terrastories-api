@@ -88,7 +88,7 @@ The scope guard keeps an agent's irreversible actions tied to the active goal. S
 npm run scope -- start --issue 328 --goal "housekeeping runbook" --ref 338 --ref 339
 npm run scope -- status
 npm run scope -- merge --ref 338          # resolves PR #338's real refs; needs human grant + does the gh merge
-npm run scope -- allow --action merge --ref 338   # human-only (needs a TTY); agent cannot self-grant
+npm run scope -- allow --action merge --ref 338   # human-only speed bump (needs a TTY); not a hard boundary
 npm run scope -- pr-create --ref 338 --ack "reason"  # reversible: decision only, agent runs gh
 ```
 

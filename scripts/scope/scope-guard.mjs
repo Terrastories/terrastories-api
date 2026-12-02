@@ -56,11 +56,24 @@ const BRANCH_RE =
   /\b(?:fix|feat|chore|perf|docs|test|ci|refactor|build|style)\/(\d+)(?:-|$)/g;
 const ANY_REF_RE = /#(\d+)/g;
 
+const TRAILER_LINE_RE =
+  /^\s*(?:refs?|part\s+of|scope)\s*:?\s*((?:#\d+[\s,]+)*#\d+)\s*$/i;
+
 function addKeywordRefs(text, refs) {
   for (const m of text.matchAll(KEYWORD_LIST_RE)) {
     const before = text.slice(Math.max(0, m.index - 20), m.index);
     if (NEGATION_RE.test(before)) continue; // "do not close #N" is not a link
     for (const n of m[2].matchAll(ANY_REF_RE)) refs.add(Number(n[1]));
+  }
+}
+
+// Trailers are whole lines only ("Refs #N", "Part of #N"); a keyword appearing
+// mid-prose ("prose Refs #340 here") is NOT a trailer.
+function addTrailerRefs(text, refs) {
+  for (const line of (text || '').split('\n')) {
+    const m = line.match(TRAILER_LINE_RE);
+    if (!m) continue;
+    for (const n of m[1].matchAll(ANY_REF_RE)) refs.add(Number(n[1]));
   }
 }
 
@@ -103,7 +116,7 @@ export function extractRefs({
   const refs = new Set();
 
   addKeywordRefs(body || '', refs);
-  addKeywordRefs(trailers || '', refs);
+  addTrailerRefs(trailers || '', refs);
   for (const m of (branch || '').matchAll(BRANCH_RE)) refs.add(Number(m[1]));
   // The command itself may carry an explicit "#N" (e.g. `scope ... #328`).
   for (const m of (command || '').matchAll(/#(\d+)/g)) refs.add(Number(m[1]));
@@ -346,7 +359,7 @@ function main() {
     // Human grant: TTY required. Agents cannot call this.
     if (!isTty()) {
       throw new Error(
-        'allow requires a terminal (TTY); agents cannot self-grant'
+        'allow requires a terminal (TTY); this is a guardrail, not a hard boundary'
       );
     }
     const scope = readScope(cwd);
@@ -363,18 +376,27 @@ function main() {
   const action = cmd;
   const scope = readScope(cwd);
 
-  // For merge/close, evaluate the TARGET's real references (its closing
-  // issues / body refs via gh), not just the number typed. This prevents a PR
-  // whose body says "Closes #340" from being merged under an in-scope number.
+  // merge resolves the TARGET PR's real references (its closing issues / body
+  // refs via gh), not just the typed number, so a PR whose body says
+  // "Closes #340" can't be merged under an in-scope number. close-issue has no
+  // PR to resolve: the issue being closed IS the reference.
   let refs;
-  if (ACTIONS[action].gh === 'merge' || ACTIONS[action].gh === 'issue-close') {
+  if (ACTIONS[action].gh === 'merge') {
     if (opts.refs.length !== 1) {
       process.stderr.write(
-        `BLOCKED: ${action} needs exactly one target (#N); got ${opts.refs.length}\n`
+        `BLOCKED: ${action} needs exactly one target PR (#N); got ${opts.refs.length}\n`
       );
       return EXIT_BLOCKED;
     }
     refs = resolvePrRefs(opts.refs[0], []);
+  } else if (ACTIONS[action].gh === 'issue-close') {
+    if (opts.refs.length !== 1) {
+      process.stderr.write(
+        `BLOCKED: ${action} needs exactly one target issue (#N); got ${opts.refs.length}\n`
+      );
+      return EXIT_BLOCKED;
+    }
+    refs = opts.refs.slice();
   } else {
     refs = opts.refs.length
       ? opts.refs

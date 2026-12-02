@@ -51,7 +51,7 @@ import {
   unique as sqliteUnique,
   foreignKey as sqliteForeignKey,
 } from 'drizzle-orm/sqlite-core';
-import { getTableName, is, sql, Table } from 'drizzle-orm';
+import { getTableName, is, sql, Table, getTableColumns } from 'drizzle-orm';
 import { readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as schema from '../../src/db/schema/index.js';
@@ -78,6 +78,7 @@ import {
   communitiesPg,
   communitiesSqlite,
 } from '../../src/db/schema/communities.js';
+import { sessionsPg } from '../../src/db/schema/sessions.js';
 
 // ---------------------------------------------------------------------------
 // Every schema module (drizzle-kit loads the whole directory glob, not just
@@ -659,6 +660,49 @@ function rlsEnabled(
 //    OPTIONAL in `typeof communityStewardsSqlite.$inferInsert`. Omitting it on
 //    insert would fail `NOT NULL` on PostgreSQL but auto-assign rowid `1` on
 //    SQLite — attaching the row to community `1`.
+//
+// ---------------------------------------------------------------------------
+// Named DEFERRALS / RISKS frozen (not removed) by this gate
+// ---------------------------------------------------------------------------
+//
+// These are recorded here so an omission is never mistaken for an oversight.
+// Each is a real engine difference that the gate FREEZES per column rather than
+// removes; the membership pin (EXPECTED_TYPE_PAIR_MEMBERSHIP) is the instrument.
+//
+// D1. INTEGER WIDTH (pg int32 vs sqlite int64).
+//     PostgreSQL `integer` is INT32 (max 2,147,483,647); PostgreSQL `bigint` is
+//     INT64; SQLite `integer` is INT64 (SQLite has no narrower integer type).
+//     The pair `PgInteger <=> SQLiteInteger` is therefore WIDTH-MISMATCHED but
+//     value-compatible: safe only for columns whose values fit in int32 (IDs,
+//     counters, small ordinals), NOT for a millisecond timestamp or a byte
+//     count. `PgBigInt53 <=> SQLiteInteger` is the WIDTH-EXACT (int64 <-> int64)
+//     pairing used by every ms-timestamp and byte-size column. The underlying
+//     engine difference is NOT removed — it is frozen per column by the pin.
+//
+// D2. INT32 RANGE LIMIT on `PgInteger <=> SQLiteInteger` columns.
+//     Every such column (e.g. `sessions.revoked_by`) has a pg int32 range limit
+//     that SQLite does not enforce. The pin freezes the CURRENT assignment of
+//     each column to a width; it does NOT make the two ranges equal. A value
+//     above 2,147,483,647 would be accepted by SQLite and rejected by PostgreSQL.
+//
+// D3. ROWID-ALIAS cases are INTENTIONAL EXCLUSIONS (not merely deferred):
+//     `communityArchiveCustody`, `communityMapConfigs`, `communityStewards`,
+//     `installationBootstrap`. Their SQLite `integer(...).primaryKey()` reports
+//     `hasDefault === true` (a Drizzle representation artifact) while `default`
+//     is `undefined`; under the `primaryKey() -> none` rule they classify as
+//     `none` and produce NO drift. This is deliberate, not an oversight.
+//
+// D4. DEFAULT-SHAPE exceptions — the exact breakdown of the 24 columns whose pg
+//     and sqlite default SHAPES differ (all justified by exact-key
+//     KNOWN_DIFFERENCES entries):
+//       - 21 `defaultNow`/app timestamp pairs (pg `sqlExpr` vs sqlite `app`),
+//         listed in TIMESTAMP_DEFAULT_KEYS;
+//       -  2 `files` timestamp none/app pairs (`files.created_at`,
+//         `files.updated_at`: pg `none` vs sqlite `app`);
+//       -  1 UUID SQL/app pair (`files.id`: pg `sqlExpr` defaultRandom() vs
+//         sqlite `app` $defaultFn UUID).
+//     21 + 2 + 1 = 24. Verified at runtime (defaultShape over all 302 columns:
+//     22 `sqlExpr>app` + 2 `none>app`).
 
 // ---------------------------------------------------------------------------
 // The comparator
@@ -669,7 +713,8 @@ function comparePair(
   pgConfig: any,
   sqliteConfig: any,
   linkedPolicies?: Set<unknown>,
-  pgTableObject?: unknown
+  pgTableObject?: unknown,
+  sqliteTableObject?: unknown
 ): Drift[] {
   const drifts: Drift[] = [];
 
@@ -708,6 +753,24 @@ function comparePair(
     sqliteConfig.columns.map((c: any) => [c.name, c])
   );
 
+  // JS property name per SQL column name, or an empty map when the table
+  // object was not supplied (synthetic controls that only pass configs). Built
+  // from `getTableColumns()`, which is keyed by the JS property name; we invert
+  // it to SQL-name -> JS-property so it aligns with the column loop below.
+  const jsKeyByName = (tableObject: unknown): Map<string, string> => {
+    const out = new Map<string, string>();
+    if (tableObject === undefined || tableObject === null) return out;
+    for (const [jsKey, column] of Object.entries(
+      getTableColumns(tableObject as any)
+    )) {
+      const sqlName = (column as any)?.name;
+      if (typeof sqlName === 'string') out.set(sqlName, jsKey);
+    }
+    return out;
+  };
+  const pgJsKeyByName = jsKeyByName(pgTableObject);
+  const liteJsKeyByName = jsKeyByName(sqliteTableObject);
+
   for (const name of [
     ...new Set([...pgCols.keys(), ...sqliteCols.keys()]),
   ].sort()) {
@@ -724,6 +787,24 @@ function comparePair(
         makeDrift(table, `column.${name}`, 'presence', 'present', '<missing>')
       );
       continue;
+    }
+    // JS PROPERTY NAME (B). The application reads rows by the JS property name
+    // (`row.communityId`), and `DialectTables = typeof sqliteTables` means the
+    // app's TYPE comes from the SQLite table — so a pg column that declares a
+    // DIFFERENT JS property for the same SQL column is invisible to `tsc` yet
+    // yields `undefined` at runtime on PostgreSQL. `getTableColumns()` is
+    // Drizzle's public API and returns a map KEYED BY THE JS PROPERTY NAME
+    // (value = the column, whose `.name` is the SQL name); it is the same API
+    // Drizzle's own type inference uses. We compare, for every SQL column
+    // present on BOTH sides, the two JS property names. A one-sided column is
+    // already reported by the `presence` drift above and is NOT re-reported
+    // here. The `.jsKey` suffix cannot collide with any other column surface.
+    if (pgJsKeyByName.has(name) && liteJsKeyByName.has(name)) {
+      const pgJs = pgJsKeyByName.get(name)!;
+      const liteJs = liteJsKeyByName.get(name)!;
+      if (pgJs !== liteJs) {
+        drifts.push(makeDrift(table, `${name}.jsKey`, '', pgJs, liteJs));
+      }
     }
     if (pg.notNull !== lite.notNull) {
       drifts.push(
@@ -975,7 +1056,8 @@ function collectRealDrifts(): Drift[] {
         pgTableConfig(pg),
         sqliteTableConfig(sqlite),
         linked,
-        pg
+        pg,
+        sqlite
       )
     );
   }
@@ -1080,6 +1162,411 @@ const THEMES_COORDINATE_COLUMNS = new Set<string>([
   'themes.ne_boundary_long.typeSig',
 ]);
 
+// ---------------------------------------------------------------------------
+// TOTAL type-pair MEMBERSHIP pin (one entry per real column, 302 total)
+// ---------------------------------------------------------------------------
+//
+// The allowed-pair list above is a SET OF PAIRS, not a set of columns, so it
+// cannot see a column move from one allowed pair to another allowed pair (the
+// pair itself stays in the allowed set). The sharpest form of that blind spot:
+// replacing pg `bigint('expires_at', { mode: 'number' })` with
+// `pgInteger('expires_at')` on `sessions.expires_at` changes the column's pair
+// from `PgBigInt53 <=> SQLiteInteger` to `PgInteger <=> SQLiteInteger` — BOTH
+// pairs already occur elsewhere, so the observed pair set, the column count,
+// the stale count and the drift count all stay the same and the gate stays
+// GREEN, while PostgreSQL `integer` (int32) would reject present-day
+// Unix-millisecond expiry values that SQLite `integer` (int64) accepts.
+//
+// This pin closes the CLASS, not just the integer family: it is a TOTAL
+// function from every real column to the exact type-signature PAIR it
+// currently uses, and the gate asserts the runtime-observed membership is
+// EXACTLY this array (same strings, same order). A column may not move between
+// ANY two pairs — widening OR narrowing — without a deliberate, reviewable
+// edit here.
+//
+// Entry format: `<pair>|<tableBase>.<sqlColumnName>`, sorted. The pair string
+// is exactly what the comparator builds (`${pgSig} <=> ${liteSig}`, spaces
+// around `<=>`); the column part is the SQL column name (the same identity the
+// drift key uses), NOT the JS property name. Covers ALL 302 columns — the eight
+// allowed pairs AND the three unlisted column-conditional pairs — so it is
+// total.
+//
+// WIDTH CONTRACT (the truth this pin freezes per column):
+//   - PostgreSQL `integer` is INT32 (max 2,147,483,647); PostgreSQL `bigint` is
+//     INT64; SQLite `integer` is INT64 (SQLite has no narrower integer type).
+//   - `PgInteger <=> SQLiteInteger` is therefore a WIDTH-MISMATCHED but
+//     value-compatible pairing: safe ONLY for columns whose values fit in int32
+//     (IDs, counters, small ordinals). It is NOT safe for a millisecond
+//     timestamp or a byte count.
+//   - `PgBigInt53 <=> SQLiteInteger` is the WIDTH-EXACT pairing (int64 <-> int64)
+//     and is what every millisecond-timestamp and byte-size column uses.
+//   - The pin freezes, per column, which of the two widths PostgreSQL may use.
+//     Changing a column's pg integer width is a DELIBERATE act: it requires
+//     updating this pin (and re-justifying the width against the column range).
+const EXPECTED_TYPE_PAIR_MEMBERSHIP: string[] = [
+  'PgBigInt53 <=> SQLiteInteger|authThrottle.blocked_until',
+  'PgBigInt53 <=> SQLiteInteger|authThrottle.window_started_at',
+  'PgBigInt53 <=> SQLiteInteger|claimTokens.consumed_at',
+  'PgBigInt53 <=> SQLiteInteger|claimTokens.created_at',
+  'PgBigInt53 <=> SQLiteInteger|claimTokens.expires_at',
+  'PgBigInt53 <=> SQLiteInteger|claimTokens.superseded_at',
+  'PgBigInt53 <=> SQLiteInteger|communities.deprovisioned_at',
+  'PgBigInt53 <=> SQLiteInteger|communityArchiveCustody.created_at',
+  'PgBigInt53 <=> SQLiteInteger|communityArchiveCustody.destroyed_at',
+  'PgBigInt53 <=> SQLiteInteger|communityArchiveCustody.retention_until',
+  'PgBigInt53 <=> SQLiteInteger|communityArchiveCustody.updated_at',
+  'PgBigInt53 <=> SQLiteInteger|communitySovereigntyRequests.cancelled_at',
+  'PgBigInt53 <=> SQLiteInteger|communitySovereigntyRequests.completed_at',
+  'PgBigInt53 <=> SQLiteInteger|communitySovereigntyRequests.effective_at',
+  'PgBigInt53 <=> SQLiteInteger|communitySovereigntyRequests.notice_ends_at',
+  'PgBigInt53 <=> SQLiteInteger|communitySovereigntyRequests.requested_at',
+  'PgBigInt53 <=> SQLiteInteger|communitySovereigntyRequests.updated_at',
+  'PgBigInt53 <=> SQLiteInteger|communityStewards.designated_at',
+  'PgBigInt53 <=> SQLiteInteger|communityStewards.updated_at',
+  'PgBigInt53 <=> SQLiteInteger|exportJobs.cleaned_up_at',
+  'PgBigInt53 <=> SQLiteInteger|exportJobs.completed_at',
+  'PgBigInt53 <=> SQLiteInteger|exportJobs.created_at',
+  'PgBigInt53 <=> SQLiteInteger|exportJobs.expires_at',
+  'PgBigInt53 <=> SQLiteInteger|exportJobs.manifest_byte_size',
+  'PgBigInt53 <=> SQLiteInteger|exportJobs.zip_byte_size',
+  'PgBigInt53 <=> SQLiteInteger|exportTokens.created_at',
+  'PgBigInt53 <=> SQLiteInteger|exportTokens.downloaded_at',
+  'PgBigInt53 <=> SQLiteInteger|exportTokens.expires_at',
+  'PgBigInt53 <=> SQLiteInteger|files.byte_size',
+  'PgBigInt53 <=> SQLiteInteger|files.size',
+  'PgBigInt53 <=> SQLiteInteger|importManifests.committed_at',
+  'PgBigInt53 <=> SQLiteInteger|importManifests.created_at',
+  'PgBigInt53 <=> SQLiteInteger|installationBootstrap.completed_at',
+  'PgBigInt53 <=> SQLiteInteger|loginCodes.created_at',
+  'PgBigInt53 <=> SQLiteInteger|loginCodes.expires_at',
+  'PgBigInt53 <=> SQLiteInteger|loginCodes.superseded_at',
+  'PgBigInt53 <=> SQLiteInteger|loginCodes.used_at',
+  'PgBigInt53 <=> SQLiteInteger|sessions.absolute_expires_at',
+  'PgBigInt53 <=> SQLiteInteger|sessions.admin_code_step_up_expires_at',
+  'PgBigInt53 <=> SQLiteInteger|sessions.created_at',
+  'PgBigInt53 <=> SQLiteInteger|sessions.expires_at',
+  'PgBigInt53 <=> SQLiteInteger|sessions.idle_expires_at',
+  'PgBigInt53 <=> SQLiteInteger|sessions.last_seen_at',
+  'PgBigInt53 <=> SQLiteInteger|sessions.revoked_at',
+  'PgBigInt53 <=> SQLiteInteger|themes.community_id',
+  'PgBoolean <=> SQLiteBoolean|communities.beta',
+  'PgBoolean <=> SQLiteBoolean|communities.is_active',
+  'PgBoolean <=> SQLiteBoolean|communities.public_stories',
+  'PgBoolean <=> SQLiteBoolean|communityMapConfigs.expose_mapbox_credentials',
+  'PgBoolean <=> SQLiteBoolean|communityMapConfigs.mapbox_3d',
+  'PgBoolean <=> SQLiteBoolean|communityMapConfigs.three_dimensional',
+  'PgBoolean <=> SQLiteBoolean|files.is_active',
+  'PgBoolean <=> SQLiteBoolean|places.is_restricted',
+  'PgBoolean <=> SQLiteBoolean|speakers.elder_status',
+  'PgBoolean <=> SQLiteBoolean|speakers.is_active',
+  'PgBoolean <=> SQLiteBoolean|stories.is_restricted',
+  'PgBoolean <=> SQLiteBoolean|themes.active',
+  'PgBoolean <=> SQLiteBoolean|users.is_active',
+  'PgDoublePrecision <=> SQLiteReal|communityMapConfigs.bearing',
+  'PgDoublePrecision <=> SQLiteReal|communityMapConfigs.center_latitude',
+  'PgDoublePrecision <=> SQLiteReal|communityMapConfigs.center_longitude',
+  'PgDoublePrecision <=> SQLiteReal|communityMapConfigs.north_east_latitude',
+  'PgDoublePrecision <=> SQLiteReal|communityMapConfigs.north_east_longitude',
+  'PgDoublePrecision <=> SQLiteReal|communityMapConfigs.pitch',
+  'PgDoublePrecision <=> SQLiteReal|communityMapConfigs.south_west_latitude',
+  'PgDoublePrecision <=> SQLiteReal|communityMapConfigs.south_west_longitude',
+  'PgDoublePrecision <=> SQLiteReal|communityMapConfigs.zoom',
+  'PgDoublePrecision <=> SQLiteReal|places.latitude',
+  'PgDoublePrecision <=> SQLiteReal|places.longitude',
+  'PgInteger <=> SQLiteInteger|attachments.attachable_id',
+  'PgInteger <=> SQLiteInteger|attachments.community_id',
+  'PgInteger <=> SQLiteInteger|attachments.file_size',
+  'PgInteger <=> SQLiteInteger|attachments.ordinal',
+  'PgInteger <=> SQLiteInteger|attachments.owner_id',
+  'PgInteger <=> SQLiteInteger|auditEntries.actor_id',
+  'PgInteger <=> SQLiteInteger|auditEntries.community_id',
+  'PgInteger <=> SQLiteInteger|authThrottle.community_id',
+  'PgInteger <=> SQLiteInteger|authThrottle.failures',
+  'PgInteger <=> SQLiteInteger|claimTokens.community_id',
+  'PgInteger <=> SQLiteInteger|claimTokens.consumed_by',
+  'PgInteger <=> SQLiteInteger|claimTokens.issued_by',
+  'PgInteger <=> SQLiteInteger|communityArchiveCustody.community_id',
+  'PgInteger <=> SQLiteInteger|communityArchiveCustody.custodian_user_id',
+  'PgInteger <=> SQLiteInteger|communityMapConfigs.community_id',
+  'PgInteger <=> SQLiteInteger|communityMedia.community_id',
+  'PgInteger <=> SQLiteInteger|communitySovereigntyRequests.cancelled_by',
+  'PgInteger <=> SQLiteInteger|communitySovereigntyRequests.community_id',
+  'PgInteger <=> SQLiteInteger|communitySovereigntyRequests.initiated_by',
+  'PgInteger <=> SQLiteInteger|communityStewards.community_id',
+  'PgInteger <=> SQLiteInteger|communityStewards.designated_by',
+  'PgInteger <=> SQLiteInteger|communityStewards.user_id',
+  'PgInteger <=> SQLiteInteger|exportJobs.community_id',
+  'PgInteger <=> SQLiteInteger|exportJobs.requested_by',
+  'PgInteger <=> SQLiteInteger|exportTokens.community_id',
+  'PgInteger <=> SQLiteInteger|exportTokens.requested_by',
+  'PgInteger <=> SQLiteInteger|externalMediaLinks.community_id',
+  'PgInteger <=> SQLiteInteger|externalMediaLinks.ordinal',
+  'PgInteger <=> SQLiteInteger|externalMediaLinks.story_id',
+  'PgInteger <=> SQLiteInteger|files.community_id',
+  'PgInteger <=> SQLiteInteger|files.uploaded_by',
+  'PgInteger <=> SQLiteInteger|importManifests.community_id',
+  'PgInteger <=> SQLiteInteger|importManifests.created_by',
+  'PgInteger <=> SQLiteInteger|importManifests.row_count',
+  'PgInteger <=> SQLiteInteger|installationBootstrap.admin_user_id',
+  'PgInteger <=> SQLiteInteger|installationBootstrap.community_id',
+  'PgInteger <=> SQLiteInteger|installationBootstrap.id',
+  'PgInteger <=> SQLiteInteger|loginCodes.community_id',
+  'PgInteger <=> SQLiteInteger|loginCodes.created_by',
+  'PgInteger <=> SQLiteInteger|loginCodes.user_id',
+  'PgInteger <=> SQLiteInteger|places.community_id',
+  'PgInteger <=> SQLiteInteger|sessions.revoked_by',
+  'PgInteger <=> SQLiteInteger|sessions.user_id',
+  'PgInteger <=> SQLiteInteger|speakers.birth_year',
+  'PgInteger <=> SQLiteInteger|speakers.birthplace_id',
+  'PgInteger <=> SQLiteInteger|speakers.community_id',
+  'PgInteger <=> SQLiteInteger|stories.community_id',
+  'PgInteger <=> SQLiteInteger|stories.created_by',
+  'PgInteger <=> SQLiteInteger|stories.interview_location_id',
+  'PgInteger <=> SQLiteInteger|stories.interviewer_id',
+  'PgInteger <=> SQLiteInteger|storyPlaces.community_id',
+  'PgInteger <=> SQLiteInteger|storyPlaces.place_id',
+  'PgInteger <=> SQLiteInteger|storyPlaces.sort_order',
+  'PgInteger <=> SQLiteInteger|storyPlaces.story_id',
+  'PgInteger <=> SQLiteInteger|storySpeakers.community_id',
+  'PgInteger <=> SQLiteInteger|storySpeakers.sort_order',
+  'PgInteger <=> SQLiteInteger|storySpeakers.speaker_id',
+  'PgInteger <=> SQLiteInteger|storySpeakers.story_id',
+  'PgInteger <=> SQLiteInteger|users.community_id',
+  'PgInteger <=> SQLiteInteger|users.sign_in_count',
+  'PgJsonb <=> SQLiteTextJson|auditEntries.resource_ids',
+  'PgJsonb <=> SQLiteTextJson|importManifests.mappings',
+  'PgJsonb <=> SQLiteTextJson|importManifests.normalized_rows',
+  'PgJsonb <=> SQLiteTextJson|importManifests.result_summary',
+  'PgJsonb <=> SQLiteTextJson|importManifests.row_errors',
+  'PgJsonb <=> SQLiteTextJson|importManifests.staged_file_ids',
+  'PgJsonb <=> SQLiteTextJson|places.media_urls',
+  'PgJsonb <=> SQLiteTextJson|stories.media_urls',
+  'PgJsonb <=> SQLiteTextJson|stories.tags',
+  'PgJsonb <=> SQLiteText|files.cultural_restrictions',
+  'PgJsonb <=> SQLiteText|files.metadata',
+  'PgNumericNumber:numeric(10,6) <=> SQLiteReal|themes.center_lat',
+  'PgNumericNumber:numeric(10,6) <=> SQLiteReal|themes.center_long',
+  'PgNumericNumber:numeric(10,6) <=> SQLiteReal|themes.ne_boundary_lat',
+  'PgNumericNumber:numeric(10,6) <=> SQLiteReal|themes.ne_boundary_long',
+  'PgNumericNumber:numeric(10,6) <=> SQLiteReal|themes.sw_boundary_lat',
+  'PgNumericNumber:numeric(10,6) <=> SQLiteReal|themes.sw_boundary_long',
+  'PgSerial <=> SQLiteInteger|attachments.id',
+  'PgSerial <=> SQLiteInteger|auditEntries.id',
+  'PgSerial <=> SQLiteInteger|claimTokens.id',
+  'PgSerial <=> SQLiteInteger|communities.id',
+  'PgSerial <=> SQLiteInteger|exportTokens.id',
+  'PgSerial <=> SQLiteInteger|externalMediaLinks.id',
+  'PgSerial <=> SQLiteInteger|importManifests.id',
+  'PgSerial <=> SQLiteInteger|loginCodes.id',
+  'PgSerial <=> SQLiteInteger|places.id',
+  'PgSerial <=> SQLiteInteger|speakers.id',
+  'PgSerial <=> SQLiteInteger|stories.id',
+  'PgSerial <=> SQLiteInteger|storyPlaces.id',
+  'PgSerial <=> SQLiteInteger|storySpeakers.id',
+  'PgSerial <=> SQLiteInteger|themes.id',
+  'PgSerial <=> SQLiteInteger|users.id',
+  'PgText <=> SQLiteText|attachments.attachable_type',
+  'PgText <=> SQLiteText|attachments.content_type',
+  'PgText <=> SQLiteText|attachments.filename',
+  'PgText <=> SQLiteText|attachments.owner_type',
+  'PgText <=> SQLiteText|attachments.role',
+  'PgText <=> SQLiteText|attachments.url',
+  'PgText <=> SQLiteText|auditEntries.action',
+  'PgText <=> SQLiteText|auditEntries.ip_address',
+  'PgText <=> SQLiteText|auditEntries.outcome',
+  'PgText <=> SQLiteText|auditEntries.resource_type',
+  'PgText <=> SQLiteText|auditEntries.user_agent',
+  'PgText <=> SQLiteText|authThrottle.key',
+  'PgText <=> SQLiteText|authThrottle.kind',
+  'PgText <=> SQLiteText|claimTokens.token_hash',
+  'PgText <=> SQLiteText|communities.country',
+  'PgText <=> SQLiteText|communities.cultural_settings',
+  'PgText <=> SQLiteText|communities.description',
+  'PgText <=> SQLiteText|communities.description_plain',
+  'PgText <=> SQLiteText|communities.locale',
+  'PgText <=> SQLiteText|communities.name',
+  'PgText <=> SQLiteText|communities.slug',
+  'PgText <=> SQLiteText|communityArchiveCustody.custodian_type',
+  'PgText <=> SQLiteText|communityArchiveCustody.destruction_attestation_ref',
+  'PgText <=> SQLiteText|communityArchiveCustody.status',
+  'PgText <=> SQLiteText|communityMapConfigs.basemap_style',
+  'PgText <=> SQLiteText|communityMapConfigs.mapbox_access_token',
+  'PgText <=> SQLiteText|communityMapConfigs.mapbox_style_url',
+  'PgText <=> SQLiteText|communityMapConfigs.projection',
+  'PgText <=> SQLiteText|communityMapConfigs.protomaps_api_key',
+  'PgText <=> SQLiteText|communityMapConfigs.protomaps_basemap_style',
+  'PgText <=> SQLiteText|communityMapConfigs.style_url',
+  'PgText <=> SQLiteText|communityMedia.kind',
+  'PgText <=> SQLiteText|communitySovereigntyRequests.id',
+  'PgText <=> SQLiteText|communitySovereigntyRequests.initiated_by_role',
+  'PgText <=> SQLiteText|communitySovereigntyRequests.kind',
+  'PgText <=> SQLiteText|communitySovereigntyRequests.state',
+  'PgText <=> SQLiteText|exportJobs.id',
+  'PgText <=> SQLiteText|exportJobs.manifest_checksum',
+  'PgText <=> SQLiteText|exportJobs.manifest_storage_key',
+  'PgText <=> SQLiteText|exportJobs.status',
+  'PgText <=> SQLiteText|exportJobs.zip_checksum',
+  'PgText <=> SQLiteText|exportJobs.zip_storage_key',
+  'PgText <=> SQLiteText|exportJobs.zip_upload_id',
+  'PgText <=> SQLiteText|exportTokens.artifact',
+  'PgText <=> SQLiteText|exportTokens.job_id',
+  'PgText <=> SQLiteText|exportTokens.token_hash',
+  'PgText <=> SQLiteText|externalMediaLinks.url',
+  'PgText <=> SQLiteText|files.checksum',
+  'PgText <=> SQLiteText|files.filename',
+  'PgText <=> SQLiteText|files.mime_type',
+  'PgText <=> SQLiteText|files.original_name',
+  'PgText <=> SQLiteText|files.path',
+  'PgText <=> SQLiteText|files.storage_key',
+  'PgText <=> SQLiteText|files.url',
+  'PgText <=> SQLiteText|importManifests.kind',
+  'PgText <=> SQLiteText|importManifests.source_file_name',
+  'PgText <=> SQLiteText|importManifests.status',
+  'PgText <=> SQLiteText|installationBootstrap.setup_id',
+  'PgText <=> SQLiteText|loginCodes.code_hash',
+  'PgText <=> SQLiteText|loginCodes.purpose',
+  'PgText <=> SQLiteText|places.cultural_significance',
+  'PgText <=> SQLiteText|places.description',
+  'PgText <=> SQLiteText|places.description_plain',
+  'PgText <=> SQLiteText|places.name',
+  'PgText <=> SQLiteText|places.photo_url',
+  'PgText <=> SQLiteText|places.region',
+  'PgText <=> SQLiteText|places.type_of_place',
+  'PgText <=> SQLiteText|sessions.id',
+  'PgText <=> SQLiteText|sessions.kind',
+  'PgText <=> SQLiteText|sessions.token_hash',
+  'PgText <=> SQLiteText|speakers.affiliation',
+  'PgText <=> SQLiteText|speakers.bio',
+  'PgText <=> SQLiteText|speakers.bio_audio_url',
+  'PgText <=> SQLiteText|speakers.birth_date',
+  'PgText <=> SQLiteText|speakers.cultural_role',
+  'PgText <=> SQLiteText|speakers.name',
+  'PgText <=> SQLiteText|speakers.photo_url',
+  'PgText <=> SQLiteText|stories.audio_url',
+  'PgText <=> SQLiteText|stories.description',
+  'PgText <=> SQLiteText|stories.description_plain',
+  'PgText <=> SQLiteText|stories.image_url',
+  'PgText <=> SQLiteText|stories.language',
+  'PgText <=> SQLiteText|stories.privacy_level',
+  'PgText <=> SQLiteText|stories.slug',
+  'PgText <=> SQLiteText|stories.title',
+  'PgText <=> SQLiteText|stories.topic',
+  'PgText <=> SQLiteText|stories.topic_normalized',
+  'PgText <=> SQLiteText|storyPlaces.cultural_context',
+  'PgText <=> SQLiteText|storySpeakers.story_role',
+  'PgText <=> SQLiteText|themes.description',
+  'PgText <=> SQLiteText|themes.mapbox_access_token',
+  'PgText <=> SQLiteText|themes.mapbox_style_url',
+  'PgText <=> SQLiteText|themes.name',
+  'PgText <=> SQLiteText|users.current_sign_in_ip',
+  'PgText <=> SQLiteText|users.display_name',
+  'PgText <=> SQLiteText|users.email',
+  'PgText <=> SQLiteText|users.email_normalized',
+  'PgText <=> SQLiteText|users.first_name',
+  'PgText <=> SQLiteText|users.last_name',
+  'PgText <=> SQLiteText|users.password_algorithm',
+  'PgText <=> SQLiteText|users.password_hash',
+  'PgText <=> SQLiteText|users.password_params',
+  'PgText <=> SQLiteText|users.password_salt',
+  'PgText <=> SQLiteText|users.password_verifier',
+  'PgText <=> SQLiteText|users.reset_password_token',
+  'PgText <=> SQLiteText|users.role',
+  'PgText <=> SQLiteText|users.username',
+  'PgText <=> SQLiteText|users.username_normalized',
+  'PgUUID <=> SQLiteText|attachments.file_id',
+  'PgUUID <=> SQLiteText|communityMapConfigs.static_map_file_id',
+  'PgUUID <=> SQLiteText|communityMedia.file_id',
+  'PgUUID <=> SQLiteText|files.id',
+  'PgUUID <=> SQLiteText|importManifests.source_file_id',
+  'ts(ms) <=> ts(ms)|attachments.created_at',
+  'ts(ms) <=> ts(ms)|auditEntries.created_at',
+  'ts(ms) <=> ts(ms)|communities.created_at',
+  'ts(ms) <=> ts(ms)|communities.updated_at',
+  'ts(ms) <=> ts(ms)|communityMapConfigs.created_at',
+  'ts(ms) <=> ts(ms)|communityMapConfigs.updated_at',
+  'ts(ms) <=> ts(ms)|externalMediaLinks.created_at',
+  'ts(ms) <=> ts(ms)|files.created_at',
+  'ts(ms) <=> ts(ms)|files.updated_at',
+  'ts(ms) <=> ts(ms)|places.created_at',
+  'ts(ms) <=> ts(ms)|places.updated_at',
+  'ts(ms) <=> ts(ms)|speakers.created_at',
+  'ts(ms) <=> ts(ms)|speakers.updated_at',
+  'ts(ms) <=> ts(ms)|stories.created_at',
+  'ts(ms) <=> ts(ms)|stories.date_interviewed',
+  'ts(ms) <=> ts(ms)|stories.updated_at',
+  'ts(ms) <=> ts(ms)|storyPlaces.created_at',
+  'ts(ms) <=> ts(ms)|storyPlaces.updated_at',
+  'ts(ms) <=> ts(ms)|storySpeakers.created_at',
+  'ts(ms) <=> ts(ms)|storySpeakers.updated_at',
+  'ts(ms) <=> ts(ms)|themes.created_at',
+  'ts(ms) <=> ts(ms)|themes.updated_at',
+  'ts(ms) <=> ts(ms)|users.created_at',
+  'ts(ms) <=> ts(ms)|users.last_login_at',
+  'ts(ms) <=> ts(ms)|users.last_sign_in_at',
+  'ts(ms) <=> ts(ms)|users.remember_created_at',
+  'ts(ms) <=> ts(ms)|users.reset_password_sent_at',
+  'ts(ms) <=> ts(ms)|users.updated_at',
+];
+
+/**
+ * The runtime membership, computed the SAME way the comparator builds a pair:
+ * `${pgSig} <=> ${liteSig}|<tableBase>.<sqlColumnName>`, sorted. Kept as a
+ * separate function (not inlined into the assertion) so the controls below can
+ * reuse it and so the diff path is exercised independently of the pin.
+ */
+function observedTypePairMembership(): string[] {
+  const out: string[] = [];
+  for (const [base, { pg, sqlite }] of realPairs()) {
+    if (!pg || !sqlite) continue;
+    const pgCols = new Map<string, any>(
+      pgTableConfig(pg).columns.map((c: any) => [c.name, c])
+    );
+    for (const lite of sqliteTableConfig(sqlite).columns as any[]) {
+      const p = pgCols.get(lite.name);
+      if (!p) continue;
+      const pair = `${pgTypeSignature(p)} <=> ${sqliteTypeSignature(lite)}`;
+      out.push(`${pair}|${base}.${lite.name}`);
+    }
+  }
+  return out.sort();
+}
+
+/**
+ * A precise, name-the-difference report between the expected pin and an
+ * observed membership. Dumping 302 strings is useless; this returns at most one
+ * line per differing column:
+ *   - in the pin but not observed -> `<col>: expected <pair>, observed <missing>`;
+ *   - observed but not in the pin -> `<col>: not in the pin (observed <pair>)`;
+ *   - in both, different pair    -> `<col>: expected <pair>, observed <pair>`.
+ * The result is sorted (empty == the two are equal as sets AND as arrays).
+ */
+function diffTypePairMembership(
+  expected: string[],
+  observed: string[]
+): string[] {
+  const expMap = new Map<string, string>();
+  for (const e of expected) {
+    const i = e.indexOf('|');
+    expMap.set(e.slice(i + 1), e.slice(0, i));
+  }
+  const obsMap = new Map<string, string>();
+  for (const o of observed) {
+    const i = o.indexOf('|');
+    obsMap.set(o.slice(i + 1), o.slice(0, i));
+  }
+  const cols = new Set([...expMap.keys(), ...obsMap.keys()]);
+  const out: string[] = [];
+  for (const col of [...cols].sort()) {
+    const e = expMap.get(col);
+    const o = obsMap.get(col);
+    if (e === o) continue;
+    if (e === undefined) out.push(`${col}: not in the pin (observed ${o})`);
+    else if (o === undefined)
+      out.push(`${col}: expected ${e}, observed <missing>`);
+    else out.push(`${col}: expected ${e}, observed ${o}`);
+  }
+  return out;
+}
 // ---------------------------------------------------------------------------
 // Allowed TYPE-SIGNATURE pairs (bidirectional, shrink-only)
 // ---------------------------------------------------------------------------
@@ -1401,6 +1888,113 @@ describe('schema dialect parity (#192)', () => {
     );
   });
 
+  it('A: the TOTAL type-pair membership pin is exact, complete and ordered (302 columns)', () => {
+    // Control 1 — the pin is exact and complete. The observed membership must
+    // equal the pin as a SET (same columns, same pairs) AND as an ARRAY (same
+    // order), and both must hold exactly 302 entries. The array compare is what
+    // catches ordering drift; the length pins catch an added/removed column.
+    const observed = observedTypePairMembership();
+    expect(observed.length).toBe(302);
+    expect(EXPECTED_TYPE_PAIR_MEMBERSHIP.length).toBe(302);
+    // Set equality (order-independent) — names any difference precisely.
+    expect(
+      diffTypePairMembership(EXPECTED_TYPE_PAIR_MEMBERSHIP, observed)
+    ).toEqual([]);
+    // Array equality (order-sensitive) — the pin is stored sorted.
+    expect(observed).toEqual(EXPECTED_TYPE_PAIR_MEMBERSHIP);
+  });
+
+  it('A: the membership comparison is NOT vacuous — a removed entry is named', () => {
+    // Control 2 — remove ONE entry from a COPY of the pin and require the diff to
+    // report EXACTLY that one column as the difference. This proves the diff
+    // logic detects a missing entry and names it (not a 302-line dump).
+    const copy = EXPECTED_TYPE_PAIR_MEMBERSHIP.filter(
+      (e) => e !== 'PgBigInt53 <=> SQLiteInteger|sessions.expires_at'
+    );
+    expect(copy.length).toBe(301);
+    const observed = observedTypePairMembership();
+    const diff = diffTypePairMembership(copy, observed);
+    expect(diff).toEqual([
+      'sessions.expires_at: not in the pin (observed PgBigInt53 <=> SQLiteInteger)',
+    ]);
+    // And the full pin produces no diff (the control is not always-firing).
+    expect(
+      diffTypePairMembership(EXPECTED_TYPE_PAIR_MEMBERSHIP, observed)
+    ).toEqual([]);
+  });
+
+  it('A: a bigint->integer narrowing transition produces a DIFFERENT membership string', () => {
+    // Control 3 — the exact blind spot. A pg `bigint` column vs a sqlite
+    // `integer` column and the SAME pair with pg `integer` vs sqlite `integer`
+    // must produce DIFFERENT membership strings, so the pin distinguishes the
+    // narrowing (int64 -> int32) that the pair-set allowlist could not see.
+    const pgBig = pgTable('a_narrow', {
+      t: pgBigint('t', { mode: 'number' }),
+    });
+    const liteInt = sqliteTable('a_narrow', { t: sqliteInteger('t') });
+    const pgInt = pgTable('a_narrow', { t: pgInteger('t') });
+    const membershipOf = (pgT: any): string => {
+      const pgCols = new Map<string, any>(
+        pgTableConfig(pgT).columns.map((c: any) => [c.name, c])
+      );
+      const lite = sqliteTableConfig(liteInt).columns[0] as any;
+      const p = pgCols.get(lite.name)!;
+      const pair = `${pgTypeSignature(p)} <=> ${sqliteTypeSignature(lite)}`;
+      return `${pair}|a_narrow.${lite.name}`;
+    };
+    const bigMember = membershipOf(pgBig);
+    const intMember = membershipOf(pgInt);
+    expect(bigMember).toBe('PgBigInt53 <=> SQLiteInteger|a_narrow.t');
+    expect(intMember).toBe('PgInteger <=> SQLiteInteger|a_narrow.t');
+    // The narrowing changes the membership string — the pin sees it.
+    expect(bigMember).not.toBe(intMember);
+  });
+
+  it('A: a widening transition (integer->bigint) ALSO changes the membership string', () => {
+    // Control 5 — widening must fail too, not only narrowing. The pg side's
+    // integer type changing in EITHER direction moves the column between the two
+    // groups. Assert both directions against the same sqlite `integer` column.
+    const liteInt = sqliteTable('a_widen', { t: sqliteInteger('t') });
+    const pgInt = pgTable('a_widen', { t: pgInteger('t') });
+    const pgBig = pgTable('a_widen', { t: pgBigint('t', { mode: 'number' }) });
+    const membershipOf = (pgT: any): string => {
+      const pgCols = new Map<string, any>(
+        pgTableConfig(pgT).columns.map((c: any) => [c.name, c])
+      );
+      const lite = sqliteTableConfig(liteInt).columns[0] as any;
+      const p = pgCols.get(lite.name)!;
+      return `${pgTypeSignature(p)} <=> ${sqliteTypeSignature(lite)}|a_widen.${
+        lite.name
+      }`;
+    };
+    const intMember = membershipOf(pgInt);
+    const bigMember = membershipOf(pgBig);
+    expect(intMember).toBe('PgInteger <=> SQLiteInteger|a_widen.t');
+    expect(bigMember).toBe('PgBigInt53 <=> SQLiteInteger|a_widen.t');
+    // Both directions differ from the integer baseline.
+    expect(bigMember).not.toBe(intMember);
+  });
+
+  it('A: the live schema has BOTH width groups non-empty and distinct', () => {
+    // Control 4 — a real-schema control. The live `sessions.expires_at` is in
+    // the width-exact `PgBigInt53 <=> SQLiteInteger` group and the live
+    // `sessions.user_id` is in the width-mismatched `PgInteger <=> SQLiteInteger`
+    // group, so the two groups are provably non-empty and distinct (the pin is
+    // not comparing two empty sets).
+    const observed = observedTypePairMembership();
+    expect(observed).toContain(
+      'PgBigInt53 <=> SQLiteInteger|sessions.expires_at'
+    );
+    expect(observed).toContain('PgInteger <=> SQLiteInteger|sessions.user_id');
+    const bigIntCols = observed.filter((e) =>
+      e.startsWith('PgBigInt53 <=> SQLiteInteger|')
+    );
+    const intCols = observed.filter((e) =>
+      e.startsWith('PgInteger <=> SQLiteInteger|')
+    );
+    expect(bigIntCols.length).toBe(45);
+    expect(intCols.length).toBe(60);
+  });
   it('reports no drift outside the pinned known-differences list, and no stale list entry', () => {
     const drifts = collectRealDrifts();
     const registry = registryDrifts();
@@ -3747,5 +4341,113 @@ describe('schema dialect parity comparator (negative controls)', () => {
     const onDisk = schemaDirListing();
     expect(onDisk).toEqual(imported);
     expect(onDisk.length).toBe(19);
+  });
+
+  // -------------------------------------------------------------------------
+  // B: the JS PROPERTY NAME is compared across dialects (getTableColumns)
+  // -------------------------------------------------------------------------
+
+  it('B.1: the real schema has ZERO cross-dialect JS-property mismatches', () => {
+    // Control 1 — today's state. `getTableColumns()` is keyed by the JS property
+    // name; for every SQL column present on both sides the two JS property names
+    // must be identical, so the collected `.jsKey` drifts are empty.
+    const jsKeyDrifts = collectRealDrifts().filter((d) =>
+      d.key.endsWith('.jsKey')
+    );
+    expect(jsKeyDrifts).toEqual([]);
+  });
+
+  it('B.2: a synthetic JS-property mismatch (pg communityId vs sqlite community) is detected', () => {
+    // Control 2 — the SAME SQL column name (`community_id`) with DIFFERENT JS
+    // property names on the two sides. The comparator must emit exactly one
+    // `.jsKey` drift with the right key and the right values. Both table objects
+    // are passed (6th arg) so the check is active.
+    const pg = pgTable('b_jskey', {
+      communityId: pgInteger('community_id'),
+    });
+    const lite = sqliteTable('b_jskey', {
+      community: sqliteInteger('community_id'),
+    });
+    const drifts = comparePair(
+      'b_jskey',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite),
+      undefined,
+      pg,
+      lite
+    );
+    const hit = drifts.filter((d) => d.key.endsWith('.jsKey'));
+    expect(hit.length).toBe(1);
+    expect(hit[0].key).toBe('b_jskey.community_id.jsKey');
+    expect(hit[0].line).toBe(
+      '[SCHEMA DRIFT] b_jskey.community_id.jsKey: pg=communityId sqlite=community'
+    );
+  });
+
+  it('B.3: the reverse mismatch (pg community vs sqlite communityId) is detected too', () => {
+    // Control 3 — the mirror direction. The check is symmetric, not one-sided.
+    const pg = pgTable('b_jskey_rev', {
+      community: pgInteger('community_id'),
+    });
+    const lite = sqliteTable('b_jskey_rev', {
+      communityId: sqliteInteger('community_id'),
+    });
+    const drifts = comparePair(
+      'b_jskey_rev',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite),
+      undefined,
+      pg,
+      lite
+    );
+    const hit = drifts.filter((d) => d.key.endsWith('.jsKey'));
+    expect(hit.length).toBe(1);
+    expect(hit[0].key).toBe('b_jskey_rev.community_id.jsKey');
+    expect(hit[0].line).toBe(
+      '[SCHEMA DRIFT] b_jskey_rev.community_id.jsKey: pg=community sqlite=communityId'
+    );
+  });
+
+  it('B.4: MATCHING property names produce NO jsKey drift (the check is not always-firing)', () => {
+    // Control 4 — the same JS property name on both sides yields no drift. This
+    // is the control that proves the check is not simply "always reports".
+    const pg = pgTable('b_jskey_ok', {
+      communityId: pgInteger('community_id'),
+    });
+    const lite = sqliteTable('b_jskey_ok', {
+      communityId: sqliteInteger('community_id'),
+    });
+    const drifts = comparePair(
+      'b_jskey_ok',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite),
+      undefined,
+      pg,
+      lite
+    );
+    expect(drifts.filter((d) => d.key.endsWith('.jsKey'))).toEqual([]);
+  });
+
+  it('B.5: real columns genuinely have JS property names != SQL names (the check is non-vacuous)', () => {
+    // Control 5 — at least one real column has a JS property name different from
+    // its SQL column name (e.g. `communityId` vs `community_id`). Without this,
+    // a naive implementation that compared the property name against the SQL
+    // name would pass vacuously. `getTableColumns()` keys by JS property; the
+    // column's `.name` is the SQL name.
+    let differing = 0;
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      for (const [jsKey, column] of Object.entries(
+        getTableColumns(pg as any)
+      )) {
+        if ((column as any).name !== jsKey) differing++;
+      }
+    }
+    expect(differing).toBeGreaterThan(0);
+    // A concrete witness: sessions.user_id is exposed as `userId` (JS property
+    // name differs from the SQL column name).
+    const sessions = getTableColumns(sessionsPg as any);
+    expect(sessions.userId).toBeDefined();
+    expect((sessions.userId as any).name).toBe('user_id');
   });
 });

@@ -34,6 +34,7 @@ import {
   numeric as pgNumeric,
   decimal as pgDecimal,
   uuid as pgUuid,
+  foreignKey as pgForeignKey,
 } from 'drizzle-orm/pg-core';
 import {
   getTableConfig as sqliteTableConfig,
@@ -45,8 +46,10 @@ import {
   uniqueIndex as sqliteUniqueIndex,
   primaryKey as sqlitePrimaryKey,
   check as sqliteCheck,
+  unique as sqliteUnique,
+  foreignKey as sqliteForeignKey,
 } from 'drizzle-orm/sqlite-core';
-import { sql } from 'drizzle-orm';
+import { getTableName, sql } from 'drizzle-orm';
 import * as schema from '../../src/db/schema/index.js';
 import { tablesFor } from '../../src/db/dialect.js';
 import {
@@ -242,6 +245,22 @@ function indexColumnsToken(columns: any[]): string {
   return (columns ?? []).map(indexColumnToken).join(',');
 }
 
+/**
+ * The column list of a UNIQUE rule (constraint or column-level `.unique()`).
+ * A unique rule has NO ordering, so the index sort tokens (`asc=…|nulls=…`) are
+ * meaningless here and must NOT be appended: doing so made a column-level
+ * `.unique()` and an equivalent table-level unique constraint/index over the
+ * same column(s) compare unequal on a `asc=default|nulls=default` suffix that
+ * neither rule actually has.
+ */
+function uniqueColumnsToken(columns: any[]): string {
+  return (columns ?? [])
+    .map((c: any) =>
+      typeof c?.name === 'string' ? c.name : `expr(${renderSql(c)})`
+    )
+    .join(',');
+}
+
 function whereToken(where: any): string {
   // A unique CONSTRAINT cannot be partial, so an absent predicate is ''.
   return where === undefined || where === null ? '' : renderSql(where);
@@ -255,7 +274,7 @@ function uniqueKeys(config: any): Set<string> {
   const set = new Set<string>();
   for (const u of config.uniqueConstraints ?? []) {
     set.add(
-      `${u.name}|${indexColumnsToken(u.columns)}|where=|nnd=${
+      `${u.name}|${uniqueColumnsToken(u.columns)}|where=|nnd=${
         u.nullsNotDistinct === true
       }`
     );
@@ -263,7 +282,7 @@ function uniqueKeys(config: any): Set<string> {
   for (const i of config.indexes ?? []) {
     if (i.config.unique === true) {
       set.add(
-        `${i.config.name}|${indexColumnsToken(
+        `${i.config.name}|${uniqueColumnsToken(
           i.config.columns
         )}|where=${whereToken(i.config.where)}|nnd=${
           i.config.nullsNotDistinct === true
@@ -272,12 +291,23 @@ function uniqueKeys(config: any): Set<string> {
     }
   }
   // Drizzle's COLUMN-level `.unique()` produces NEITHER a unique constraint nor
-  // a unique index: it sets `isUnique` on the column. Folding it in under its
-  // `uniqueName` closes the blind spot where removing `.unique()` from one side
-  // left the gate green.
+  // a unique index: it sets `isUnique` on the column. Folding it in under the
+  // COLUMN NAME closes the blind spot where removing `.unique()` from one side
+  // left the gate green. It uses the SAME identity shape as the constraint and
+  // index branches (`name|cols|where=|nnd=<bool>`) so that a column-level
+  // `.unique()` on one side and a semantically equivalent table-level unique
+  // constraint / unique index with the same name and column(s) on the other
+  // side compare EQUAL — the gate compares the RULE, not the FORM.
+  //   - the leading name is the COLUMN NAME, not `column.uniqueName`: on sqlite
+  //     a table-level unique over the same column makes `SQLiteColumn` derive
+  //     `uniqueName` from that constraint (`<table>_<col>_unique`), which would
+  //     otherwise split the two equivalent forms.
+  //   - `where=` is empty because a column-level `.unique()` can never be partial.
+  //   - `nnd=false` because Drizzle's column-level `.unique()` cannot express
+  //     `NULLS NOT DISTINCT`.
   for (const c of config.columns ?? []) {
     if (c.isUnique === true) {
-      set.add(`${c.uniqueName}|${c.name}|asc=default|nulls=default||false`);
+      set.add(`${c.name}|${c.name}|where=|nnd=false`);
     }
   }
   return set;
@@ -318,7 +348,17 @@ function foreignKeys(config: any): Set<string> {
     const toCols = (ref.foreignColumns ?? []).map((c: any) =>
       typeof c === 'string' ? c : c?.name
     );
-    const toTable = ref.foreignTable?.name ?? ref.tableName;
+    // The TARGET TABLE must be the real SQL table name. `ref.foreignTable.name`
+    // is NOT it: Drizzle assigns the columns onto the table object, so for a
+    // table that HAS a column called `name` (communities, places, speakers,
+    // themes) `foreignTable.name` is that COLUMN OBJECT (rendering as the
+    // literal `[object Object]`), and for every other table it is `undefined`.
+    // `ref.tableName` does not exist at all. `getTableName()` is the public API
+    // and returns the SQL name for both dialects. Without this, an FK whose
+    // constraint name is EXPLICIT (12 of 49 today) carried no target-table
+    // information anywhere in the token, so pointing the pg side at the wrong
+    // table was invisible to the gate.
+    const toTable = ref.foreignTable ? getTableName(ref.foreignTable) : '';
     const onDelete = normalizeAction(fk.onDelete ?? ref.onDelete);
     const onUpdate = normalizeAction(fk.onUpdate ?? ref.onUpdate);
     let name: string;
@@ -389,6 +429,46 @@ function primaryKeyKeys(config: any): Set<string> {
   }
   return set;
 }
+
+// ---------------------------------------------------------------------------
+// Surfaces this gate DELIBERATELY does NOT compare
+// ---------------------------------------------------------------------------
+//
+// This gate is trusted to catch "the two dialects drifted apart". An omission
+// must therefore never be mistaken for an oversight, so the out-of-scope
+// surfaces are stated here WITH the reason and the verified current state.
+// These are documentation only: NO comparison is implemented for any of them.
+//
+// 1. Index `using` METHOD (btree / hash / gin / gist ...).
+//    Performance only: the method changes HOW an index is stored and searched,
+//    not WHAT it enforces (uniqueness, column ordering) nor what the app
+//    receives. Verified today: 0 indexes in the whole schema set `using`
+//    (pg and sqlite configs both report `config.using === undefined`).
+//
+// 2. PostgreSQL ROW-LEVEL SECURITY (`enableRLS`, and the `policies` array).
+//    A pg-only security feature with no D1/SQLite equivalent, so there is
+//    nothing to compare it AGAINST. `getTableConfig()` DOES expose it: the pg
+//    config object carries both `enableRLS` (boolean) and `policies` (array)
+//    as own keys. Verified today: all 25 pg tables report `enableRLS === false`
+//    and `policies.length === 0`.
+//
+// 3. COLUMN-LEVEL `check()` constraints (Drizzle's per-column check, as
+//    opposed to a table-level `check()`).
+//    Drizzle has no per-column check builder: a check is declared in the
+//    table's extra-config array and lands in `getTableConfig(...).checks`
+//    exactly like a table-level check. It is therefore ALREADY compared by
+//    `checkKeys()` (name AND rendered expression) — there is no separate
+//    column-level surface to omit. Verified today: 0 column-level checks exist
+//    (no column object carries any `check`-like own key); all 30 real checks
+//    are table-level and already compared.
+//
+// 4. The FK CONSTRAINT NAME itself.
+//    The name is part of the FK identity ONLY to disambiguate several FKs over
+//    the same column set; it is not a semantic surface (a rename is not
+//    app-visible). After FIX 1 the name must NOT be relied on to carry the
+//    target table: 12 of the 49 FKs have an EXPLICIT name that encodes no
+//    target, which is exactly why the target table is now read from
+//    `getTableName(ref.foreignTable)`.
 
 // ---------------------------------------------------------------------------
 // The comparator
@@ -644,6 +724,14 @@ interface KnownDifference {
   id: string;
   reason: string;
   issue: string;
+  /**
+   * For a KEY-SET entry (one entry justifying a SET of drift keys, e.g. the 21
+   * timestamp defaults or the 4 themes indexes): the exact keys this entry
+   * accounts for. Staleness is then evaluated PER KEY, so fixing ONE key of the
+   * set is reported by name even while the other keys keep the entry alive.
+   * Omitted for single-drift entries, whose `id` IS the key.
+   */
+  keys?: Iterable<string>;
   /** True when this entry accounts for the given drift. */
   match: (drift: Drift) => boolean;
 }
@@ -804,6 +892,7 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
     issue: '#192',
     // Match EXACTLY the four index keys the reason names — never a `themes.index.*`
     // prefix, which would silently accept a fifth, un-justified pg-only index.
+    keys: THEMES_INDEX_KEYS,
     match: (d) => THEMES_INDEX_KEYS.has(d.key),
   },
   {
@@ -811,6 +900,7 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
     reason:
       'Dialect-appropriate default mechanism: pg .defaultNow() (SQL now()) vs sqlite $defaultFn(() => new Date()); both produce "now". Accepted for now. Rule fires only while a real drift of this shape exists (one-directional, shrink-only).',
     issue: '#192',
+    keys: TIMESTAMP_DEFAULT_KEYS,
     match: timestampDefaultRule,
   },
   {
@@ -852,6 +942,32 @@ function registryDrifts(): Drift[] {
     }
   }
   return drifts;
+}
+
+// ---------------------------------------------------------------------------
+// Staleness of the known-differences list (per ENTRY and per KEY)
+// ---------------------------------------------------------------------------
+//
+// An entry with no live drift is stale by ID. A key-set entry (`keys` present,
+// e.g. the 21 timestamp defaults or the 4 themes indexes) is judged PER KEY: it
+// stays alive while ONE of its keys still matches, but every key of the set that
+// no longer matches an observed drift is itself stale and is reported as
+// `id::key`. Without the per-key pass, fixing one of the 21 timestamp defaults
+// left the entry alive on the other 20 and the fixed key was never named (only
+// the pinned total count caught the change, not the identity of the key).
+function staleKnownDifferences(all: Drift[]): string[] {
+  const out = KNOWN_DIFFERENCES.filter((k) => !all.some((d) => k.match(d))).map(
+    (k) => k.id
+  );
+  for (const k of KNOWN_DIFFERENCES) {
+    if (!k.keys) continue;
+    for (const key of k.keys) {
+      if (!all.some((d) => d.key === key && k.match(d))) {
+        out.push(`${k.id}::${key}`);
+      }
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -926,9 +1042,7 @@ describe('schema dialect parity (#192)', () => {
     const unmatched = all.filter(
       (d) => !isAllowedTypeSig(d) && !KNOWN_DIFFERENCES.some((k) => k.match(d))
     );
-    const stale = KNOWN_DIFFERENCES.filter(
-      (k) => !all.some((d) => k.match(d))
-    ).map((k) => k.id);
+    const staleAll = staleKnownDifferences(all);
 
     const schemaLines = drifts.length;
     const registryLines = registry.length;
@@ -939,23 +1053,26 @@ describe('schema dialect parity (#192)', () => {
 
     const report = [
       `Compared ${realPairs().size} table pairs; ${schemaLines} schema drift line(s), ${registryLines} registry drift line(s).`,
-      `typeSig pairs allowed: ${allowedTypeSigLines}; allowlisted: ${allowlistedLines}; unmatched: ${unmatched.length}; stale: ${stale.length}.`,
+      `typeSig pairs allowed: ${allowedTypeSigLines}; allowlisted: ${allowlistedLines}; unmatched: ${unmatched.length}; stale: ${staleAll.length}.`,
       unmatched.length
         ? `NEW DRIFT (not allowlisted):\n${unmatched.map((d) => d.line).join('\n')}`
         : '',
-      stale.length
-        ? `STALE KNOWN-DIFFERENCE ENTRIES (fix must remove them):\n${stale.join('\n')}`
+      staleAll.length
+        ? `STALE KNOWN-DIFFERENCE ENTRIES / KEYS (fix must remove them):\n${staleAll.join('\n')}`
         : '',
     ]
       .filter(Boolean)
       .join('\n');
 
-    expect({ unmatched: unmatched.map((d) => d.line), stale }).toEqual({
+    expect({
+      unmatched: unmatched.map((d) => d.line),
+      stale: staleAll,
+    }).toEqual({
       unmatched: [],
       stale: [],
     });
     // Fail with the full deterministic report.
-    if (unmatched.length || stale.length) throw new Error(report);
+    if (unmatched.length || staleAll.length) throw new Error(report);
     // Pin the counts the brief requires (30 schema + 1 registry, 0/0).
     expect({
       schemaLines,
@@ -1679,6 +1796,255 @@ describe('schema dialect parity comparator (negative controls)', () => {
   });
 
   // -------------------------------------------------------------------------
+  // FIX 1: the FK TARGET TABLE is part of the identity
+  // -------------------------------------------------------------------------
+
+  it('FIX 1: an FK pointing at a DIFFERENT table is detected (same explicit name, same target columns)', () => {
+    // Control 1 — the exact blind spot. Both sides use the SAME explicit
+    // constraint name and the SAME target column name, so ONLY the target table
+    // differs. Every synthetic table here has a column literally named `name`,
+    // i.e. the shape that defeated the old code: `ref.foreignTable.name` was
+    // that COLUMN OBJECT (`[object Object]`) on both sides, so the two tokens
+    // collided and NOTHING reported the drift.
+    const targetAPg = pgTable('neg_fk_tgt_a_pg', {
+      id: pgText('id').primaryKey(),
+      name: pgText('name'),
+    });
+    const targetBPg = pgTable('neg_fk_tgt_b_pg', {
+      id: pgText('id').primaryKey(),
+      name: pgText('name'),
+    });
+    const targetASqlite = sqliteTable('neg_fk_tgt_a_lite', {
+      id: sqliteText('id').primaryKey(),
+      name: sqliteText('name'),
+    });
+    const targetBSqlite = sqliteTable('neg_fk_tgt_b_lite', {
+      id: sqliteText('id').primaryKey(),
+      name: sqliteText('name'),
+    });
+    const pgSrc = pgTable(
+      'neg_fk_tgt_src_pg',
+      { id: pgText('id').primaryKey(), aId: pgInteger('a_id') },
+      (t) => [
+        pgForeignKey({
+          name: 'neg_fk_same_name',
+          columns: [t.aId],
+          foreignColumns: [targetAPg.id],
+        }),
+      ]
+    );
+    const liteSrc = sqliteTable(
+      'neg_fk_tgt_src_lite',
+      { id: sqliteText('id').primaryKey(), aId: sqliteInteger('a_id') },
+      (t) => [
+        sqliteForeignKey({
+          name: 'neg_fk_same_name',
+          columns: [t.aId],
+          foreignColumns: [targetBSqlite.id],
+        }),
+      ]
+    );
+    // Both target tables are `name`-bearing, so under the OLD expression both
+    // tokens rendered the same `[object Object]` target.
+    expect(targetAPg.name).toBeDefined();
+    expect(targetBSqlite.name).toBeDefined();
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pgSrc),
+      sqliteTableConfig(liteSrc)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.fk.'));
+    expect(hit.length).toBe(2);
+    expect(
+      hit.some(
+        (d) => d.key.includes('|neg_fk_tgt_a_pg|') && /pg=present/.test(d.line)
+      )
+    ).toBe(true);
+    expect(
+      hit.some(
+        (d) =>
+          d.key.includes('|neg_fk_tgt_b_lite|') && /sqlite=present/.test(d.line)
+      )
+    ).toBe(true);
+    // The broken `[object Object]` / `undefined` target must not reappear.
+    expect(hit.some((d) => d.key.includes('[object Object]'))).toBe(false);
+    expect(hit.some((d) => d.key.includes('undefined'))).toBe(false);
+    void targetASqlite;
+  });
+
+  it('FIX 1: the same pair pointing at the SAME table is NOT a drift', () => {
+    // Control 2 — identical to control 1 except BOTH sides point at the SAME
+    // target table: the tokens are equal, so nothing is reported.
+    const targetPg = pgTable('neg_fk_same_tgt_pg', {
+      id: pgText('id').primaryKey(),
+      name: pgText('name'),
+    });
+    const targetLite = sqliteTable('neg_fk_same_tgt_pg', {
+      id: sqliteText('id').primaryKey(),
+      name: sqliteText('name'),
+    });
+    const pgSrc = pgTable(
+      'neg_fk_same_tgt_src_pg',
+      { id: pgText('id').primaryKey(), aId: pgInteger('a_id') },
+      (t) => [
+        pgForeignKey({
+          name: 'neg_fk_same_name',
+          columns: [t.aId],
+          foreignColumns: [targetPg.id],
+        }),
+      ]
+    );
+    const liteSrc = sqliteTable(
+      'neg_fk_same_tgt_src_lite',
+      { id: sqliteText('id').primaryKey(), aId: sqliteInteger('a_id') },
+      (t) => [
+        sqliteForeignKey({
+          name: 'neg_fk_same_name',
+          columns: [t.aId],
+          foreignColumns: [targetLite.id],
+        }),
+      ]
+    );
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pgSrc),
+      sqliteTableConfig(liteSrc)
+    );
+    expect(drifts.filter((d) => d.key.startsWith('neg.fk.'))).toEqual([]);
+  });
+
+  it('FIX 1: a differing TARGET COLUMN name is detected (same name, same target table)', () => {
+    // Control 4 — same explicit constraint name, same target table, but the FK
+    // references a DIFFERENT target column -> drift.
+    const targetPg = pgTable('neg_fk_col_pg', {
+      id: pgText('id').primaryKey(),
+      name: pgText('name'),
+      alt: pgText('alt'),
+    });
+    const targetLite = sqliteTable('neg_fk_col_lite', {
+      id: sqliteText('id').primaryKey(),
+      name: sqliteText('name'),
+      alt: sqliteText('alt'),
+    });
+    const pgSrc = pgTable(
+      'neg_fk_col_src_pg',
+      { id: pgText('id').primaryKey(), aId: pgInteger('a_id') },
+      (t) => [
+        pgForeignKey({
+          name: 'neg_fk_same_name',
+          columns: [t.aId],
+          foreignColumns: [targetPg.id],
+        }),
+      ]
+    );
+    const liteSrc = sqliteTable(
+      'neg_fk_col_src_lite',
+      { id: sqliteText('id').primaryKey(), aId: sqliteInteger('a_id') },
+      (t) => [
+        sqliteForeignKey({
+          name: 'neg_fk_same_name',
+          columns: [t.aId],
+          foreignColumns: [targetLite.alt],
+        }),
+      ]
+    );
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pgSrc),
+      sqliteTableConfig(liteSrc)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.fk.'));
+    expect(hit.length).toBe(2);
+    expect(hit.some((d) => d.key.includes('|id|'))).toBe(true);
+    expect(hit.some((d) => d.key.includes('|alt|'))).toBe(true);
+  });
+
+  it('FIX 1: every real FK token carries a REAL target table name (never [object Object]/undefined)', () => {
+    // Proves the fix on the real schema: the target component of every FK token
+    // is a real SQL table name. Under the old expression 24 of the 49 pg tokens
+    // rendered `[object Object]` or `undefined`.
+    let fkCount = 0;
+    const targets = new Set<string>();
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
+        for (const key of foreignKeys(cfg)) {
+          fkCount++;
+          const toTable = key.split('|')[2];
+          expect(toTable).not.toBe('');
+          expect(toTable).not.toBe('[object Object]');
+          expect(toTable).not.toBe('undefined');
+          targets.add(toTable);
+        }
+      }
+    }
+    expect(fkCount).toBe(98); // 49 per dialect
+    expect([...targets].sort()).toEqual([
+      'communities',
+      'export_jobs',
+      'files',
+      'places',
+      'speakers',
+      'stories',
+      'users',
+    ]);
+  });
+
+  // -------------------------------------------------------------------------
+  // FIX 3: per-KEY staleness for key-set known-difference entries
+  // -------------------------------------------------------------------------
+
+  it('FIX 3: fixing ONE key of a key-set entry names that key as stale', () => {
+    // Control 1: one of the 21 timestamp keys is fixed (no longer drifts). The
+    // entry stays alive on the other 20, but the fixed key MUST be reported by
+    // name — the old per-entry check could not see it.
+    const live = [...TIMESTAMP_DEFAULT_KEYS].map((key): Drift => ({
+      key,
+      line: `[SCHEMA DRIFT] ${key}: pg=sqlExpr sqlite=app`,
+    }));
+    const fixedKey = 'communities.created_at.default';
+    const stale = staleKnownDifferences(live.filter((d) => d.key !== fixedKey));
+    expect(stale).toContain(`timestamp.default.sql-vs-app::${fixedKey}`);
+    // Only that ONE key is reported for this entry (the other 20 stay live).
+    expect(
+      stale.filter((x) => x.startsWith('timestamp.default.sql-vs-app::'))
+    ).toEqual([`timestamp.default.sql-vs-app::${fixedKey}`]);
+  });
+
+  it('FIX 3: all keys of a key-set entry live -> nothing stale (today)', () => {
+    // Control 2: today's state — all 21 timestamp keys drift as expected.
+    const live = [...TIMESTAMP_DEFAULT_KEYS].map((key): Drift => ({
+      key,
+      line: `[SCHEMA DRIFT] ${key}: pg=sqlExpr sqlite=app`,
+    }));
+    expect(
+      staleKnownDifferences(live).filter((x) =>
+        x.startsWith('timestamp.default.sql-vs-app::')
+      )
+    ).toEqual([]);
+    // All 25 keys (21 timestamp + 4 themes) are live, so the gate reports 0.
+    expect(TIMESTAMP_DEFAULT_KEYS.size + THEMES_INDEX_KEYS.size).toBe(25);
+    expect(
+      staleKnownDifferences([...collectRealDrifts(), ...registryDrifts()])
+    ).toEqual([]);
+  });
+
+  it('FIX 3: a key-set entry with NO live drift is stale by id AND names every key', () => {
+    // Control 3: nothing drifts -> the entry is reported by id and every one of
+    // its keys is named. Single-drift entries (no `keys`) are still id-only.
+    const stale = staleKnownDifferences([]);
+    expect(stale).toContain('themes.indexes');
+    for (const key of THEMES_INDEX_KEYS) {
+      expect(stale).toContain(`themes.indexes::${key}`);
+    }
+    expect(stale).toContain('files.metadata.typeSig');
+    // The 21 timestamp keys are each named too.
+    for (const key of TIMESTAMP_DEFAULT_KEYS) {
+      expect(stale).toContain(`timestamp.default.sql-vs-app::${key}`);
+    }
+  });
+
+  // -------------------------------------------------------------------------
   // Item 1: column-level `.unique()`
   // -------------------------------------------------------------------------
 
@@ -1737,7 +2103,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
       const pgColU = (pc.columns as any[]).filter((c) => c.isUnique === true);
       const liteColU = (lc.columns as any[]).filter((c) => c.isUnique === true);
       for (const c of pgColU) {
-        const key = `${c.uniqueName}|${c.name}|asc=default|nulls=default||false`;
+        const key = `${c.name}|${c.name}|where=|nnd=false`;
         expect(pgU.has(key)).toBe(true);
         expect(liteU.has(key)).toBe(true);
         folded++;
@@ -1748,6 +2114,121 @@ describe('schema dialect parity comparator (negative controls)', () => {
     // Exactly the two real column-level uniques (communities.slug,
     // sessions.token_hash) exist and both sides agree.
     expect(folded).toBe(2);
+  });
+
+  // -------------------------------------------------------------------------
+  // FIX 2: the column-level `.unique()` identity uses the shared shape
+  // -------------------------------------------------------------------------
+
+  it('FIX 2: a pg column-level `.unique()` vs a sqlite table-level unique CONSTRAINT (same name+col) is NOT a drift', () => {
+    // Control 1: semantically the SAME rule (unique over `a`), expressed in the
+    // two different Drizzle forms. The column-level token now uses the SHARED
+    // shape `name|cols|where=|nnd=<bool>` (was
+    // `name|col|asc=default|nulls=default||false`), so a column-level `.unique()`
+    // and a table-level unique constraint with the same name and column compare
+    // EQUAL. Under the old shape this was a FALSE drift.
+    // NOTE: a sqlite table-level `unique()` does NOT set the column's `isUnique`
+    // (only the column builder does), so this is a genuine form-vs-form compare.
+    // The column-level form has no name of its own, so the COLUMN NAME is used in
+    // the name slot; the constraint name is `a` here so the tokens match exactly.
+    const pg = pgTable('neg_uq_equiv', { a: pgText('a').unique('a') });
+    const lite = sqliteTable('neg_uq_equiv', { a: sqliteText('a') }, (t) => [
+      sqliteUnique('a').on(t.a),
+    ]);
+    const pc = pgTableConfig(pg);
+    const lc = sqliteTableConfig(lite);
+    expect([...uniqueKeys(pc)]).toEqual(['a|a|where=|nnd=false']);
+    expect([...uniqueKeys(lc)]).toEqual(['a|a|where=|nnd=false']);
+    expect(
+      comparePair('neg', pc, lc).filter((d) => d.key.startsWith('neg.unique.'))
+    ).toEqual([]);
+  });
+
+  it('FIX 2: a column-level `.unique()` on a DIFFERENT column is detected', () => {
+    // Control 2: same form on both sides, different column -> drift. The pg side
+    // declares `.unique()` on `slug`; the sqlite side declares it on `other`.
+    const pg = pgTable('neg_uq_form_b', {
+      slug: pgText('slug').unique('neg_uq_form_b'),
+    });
+    const lite = sqliteTable(
+      'neg_uq_form_b',
+      { slug: sqliteText('slug'), other: sqliteText('other') },
+      (t) => [sqliteUnique('neg_uq_form_b').on(t.other)]
+    );
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.unique.'));
+    expect(hit.length).toBe(2);
+    expect(
+      hit.some((d) => d.key.includes('|slug|') && /pg=present/.test(d.line))
+    ).toBe(true);
+    expect(
+      hit.some(
+        (d) => d.key.includes('|other|') && /sqlite=present/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('FIX 2: a pg `nullsNotDistinct` unique constraint vs a column-level `.unique()` is detected', () => {
+    // Control 3: the `nnd` component differs (true vs false). This is
+    // app-visible: pg then treats NULLs as equal, sqlite does not.
+    const pg = pgTable('neg_uq_form_d', { a: pgText('a') }, (t) => [
+      pgUnique('neg_uq_form_d').on(t.a).nullsNotDistinct(),
+    ]);
+    const lite = sqliteTable('neg_uq_form_d', {
+      a: sqliteText('a').unique('neg_uq_form_d'),
+    });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.unique.'));
+    expect(hit.length).toBe(2);
+    expect(hit.some((d) => d.key.includes('nnd=true'))).toBe(true);
+    expect(hit.some((d) => d.key.includes('nnd=false'))).toBe(true);
+  });
+
+  it('FIX 2: no REAL table pair mixes the column-level and constraint/index unique forms for the same rule', () => {
+    // Evidence for the report: the two real column-level uniques
+    // (communities.slug, sessions.token_hash) appear as column-level on BOTH
+    // sides, never as a constraint/index on one side and column-level on the
+    // other. A mixed pair would be a latent false-drift (or a masked one).
+    const mixed: string[] = [];
+    for (const [base, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      const pc = pgTableConfig(pg);
+      const lc = sqliteTableConfig(sqlite);
+      const nameOf = (c: any) => c.name as string;
+      const pgCol = new Set(
+        (pc.columns as any[]).filter((c) => c.isUnique === true).map(nameOf)
+      );
+      const liteCol = new Set(
+        (lc.columns as any[]).filter((c) => c.isUnique === true).map(nameOf)
+      );
+      const pgOther = new Set<string>([
+        ...(pc.uniqueConstraints ?? []).map((u: any) => u.name as string),
+        ...(pc.indexes ?? [])
+          .filter((i: any) => i.config.unique === true)
+          .map((i: any) => i.config.name as string),
+      ]);
+      const liteOther = new Set<string>([
+        ...(lc.uniqueConstraints ?? []).map((u: any) => u.name as string),
+        ...(lc.indexes ?? [])
+          .filter((i: any) => i.config.unique === true)
+          .map((i: any) => i.config.name as string),
+      ]);
+      for (const n of pgCol)
+        if (liteOther.has(n))
+          mixed.push(`${base}: ${n} pg=column lite=constraint/index`);
+      for (const n of liteCol)
+        if (pgOther.has(n))
+          mixed.push(`${base}: ${n} lite=column pg=constraint/index`);
+    }
+    expect(mixed).toEqual([]);
   });
 
   // -------------------------------------------------------------------------

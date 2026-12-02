@@ -41,10 +41,28 @@ export const ACTIONS = {
   'push-feature': { irreversible: false, gh: 'push-feature' },
 };
 
-const KEYWORD_RE =
-  /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?\b|part\s+of|scope)\s*:?\s*#(\d+)/gi;
-const BRANCH_RE = /\/(\d+)(?:-|$)/g;
-const TRAILER_RE = /^(?:refs?|part\s+of|scope)\s*:?\s*#(\d+)$/i;
+// Accepted reference grammar (deterministic, documented):
+//  - Keyword-anchored lists: a keyword (close/fix/resolve/refs/part of/scope)
+//    followed by one or more #N, comma/space separated. Negated keywords
+//    ("do not close #N", "never fix #N") are ignored.
+//  - Branch name: <type>/<issue>-<slug> where <type> is a known prefix.
+//  - Commit trailers: a line that is only "Refs|Part of|Scope: #N".
+//  - Explicit #N in the command.
+// Bare #N mentions in prose (e.g. "unlike #340") do NOT count.
+const KEYWORD_LIST_RE =
+  /\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|part\s+of|scope)\b\s*:?\s*((?:#\d+[\s,]+)*#\d+)/gi;
+const NEGATION_RE = /\b(?:not|never|don't|do\s+not|doesn't|didn't|no)\s+$/i;
+const BRANCH_RE =
+  /\b(?:fix|feat|chore|perf|docs|test|ci|refactor|build|style)\/(\d+)(?:-|$)/g;
+const ANY_REF_RE = /#(\d+)/g;
+
+function addKeywordRefs(text, refs) {
+  for (const m of text.matchAll(KEYWORD_LIST_RE)) {
+    const before = text.slice(Math.max(0, m.index - 20), m.index);
+    if (NEGATION_RE.test(before)) continue; // "do not close #N" is not a link
+    for (const n of m[2].matchAll(ANY_REF_RE)) refs.add(Number(n[1]));
+  }
+}
 
 // --- scope file location -------------------------------------------------
 
@@ -84,12 +102,9 @@ export function extractRefs({
 } = {}) {
   const refs = new Set();
 
-  for (const m of body.matchAll(KEYWORD_RE)) refs.add(Number(m[1]));
+  addKeywordRefs(body || '', refs);
+  addKeywordRefs(trailers || '', refs);
   for (const m of (branch || '').matchAll(BRANCH_RE)) refs.add(Number(m[1]));
-  for (const line of (trailers || '').split('\n')) {
-    const m = line.trim().match(TRAILER_RE);
-    if (m) refs.add(Number(m[1]));
-  }
   // The command itself may carry an explicit "#N" (e.g. `scope ... #328`).
   for (const m of (command || '').matchAll(/#(\d+)/g)) refs.add(Number(m[1]));
 
@@ -149,7 +164,10 @@ export function decide({ action, scope, refs, agentAck, humanGrant }) {
     };
   }
 
-  if (outOfScope.length > 0 && inScope.length === 0) {
+  // Reject ANY out-of-scope reference before considering acks or grants.
+  // A single out-of-scope ref (e.g. a PR that also closes #340) must block the
+  // whole action even if another ref is in scope.
+  if (outOfScope.length > 0) {
     return {
       allowed: false,
       code: EXIT_BLOCKED,
@@ -157,7 +175,7 @@ export function decide({ action, scope, refs, agentAck, humanGrant }) {
     };
   }
 
-  // At least one in-scope ref. Now the reversibility gate.
+  // All refs are in scope. Now the reversibility gate.
   if (spec.irreversible) {
     const grants = scope.grants || {};
     const key = grantKey(action, refs);
@@ -196,6 +214,11 @@ export function grantKey(action, refs) {
 
 // --- human grant (TTY only) ---------------------------------------------
 
+// isTty is a guardrail against ACCIDENTAL agent self-grant, not a hard
+// security boundary: an agent that shares the human's OS account and has PTY
+// access can still satisfy it and write the scope file. Real enforcement
+// against a determined agent requires the deferred layer (a separate GitHub
+// identity with no merge rights). Document this limit; do not overstate.
 export function isTty() {
   return Boolean(process.stdin.isTTY && process.stdout.isTTY);
 }
@@ -237,6 +260,47 @@ function runGh(action, refs) {
   }[action];
   if (!args) throw new Error(`no gh mapping for action ${action}`);
   execFileSync('gh', args, { stdio: 'inherit' });
+}
+
+// Resolve the issues a target PR will actually affect, so the guard evaluates
+// the PR's real references (closingIssuesReferences + keyword refs in title/
+// body) rather than trusting the number the agent typed. Returns the union of
+// the supplied refs and the PR's own references.
+export function resolvePrRefs(pr, supplied = []) {
+  const refs = new Set(supplied.filter(Number.isInteger));
+  let data;
+  try {
+    data = JSON.parse(
+      execFileSync(
+        'gh',
+        [
+          'pr',
+          'view',
+          String(pr),
+          '--json',
+          'closingIssuesReferences,title,body',
+        ],
+        {
+          encoding: 'utf8',
+        }
+      )
+    );
+  } catch (error) {
+    throw new Error(
+      `could not read PR #${pr} references from gh: ${error.message}. Refusing to merge unverified.`
+    );
+  }
+  for (const r of data.closingIssuesReferences || []) {
+    const n = Number(r.number);
+    if (Number.isInteger(n)) refs.add(n);
+  }
+  for (const n of extractRefs({
+    body: `${data.title || ''}\n${data.body || ''}`,
+  })) {
+    refs.add(n);
+  }
+  refs.delete(0);
+  return [...refs];
 }
 
 function main() {
@@ -298,9 +362,25 @@ function main() {
   // Default: a gated action (merge/close-issue/etc).
   const action = cmd;
   const scope = readScope(cwd);
-  const refs = opts.refs.length
-    ? opts.refs
-    : extractRefs({ command: process.argv.slice(2).join(' ') });
+
+  // For merge/close, evaluate the TARGET's real references (its closing
+  // issues / body refs via gh), not just the number typed. This prevents a PR
+  // whose body says "Closes #340" from being merged under an in-scope number.
+  let refs;
+  if (ACTIONS[action].gh === 'merge' || ACTIONS[action].gh === 'issue-close') {
+    if (opts.refs.length !== 1) {
+      process.stderr.write(
+        `BLOCKED: ${action} needs exactly one target (#N); got ${opts.refs.length}\n`
+      );
+      return EXIT_BLOCKED;
+    }
+    refs = resolvePrRefs(opts.refs[0], []);
+  } else {
+    refs = opts.refs.length
+      ? opts.refs
+      : extractRefs({ command: process.argv.slice(2).join(' ') });
+  }
+
   const decision = decide({
     action,
     scope,
@@ -330,7 +410,7 @@ function main() {
   // decision-only actions (pr-create, push-feature, push-main) return the
   // decision and let the agent run its own gh/git command.
   if (ACTIONS[action].gh === 'merge' || ACTIONS[action].gh === 'issue-close') {
-    runGh(action, refs);
+    runGh(action, opts.refs);
   } else {
     process.stdout.write(
       `allowed: ${action} ${refs.map((n) => `#${n}`).join(' ')}\n`

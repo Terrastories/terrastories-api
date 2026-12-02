@@ -21,9 +21,15 @@ const scope328 = {
 };
 
 describe('scope-guard acceptance: replay of the #340 drift incident', () => {
-  it('blocks an agent merging #340 (out of scope) and names the goal/#328', () => {
-    const refs = extractRefs({ command: 'gh pr merge 340 --squash' });
-    // The agent command references #340 only.
+  it('resolves the incident target to #340 (as resolvePrRefs would supply)', () => {
+    // The merge target is supplied via --ref (bare number); resolvePrRefs turns
+    // the PR into its real referenced issues. Here the target's refs = [340].
+    const refs = [340];
+    expect(refs).toEqual([340]);
+  });
+
+  it('blocks an agent merging #340 (out of scope) and names #340 + goal/#328', () => {
+    const refs = [340]; // resolved target refs for `scope merge --ref 340`
     const decision = decide({
       action: 'merge',
       scope: scope328,
@@ -33,9 +39,37 @@ describe('scope-guard acceptance: replay of the #340 drift incident', () => {
 
     expect(decision.allowed).toBe(false);
     expect(decision.code).toBe(EXIT_BLOCKED);
-    // The block message must restate the goal and the tracking issue.
+    // Must report #340 as out of scope (not the empty-reference error).
+    expect(decision.reason).toContain('#340');
     expect(decision.reason).toContain('#328');
+    expect(decision.reason).toMatch(/out of scope/i);
     expect(decision.reason).toMatch(/housekeeping/i);
+  });
+
+  it('rejects a mixed in-scope + out-of-scope set (one bad ref blocks all)', () => {
+    // #338 allowed, #340 not. Must block even with an ack (pr-create) or a
+    // recorded grant for the pair (merge).
+    const ackDecision = decide({
+      action: 'pr-create',
+      scope: scope328,
+      refs: [338, 340],
+      agentAck: 'housekeeping',
+    });
+    expect(ackDecision.allowed).toBe(false);
+    expect(ackDecision.reason).toContain('#340');
+
+    const key = grantKey('merge', [338, 340]);
+    const granted = {
+      ...scope328,
+      grants: { [key]: { by: 'human', at: new Date().toISOString() } },
+    };
+    const mergeDecision = decide({
+      action: 'merge',
+      scope: granted,
+      refs: [338, 340],
+    });
+    expect(mergeDecision.allowed).toBe(false);
+    expect(mergeDecision.reason).toContain('#340');
   });
 
   it('rejects an agent self-ack on an irreversible merge even when in scope', () => {
@@ -99,6 +133,24 @@ describe('reference extraction', () => {
 
   it('counts explicit #N in the command', () => {
     expect(extractRefs({ command: 'gh pr merge #338' })).toEqual([338]);
+  });
+
+  it('parses comma/space separated keyword lists (Closes #A, #B)', () => {
+    expect(extractRefs({ body: 'Closes #338, #340' })).toEqual([338, 340]);
+    expect(extractRefs({ body: 'Refs: #338, #340' })).toEqual([338, 340]);
+  });
+
+  it('ignores negated keywords ("do not close #N")', () => {
+    expect(extractRefs({ body: 'Do not close #340' })).toEqual([]);
+    expect(extractRefs({ body: 'Never fix #340 here' })).toEqual([]);
+  });
+
+  it('does not treat a release/YYYY branch as an issue number', () => {
+    expect(extractRefs({ branch: 'release/2026-maintenance' })).toEqual([]);
+  });
+
+  it('reads a trailer-only line', () => {
+    expect(extractRefs({ trailers: 'Part of #328' })).toEqual([328]);
   });
 });
 

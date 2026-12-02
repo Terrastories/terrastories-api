@@ -4,6 +4,7 @@ import {
   extractRefs,
   allowedSet,
   grantKey,
+  sourceRefs,
   ACTIONS,
   EXIT_OK,
   EXIT_BLOCKED,
@@ -21,24 +22,42 @@ const scope328 = {
 };
 
 describe('scope-guard acceptance: replay of the #340 drift incident', () => {
-  it('close-issue treats the target issue itself as the reference', () => {
-    // close-issue has no PR to resolve; the closed issue's own number is the
-    // ref. An in-scope issue is allowed (subject to the human grant); an
-    // out-of-scope issue is blocked.
+  it('close-issue sources its own number and never calls the PR resolver', () => {
+    let resolverCalled = false;
+    const close = sourceRefs({
+      action: 'close-issue',
+      target: 338,
+      resolvePr: () => {
+        resolverCalled = true;
+        return [999];
+      },
+    });
+    expect(close.refs).toEqual([338]);
+    expect(resolverCalled).toBe(false);
+
+    // merge DOES call the resolver with the target PR.
+    let mergeTarget = null;
+    const merge = sourceRefs({
+      action: 'merge',
+      target: 353,
+      resolvePr: (pr) => {
+        mergeTarget = pr;
+        return [328, 340];
+      },
+    });
+    expect(mergeTarget).toBe(353);
+    expect(merge.refs).toEqual([328, 340]);
+
+    // close-issue decision then blocks an out-of-scope issue / allows in-scope.
     const inScope = decide({
       action: 'close-issue',
       scope: scope328,
-      refs: [338],
+      refs: close.refs,
     });
-    expect(inScope.needsGrant).toBe(true); // irreversible, no grant yet
-
-    const outOfScope = decide({
-      action: 'close-issue',
-      scope: scope328,
-      refs: [340],
-    });
-    expect(outOfScope.allowed).toBe(false);
-    expect(outOfScope.reason).toContain('#340');
+    expect(inScope.needsGrant).toBe(true);
+    const bad = decide({ action: 'close-issue', scope: scope328, refs: [340] });
+    expect(bad.allowed).toBe(false);
+    expect(bad.reason).toContain('#340');
   });
 
   it('blocks an agent merging #340 (out of scope) and names #340 + goal/#328', () => {

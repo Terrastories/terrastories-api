@@ -246,6 +246,27 @@ export function recordGrant(scope, action, refs) {
   return scope;
 }
 
+// Decide which references an action is evaluated against. Pure and testable:
+// merge resolves the target PR via `resolvePr`; close-issue uses its own number;
+// others use explicit refs or the command text. `resolvePr` is injected so tests
+// can prove close-issue never calls it.
+export function sourceRefs({ action, target, command = '', resolvePr }) {
+  const spec = ACTIONS[action];
+  if (spec && spec.gh === 'merge') {
+    if (!Number.isInteger(target)) {
+      return { error: `${action} needs exactly one target PR (#N)` };
+    }
+    return { refs: resolvePr(target) };
+  }
+  if (spec && spec.gh === 'issue-close') {
+    if (!Number.isInteger(target)) {
+      return { error: `${action} needs exactly one target issue (#N)` };
+    }
+    return { refs: [target] };
+  }
+  return { refs: extractRefs({ command }) };
+}
+
 // --- CLI -----------------------------------------------------------------
 
 function parseArgs(argv) {
@@ -356,7 +377,7 @@ function main() {
   }
 
   if (cmd === 'allow') {
-    // Human grant: TTY required. Agents cannot call this.
+    // Human grant: TTY required (a guardrail, not a hard boundary).
     if (!isTty()) {
       throw new Error(
         'allow requires a terminal (TTY); this is a guardrail, not a hard boundary'
@@ -380,28 +401,17 @@ function main() {
   // refs via gh), not just the typed number, so a PR whose body says
   // "Closes #340" can't be merged under an in-scope number. close-issue has no
   // PR to resolve: the issue being closed IS the reference.
-  let refs;
-  if (ACTIONS[action].gh === 'merge') {
-    if (opts.refs.length !== 1) {
-      process.stderr.write(
-        `BLOCKED: ${action} needs exactly one target PR (#N); got ${opts.refs.length}\n`
-      );
-      return EXIT_BLOCKED;
-    }
-    refs = resolvePrRefs(opts.refs[0], []);
-  } else if (ACTIONS[action].gh === 'issue-close') {
-    if (opts.refs.length !== 1) {
-      process.stderr.write(
-        `BLOCKED: ${action} needs exactly one target issue (#N); got ${opts.refs.length}\n`
-      );
-      return EXIT_BLOCKED;
-    }
-    refs = opts.refs.slice();
-  } else {
-    refs = opts.refs.length
-      ? opts.refs
-      : extractRefs({ command: process.argv.slice(2).join(' ') });
+  const sourced = sourceRefs({
+    action,
+    target: opts.refs[0],
+    command: process.argv.slice(2).join(' '),
+    resolvePr: (pr) => resolvePrRefs(pr, []),
+  });
+  if (sourced.error) {
+    process.stderr.write(`BLOCKED: ${sourced.error}\n`);
+    return EXIT_BLOCKED;
   }
+  const refs = sourced.refs;
 
   const decision = decide({
     action,

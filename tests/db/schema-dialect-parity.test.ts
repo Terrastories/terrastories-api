@@ -970,12 +970,23 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
   {
     id: 'themes.indexes',
     reason:
-      'themesSqlite declares no indexes; themesPg has idx_themes_community_id, idx_themes_active, idx_themes_name, idx_themes_community_active. Performance/semantics gap, not a correctness bug; needs an additive SQLite migration (later slice).',
+      'themesSqlite declares no indexes; themesPg has idx_themes_community_id, idx_themes_active, idx_themes_name, idx_themes_community_active. Performance/semantics gap, not a correctness bug; needs an additive SQLite migration (later slice). This entry pins the accepted DIRECTION: the four named indexes are present on PostgreSQL ONLY and missing from SQLite (pg=present sqlite=<missing>). The reverse (pg=<missing> sqlite=present) is a product-semantics asymmetry SPEC-V2 §8 forbids and MUST NOT be accepted here.',
     issue: '#192',
     // Match EXACTLY the four index keys the reason names — never a `themes.index.*`
     // prefix, which would silently accept a fifth, un-justified pg-only index.
     keys: THEMES_INDEX_KEYS,
-    match: (d) => THEMES_INDEX_KEYS.has(d.key),
+    // The KEY alone is identical for every value combination (an index drift key
+    // is name+columns), so a key-only match accepted the REVERSED gap — an index
+    // moved from pg to sqlite keeps the same key with the values swapped
+    // (`pg=<missing> sqlite=present`), leaving the gate green while a pg index
+    // silently disappeared. The value part is therefore anchored at END of line
+    // (`$`): only `pg=present sqlite=<missing>` is accepted; `pg=<missing>
+    // sqlite=present` is rejected. The `$` anchor also means a different key can
+    // never satisfy the pattern. `keys` is kept unchanged: the per-key staleness
+    // machinery depends on it.
+    match: (d) =>
+      THEMES_INDEX_KEYS.has(d.key) &&
+      /pg=present sqlite=<missing>$/.test(d.line),
   },
   {
     id: 'timestamp.default.sql-vs-app',
@@ -1807,6 +1818,65 @@ describe('schema dialect parity comparator (negative controls)', () => {
       expect(d).toBeDefined();
       expect(themesEntry.match(d!)).toBe(true);
     }
+  });
+
+  it('themes.indexes: the live accepted direction (pg=present sqlite=<missing>) still matches', () => {
+    // Control 1 — the entry must NOT go stale: for each of the four real keys a
+    // live drift ending in `pg=present sqlite=<missing>` must exist and be
+    // matched by the exception's OWN predicate (looked up by id, not copied).
+    const themesEntry = KNOWN_DIFFERENCES.find(
+      (k) => k.id === 'themes.indexes'
+    )!;
+    const drifts = collectRealDrifts();
+    for (const key of THEMES_INDEX_KEYS) {
+      const live = drifts.find(
+        (d) => d.key === key && /pg=present sqlite=<missing>$/.test(d.line)
+      );
+      expect(live).toBeDefined();
+      expect(themesEntry.match(live!)).toBe(true);
+    }
+  });
+
+  it('themes.indexes: the reversed gap (pg=<missing> sqlite=present) is NOT accepted', () => {
+    // Control 2 — an index MOVED from pg to sqlite keeps the same key with the
+    // values reversed. The entry must reject it, otherwise a disappeared pg
+    // index leaves the gate green.
+    const themesEntry = KNOWN_DIFFERENCES.find(
+      (k) => k.id === 'themes.indexes'
+    )!;
+    const reversed: Drift = {
+      key: 'themes.index.idx_themes_active|active|asc=default|nulls=default|where=',
+      line: '[SCHEMA DRIFT] themes.index.idx_themes_active|active|asc=default|nulls=default|where=: pg=<missing> sqlite=present',
+    };
+    expect(themesEntry.match(reversed)).toBe(false);
+    // And no allowlist entry at all may claim the reversed gap.
+    expect(KNOWN_DIFFERENCES.some((k) => k.match(reversed))).toBe(false);
+  });
+
+  it('themes.indexes: every KNOWN_DIFFERENCES matcher pins the pg/sqlite VALUES (class sweep)', () => {
+    // Control 3 — the class sweep. Each entry must pin the pg/sqlite VALUES, not
+    // merely the key, so a reversed or different-valued drift can never be
+    // silently accepted. A key-only matcher is the defect this slice closes.
+    // Probe: take a real drift the entry matches and replace BOTH values with a
+    // sentinel that differs from any real value. A value-pinning matcher rejects
+    // it; a key-only matcher (which looks only at `d.key`) accepts it.
+    const keyOnly: string[] = [];
+    const all = [...collectRealDrifts(), ...registryDrifts()];
+    for (const entry of KNOWN_DIFFERENCES) {
+      const real = all.find((d) => entry.match(d));
+      if (!real) {
+        keyOnly.push(`${entry.id} (no live drift to probe)`);
+        continue;
+      }
+      const m = /^(.*: )pg=\S+ sqlite=\S+$/.exec(real.line);
+      expect(m).not.toBeNull();
+      const mutated: Drift = {
+        key: real.key,
+        line: `${m![1]}pg=<MUTATED> sqlite=<MUTATED>`,
+      };
+      if (entry.match(mutated)) keyOnly.push(entry.id);
+    }
+    expect(keyOnly).toEqual([]);
   });
 
   it('emits a value-drift key DISTINCT from the shape-drift key (finding 1)', () => {

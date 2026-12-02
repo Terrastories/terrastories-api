@@ -291,23 +291,30 @@ function uniqueKeys(config: any): Set<string> {
     }
   }
   // Drizzle's COLUMN-level `.unique()` produces NEITHER a unique constraint nor
-  // a unique index: it sets `isUnique` on the column. Folding it in under the
-  // COLUMN NAME closes the blind spot where removing `.unique()` from one side
-  // left the gate green. It uses the SAME identity shape as the constraint and
-  // index branches (`name|cols|where=|nnd=<bool>`) so that a column-level
-  // `.unique()` on one side and a semantically equivalent table-level unique
-  // constraint / unique index with the same name and column(s) on the other
-  // side compare EQUAL — the gate compares the RULE, not the FORM.
-  //   - the leading name is the COLUMN NAME, not `column.uniqueName`: on sqlite
-  //     a table-level unique over the same column makes `SQLiteColumn` derive
-  //     `uniqueName` from that constraint (`<table>_<col>_unique`), which would
-  //     otherwise split the two equivalent forms.
+  // a unique index: it sets `isUnique` on the column. Folding it in closes the
+  // blind spot where removing `.unique()` from one side left the gate green. It
+  // uses the SAME identity shape as the constraint and index branches
+  // (`name|cols|where=|nnd=<bool>`) so that a column-level `.unique()` on one
+  // side and a semantically equivalent table-level unique constraint / unique
+  // index over the same column(s) on the other side compare EQUAL — the gate
+  // compares the RULE, not the FORM.
+  //   - the leading name is `column.uniqueName`, NOT the column name. Drizzle
+  //     derives `<table>_<column>_unique` for a column-level `.unique()` on BOTH
+  //     dialects and the repo names the SAME rule identically on both sides
+  //     (verified at runtime: `communities.slug` -> `communities_slug_unique`
+  //     and `sessions.token_hash` -> `sessions_token_hash_unique`, identical on
+  //     pg and sqlite). The column name is NOT the constraint name: a pg
+  //     column-level `.unique('communities_slug_unique')` on `slug` versus a
+  //     sqlite table-level `sqliteUnique('communities_slug_unique').on(t.slug)`
+  //     would otherwise produce `slug|slug|…` vs
+  //     `communities_slug_unique|slug|…` — a FALSE POSITIVE on the exact
+  //     form-difference this branch exists to absorb.
   //   - `where=` is empty because a column-level `.unique()` can never be partial.
   //   - `nnd=false` because Drizzle's column-level `.unique()` cannot express
   //     `NULLS NOT DISTINCT`.
   for (const c of config.columns ?? []) {
     if (c.isUnique === true) {
-      set.add(`${c.name}|${c.name}|where=|nnd=false`);
+      set.add(`${c.uniqueName}|${c.name}|where=|nnd=false`);
     }
   }
   return set;
@@ -336,6 +343,34 @@ function normalizeAction(value: any): string {
     : value;
 }
 
+/**
+ * The FK CONSTRAINT NAME, as a SQL identifier string (FIX 6).
+ *
+ * `fk.getName()` is the public API and is total for a well-formed FK: it returns
+ * the explicit name, or derives `<table>_<fromCols>_<targetTable>_<toCols>_fk`.
+ * Verified at runtime on all 49 real pg FKs and all 49 sqlite FKs: it never
+ * throws and always returns a string.
+ *
+ * The fallback on a throw used to be `ref.name`, which is NOT the constraint
+ * name in general: `reference()` returns the FK config's `name` slot verbatim,
+ * so it is a string ONLY for the 12 explicitly-named real FKs and `undefined`
+ * for the other 37 (Drizzle derives those names inside `getName()`). Writing it
+ * into the identity unguarded would inject the literal `undefined` into the
+ * token — a non-SQL value in an identity slot, the same defect class as FIX 1
+ * (where `foreignTable.name` turned out to be the target table's `name` COLUMN
+ * object). The fallback is therefore guarded: only a string is accepted, and an
+ * unresolvable FK renders a deterministic placeholder instead.
+ */
+function foreignKeyName(fk: any, ref: any): string {
+  try {
+    const name = fk.getName();
+    if (typeof name === 'string') return name;
+  } catch {
+    // Fall through to the guarded fallback below.
+  }
+  return typeof ref?.name === 'string' ? ref.name : '<unnamed-fk>';
+}
+
 function foreignKeys(config: any): Set<string> {
   const set = new Set<string>();
   for (const fk of config.foreignKeys ?? []) {
@@ -361,12 +396,7 @@ function foreignKeys(config: any): Set<string> {
     const toTable = ref.foreignTable ? getTableName(ref.foreignTable) : '';
     const onDelete = normalizeAction(fk.onDelete ?? ref.onDelete);
     const onUpdate = normalizeAction(fk.onUpdate ?? ref.onUpdate);
-    let name: string;
-    try {
-      name = fk.getName();
-    } catch {
-      name = ref.name;
-    }
+    const name = foreignKeyName(fk, ref);
     set.add(
       `${name}|${fromCols.join(',')}|${toTable}|${toCols.join(',')}|${onDelete}|${onUpdate}`
     );
@@ -431,6 +461,33 @@ function primaryKeyKeys(config: any): Set<string> {
 }
 
 // ---------------------------------------------------------------------------
+// PostgreSQL ROW-LEVEL SECURITY (FIX 5)
+// ---------------------------------------------------------------------------
+//
+// RLS is a pg-only feature and SQLite/D1 has NO equivalent. An earlier revision
+// treated that asymmetry as a reason NOT to compare ("nothing to compare it
+// AGAINST"); it is the exact opposite. With RLS enabled on pg, Postgres filters
+// every row through the table's policies, while SQLite/D1 returns every row
+// unfiltered. That is different product semantics, which SPEC-V2 §8 forbids, and
+// it can only ever be enabled on ONE side — so a one-sided flag is precisely the
+// drift this gate exists to catch.
+//
+// NORMALIZATION: the pg table config always carries an `enableRLS` own key
+// (boolean, `false` by default — verified on all 25 real pg tables), while the
+// sqlite config has NO `enableRLS` property AT ALL (`'enableRLS' in config` is
+// `false` for all 25 sqlite tables). `undefined` therefore normalizes to
+// `false`, i.e. "RLS not enabled", NOT to a drift.
+//
+// `policies` is deliberately NOT compared. A policy array is INERT while
+// `enableRLS` is false: Postgres only consults a table's policies when RLS is
+// enabled on that table, so two tables with identical policies and RLS disabled
+// behave identically. The enabled FLAG is the whole semantic surface; comparing
+// the policies would only add noise on disabled tables.
+function rlsEnabled(config: any): boolean {
+  return config?.enableRLS === true;
+}
+
+// ---------------------------------------------------------------------------
 // Surfaces this gate DELIBERATELY does NOT compare
 // ---------------------------------------------------------------------------
 //
@@ -445,14 +502,7 @@ function primaryKeyKeys(config: any): Set<string> {
 //    receives. Verified today: 0 indexes in the whole schema set `using`
 //    (pg and sqlite configs both report `config.using === undefined`).
 //
-// 2. PostgreSQL ROW-LEVEL SECURITY (`enableRLS`, and the `policies` array).
-//    A pg-only security feature with no D1/SQLite equivalent, so there is
-//    nothing to compare it AGAINST. `getTableConfig()` DOES expose it: the pg
-//    config object carries both `enableRLS` (boolean) and `policies` (array)
-//    as own keys. Verified today: all 25 pg tables report `enableRLS === false`
-//    and `policies.length === 0`.
-//
-// 3. COLUMN-LEVEL `check()` constraints (Drizzle's per-column check, as
+// 2. COLUMN-LEVEL `check()` constraints (Drizzle's per-column check, as
 //    opposed to a table-level `check()`).
 //    Drizzle has no per-column check builder: a check is declared in the
 //    table's extra-config array and lands in `getTableConfig(...).checks`
@@ -462,13 +512,21 @@ function primaryKeyKeys(config: any): Set<string> {
 //    (no column object carries any `check`-like own key); all 30 real checks
 //    are table-level and already compared.
 //
-// 4. The FK CONSTRAINT NAME itself.
+// 3. The FK CONSTRAINT NAME itself.
 //    The name is part of the FK identity ONLY to disambiguate several FKs over
 //    the same column set; it is not a semantic surface (a rename is not
 //    app-visible). After FIX 1 the name must NOT be relied on to carry the
 //    target table: 12 of the 49 FKs have an EXPLICIT name that encodes no
 //    target, which is exactly why the target table is now read from
 //    `getTableName(ref.foreignTable)`.
+//
+// NOTE: PostgreSQL ROW-LEVEL SECURITY was listed here in an earlier revision as
+// "a pg-only security feature with no D1/SQLite equivalent, so there is nothing
+// to compare it AGAINST". That reasoning was BACKWARDS. Having no SQLite
+// equivalent is precisely why it must be compared: with RLS enabled on pg,
+// Postgres filters rows through its policies while SQLite/D1 returns every row
+// — different product semantics, which SPEC-V2 §8 forbids. It IS compared now
+// by `rlsEnabled()` under the `<table>.rls` drift key.
 
 // ---------------------------------------------------------------------------
 // The comparator
@@ -479,6 +537,17 @@ function comparePair(table: string, pgConfig: any, sqliteConfig: any): Drift[] {
 
   if (pgConfig.name !== sqliteConfig.name) {
     drifts.push(makeDrift(table, 'name', '', pgConfig.name, sqliteConfig.name));
+  }
+
+  // Row-level security (FIX 5). The key is the NAMESPACED `<table>.rls` — a
+  // bare `<table>` key would collide with any other whole-table surface, and
+  // `rls` as the surface name cannot collide with a column surface because
+  // column drifts are keyed `<table>.<column>.<surface>` (so a column literally
+  // named `rls` produces `files.rls.notNull`, never `files.rls`).
+  const pgRls = rlsEnabled(pgConfig);
+  const liteRls = rlsEnabled(sqliteConfig);
+  if (pgRls !== liteRls) {
+    drifts.push(makeDrift(table, 'rls', '', String(pgRls), String(liteRls)));
   }
 
   const pgCols = new Map<string, any>(
@@ -2090,8 +2159,14 @@ describe('schema dialect parity comparator (negative controls)', () => {
 
   it('item 1: both real column-level uniques fold in with the SAME uniqueName (0 new drift)', () => {
     // communities.slug and sessions.token_hash carry `.unique()` on BOTH sides
-    // with the same `uniqueName`; folding them in must add no drift. Also prove
+    // with the SAME `uniqueName`; folding them in must add no drift. Also prove
     // the committed comparator sees them (the old uniqueKeys() did not).
+    //
+    // The identity's leading slot is `column.uniqueName` (NOT the column name):
+    // this test additionally asserts that the pg and sqlite `uniqueName` values
+    // are EQUAL for every real column-level unique — that equality is the fact
+    // that makes the cross-dialect comparison work at all. A column whose two
+    // dialects derived DIFFERENT uniqueNames would be a latent false positive.
     const pairs = realPairs();
     let folded = 0;
     for (const [base, { pg, sqlite }] of pairs) {
@@ -2103,9 +2178,14 @@ describe('schema dialect parity comparator (negative controls)', () => {
       const pgColU = (pc.columns as any[]).filter((c) => c.isUnique === true);
       const liteColU = (lc.columns as any[]).filter((c) => c.isUnique === true);
       for (const c of pgColU) {
-        const key = `${c.name}|${c.name}|where=|nnd=false`;
+        const key = `${c.uniqueName}|${c.name}|where=|nnd=false`;
         expect(pgU.has(key)).toBe(true);
         expect(liteU.has(key)).toBe(true);
+        // The two dialects derive the SAME uniqueName for this column.
+        const liteCol = liteColU.find((x) => x.name === c.name);
+        expect(liteCol, `${base}.${c.name} missing on sqlite`).toBeDefined();
+        expect(liteCol.uniqueName).toBe(c.uniqueName);
+        expect(typeof c.uniqueName).toBe('string');
         folded++;
       }
       expect(pgColU.length).toBe(liteColU.length);
@@ -2117,43 +2197,77 @@ describe('schema dialect parity comparator (negative controls)', () => {
   });
 
   // -------------------------------------------------------------------------
-  // FIX 2: the column-level `.unique()` identity uses the shared shape
+  // FIX 2 (corrected): the column-level `.unique()` identity uses
+  // `column.uniqueName` in the leading name slot, NOT the column name
   // -------------------------------------------------------------------------
 
-  it('FIX 2: a pg column-level `.unique()` vs a sqlite table-level unique CONSTRAINT (same name+col) is NOT a drift', () => {
-    // Control 1: semantically the SAME rule (unique over `a`), expressed in the
-    // two different Drizzle forms. The column-level token now uses the SHARED
-    // shape `name|cols|where=|nnd=<bool>` (was
-    // `name|col|asc=default|nulls=default||false`), so a column-level `.unique()`
-    // and a table-level unique constraint with the same name and column compare
-    // EQUAL. Under the old shape this was a FALSE drift.
+  it('FIX 2.1: a pg column-level `.unique()` vs a sqlite table-level unique CONSTRAINT (realistic names) is NOT a drift', () => {
+    // Control 1 — form-independence with REALISTIC names. Semantically the SAME
+    // rule (unique over `slug`), expressed in the two different Drizzle forms:
+    //   pg:     a COLUMN-level `.unique('communities_slug_unique')` on `slug`
+    //   sqlite: a TABLE-level `sqliteUnique('communities_slug_unique').on(t.slug)`
+    // The leading name slot is `column.uniqueName`, which Drizzle derives as
+    // `<table>_<column>_unique` on BOTH dialects, so both tokens are exactly
+    // `communities_slug_unique|slug|where=|nnd=false` and nothing drifts.
+    //
+    // This is the control the PREVIOUS commit failed: with the leading slot set
+    // to the COLUMN NAME (`c.name`) the pg token was `slug|slug|where=|nnd=false`
+    // while the sqlite token was
+    // `communities_slug_unique|slug|where=|nnd=false` — a FALSE POSITIVE, i.e.
+    // exactly the form-difference this branch exists to absorb. The old control
+    // only passed because it named the column `a` AND the constraint `a`.
     // NOTE: a sqlite table-level `unique()` does NOT set the column's `isUnique`
     // (only the column builder does), so this is a genuine form-vs-form compare.
-    // The column-level form has no name of its own, so the COLUMN NAME is used in
-    // the name slot; the constraint name is `a` here so the tokens match exactly.
-    const pg = pgTable('neg_uq_equiv', { a: pgText('a').unique('a') });
-    const lite = sqliteTable('neg_uq_equiv', { a: sqliteText('a') }, (t) => [
-      sqliteUnique('a').on(t.a),
-    ]);
+    const pg = pgTable('communities', {
+      slug: pgText('slug').unique('communities_slug_unique'),
+    });
+    const lite = sqliteTable(
+      'communities',
+      { slug: sqliteText('slug') },
+      (t) => [sqliteUnique('communities_slug_unique').on(t.slug)]
+    );
     const pc = pgTableConfig(pg);
     const lc = sqliteTableConfig(lite);
-    expect([...uniqueKeys(pc)]).toEqual(['a|a|where=|nnd=false']);
-    expect([...uniqueKeys(lc)]).toEqual(['a|a|where=|nnd=false']);
+    const expected = 'communities_slug_unique|slug|where=|nnd=false';
+    expect([...uniqueKeys(pc)]).toEqual([expected]);
+    expect([...uniqueKeys(lc)]).toEqual([expected]);
     expect(
       comparePair('neg', pc, lc).filter((d) => d.key.startsWith('neg.unique.'))
     ).toEqual([]);
   });
 
-  it('FIX 2: a column-level `.unique()` on a DIFFERENT column is detected', () => {
-    // Control 2: same form on both sides, different column -> drift. The pg side
+  it('FIX 2.2: auto-derived uniqueNames agree across dialects (no explicit name)', () => {
+    // Control 2 — auto-derived names. Neither side names the rule: the pg side is
+    // a column-level `.unique()` with NO explicit name on a column `slug` in a
+    // table `x`; the sqlite side is the table-level equivalent. Drizzle derives
+    // `x_slug_unique` on both, so both tokens are exactly
+    // `x_slug_unique|slug|where=|nnd=false` and nothing drifts.
+    const pg = pgTable('x', { slug: pgText('slug').unique() });
+    const lite = sqliteTable('x', { slug: sqliteText('slug') }, (t) => [
+      sqliteUnique('x_slug_unique').on(t.slug),
+    ]);
+    const pc = pgTableConfig(pg);
+    const lc = sqliteTableConfig(lite);
+    const expected = 'x_slug_unique|slug|where=|nnd=false';
+    expect([...uniqueKeys(pc)]).toEqual([expected]);
+    expect([...uniqueKeys(lc)]).toEqual([expected]);
+    expect(
+      comparePair('neg', pc, lc).filter((d) => d.key.startsWith('neg.unique.'))
+    ).toEqual([]);
+  });
+
+  it('FIX 2.3: a column-level `.unique()` on a DIFFERENT column is detected', () => {
+    // Control 3: same form on both sides, different column -> drift. The pg side
     // declares `.unique()` on `slug`; the sqlite side declares it on `other`.
+    // The names are realistic and DIFFERENT per table, so the drift is carried
+    // by the column component, not by an accidentally-equal name.
     const pg = pgTable('neg_uq_form_b', {
-      slug: pgText('slug').unique('neg_uq_form_b'),
+      slug: pgText('slug').unique('neg_uq_form_b_slug_unique'),
     });
     const lite = sqliteTable(
       'neg_uq_form_b',
       { slug: sqliteText('slug'), other: sqliteText('other') },
-      (t) => [sqliteUnique('neg_uq_form_b').on(t.other)]
+      (t) => [sqliteUnique('neg_uq_form_b_other_unique').on(t.other)]
     );
     const drifts = comparePair(
       'neg',
@@ -2163,23 +2277,32 @@ describe('schema dialect parity comparator (negative controls)', () => {
     const hit = drifts.filter((d) => d.key.startsWith('neg.unique.'));
     expect(hit.length).toBe(2);
     expect(
-      hit.some((d) => d.key.includes('|slug|') && /pg=present/.test(d.line))
+      hit.some(
+        (d) =>
+          d.key.includes('|slug|') &&
+          d.key.includes('neg_uq_form_b_slug_unique') &&
+          /pg=present/.test(d.line)
+      )
     ).toBe(true);
     expect(
       hit.some(
-        (d) => d.key.includes('|other|') && /sqlite=present/.test(d.line)
+        (d) =>
+          d.key.includes('|other|') &&
+          d.key.includes('neg_uq_form_b_other_unique') &&
+          /sqlite=present/.test(d.line)
       )
     ).toBe(true);
   });
 
-  it('FIX 2: a pg `nullsNotDistinct` unique constraint vs a column-level `.unique()` is detected', () => {
-    // Control 3: the `nnd` component differs (true vs false). This is
-    // app-visible: pg then treats NULLs as equal, sqlite does not.
-    const pg = pgTable('neg_uq_form_d', { a: pgText('a') }, (t) => [
-      pgUnique('neg_uq_form_d').on(t.a).nullsNotDistinct(),
+  it('FIX 2.4: a pg `nullsNotDistinct` unique constraint vs a column-level `.unique()` is detected', () => {
+    // Control 4: the `nnd` component differs (true vs false). This is
+    // app-visible: pg then treats NULLs as equal, sqlite does not. Both sides
+    // carry the SAME name, so only `nnd` can explain the drift.
+    const pg = pgTable('neg_uq_form_d', { slug: pgText('slug') }, (t) => [
+      pgUnique('neg_uq_form_d_slug_unique').on(t.slug).nullsNotDistinct(),
     ]);
     const lite = sqliteTable('neg_uq_form_d', {
-      a: sqliteText('a').unique('neg_uq_form_d'),
+      slug: sqliteText('slug').unique('neg_uq_form_d_slug_unique'),
     });
     const drifts = comparePair(
       'neg',
@@ -2188,8 +2311,63 @@ describe('schema dialect parity comparator (negative controls)', () => {
     );
     const hit = drifts.filter((d) => d.key.startsWith('neg.unique.'));
     expect(hit.length).toBe(2);
-    expect(hit.some((d) => d.key.includes('nnd=true'))).toBe(true);
-    expect(hit.some((d) => d.key.includes('nnd=false'))).toBe(true);
+    expect(
+      hit.some((d) => d.key.includes('nnd=true') && /pg=present/.test(d.line))
+    ).toBe(true);
+    expect(
+      hit.some(
+        (d) => d.key.includes('nnd=false') && /sqlite=present/.test(d.line)
+      )
+    ).toBe(true);
+  });
+
+  it('FIX 2.5: a NAME-ONLY difference is a DELIBERATE drift (naming-convention, not semantic)', () => {
+    // Control 5: the rule is identical (unique over `slug`, not partial, default
+    // NULLS DISTINCT) but the two dialects NAME it differently:
+    //   pg:     column-level `.unique('name_a')` on `slug`
+    //   sqlite: table-level `sqliteUnique('name_b').on(t.slug)`
+    // The gate REPORTS this, deliberately. WHY: the identity is
+    // `name|cols|where|nnd`, and the repo convention is that both dialects name
+    // the same rule IDENTICALLY (every real unique does: the four
+    // `*_community_id_id_unique` composites and `users_email_community_unique`
+    // are a pg unique CONSTRAINT and a sqlite unique INDEX with the SAME name
+    // and columns, and the two real column-level uniques derive the same
+    // `<table>_<column>_unique` on both sides). A constraint name is not
+    // app-visible, so a mismatch is NOT a semantic difference — but surfacing it
+    // loudly as a naming-convention drift is preferable to silently ignoring it,
+    // because the convention is what keeps the two schemas legible side by side.
+    const pg = pgTable('neg_uq_name', {
+      slug: pgText('slug').unique('name_a'),
+    });
+    const lite = sqliteTable(
+      'neg_uq_name',
+      { slug: sqliteText('slug') },
+      (t) => [sqliteUnique('name_b').on(t.slug)]
+    );
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('neg.unique.'));
+    expect(hit.length).toBe(2);
+    expect(
+      hit.some(
+        (d) => d.key.includes('name_a|slug|') && /pg=present/.test(d.line)
+      )
+    ).toBe(true);
+    expect(
+      hit.some(
+        (d) => d.key.includes('name_b|slug|') && /sqlite=present/.test(d.line)
+      )
+    ).toBe(true);
+    // Both tokens agree on everything EXCEPT the name: same column, same empty
+    // predicate, same `nnd=false`.
+    const keys = hit.map((d) => d.key.split('.unique.')[1]).sort();
+    expect(keys).toEqual([
+      'name_a|slug|where=|nnd=false',
+      'name_b|slug|where=|nnd=false',
+    ]);
   });
 
   it('FIX 2: no REAL table pair mixes the column-level and constraint/index unique forms for the same rule', () => {
@@ -2627,5 +2805,151 @@ describe('schema dialect parity comparator (negative controls)', () => {
           /pg=<missing> sqlite=present/.test(d.line)
       )
     ).toBe(true);
+  });
+
+  // -------------------------------------------------------------------------
+  // FIX 5: PostgreSQL row-level security is a ONE-SIDED feature, so it must be
+  // compared (see `rlsEnabled()`).
+  // -------------------------------------------------------------------------
+
+  it('FIX 5.1: pg RLS enabled vs an sqlite table with no RLS concept is detected', () => {
+    // Built with the REAL builder: drizzle 0.45.4's `pgTable(...)` returns an
+    // object carrying `.enableRLS()`, which sets `PgTable.Symbol.EnableRLS` on
+    // the table so `getTableConfig()` reports `enableRLS === true`. No config
+    // spreading was needed for this control.
+    const pg = pgTable('neg_rls_on', {
+      id: pgText('id').primaryKey(),
+    }).enableRLS();
+    const lite = sqliteTable('neg_rls_on', {
+      id: sqliteText('id').primaryKey(),
+    });
+    const pc = pgTableConfig(pg);
+    const lc = sqliteTableConfig(lite);
+    // The asymmetry that makes this a drift: pg carries the flag, sqlite has no
+    // such key at all.
+    expect(pc.enableRLS).toBe(true);
+    expect('enableRLS' in lc).toBe(false);
+    const hit = comparePair('neg', pc, lc).filter((d) => d.key === 'neg.rls');
+    expect(hit).toHaveLength(1);
+    expect(hit[0].line).toBe('[SCHEMA DRIFT] neg.rls: pg=true sqlite=false');
+  });
+
+  it('FIX 5.2: RLS disabled on pg and ABSENT on sqlite is NOT a drift (today)', () => {
+    // Today's real situation: pg reports `false`, sqlite has no property at all,
+    // and `undefined` normalizes to `false` rather than to a drift.
+    const pg = pgTable('neg_rls_off', { id: pgText('id').primaryKey() });
+    const lite = sqliteTable('neg_rls_off', {
+      id: sqliteText('id').primaryKey(),
+    });
+    const pc = pgTableConfig(pg);
+    const lc = sqliteTableConfig(lite);
+    expect(pc.enableRLS).toBe(false);
+    expect('enableRLS' in lc).toBe(false);
+    expect(rlsEnabled(pc)).toBe(false);
+    expect(rlsEnabled(lc)).toBe(false);
+    expect(comparePair('neg', pc, lc).some((d) => d.key === 'neg.rls')).toBe(
+      false
+    );
+    // A policy array with RLS DISABLED is INERT and is deliberately not
+    // compared: Postgres only consults policies when RLS is enabled. The
+    // comparator works on plain config objects, so hand it one directly.
+    const inertPolicies = {
+      ...pc,
+      enableRLS: false,
+      policies: [{ name: 'p' }],
+    };
+    expect(
+      comparePair('neg', inertPolicies, lc).some((d) => d.key === 'neg.rls')
+    ).toBe(false);
+    // The enabled FLAG is the whole semantic surface: flipping only that bit
+    // (identical policies on both sides) is a drift.
+    const enabled = { ...pc, enableRLS: true, policies: [] };
+    expect(
+      comparePair('neg', enabled, lc).some((d) => d.key === 'neg.rls')
+    ).toBe(true);
+  });
+
+  it('FIX 5.3: all 25 real pg tables report enableRLS === false and 0 policies', () => {
+    const pairs = realPairs();
+    expect(pairs.size).toBe(25);
+    const rlsOn: string[] = [];
+    const withPolicies: string[] = [];
+    let sqliteWithFlag = 0;
+    for (const [base, { pg, sqlite }] of pairs) {
+      const pc = pgTableConfig(pg);
+      const lc = sqliteTableConfig(sqlite);
+      expect(typeof pc.enableRLS, `${base}.enableRLS`).toBe('boolean');
+      if (pc.enableRLS !== false) rlsOn.push(base);
+      expect(Array.isArray(pc.policies), `${base}.policies`).toBe(true);
+      if (pc.policies.length !== 0) withPolicies.push(base);
+      if ('enableRLS' in lc) sqliteWithFlag++;
+    }
+    expect({ rlsOn, withPolicies, sqliteWithFlag }).toEqual({
+      rlsOn: [],
+      withPolicies: [],
+      sqliteWithFlag: 0,
+    });
+    // The pin is explicit: no real drift on the surface today.
+    expect(collectRealDrifts().filter((d) => d.key.endsWith('.rls'))).toEqual(
+      []
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // FIX 6: the FK NAME slot never carries a non-SQL value
+  // -------------------------------------------------------------------------
+
+  it('FIX 6: the FK name fallback never leaks a non-SQL value into the identity', () => {
+    // `getName()` does not throw for any real FK, so the fallback is unreachable
+    // today — but it used to be `ref.name`, which is the FK config's `name` slot
+    // VERBATIM: a string only for the 12 explicitly-named real FKs, `undefined`
+    // for the other 37. Unguarded, a throw would inject the literal `undefined`
+    // into the identity. Prove the guarded fallback is total and string-only.
+    const target = pgTable('neg_fkname_tgt', {
+      id: pgText('id').primaryKey(),
+      name: pgText('name'),
+    });
+    const src = pgTable(
+      'neg_fkname_src',
+      { id: pgText('id').primaryKey(), tId: pgText('t_id') },
+      (t) => [pgForeignKey({ columns: [t.tId], foreignColumns: [target.id] })]
+    );
+    const fk = pgTableConfig(src).foreignKeys[0] as any;
+    const ref = fk.reference();
+    // The real API answers with a string (the derived name).
+    expect(typeof foreignKeyName(fk, ref)).toBe('string');
+    // An UNNAMED FK's `ref.name` is `undefined` (verified: 37 of the 49 real
+    // pg FKs), so the old fallback would have produced the string `undefined`.
+    expect(ref.name).toBeUndefined();
+    const throwing = {
+      getName() {
+        throw new Error('foreign key name is not defined');
+      },
+    };
+    expect(foreignKeyName(throwing, ref)).toBe('<unnamed-fk>');
+    expect(foreignKeyName(throwing, ref)).not.toBe('undefined');
+    // A string `ref.name` (the 12 explicitly-named FKs) is still honoured.
+    expect(foreignKeyName(throwing, { name: 'explicit_fk' })).toBe(
+      'explicit_fk'
+    );
+    // The FIX 1 shape, for contrast: the TARGET table's `name` is a COLUMN
+    // object (`ref.foreignTable.name`), which is why the target table must be
+    // read through `getTableName()` and never through `.name`.
+    expect(typeof ref.foreignTable.name).toBe('object');
+    // Every real FK token's name slot is a non-empty, non-`undefined` string.
+    let checked = 0;
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
+        for (const key of foreignKeys(cfg)) {
+          const name = key.split('|')[0];
+          expect(name.length).toBeGreaterThan(0);
+          expect(name).not.toBe('undefined');
+          expect(name).not.toBe('[object Object]');
+          checked++;
+        }
+      }
+    }
+    expect(checked).toBe(98); // 49 per dialect
   });
 });

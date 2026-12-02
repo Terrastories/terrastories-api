@@ -35,6 +35,8 @@ import {
   decimal as pgDecimal,
   uuid as pgUuid,
   foreignKey as pgForeignKey,
+  pgPolicy,
+  PgPolicy,
 } from 'drizzle-orm/pg-core';
 import {
   getTableConfig as sqliteTableConfig,
@@ -49,13 +51,60 @@ import {
   unique as sqliteUnique,
   foreignKey as sqliteForeignKey,
 } from 'drizzle-orm/sqlite-core';
-import { getTableName, sql } from 'drizzle-orm';
+import { getTableName, is, sql, Table } from 'drizzle-orm';
+import { readdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import * as schema from '../../src/db/schema/index.js';
+import * as attachmentsModule from '../../src/db/schema/attachments.js';
+import * as auditEntriesModule from '../../src/db/schema/audit_entries.js';
+import * as communitiesModule from '../../src/db/schema/communities.js';
+import * as communityExportsModule from '../../src/db/schema/community_exports.js';
+import * as communityMapConfigsModule from '../../src/db/schema/community_map_configs.js';
+import * as communitySovereigntyModule from '../../src/db/schema/community_sovereignty.js';
+import * as externalMediaLinksModule from '../../src/db/schema/external_media_links.js';
+import * as filesModule from '../../src/db/schema/files.js';
+import * as importManifestsModule from '../../src/db/schema/import_manifests.js';
+import * as loginCodesModule from '../../src/db/schema/login_codes.js';
+import * as placesModule from '../../src/db/schema/places.js';
+import * as sessionsModule from '../../src/db/schema/sessions.js';
+import * as speakersModule from '../../src/db/schema/speakers.js';
+import * as storiesModule from '../../src/db/schema/stories.js';
+import * as storyPlacesModule from '../../src/db/schema/story_places.js';
+import * as storySpeakersModule from '../../src/db/schema/story_speakers.js';
+import * as themesModule from '../../src/db/schema/themes.js';
+import * as usersModule from '../../src/db/schema/users.js';
 import { tablesFor } from '../../src/db/dialect.js';
 import {
   communitiesPg,
   communitiesSqlite,
 } from '../../src/db/schema/communities.js';
+
+// ---------------------------------------------------------------------------
+// Every schema module (drizzle-kit loads the whole directory glob, not just
+// index.ts) — see the "no orphan / no missing table" check below.
+// ---------------------------------------------------------------------------
+
+const SCHEMA_MODULES: Record<string, Record<string, unknown>> = {
+  'attachments.ts': attachmentsModule,
+  'audit_entries.ts': auditEntriesModule,
+  'communities.ts': communitiesModule,
+  'community_exports.ts': communityExportsModule,
+  'community_map_configs.ts': communityMapConfigsModule,
+  'community_sovereignty.ts': communitySovereigntyModule,
+  'external_media_links.ts': externalMediaLinksModule,
+  'files.ts': filesModule,
+  'import_manifests.ts': importManifestsModule,
+  'index.ts': schema,
+  'login_codes.ts': loginCodesModule,
+  'places.ts': placesModule,
+  'sessions.ts': sessionsModule,
+  'speakers.ts': speakersModule,
+  'stories.ts': storiesModule,
+  'story_places.ts': storyPlacesModule,
+  'story_speakers.ts': storySpeakersModule,
+  'themes.ts': themesModule,
+  'users.ts': usersModule,
+};
 
 // ---------------------------------------------------------------------------
 // Drift model
@@ -188,7 +237,11 @@ function renderSql(v: any): string {
   if (v === null || v === undefined) return '';
   if (typeof v === 'string') return v;
   if (typeof v === 'number' || typeof v === 'boolean') return String(v);
-  if (Array.isArray(v)) return v.map(renderSql).join('');
+  // Array chunks are joined with ', ' (not '') so that e.g. `inArray(t.a,
+  // ['x','yz'])` and `inArray(t.a, ['xy','z'])` render differently. Both
+  // dialects use this renderer, so the real partial-index predicates still
+  // compare EQUAL (verified by the "9 real partial indexes" control).
+  if (Array.isArray(v)) return v.map(renderSql).join(', ');
   if (isColumnChunk(v)) return `«${v.name}»`;
   if (Array.isArray(v.queryChunks))
     return v.queryChunks.map(renderSql).join('');
@@ -266,6 +319,18 @@ function whereToken(where: any): string {
   return where === undefined || where === null ? '' : renderSql(where);
 }
 
+// The index NAME as a SQL identifier string, or a deterministic placeholder.
+// `pgIndex()` / `pgUniqueIndex()` allow omitting the name
+// (drizzle-orm/pg-core/indexes.d.ts), leaving `i.config.name === undefined` at
+// runtime (drizzle-kit derives a name later). Writing the literal `undefined`
+// into an identity would be a non-SQL value in an identity slot — the same
+// hygiene class as the FK-name fallback. A non-string / empty name renders as
+// `<unnamed-index>`; two DIFFERENT unnamed indexes over DIFFERENT columns still
+// differ because the column component is part of the identity.
+function indexName(name: any): string {
+  return typeof name === 'string' && name.length > 0 ? name : '<unnamed-index>';
+}
+
 function uniqueKeys(config: any): Set<string> {
   // Identity: `name|cols|where=<rendered|''>|nnd=<bool>`. The predicate and
   // `nullsNotDistinct` are app-visible (a partial unique index on sqlite vs a
@@ -282,7 +347,7 @@ function uniqueKeys(config: any): Set<string> {
   for (const i of config.indexes ?? []) {
     if (i.config.unique === true) {
       set.add(
-        `${i.config.name}|${uniqueColumnsToken(
+        `${indexName(i.config.name)}|${uniqueColumnsToken(
           i.config.columns
         )}|where=${whereToken(i.config.where)}|nnd=${
           i.config.nullsNotDistinct === true
@@ -340,7 +405,7 @@ function nonUniqueIndexes(config: any): Set<string> {
   for (const i of config.indexes ?? []) {
     if (i.config.unique !== true) {
       set.add(
-        `${i.config.name}|${indexColumnsToken(
+        `${indexName(i.config.name)}|${indexColumnsToken(
           i.config.columns
         )}|where=${whereToken(i.config.where)}`
       );
@@ -461,6 +526,13 @@ function sqliteTypeSignature(column: any): string {
     if (column.mode === 'timestamp') return 'ts(s)';
     return `ts(${column.mode})`;
   }
+  // Fold a declared text length in ONLY when it is defined, so today's
+  // signatures (no real column sets `length`) do not change. A pg varchar/char
+  // already encodes its length via `pgTypeSignature` (`PgVarchar:varchar(N)`),
+  // so the two become comparable when both sides declare one.
+  if (columnType === 'SQLiteText' && column.length !== undefined) {
+    return `${columnType}:length(${column.length})`;
+  }
   return columnType;
 }
 
@@ -491,13 +563,37 @@ function primaryKeyKeys(config: any): Set<string> {
 // `false` for all 25 sqlite tables). `undefined` therefore normalizes to
 // `false`, i.e. "RLS not enabled", NOT to a drift.
 //
-// `policies` is deliberately NOT compared. A policy array is INERT while
-// `enableRLS` is false: Postgres only consults a table's policies when RLS is
-// enabled on that table, so two tables with identical policies and RLS disabled
-// behave identically. The enabled FLAG is the whole semantic surface; comparing
-// the policies would only add noise on disabled tables.
-function rlsEnabled(config: any): boolean {
-  return config?.enableRLS === true;
+// A policy array is NOT inert. The installed drizzle-kit emits
+// `ENABLE ROW LEVEL SECURITY` whenever a table has ANY policy, even when
+// `enableRLS === false`:
+//   - CREATE TABLE (bin.cjs): `...policies && policies.length > 0 ||
+//     isRLSEnabled ? [enableRls] : []`
+//   - ALTER TABLE (bin.cjs): a table that gains its first policy while
+//     `!isRLSEnabled` gets an `enable_rls` statement.
+// So `rlsEnabled` treats a table as RLS-enabled when `enableRLS === true` OR it
+// carries at least one policy.
+//
+// There is a second path a policy can enable RLS without touching the table's
+// own config: Drizzle's standalone `pgPolicy('p', …).link(table)` sets
+// `policy._linkedTable = table` WITHOUT mutating the table, so the linked table
+// still reports `enableRLS === false` AND `policies.length === 0`. The
+// comparator therefore also receives the set of linked tables (collected from
+// the schema modules' exported policies) and treats any linked table as
+// RLS-enabled.
+function rlsEnabled(
+  config: any,
+  tableObject?: unknown,
+  linkedPolicies?: Set<unknown>
+): boolean {
+  if (config?.enableRLS === true) return true;
+  if (Array.isArray(config?.policies) && config.policies.length > 0)
+    return true;
+  // A standalone `pgPolicy(...).link(table)` enables RLS on its linked table
+  // without mutating the table's own config. The comparator passes the table
+  // OBJECT so the linked-policy set can be consulted per table.
+  if (tableObject !== undefined && linkedPolicies?.has(tableObject))
+    return true;
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -540,16 +636,56 @@ function rlsEnabled(config: any): boolean {
 // Postgres filters rows through its policies while SQLite/D1 returns every row
 // — different product semantics, which SPEC-V2 §8 forbids. It IS compared now
 // by `rlsEnabled()` under the `<table>.rls` drift key.
+//
+// 4. Defaults with the SAME SHAPE are not compared by VALUE.
+//    Two different SQL-expression defaults (`.defaultNow()` vs `.default(sql`…`)`)
+//    both classify `sqlExpr` and are not compared; two different `$defaultFn`
+//    bodies both classify `app` and are not compared. `$onUpdateFn` and
+//    `generated` are PRESENCE-only (a function body / generated expression is
+//    not comparable across dialects).
+//
+// 5. `renderSql` renders a bound parameter as `String(value)`.
+//    `eq(col, 1)` and `eq(col, '1')` therefore render identically (both `1`).
+//    A parameter's JS type is not part of the rendered SQL identity.
+//
+// 6. PostgreSQL `uuid` also LOWERCASES its input.
+//    Beyond rejecting a non-UUID string with 22P02, PostgreSQL normalizes a
+//    UUID to lowercase; SQLite `text` preserves the exact string. This is part
+//    of why the `PgUUID <=> SQLiteText` pair is column-conditional.
+//
+// 7. The SQLite rowid-alias deferral has a sharper consequence.
+//    `.primaryKey()` wraps `HasDefault<…>`
+//    (drizzle-orm/sqlite-core/columns/integer.d.ts), which makes `communityId`
+//    OPTIONAL in `typeof communityStewardsSqlite.$inferInsert`. Omitting it on
+//    insert would fail `NOT NULL` on PostgreSQL but auto-assign rowid `1` on
+//    SQLite — attaching the row to community `1`.
 
 // ---------------------------------------------------------------------------
 // The comparator
 // ---------------------------------------------------------------------------
 
-function comparePair(table: string, pgConfig: any, sqliteConfig: any): Drift[] {
+function comparePair(
+  table: string,
+  pgConfig: any,
+  sqliteConfig: any,
+  linkedPolicies?: Set<unknown>,
+  pgTableObject?: unknown
+): Drift[] {
   const drifts: Drift[] = [];
 
   if (pgConfig.name !== sqliteConfig.name) {
     drifts.push(makeDrift(table, 'name', '', pgConfig.name, sqliteConfig.name));
+  }
+
+  // The PostgreSQL schema (F3). `pgConfig.schema` is `undefined` for `public`
+  // and a string for a table in a named schema (`pgSchema('x').table(…)`).
+  // Normalize an absent value to `public`; today both sides are `public`, so no
+  // drift. Distinct `<table>.schema` key so it can never collide with a column
+  // or other whole-table surface.
+  const pgSchemaName = pgConfig.schema ?? 'public';
+  const liteSchemaName = sqliteConfig.schema ?? 'public';
+  if (pgSchemaName !== liteSchemaName) {
+    drifts.push(makeDrift(table, 'schema', '', pgSchemaName, liteSchemaName));
   }
 
   // Row-level security (FIX 5). The key is the NAMESPACED `<table>.rls` — a
@@ -557,8 +693,10 @@ function comparePair(table: string, pgConfig: any, sqliteConfig: any): Drift[] {
   // `rls` as the surface name cannot collide with a column surface because
   // column drifts are keyed `<table>.<column>.<surface>` (so a column literally
   // named `rls` produces `files.rls.notNull`, never `files.rls`).
-  const pgRls = rlsEnabled(pgConfig);
-  const liteRls = rlsEnabled(sqliteConfig);
+  // A table is RLS-enabled when `enableRLS === true`, OR it carries a policy,
+  // OR a standalone `pgPolicy(...).link(table)` targets it (FIX 5 / D).
+  const pgRls = rlsEnabled(pgConfig, pgTableObject, linkedPolicies);
+  const liteRls = rlsEnabled(sqliteConfig, undefined, linkedPolicies);
   if (pgRls !== liteRls) {
     drifts.push(makeDrift(table, 'rls', '', String(pgRls), String(liteRls)));
   }
@@ -774,8 +912,49 @@ function realPairs(): Map<string, { pg: any; sqlite: any }> {
 
 const EXPECTED_PAIR_COUNT = 25;
 
+// Tables targeted by a standalone `pgPolicy(...).link(table)` exported from any
+// schema module. Such a policy enables RLS on its linked table without mutating
+// the table's own config (policies stays empty, enableRLS stays false), so the
+// comparator must consult this set. Today no policy is exported, so it is empty.
+function linkedPolicyTables(): Set<unknown> {
+  const out = new Set<unknown>();
+  for (const mod of Object.values(SCHEMA_MODULES)) {
+    for (const value of Object.values(mod)) {
+      if (is(value, PgPolicy)) {
+        const linked = (value as any)._linkedTable;
+        if (linked !== undefined && linked !== null) out.add(linked);
+      }
+    }
+  }
+  return out;
+}
+
+// Every Drizzle table object exported by every schema module (drizzle-kit
+// discovers tables by `is(exportValue, Table)` across the whole directory glob,
+// regardless of export name). Used to prove no orphan / no missing table.
+function collectSchemaTables(): Set<unknown> {
+  const out = new Set<unknown>();
+  for (const mod of Object.values(SCHEMA_MODULES)) {
+    for (const value of Object.values(mod)) {
+      if (is(value, Table)) out.add(value);
+    }
+  }
+  return out;
+}
+
+// The actual `.ts` filenames in src/db/schema/, read at runtime. The package is
+// ESM (`"type": "module"`) so `import.meta.url` is valid and `fileURLToPath`
+// resolves the directory relative to THIS file (tests/db/).
+function schemaDirListing(): string[] {
+  const dir = fileURLToPath(new URL('../../src/db/schema/', import.meta.url));
+  return readdirSync(dir)
+    .filter((f) => f.endsWith('.ts'))
+    .sort();
+}
+
 function collectRealDrifts(): Drift[] {
   const pairs = realPairs();
+  const linked = linkedPolicyTables();
   const drifts: Drift[] = [];
   for (const [base, { pg, sqlite }] of pairs) {
     if (!pg || !sqlite) {
@@ -791,7 +970,13 @@ function collectRealDrifts(): Drift[] {
       continue;
     }
     drifts.push(
-      ...comparePair(base, pgTableConfig(pg), sqliteTableConfig(sqlite))
+      ...comparePair(
+        base,
+        pgTableConfig(pg),
+        sqliteTableConfig(sqlite),
+        linked,
+        pg
+      )
     );
   }
   return drifts.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
@@ -868,6 +1053,33 @@ const THEMES_INDEX_KEYS = new Set<string>([
   'themes.index.idx_themes_community_active|community_id|asc=default|nulls=default,active|asc=default|nulls=default|where=',
 ]);
 
+// Exactly the five UUID columns whose pg type is `uuid` and sqlite type is
+// `text`. The pair `PgUUID <=> SQLiteText` is justified ONLY here: PostgreSQL
+// rejects a non-UUID string with 22P02 and lowercases its input, while SQLite
+// accepts arbitrary text. An EXACT set — a NEW column adopting the pair FAILS
+// the gate. Keys are `<tableBase>.<sqlColumnName>.typeSig` (SQL column name).
+const UUID_TYPED_COLUMNS = new Set<string>([
+  'files.id.typeSig',
+  'attachments.file_id.typeSig',
+  'communityMedia.file_id.typeSig',
+  'communityMapConfigs.static_map_file_id.typeSig',
+  'importManifests.source_file_id.typeSig',
+]);
+
+// Exactly the six themes coordinate columns whose pg type is numeric(10,6) and
+// sqlite type is `real`. Justified ONLY here because
+// ThemesRepository.roundCoordinate() rounds every write to 6 decimals on both
+// backends; PlacesRepository has no such helper. An EXACT set — a NEW column
+// adopting the pair FAILS the gate.
+const THEMES_COORDINATE_COLUMNS = new Set<string>([
+  'themes.center_lat.typeSig',
+  'themes.center_long.typeSig',
+  'themes.sw_boundary_lat.typeSig',
+  'themes.sw_boundary_long.typeSig',
+  'themes.ne_boundary_lat.typeSig',
+  'themes.ne_boundary_long.typeSig',
+]);
+
 // ---------------------------------------------------------------------------
 // Allowed TYPE-SIGNATURE pairs (bidirectional, shrink-only)
 // ---------------------------------------------------------------------------
@@ -875,28 +1087,22 @@ const THEMES_INDEX_KEYS = new Set<string>([
 // A pair occurring today that is NOT listed -> FAIL. A listed pair that no
 // longer occurs -> FAIL (the list can only shrink). Enumerated explicitly:
 // never a prefix or pattern. Derived from the runtime inventory (302 columns).
+//
+// COLUMN-CONDITIONAL pairs are deliberately NOT here. Two pairs are justified
+// ONLY for specific columns and live as exact-key KNOWN_DIFFERENCES entries
+// instead (so a NEW column adopting them FAILS the gate):
+//   - `PgUUID <=> SQLiteText` — only the five UUID columns.
+//   - `PgNumericNumber:numeric(10,6) <=> SQLiteReal` — only the six themes
+//     coordinate columns (ThemesRepository.roundCoordinate() rounds every write
+//     to 6 decimals; PlacesRepository has no such helper).
 const ALLOWED_TYPE_SIGNATURE_PAIRS = new Set<string>([
   'PgBigInt53 <=> SQLiteInteger',
   'PgBoolean <=> SQLiteBoolean',
   'PgDoublePrecision <=> SQLiteReal',
   'PgInteger <=> SQLiteInteger',
   'PgJsonb <=> SQLiteTextJson',
-  // Senior-justified (Opus, 2026-12-02). DEFINITION-ONLY, not app-visible:
-  // pg declares an exact decimal numeric(10,6) and sqlite a float `real`,
-  // but both backends receive the SAME value because ThemesRepository
-  // .roundCoordinate() (src/repositories/themes.repository.ts:123) rounds all
-  // six theme coordinates to 6 decimals on EVERY write. That helper was added
-  // on 2026-11-06 (commit 35b6833) with exactly this intent: "Round in the
-  // application on every write so both backends store and return the same
-  // value." The pair stays pinned so that a change to the DECLARED precision
-  // (e.g. numeric(10,3)) FAILS the gate.
-  // Slice-2 follow-up (data question, not a schema-definition one): theme rows
-  // written before 2026-11-06 may hold more than 6 decimals on sqlite, since
-  // pg rounds at the column level and sqlite's `real` did not.
-  'PgNumericNumber:numeric(10,6) <=> SQLiteReal',
   'PgSerial <=> SQLiteInteger',
   'PgText <=> SQLiteText',
-  'PgUUID <=> SQLiteText',
   'ts(ms) <=> ts(ms)',
 ]);
 
@@ -921,7 +1127,7 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
   {
     id: 'files.metadata.typeSig',
     reason:
-      'pg jsonb (app receives an object) vs sqlite text (app receives a JSON string). V1 file.service writes JSON strings and file.repository reads them back as strings; text({mode:"json"}) would double-encode V1 writes and historical rows. Keep raw text + a shared repository codec. Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText).',
+      'Option B (decided 2026-12-02): make the SQLite column sqliteText({ mode: "json" }), stop the V1 pre-encode in src/services/file.service.ts:199-201, and run a one-off PostgreSQL jsonb normalisation. V1 pre-encodes on BOTH dialects, so PostgreSQL stores a jsonb STRING today; mode:"json" changes NO DDL. Until that lands the drift remains: pg jsonb (app receives an object) vs sqlite text (app receives a JSON string). Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText); the matcher values are unchanged.',
     issue: '#192',
     match: (d) =>
       d.key === 'files.metadata.typeSig' &&
@@ -930,7 +1136,7 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
   {
     id: 'files.cultural_restrictions.typeSig',
     reason:
-      'Same shape and reason as files.metadata: pg jsonb object vs sqlite text JSON string; a shared repository codec is required to avoid double-encoding V1 writes and historical rows. Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText).',
+      'Same Option B decision and shape as files.metadata: pg jsonb object vs sqlite text JSON string until the SQLite column becomes sqliteText({ mode: "json" }) and the one-off PostgreSQL jsonb normalisation runs. mode:"json" changes no DDL. Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText); the matcher values are unchanged.',
     issue: '#192',
     match: (d) =>
       d.key === 'files.cultural_restrictions.typeSig' &&
@@ -966,6 +1172,26 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
     // must not be masked by this entry.
     match: (d) =>
       d.key === 'files.id.default' && /pg=sqlExpr sqlite=app$/.test(d.line),
+  },
+  {
+    id: 'uuid.typeSig',
+    reason:
+      'COLUMN-conditional pair PgUUID <=> SQLiteText, justified ONLY for the five UUID columns listed in `keys`. PostgreSQL rejects a non-UUID string with 22P02 and lowercases its input; SQLite accepts arbitrary text. An EXACT key set (not a `PgUUID <=> SQLiteText` global allowlist entry): a NEW column adopting this pair is UNMATCHED and FAILS the gate. The value regex pins the direction (pg=PgUUID sqlite=SQLiteText).',
+    issue: '#192',
+    keys: UUID_TYPED_COLUMNS,
+    match: (d) =>
+      UUID_TYPED_COLUMNS.has(d.key) &&
+      /pg=PgUUID sqlite=SQLiteText$/.test(d.line),
+  },
+  {
+    id: 'themes.coordinates.typeSig',
+    reason:
+      'COLUMN-conditional pair PgNumericNumber:numeric(10,6) <=> SQLiteReal, justified ONLY for the six themes coordinate columns listed in `keys`: pg declares an exact decimal numeric(10,6) and sqlite a float `real`, but both backends receive the SAME value because ThemesRepository.roundCoordinate() (src/repositories/themes.repository.ts:123) rounds every write to 6 decimals. PlacesRepository has no such helper. An EXACT key set: a NEW column adopting this pair (e.g. places.latitude) is UNMATCHED and FAILS the gate. The value regex pins pg=PgNumericNumber:numeric(10,6) sqlite=SQLiteReal.',
+    issue: '#192',
+    keys: THEMES_COORDINATE_COLUMNS,
+    match: (d) =>
+      THEMES_COORDINATE_COLUMNS.has(d.key) &&
+      /pg=PgNumericNumber:numeric\(10,6\) sqlite=SQLiteReal$/.test(d.line),
   },
   {
     id: 'themes.indexes',
@@ -1024,13 +1250,17 @@ const entityKind = Symbol.for('drizzle:entityKind');
 class FakePgDatabase {}
 (FakePgDatabase as any)[entityKind] = 'PgDatabase';
 
-function registryDrifts(): Drift[] {
-  const sqliteMap = tablesFor({}) as Record<string, unknown>;
-  const pgMap = tablesFor(new FakePgDatabase()) as Record<string, unknown>;
+function registryDriftsFor(
+  sqliteMap: Record<string, unknown>,
+  pgMap: Record<string, unknown>
+): Drift[] {
   const drifts: Drift[] = [];
-  for (const base of [...realPairs().keys()].sort()) {
+  const pairs = realPairs();
+  for (const base of [...pairs.keys()].sort()) {
     const inSqlite = base in sqliteMap;
     const inPg = base in pgMap;
+    // PRESENCE — keep the existing `${base}.registered` drift and its exact
+    // line format: the `registry.communityMedia` exception pins it.
     if (!inSqlite || !inPg) {
       drifts.push(
         makeDrift(
@@ -1042,8 +1272,47 @@ function registryDrifts(): Drift[] {
         )
       );
     }
+    // IDENTITY — a map entry that is present but is the WRONG table object is a
+    // drift (the `DialectTables = typeof sqliteTables` cast means tsc cannot
+    // catch a copy-paste of the sqlite object into the pg map). Key
+    // `registry.<base>.identity` cannot collide with `.registered`.
+    const pair = pairs.get(base)!;
+    const expectedPg = pair.pg;
+    const expectedSqlite = pair.sqlite;
+    const actualPg = pgMap[base];
+    const actualSqlite = sqliteMap[base];
+    const pgOk = !inPg || actualPg === expectedPg;
+    const liteOk = !inSqlite || actualSqlite === expectedSqlite;
+    if (!pgOk || !liteOk) {
+      const render = (present: boolean, actual: unknown, expected: unknown) =>
+        !present ? '<missing>' : actual === expected ? 'expected' : 'other';
+      drifts.push(
+        makeDrift(
+          'registry',
+          `${base}.identity`,
+          '',
+          render(inPg, actualPg, expectedPg),
+          render(inSqlite, actualSqlite, expectedSqlite)
+        )
+      );
+    }
   }
-  return drifts;
+  // EXTRA KEYS — neither map may contain a key that is not a base in
+  // realPairs(). Reported under a distinct `registry.extraKeys` key.
+  const known = new Set(pairs.keys());
+  const extra = [...new Set([...Object.keys(sqliteMap), ...Object.keys(pgMap)])]
+    .filter((k) => !known.has(k))
+    .sort();
+  if (extra.length > 0) {
+    drifts.push(makeDrift('registry', 'extraKeys', '', extra.join(','), ''));
+  }
+  return drifts.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
+function registryDrifts(): Drift[] {
+  const sqliteMap = tablesFor({}) as Record<string, unknown>;
+  const pgMap = tablesFor(new FakePgDatabase()) as Record<string, unknown>;
+  return registryDriftsFor(sqliteMap, pgMap);
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,10 +1358,9 @@ describe('schema dialect parity (#192)', () => {
   });
 
   it('pins the type-signature pair inventory (bidirectional, shrink-only)', () => {
-    // Enumerate the pair of every real column. The set of pairs that occur must
-    // equal the allowed list PLUS the known-unlisted drift, and the unlisted set
-    // must be exactly the two files.* columns. A new pair (not listed) or a
-    // listed pair that no longer occurs both fail here.
+    // Enumerate the pair of every column. The set of pairs that occur must equal
+    // the allowed list PLUS the known-unlisted drift. A new pair (not listed)
+    // or a listed pair that no longer occurs both fail here.
     const seen = new Map<string, number>();
     for (const [base, { pg, sqlite }] of realPairs()) {
       if (!pg || !sqlite) continue;
@@ -1113,13 +1381,18 @@ describe('schema dialect parity (#192)', () => {
     const staleAllowed = [...ALLOWED_TYPE_SIGNATURE_PAIRS].filter(
       (p) => !seenPairs.has(p)
     );
-    expect({
-      unlisted: unlisted.filter((p) => p !== 'PgJsonb <=> SQLiteText').sort(),
-      staleAllowed: staleAllowed.sort(),
-    }).toEqual({ unlisted: [], staleAllowed: [] });
-    // The unlisted pairs must be exactly the known jsonb-vs-text drift.
-    expect(observedUnlistedTypeSigPairs()).toEqual(['PgJsonb <=> SQLiteText']);
-    expect(unlisted.sort()).toEqual(['PgJsonb <=> SQLiteText']);
+    // No allowed pair may go stale (the list is shrink-only), and the unlisted
+    // set must be exactly the three column-conditional pairs that are no longer
+    // globally allowed. Every unlisted pair must be FULLY covered by an
+    // exact-key KNOWN_DIFFERENCES entry (asserted below).
+    const EXPECTED_UNLISTED = [
+      'PgJsonb <=> SQLiteText',
+      'PgNumericNumber:numeric(10,6) <=> SQLiteReal',
+      'PgUUID <=> SQLiteText',
+    ];
+    expect({ staleAllowed: staleAllowed.sort() }).toEqual({ staleAllowed: [] });
+    expect(observedUnlistedTypeSigPairs()).toEqual(EXPECTED_UNLISTED);
+    expect(unlisted.sort()).toEqual(EXPECTED_UNLISTED);
     // 302 columns compared.
     const total = [...seen.values()].reduce((a, b) => a + b, 0);
     expect(total).toBe(302);
@@ -1175,18 +1448,75 @@ describe('schema dialect parity (#192)', () => {
     });
     // Fail with the full deterministic report.
     if (unmatched.length || staleAll.length) throw new Error(report);
-    // Pin the counts the brief requires (30 schema + 1 registry, 0/0).
+    // Pin the counts the brief requires (41 schema + 1 registry, 0/0). The 41 =
+    // the previous 30 + the 5 UUID + 6 themes typeSig drifts now reported and
+    // allowlisted by their exact-key entries.
     expect({
       schemaLines,
       registryLines,
       allowedTypeSigLines,
       allowlistedLines,
     }).toEqual({
-      schemaLines: 30,
+      schemaLines: 41,
       registryLines: 1,
       allowedTypeSigLines: 0,
-      allowlistedLines: 30,
+      allowlistedLines: 41,
     });
+  });
+
+  it('every unlisted typeSig pair is FULLY covered by an exact-key entry', () => {
+    // A pair that is unlisted AND not fully covered is a FAILURE — that is the
+    // whole point of moving the two column-conditional pairs out of the global
+    // allowlist. For each unlisted pair, EVERY drift carrying that pair must be
+    // matched by a KNOWN_DIFFERENCES entry.
+    const drifts = collectRealDrifts().filter((d) =>
+      d.key.endsWith('.typeSig')
+    );
+    const unlisted = observedUnlistedTypeSigPairs();
+    const uncovered: string[] = [];
+    for (const pair of unlisted) {
+      for (const d of drifts) {
+        const m = /pg=(.+) sqlite=(.+)$/.exec(d.line);
+        if (!m || `${m[1]} <=> ${m[2]}` !== pair) continue;
+        if (!KNOWN_DIFFERENCES.some((k) => k.match(d))) {
+          uncovered.push(`${pair} :: ${d.key}`);
+        }
+      }
+    }
+    expect(uncovered).toEqual([]);
+  });
+
+  it('the observed UUID/numeric column key sets equal the pinned sets', () => {
+    // A.4 — the two exact key sets are exhaustive. Compute the observed set of
+    // columns carrying each column-conditional pair and compare to the pin.
+    const observedUuid = new Set<string>();
+    const observedNumeric = new Set<string>();
+    for (const [base, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      const pgCols = new Map<string, any>(
+        pgTableConfig(pg).columns.map((c: any) => [c.name, c])
+      );
+      for (const lite of sqliteTableConfig(sqlite).columns as any[]) {
+        const p = pgCols.get(lite.name);
+        if (!p) continue;
+        const pgSig = pgTypeSignature(p);
+        const liteSig = sqliteTypeSignature(lite);
+        const key = `${base}.${lite.name}.typeSig`;
+        if (pgSig === 'PgUUID' && liteSig === 'SQLiteText')
+          observedUuid.add(key);
+        if (
+          pgSig === 'PgNumericNumber:numeric(10,6)' &&
+          liteSig === 'SQLiteReal'
+        )
+          observedNumeric.add(key);
+      }
+    }
+    expect([...observedUuid].sort()).toEqual([...UUID_TYPED_COLUMNS].sort());
+    expect([...observedNumeric].sort()).toEqual(
+      [...THEMES_COORDINATE_COLUMNS].sort()
+    );
+    expect(observedUuid.size).toBe(5);
+    expect(observedNumeric.size).toBe(6);
   });
 
   it('confirms the SQLite integer-primary-key hasDefault artifact does NOT surface as drift', () => {
@@ -1391,10 +1721,10 @@ describe('schema dialect parity comparator (negative controls)', () => {
 
   it('classifies a pg uuid vs sqlite text pair by signature, not coarse dataType', () => {
     // Both are `string` under the old `dataType` comparison — invisible there.
-    // The SIGNATURE distinguishes them (`PgUUID` vs `SQLiteText`); the pair is
-    // in the allowed list because the difference is engine-level (report-only
-    // for slice 2, item 12), so the comparator suppresses it — but only via
-    // that explicit, justified list entry, never by coarse dataType equality.
+    // The SIGNATURE distinguishes them (`PgUUID` vs `SQLiteText`). The pair is
+    // NO LONGER globally allowed: it is a column-conditional pair justified only
+    // for the five UUID columns via an exact-key KNOWN_DIFFERENCES entry, so the
+    // comparator reports it as a drift (suppressed only for those exact keys).
     const pg = pgTable('neg_uuid', { a: pgUuid('a') });
     const lite = sqliteTable('neg_uuid', { a: sqliteText('a') });
     const pgCol = pgTableConfig(pg).columns[0] as any;
@@ -1405,16 +1735,67 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(pgSig).toBe('PgUUID');
     expect(liteSig).toBe('SQLiteText');
     expect(pgSig).not.toBe(liteSig); // the signature distinguishes them
+    // Not in the global allowlist anymore — it is column-conditional.
     expect(ALLOWED_TYPE_SIGNATURE_PAIRS.has(`${pgSig} <=> ${liteSig}`)).toBe(
-      true
+      false
     );
-    // And with the pair removed from the list the comparator WOULD report it.
+    // The comparator DOES report the typeSig drift for a non-UUID column.
     const drifts = comparePair(
       'neg',
       pgTableConfig(pg),
       sqliteTableConfig(lite)
     );
-    expect(drifts.some((d) => d.key === 'neg.a.typeSig')).toBe(false);
+    expect(drifts.some((d) => d.key === 'neg.a.typeSig')).toBe(true);
+    // But the UUID entry's matcher rejects this non-listed key.
+    const uuidEntry = KNOWN_DIFFERENCES.find((k) => k.id === 'uuid.typeSig')!;
+    const typeSigDrift = drifts.find((d) => d.key === 'neg.a.typeSig')!;
+    expect(uuidEntry.match(typeSigDrift)).toBe(false);
+  });
+
+  it('A.2: a NEW column adopting the UUID pair is rejected (matcher returns false)', () => {
+    // Synthetic pair: pg `uuid` vs sqlite `text` on a table that is NOT one of
+    // the five. Its typeSig drift key is not in the UUID key set, so the entry's
+    // matcher returns false — it would be an UNMATCHED drift and fail the gate.
+    const pg = pgTable('neg_uuid_new', { a: pgUuid('a') });
+    const lite = sqliteTable('neg_uuid_new', { a: sqliteText('a') });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const typeSig = drifts.find((d) => d.key === 'neg.a.typeSig')!;
+    expect(typeSig).toBeDefined();
+    // Prove the rejection is because of the KEY, not the values: the line still
+    // carries the exact expected value pattern.
+    expect(typeSig.line).toMatch(/pg=PgUUID sqlite=SQLiteText$/);
+    const uuidEntry = KNOWN_DIFFERENCES.find((k) => k.id === 'uuid.typeSig')!;
+    expect(uuidEntry.match(typeSig)).toBe(false);
+    // And no allowlist entry at all may claim it.
+    expect(KNOWN_DIFFERENCES.some((k) => k.match(typeSig))).toBe(false);
+  });
+
+  it('A.3: a NEW column adopting the numeric pair is rejected (matcher returns false)', () => {
+    // Same shape with pg decimal(10,6) vs sqlite real on a non-themes table.
+    const pg = pgTable('neg_num_new', {
+      a: pgDecimal('a', { precision: 10, scale: 6, mode: 'number' }),
+    });
+    const lite = sqliteTable('neg_num_new', { a: sqliteReal('a') });
+    const drifts = comparePair(
+      'neg',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const typeSig = drifts.find((d) => d.key === 'neg.a.typeSig')!;
+    expect(typeSig).toBeDefined();
+    // The value pattern matches exactly; the rejection is purely the KEY.
+    expect(typeSig.line).toMatch(
+      /pg=PgNumericNumber:numeric\(10,6\) sqlite=SQLiteReal$/
+    );
+    const themesEntry = KNOWN_DIFFERENCES.find(
+      (k) => k.id === 'themes.coordinates.typeSig'
+    )!;
+    expect(themesEntry.match(typeSig)).toBe(false);
+    expect(KNOWN_DIFFERENCES.some((k) => k.match(typeSig))).toBe(false);
   });
 
   it('detects a missing index', () => {
@@ -1857,24 +2238,36 @@ describe('schema dialect parity comparator (negative controls)', () => {
     // Control 3 — the class sweep. Each entry must pin the pg/sqlite VALUES, not
     // merely the key, so a reversed or different-valued drift can never be
     // silently accepted. A key-only matcher is the defect this slice closes.
-    // Probe: take a real drift the entry matches and replace BOTH values with a
-    // sentinel that differs from any real value. A value-pinning matcher rejects
-    // it; a key-only matcher (which looks only at `d.key`) accepts it.
+    //
+    // FIXED (E1): probe the two sides SEPARATELY. Mutating BOTH values at once
+    // let a matcher that pins only ONE side (e.g. `/pg=none/` without the sqlite
+    // part) pass. Now we mutate ONLY the pg value (sqlite keeps its real value)
+    // and ONLY the sqlite value, and require the matcher to reject BOTH mutants.
+    // We also iterate EVERY matched drift (`all.filter(...)`, asserting it is
+    // non-empty) instead of only the first, so multi-key entries are probed on
+    // every key.
     const keyOnly: string[] = [];
     const all = [...collectRealDrifts(), ...registryDrifts()];
     for (const entry of KNOWN_DIFFERENCES) {
-      const real = all.find((d) => entry.match(d));
-      if (!real) {
+      const matched = all.filter((d) => entry.match(d));
+      if (matched.length === 0) {
         keyOnly.push(`${entry.id} (no live drift to probe)`);
         continue;
       }
-      const m = /^(.*: )pg=\S+ sqlite=\S+$/.exec(real.line);
-      expect(m).not.toBeNull();
-      const mutated: Drift = {
-        key: real.key,
-        line: `${m![1]}pg=<MUTATED> sqlite=<MUTATED>`,
-      };
-      if (entry.match(mutated)) keyOnly.push(entry.id);
+      for (const real of matched) {
+        const m = /^(.*: )pg=(\S+) sqlite=(\S+)$/.exec(real.line);
+        expect(m).not.toBeNull();
+        const pgMutant: Drift = {
+          key: real.key,
+          line: `${m![1]}pg=<MUTATED> sqlite=${m![3]}`,
+        };
+        const liteMutant: Drift = {
+          key: real.key,
+          line: `${m![1]}pg=${m![2]} sqlite=<MUTATED>`,
+        };
+        if (entry.match(pgMutant)) keyOnly.push(`${entry.id} (pg side)`);
+        if (entry.match(liteMutant)) keyOnly.push(`${entry.id} (sqlite side)`);
+      }
     }
     expect(keyOnly).toEqual([]);
   });
@@ -2077,12 +2470,17 @@ describe('schema dialect parity comparator (negative controls)', () => {
   it('FIX 1: a differing TARGET COLUMN name is detected (same name, same target table)', () => {
     // Control 4 — same explicit constraint name, same target table, but the FK
     // references a DIFFERENT target column -> drift.
-    const targetPg = pgTable('neg_fk_col_pg', {
+    // FIXED (E3): both target tables use the SAME SQL table name
+    // (`neg_fk_col_tgt`), so the differing target COLUMN is the ONLY cause of
+    // the drift. Previously the pg target was `neg_fk_col_pg` and the sqlite
+    // target `neg_fk_col_lite` — different tables — so the test was not
+    // actually testing a column difference.
+    const targetPg = pgTable('neg_fk_col_tgt', {
       id: pgText('id').primaryKey(),
       name: pgText('name'),
       alt: pgText('alt'),
     });
-    const targetLite = sqliteTable('neg_fk_col_lite', {
+    const targetLite = sqliteTable('neg_fk_col_tgt', {
       id: sqliteText('id').primaryKey(),
       name: sqliteText('name'),
       alt: sqliteText('alt'),
@@ -2280,6 +2678,15 @@ describe('schema dialect parity comparator (negative controls)', () => {
         expect(typeof c.uniqueName).toBe('string');
         folded++;
       }
+      // DELIBERATE TRIPWIRE (E4): the comparator compares the unique RULE (its
+      // `name|cols|where|nnd` identity), NOT the FORM (column-level `.unique()`
+      // vs table `unique()`/`uniqueIndex()`). This extra pin catches an
+      // accidental ONE-SIDED form divergence early: Drizzle's snapshot
+      // representation differs between a column `.unique()` and a table-level
+      // unique()/uniqueIndex(), so if one side ever switched form for a rule the
+      // other kept, this count would diverge before the rule-identity compare
+      // could mask it. Cheap to delete when an equivalent refactor actually
+      // happens.
       expect(pgColU.length).toBe(liteColU.length);
       void base;
     }
@@ -2567,7 +2974,13 @@ describe('schema dialect parity comparator (negative controls)', () => {
       if (!pg || !sqlite) continue;
       const pc = pgTableConfig(pg);
       const lc = sqliteTableConfig(sqlite);
-      const nameOf = (c: any) => c.name as string;
+      // FIX 2 (E2): use `c.uniqueName` (the CONSTRAINT/index name), NOT
+      // `c.name` (the COLUMN name). The sets `pgOther`/`liteOther` hold
+      // constraint/index NAMES (e.g. `communities_slug_unique`), so comparing a
+      // column name (`slug`) against them could never match for realistic names
+      // — which is why this control silently passed during an earlier mutation
+      // probe. `uniqueName` is the correct field.
+      const nameOf = (c: any) => c.uniqueName as string;
       const pgCol = new Set(
         (pc.columns as any[]).filter((c) => c.isUnique === true).map(nameOf)
       );
@@ -3001,8 +3414,58 @@ describe('schema dialect parity comparator (negative controls)', () => {
   });
 
   // -------------------------------------------------------------------------
-  // Item 10: `onUpdateFn` presence (already covered) — verify only
+  // B: registry IDENTITY + EXTRA-KEY checks
   // -------------------------------------------------------------------------
+
+  it('B.1: today the registry drift set is exactly the one communityMedia.registered line', () => {
+    expect(registryDrifts().map((d) => d.key)).toEqual([
+      'registry.communityMedia.registered',
+    ]);
+    expect(registryDrifts()).toHaveLength(1);
+  });
+
+  it('B.2: a synthetic map with the WRONG object for a base produces the identity drift', () => {
+    // Copy the real maps, then put the SQLITE table object into the pg map for
+    // `themes` (the copy-paste hazard the `DialectTables` cast cannot catch).
+    const sqliteMap = tablesFor({}) as Record<string, unknown>;
+    const pgMap = tablesFor(new FakePgDatabase()) as Record<string, unknown>;
+    const realThemes = realPairs().get('themes')!;
+    pgMap.themes = realThemes.sqlite; // WRONG object (sqlite in the pg map)
+    const drifts = registryDriftsFor(sqliteMap, pgMap);
+    const identity = drifts.find((d) => d.key === 'registry.themes.identity');
+    expect(identity).toBeDefined();
+    // pg side is `other` (present but wrong); sqlite side is `expected`.
+    expect(identity!.line).toBe(
+      '[SCHEMA DRIFT] registry.themes.identity: pg=other sqlite=expected'
+    );
+    // The `.registered` presence drift must NOT fire (themes is present in both).
+    expect(drifts.some((d) => d.key === 'registry.themes.registered')).toBe(
+      false
+    );
+  });
+
+  it('B.3: a synthetic map with an EXTRA key produces the extra-keys drift', () => {
+    const sqliteMap = tablesFor({}) as Record<string, unknown>;
+    const pgMap = tablesFor(new FakePgDatabase()) as Record<string, unknown>;
+    pgMap.bogusExtra = pgMap.themes; // a key that is not a realPairs() base
+    const drifts = registryDriftsFor(sqliteMap, pgMap);
+    const extra = drifts.find((d) => d.key === 'registry.extraKeys');
+    expect(extra).toBeDefined();
+    expect(extra!.line).toBe(
+      '[SCHEMA DRIFT] registry.extraKeys: pg=bogusExtra sqlite='
+    );
+  });
+
+  it('B.4: the live communityMedia both-missing drift still matches its exception', () => {
+    const live = registryDrifts().find(
+      (d) => d.key === 'registry.communityMedia.registered'
+    );
+    expect(live).toBeDefined();
+    const entry = KNOWN_DIFFERENCES.find(
+      (k) => k.id === 'registry.communityMedia'
+    )!;
+    expect(entry.match(live!)).toBe(true);
+  });
 
   it('item 10: $onUpdateFn presence is already compared (both directions)', () => {
     const pg = pgTable('neg_onupdate2', {
@@ -3067,9 +3530,10 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(hit[0].line).toBe('[SCHEMA DRIFT] neg.rls: pg=true sqlite=false');
   });
 
-  it('FIX 5.2: RLS disabled on pg and ABSENT on sqlite is NOT a drift (today)', () => {
-    // Today's real situation: pg reports `false`, sqlite has no property at all,
-    // and `undefined` normalizes to `false` rather than to a drift.
+  it('FIX 5.2 (flipped): a policy array with RLS DISABLED IS a drift', () => {
+    // Today's real situation for a table with NO policy: pg reports `false`,
+    // sqlite has no property at all, and `undefined` normalizes to `false`
+    // rather than to a drift.
     const pg = pgTable('neg_rls_off', { id: pgText('id').primaryKey() });
     const lite = sqliteTable('neg_rls_off', {
       id: sqliteText('id').primaryKey(),
@@ -3083,23 +3547,79 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(comparePair('neg', pc, lc).some((d) => d.key === 'neg.rls')).toBe(
       false
     );
-    // A policy array with RLS DISABLED is INERT and is deliberately not
-    // compared: Postgres only consults policies when RLS is enabled. The
-    // comparator works on plain config objects, so hand it one directly.
-    const inertPolicies = {
+    // FLIPPED (D): a policy array with `enableRLS === false` is NOT inert.
+    // drizzle-kit emits ENABLE ROW LEVEL SECURITY whenever a table has ANY
+    // policy, even with enableRLS false (verified in bin.cjs CREATE TABLE and
+    // ALTER TABLE). So a pg table carrying a policy vs its sqlite counterpart
+    // IS a drift. Route: construct the config directly (the comparator works on
+    // plain config objects); the real `pgPolicy` builder route is covered by the
+    // standalone-linked-policy control below.
+    const withPolicy = {
       ...pc,
       enableRLS: false,
-      policies: [{ name: 'p' }],
+      policies: [{ name: 'p', for: 'select' }],
     };
-    expect(
-      comparePair('neg', inertPolicies, lc).some((d) => d.key === 'neg.rls')
-    ).toBe(false);
-    // The enabled FLAG is the whole semantic surface: flipping only that bit
-    // (identical policies on both sides) is a drift.
+    expect(rlsEnabled(withPolicy)).toBe(true);
+    const hit = comparePair('neg', withPolicy, lc).filter(
+      (d) => d.key === 'neg.rls'
+    );
+    expect(hit).toHaveLength(1);
+    expect(hit[0].line).toBe('[SCHEMA DRIFT] neg.rls: pg=true sqlite=false');
+    // The enabled FLAG alone (no policies) is still a drift.
     const enabled = { ...pc, enableRLS: true, policies: [] };
     expect(
       comparePair('neg', enabled, lc).some((d) => d.key === 'neg.rls')
     ).toBe(true);
+  });
+
+  it('FIX 5.4 (new): a standalone pgPolicy(...).link(table) enables RLS on the linked table', () => {
+    // Drizzle's standalone policy syntax sets `policy._linkedTable = table`
+    // WITHOUT mutating the table, so the linked table still reports
+    // `enableRLS === false` AND `policies.length === 0` — it slips past both the
+    // comparator and the real-schema pin. Built with the REAL `pgPolicy` builder
+    // and `.link()`.
+    const pg = pgTable('neg_rls_linked', { id: pgText('id').primaryKey() });
+    const lite = sqliteTable('neg_rls_linked', {
+      id: sqliteText('id').primaryKey(),
+    });
+    const policy = pgPolicy('neg_rls_linked_policy', { for: 'select' });
+    policy.link(pg);
+    const pc = pgTableConfig(pg);
+    const lc = sqliteTableConfig(lite);
+    // The whole point: the linked table's own config is UNCHANGED.
+    expect(pc.enableRLS).toBe(false);
+    expect(pc.policies.length).toBe(0);
+    // rlsEnabled consults the linked set (keyed by the table OBJECT).
+    const linked = new Set<unknown>([pg]);
+    expect(rlsEnabled(pc, pg, linked)).toBe(true);
+    expect(rlsEnabled(lc, undefined, linked)).toBe(false);
+    const hit = comparePair('neg', pc, lc, linked, pg).filter(
+      (d) => d.key === 'neg.rls'
+    );
+    expect(hit).toHaveLength(1);
+    expect(hit[0].line).toBe('[SCHEMA DRIFT] neg.rls: pg=true sqlite=false');
+    // Without the linked set the table looks RLS-disabled (proves the set is
+    // what flips it).
+    expect(comparePair('neg', pc, lc).some((d) => d.key === 'neg.rls')).toBe(
+      false
+    );
+  });
+
+  it('FIX 5.5 (new): no policy object is exported unattached and no real table has a linked policy today', () => {
+    // Every exported policy in the schema modules is attached to a table, and no
+    // real table is the target of a standalone linked policy. Today there are no
+    // exported policies at all, so both sets are empty.
+    let policyCount = 0;
+    for (const mod of Object.values(SCHEMA_MODULES)) {
+      for (const value of Object.values(mod)) {
+        if (is(value, PgPolicy)) {
+          policyCount++;
+          expect((value as any)._linkedTable).toBeDefined();
+        }
+      }
+    }
+    expect(policyCount).toBe(0);
+    expect(linkedPolicyTables().size).toBe(0);
   });
 
   it('FIX 5.3: all 25 real pg tables report enableRLS === false and 0 policies', () => {
@@ -3184,5 +3704,48 @@ describe('schema dialect parity comparator (negative controls)', () => {
       }
     }
     expect(checked).toBe(98); // 49 per dialect
+  });
+
+  // -------------------------------------------------------------------------
+  // C: no orphan / no missing table across ALL schema modules
+  // -------------------------------------------------------------------------
+
+  it('C.1: the collected table objects across all modules are exactly the 50 in realPairs()', () => {
+    const collected = collectSchemaTables();
+    const expected = new Set<unknown>();
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (pg) expected.add(pg);
+      if (sqlite) expected.add(sqlite);
+    }
+    expect(collected.size).toBe(50);
+    expect(expected.size).toBe(50);
+    // No orphan: every collected table is one of the 50.
+    for (const t of collected) expect(expected.has(t)).toBe(true);
+    // No missing: every one of the 50 appears in the collected set.
+    for (const t of expected) expect(collected.has(t)).toBe(true);
+    expect(collected).toEqual(expected);
+  });
+
+  it('C.2: a synthetic ORPHAN table is reported as uncovered (control is not vacuous)', () => {
+    // Build the same "expected" set from realPairs(), then add an orphan probe
+    // table that no pair knows about. The orphan must be reported as uncovered.
+    const expected = new Set<unknown>();
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (pg) expected.add(pg);
+      if (sqlite) expected.add(sqlite);
+    }
+    const orphan = pgTable('orphan_probe', {
+      id: pgInteger('id').primaryKey(),
+    });
+    const collected = new Set<unknown>([...collectSchemaTables(), orphan]);
+    const uncovered = [...collected].filter((t) => !expected.has(t));
+    expect(uncovered).toEqual([orphan]);
+  });
+
+  it('C.3: the imported module set equals the actual directory listing', () => {
+    const imported = Object.keys(SCHEMA_MODULES).sort();
+    const onDisk = schemaDirListing();
+    expect(onDisk).toEqual(imported);
+    expect(onDisk.length).toBe(19);
   });
 });

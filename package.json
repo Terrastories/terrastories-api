@@ -52,7 +52,8 @@
     "migrate:rails:transform": "tsx scripts/migrate-rails-transform.ts",
     "migrate:rails:load": "tsx scripts/migrate-rails-load.ts",
     "test:migration": "vitest run tests/migration --reporter=dot --maxWorkers=1",
-    "perf:load:sqlite": "tsx scripts/perf/load.ts"
+    "perf:load:sqlite": "tsx scripts/perf/load.ts",
+    "scope": "node scripts/scope/scope-guard.mjs"
   },
   "dependencies": {
     "@fastify/cookie": "^11.0.2",

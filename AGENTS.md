@@ -78,6 +78,21 @@ Keep Route → Service → Repository → Database separation. Avoid business lo
   - `status:needs-decision`: no implementation until the decision is resolved.
 - Hono work builds on the current V2 implementation on `main`; do not revive closed PR #132. Check merged PRs and existing tests before implementing any open roadmap issue; an open issue or old blocked label alone does not establish missing work. Preserve outstanding acceptance criteria and distinguish implementation from profile-specific release proof.
 - Stage intentional files explicitly. Do not use broad staging that captures unrelated work.
+- Perform irreversible actions through the scope guard: `npm run scope -- merge|close-issue --ref N`. For `merge` the guard resolves the target PR's real linked issues (closing refs + body); for `close-issue` the issue's own number is the reference. It blocks if any reference is outside the active goal's allowed set. Merge/close need a human terminal grant, and the guard performs the `gh` call itself. For `pr-create`/`push-feature`/`push-main` the guard only returns an allow/deny decision — you still run the command. If the guard blocks, stop and report; do not look for a workaround. The TTY grant is a guardrail against accidental drift, not a hard boundary against an agent sharing your OS account. See "Scope guard" below.
+
+### Scope guard
+
+The scope guard keeps an agent's irreversible actions tied to the active goal. Scope lives in `$(git rev-parse --git-dir)/scope.json` (per-worktree) and holds the tracking issue, goal, allowed issues, human grants, and agent acks.
+
+```bash
+npm run scope -- start --issue 328 --goal "housekeeping runbook" --ref 338 --ref 339
+npm run scope -- status
+npm run scope -- merge --ref 338          # resolves PR #338's real refs; needs human grant + does the gh merge
+npm run scope -- allow --action merge --ref 338   # human-only speed bump (needs a TTY); not a hard boundary
+npm run scope -- pr-create --ref 338 --ack "reason"  # reversible: decision only, agent runs gh
+```
+
+Allowed set = tracking issue + its sub-issues + `#N` checklist items + explicit `--ref`s. References are keyword-anchored (`Closes/Refs/Part of/Scope: #N`), branch-name (`type/326-slug`), or commit trailers; bare `#N` mentions do not count. Any error or missing scope fails closed (blocks). The guard is deterministic by design; do not replace its decision with an LLM judgment.
 
 ## 5. Development loop
 

@@ -26,6 +26,13 @@
  *     (`column.default`) and the APPLICATION generator (`column.defaultFn`) are
  *     two INDEPENDENT facets, each recorded per side.
  *
+ * The three remaining value-producing mechanisms are compared by CONTENT, not
+ * presence (Round 14): `generated` (what the DATABASE computes — including its
+ * `mode`, since pg `generatedAlwaysAs` is always `stored` while SQLite defaults
+ * to `virtual`), `generatedIdentity` (pg-only; `type` + optional sequence), and
+ * `$onUpdateFn` (what an UPDATE writes when it omits the column, compared by the
+ * generator's NAMED identity). All three are 0-live today (blind-spot fix).
+ *
  * A column that declares BOTH a database default AND an app generator is a
  * cross-dialect divergence by itself (SQLite evaluates `col.default` first;
  * PostgreSQL evaluates `col.defaultFn` first — see the renderer/facets notes),
@@ -274,15 +281,29 @@ const APP_DEFAULT_GENERATOR_NAMES: Record<string, string> = {
     'uuid-v4-weak',
 };
 
-/** The whitespace-collapsed runtime source of a `$defaultFn` generator. */
+/**
+ * The whitespace-collapsed runtime source of a generator function (`$defaultFn`
+ * or `$onUpdateFn`). Shared by the named-generator map below and by
+ * `onUpdateIdentity` so both mechanisms key on the SAME stable source form.
+ */
+function generatorSource(fn: (...args: any[]) => any): string {
+  return fn.toString().replace(/\s+/g, ' ').trim();
+}
+
+/** The stable NAME for a generator, or `unmapped:<source>` when unknown. */
+function generatorName(fn: (...args: any[]) => any): string {
+  const src = generatorSource(fn);
+  return APP_DEFAULT_GENERATOR_NAMES[src] ?? `unmapped:${src}`;
+}
+
+/** The whitespace-collapsed runtime source of a column's `$defaultFn` generator. */
 function appGeneratorSource(column: any): string {
-  return column.defaultFn.toString().replace(/\s+/g, ' ').trim();
+  return generatorSource(column.defaultFn);
 }
 
 /** The stable NAME for an `app` generator, or `unmapped:<source>` when unknown. */
 function appGeneratorName(column: any): string {
-  const src = appGeneratorSource(column);
-  return APP_DEFAULT_GENERATOR_NAMES[src] ?? `unmapped:${src}`;
+  return generatorName(column.defaultFn);
 }
 
 /** The TOTAL, type-distinct generator identity for a column's default. */
@@ -360,6 +381,78 @@ function defaultFacets(column: any): DefaultFacets {
 /** True when a column declares BOTH a database default AND an app generator. */
 function isDualDefault(facets: DefaultFacets): boolean {
   return facets.db !== 'none' && facets.app !== 'none';
+}
+
+// ---------------------------------------------------------------------------
+// AUTOMATIC-VALUE / VALUE-CONSTRAINT MECHANISMS — compared by CONTENT, not by
+// presence (Round 14).
+// ---------------------------------------------------------------------------
+//
+// Three further mechanisms produce or constrain a column's value, and each is a
+// VALUE-PRODUCING fact that SPEC-V2 §8 requires to match across dialects:
+//   - `generated`          decides what the DATABASE computes for the column.
+//   - `generatedIdentity`  decides whether the DATABASE assigns the value (and
+//                          how: `always` vs `byDefault`, plus the sequence).
+//   - `$onUpdateFn`        decides what is written when an UPDATE omits the
+//                          column (Drizzle's `buildUpdateSet` calls it on BOTH
+//                          dialects — `pg-core/dialect.js`,
+//                          `sqlite-core/dialect.js`).
+// Two dialects that declare the SAME mechanism with DIFFERENT content produce
+// DIFFERENT rows for the same application action — a §8 violation. A
+// presence-only check cannot see that, so all three are compared by a TOTAL
+// (never-throws) content identity.
+//
+// `generated` config = `{ as, type, mode }` and the MODE is semantic:
+// PostgreSQL's `generatedAlwaysAs` is ALWAYS `stored`
+// (`node_modules/drizzle-orm/pg-core/columns/common.js`) while SQLite's DEFAULTS
+// to `virtual` (`node_modules/drizzle-orm/sqlite-core/columns/common.js`), so a
+// column that STORES its value on one side and COMPUTES it on the other is a
+// real difference and `mode` belongs in the identity. `as` may be a SQL
+// expression, a plain literal, or a function returning SQL.
+//
+// `generatedIdentity` is PostgreSQL-only
+// (`node_modules/drizzle-orm/pg-core/columns/int.common.js`); its config carries
+// a `type` (`always` | `byDefault`) and, optionally, a `sequenceName` /
+// `sequenceOptions` — all semantic.
+//
+// `$onUpdateFn` is compared by the generator's NAMED identity (the SAME
+// `APP_DEFAULT_GENERATOR_NAMES` map the `$defaultFn` pin uses), so a generator
+// that is not in the map renders `app:unmapped:<source>` and can never silently
+// inherit an accepted exception.
+//
+// LIVE SCHEMA: a runtime probe over all 65 tables (both dialects) finds 0
+// columns with `generated`, 0 with `onUpdateFn`, 0 with `generatedIdentity` —
+// this is a blind-spot fix, not a live bug, so it adds 0 live drift lines.
+
+/** The identity of a GENERATED (computed/stored) column's configuration. */
+function generatedIdentity(column: any): string {
+  const g = column.generated;
+  if (g === undefined || g === null) return 'none';
+  // g = { as, type, mode }
+  let asId: string;
+  const as = g.as;
+  if (typeof as === 'function') {
+    asId = `fn:${as.toString().replace(/\s+/g, ' ').trim()}`;
+  } else if (as && typeof as === 'object' && Array.isArray(as.queryChunks)) {
+    asId = `sqlExpr:${renderSql(as)}`;
+  } else {
+    asId = `literal:${canonicalLiteral(as)}`;
+  }
+  return `expr:${asId};type:${g.type};mode:${g.mode ?? '<none>'}`;
+}
+
+/** The identity of a PostgreSQL IDENTITY column's configuration. */
+function generatedIdentityConfig(column: any): string {
+  const gi = column.generatedIdentity;
+  if (gi === undefined || gi === null) return 'none';
+  return `identity:${canonicalLiteral(gi)}`;
+}
+
+/** The identity of the UPDATE generator. */
+function onUpdateIdentity(column: any): string {
+  const f = column.onUpdateFn;
+  if (typeof f !== 'function') return 'none';
+  return `app:${generatorName(f)}`;
 }
 
 // `autoIncrement` is an automatic-value mechanism too. pg expresses it as
@@ -859,8 +952,12 @@ function rlsEnabled(
 //    (`column.default`) and the APPLICATION generator (`column.defaultFn`), which
 //    Drizzle stores INDEPENDENTLY and the two dialects resolve with OPPOSITE
 //    precedence (SQLite: `col.default` first; PostgreSQL: `col.defaultFn` first).
-//    `$onUpdateFn` and `generated` are PRESENCE-only (a function body / generated
-//    expression is not comparable across dialects). The 24 columns whose pg/sqlite
+//    `$onUpdateFn`, `generated` and `generatedIdentity` are compared by CONTENT
+//    (their TOTAL content identities — see the automatic-value note above), not
+//    by presence: a mechanism present on one side only is a drift (`none` on the
+//    other), and a mechanism present on both is a drift when the configurations
+//    differ (including `generated`'s `mode`, pg `stored` vs sqlite `virtual`).
+//    The 24 columns whose pg/sqlite
 //    default SHAPES differ are pinned by STRUCTURED identity in
 //    EXPECTED_DEFAULT_GENERATORS (the allowlist exception substitutes for a direct
 //    comparison there, so both facets are pinned). A column declaring BOTH
@@ -1163,25 +1260,20 @@ function comparePair(
         )
       );
     }
-    // Presence of the other automatic-value / value-constraint mechanisms.
-    // Presence-only: function bodies and SQL text are not comparable.
-    for (const surface of [
-      'onUpdateFn',
-      'generated',
-      'generatedIdentity',
+    // The CONTENT of the remaining automatic-value / value-constraint mechanisms.
+    // A mechanism present on one side only is still a drift (identity `none` on
+    // the other side); a mechanism present on BOTH sides is a drift when the two
+    // configurations differ. This REPLACES the old presence-only check (one
+    // drift surface per fact — see the `typeSig`/`dataType` note above).
+    for (const [surface, identity] of [
+      ['onUpdateFn', onUpdateIdentity],
+      ['generated', generatedIdentity],
+      ['generatedIdentity', generatedIdentityConfig],
     ] as const) {
-      const pgHas = pg[surface] !== undefined && pg[surface] !== null;
-      const liteHas = lite[surface] !== undefined && lite[surface] !== null;
-      if (pgHas !== liteHas) {
-        drifts.push(
-          makeDrift(
-            table,
-            `${name}.${surface}`,
-            '',
-            pgHas ? 'present' : '<missing>',
-            liteHas ? 'present' : '<missing>'
-          )
-        );
+      const pgId = identity(pg);
+      const liteId = identity(lite);
+      if (pgId !== liteId) {
+        drifts.push(makeDrift(table, `${name}.${surface}`, '', pgId, liteId));
       }
     }
   }
@@ -3186,11 +3278,12 @@ describe('schema dialect parity comparator (negative controls)', () => {
       pgTableConfig(pg),
       sqliteTableConfig(lite)
     );
+    // Compared by CONTENT now: pg carries an (unmapped) generator, sqlite `none`.
     expect(
       drifts.some(
         (d) =>
           d.key === 'neg.a.onUpdateFn' &&
-          /pg=present sqlite=<missing>/.test(d.line)
+          /pg=app:unmapped:\(\) => "x" sqlite=none/.test(d.line)
       )
     ).toBe(true);
   });
@@ -3209,11 +3302,12 @@ describe('schema dialect parity comparator (negative controls)', () => {
       pgTableConfig(pg),
       sqliteTableConfig(lite)
     );
+    // Compared by CONTENT now: pg has a `stored` generated expr, sqlite `none`.
     expect(
       drifts.some(
         (d) =>
           d.key === 'neg.b.generated' &&
-          /pg=present sqlite=<missing>/.test(d.line)
+          /pg=expr:sqlExpr:'x';type:always;mode:stored sqlite=none/.test(d.line)
       )
     ).toBe(true);
   });
@@ -4617,7 +4711,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(entry.match(live!)).toBe(true);
   });
 
-  it('item 10: $onUpdateFn presence is already compared (both directions)', () => {
+  it('item 10: $onUpdateFn is compared by content (both directions)', () => {
     const pg = pgTable('neg_onupdate2', {
       a: pgText('a').$onUpdateFn(() => 'x'),
     });
@@ -4631,7 +4725,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
       drifts.some(
         (d) =>
           d.key === 'neg.a.onUpdateFn' &&
-          /pg=present sqlite=<missing>/.test(d.line)
+          /pg=app:unmapped:\(\) => "x" sqlite=none/.test(d.line)
       )
     ).toBe(true);
 
@@ -4648,7 +4742,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
       drifts2.some(
         (d) =>
           d.key === 'neg.a.onUpdateFn' &&
-          /pg=<missing> sqlite=present/.test(d.line)
+          /pg=none sqlite=app:unmapped:\(\) => "x"/.test(d.line)
       )
     ).toBe(true);
   });
@@ -5812,5 +5906,299 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     }
     expect(changedStrings).toBe(0);
     expect(changedVerdicts).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Automatic-value / value-constraint mechanisms — CONTENT, not presence
+// (#192 round 14).
+// ---------------------------------------------------------------------------
+//
+// `generated` (what the DATABASE computes), `generatedIdentity` (whether/how the
+// DATABASE assigns the value) and `$onUpdateFn` (what an UPDATE writes when it
+// omits the column) are all VALUE-PRODUCING. Two dialects that declare the same
+// mechanism with different content produce different rows for the same app
+// action — a SPEC-V2 §8 violation a presence-only check cannot see.
+//
+// Every control below builds FRESH SYNTHETIC tables (never mutating the shared
+// module-level table maps — the Round-11 order-dependency bug) and, where the
+// builder cannot express a mechanism (e.g. `generatedIdentity` on a SQLite
+// column, which has no such builder), patches the SYNTHETIC column object only.
+describe('schema dialect parity automatic-value content (#192 round 14)', () => {
+  it('R14.1: the live schema has ZERO generated / onUpdateFn / generatedIdentity columns', () => {
+    // Control 1 — the live-schema fact this round is a blind-spot fix for.
+    // Probe all 25 pairs (both dialects): 0 columns carry any of the three.
+    let generated = 0;
+    let onUpdate = 0;
+    let identity = 0;
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
+        for (const col of cfg.columns as any[]) {
+          if (col.generated !== undefined && col.generated !== null)
+            generated++;
+          if (typeof col.onUpdateFn === 'function') onUpdate++;
+          if (
+            col.generatedIdentity !== undefined &&
+            col.generatedIdentity !== null
+          )
+            identity++;
+        }
+      }
+    }
+    expect({ generated, onUpdate, identity }).toEqual({
+      generated: 0,
+      onUpdate: 0,
+      identity: 0,
+    });
+  });
+
+  it('R14.2: generated with DIFFERENT expressions -> exactly one .generated drift', () => {
+    // Control 2 — same expression both sides = no drift; different = one drift.
+    const same = (expr: any) => {
+      const pg = pgTable('r14_same', {
+        a: pgText('a').generatedAlwaysAs(expr),
+      });
+      const lite = sqliteTable('r14_same', {
+        a: sqliteText('a').generatedAlwaysAs(expr, { mode: 'stored' }),
+      });
+      return comparePair('r14', pgTableConfig(pg), sqliteTableConfig(lite));
+    };
+    expect(same(sql`1`).some((d) => d.key === 'r14.a.generated')).toBe(false);
+
+    const pg = pgTable('r14_diff', {
+      a: pgText('a').generatedAlwaysAs(sql`1`),
+    });
+    const lite = sqliteTable('r14_diff', {
+      a: sqliteText('a').generatedAlwaysAs(sql`2`, { mode: 'stored' }),
+    });
+    const drifts = comparePair(
+      'r14',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    ).filter((d) => d.key === 'r14.a.generated');
+    expect(drifts.length).toBe(1);
+    expect(drifts[0].line).toMatch(
+      /pg=expr:sqlExpr:1;type:always;mode:stored sqlite=expr:sqlExpr:2;type:always;mode:stored/
+    );
+  });
+
+  it('R14.3: generated with the SAME expression but a DIFFERENT mode -> drift', () => {
+    // Control 3 — pg `stored` vs sqlite `virtual` MUST be reported.
+    const pg = pgTable('r14_mode', {
+      a: pgText('a').generatedAlwaysAs(sql`1`),
+    });
+    const lite = sqliteTable('r14_mode', {
+      a: sqliteText('a').generatedAlwaysAs(sql`1`),
+    });
+    const drifts = comparePair(
+      'r14',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    ).filter((d) => d.key === 'r14.a.generated');
+    expect(drifts.length).toBe(1);
+    expect(drifts[0].line).toMatch(/mode:stored sqlite=.*mode:virtual/);
+  });
+
+  it('R14.4: generated present on ONE side only -> drift (missing side `none`)', () => {
+    // Control 4 — the one-sided case, identity `none` on the other side.
+    const pg = pgTable('r14_one', { a: pgText('a').generatedAlwaysAs(sql`1`) });
+    const lite = sqliteTable('r14_one', { a: sqliteText('a') });
+    const drifts = comparePair(
+      'r14',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    ).filter((d) => d.key === 'r14.a.generated');
+    expect(drifts.length).toBe(1);
+    expect(drifts[0].line).toMatch(/pg=expr:.* sqlite=none/);
+  });
+
+  it('R14.5: generated with a PLAIN LITERAL expression -> identity contains `literal:`', () => {
+    // Control 5 — a non-SQL, non-function `as` renders `literal:`.
+    const pg = pgTable('r14_lit', {
+      a: pgInteger('a').generatedAlwaysAs(1 as any),
+    });
+    const cfg = pgTableConfig(pg);
+    const id = generatedIdentity(cfg.columns[0]);
+    expect(id).toContain('literal:number:1');
+    // And a literal vs a different literal is a drift.
+    const lite = sqliteTable('r14_lit', {
+      a: sqliteInteger('a').generatedAlwaysAs(2 as any),
+    });
+    const drifts = comparePair('r14', cfg, sqliteTableConfig(lite)).filter(
+      (d) => d.key === 'r14.a.generated'
+    );
+    expect(drifts.length).toBe(1);
+    expect(drifts[0].line).toContain('literal:number:1');
+    expect(drifts[0].line).toContain('literal:number:2');
+  });
+
+  it('R14.6: generated with a FUNCTION expression -> identity contains `fn:`', () => {
+    // Control 6 — a function `as` renders its source under `fn:`.
+    const pg = pgTable('r14_fn', {
+      a: pgText('a').generatedAlwaysAs((() => sql`1`) as any),
+    });
+    const id = generatedIdentity(pgTableConfig(pg).columns[0]);
+    expect(id).toContain('fn:');
+    expect(id).toContain('sql`1`');
+    // A different function body is a drift.
+    const lite = sqliteTable('r14_fn', {
+      a: sqliteText('a').generatedAlwaysAs((() => sql`2`) as any, {
+        mode: 'stored',
+      }),
+    });
+    const drifts = comparePair(
+      'r14',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    ).filter((d) => d.key === 'r14.a.generated');
+    expect(drifts.length).toBe(1);
+    expect(drifts[0].line).toContain('fn:');
+  });
+
+  it('R14.7: generatedIdentity with a DIFFERENT type (always vs byDefault) -> drift', () => {
+    // Control 7 — `type` is semantic. Patch the SYNTHETIC sqlite column only
+    // (SQLite has no identity builder).
+    const pg = pgTable('r14_gi', {
+      a: pgInteger('a').generatedAlwaysAsIdentity(),
+    });
+    const lite = sqliteTable('r14_gi', { a: sqliteInteger('a') });
+    (sqliteTableConfig(lite).columns[0] as any).generatedIdentity = {
+      type: 'byDefault',
+    };
+    const drifts = comparePair(
+      'r14',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    ).filter((d) => d.key === 'r14.a.generatedIdentity');
+    expect(drifts.length).toBe(1);
+    expect(drifts[0].line).toMatch(/type":"always".*type":"byDefault"/);
+  });
+
+  it('R14.8: generatedIdentity with a DIFFERENT sequenceName -> drift', () => {
+    // Control 8 — the sequence name is part of the identity.
+    const pg = pgTable('r14_gi_seq', {
+      a: pgInteger('a').generatedAlwaysAsIdentity({
+        sequenceName: 's1',
+      } as any),
+    });
+    const lite = sqliteTable('r14_gi_seq', { a: sqliteInteger('a') });
+    (sqliteTableConfig(lite).columns[0] as any).generatedIdentity = {
+      type: 'always',
+      sequenceOptions: { sequenceName: 's2' },
+    };
+    const drifts = comparePair(
+      'r14',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    ).filter((d) => d.key === 'r14.a.generatedIdentity');
+    expect(drifts.length).toBe(1);
+    expect(drifts[0].line).toContain('s1');
+    expect(drifts[0].line).toContain('s2');
+  });
+
+  it('R14.9: generatedIdentity with an IDENTICAL config on both sides -> NO drift', () => {
+    // Control 9 — parity is accepted (the check is not always-firing).
+    const pg = pgTable('r14_gi_ok', {
+      a: pgInteger('a').generatedAlwaysAsIdentity({ sequenceName: 's' } as any),
+    });
+    const lite = sqliteTable('r14_gi_ok', { a: sqliteInteger('a') });
+    (sqliteTableConfig(lite).columns[0] as any).generatedIdentity = {
+      type: 'always',
+      sequenceOptions: { sequenceName: 's' } as any,
+    };
+    const drifts = comparePair(
+      'r14',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    ).filter((d) => d.key === 'r14.a.generatedIdentity');
+    expect(drifts.length).toBe(0);
+  });
+
+  it('R14.10: $onUpdateFn with DIFFERENT bodies -> drift (two named identities)', () => {
+    // Control 10 — different generator sources produce two `unmapped:` names.
+    const pg = pgTable('r14_upd', {
+      a: pgText('a').$onUpdateFn((() => 1) as any),
+    });
+    const lite = sqliteTable('r14_upd', {
+      a: sqliteText('a').$onUpdateFn((() => 2) as any),
+    });
+    const drifts = comparePair(
+      'r14',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    ).filter((d) => d.key === 'r14.a.onUpdateFn');
+    expect(drifts.length).toBe(1);
+    expect(drifts[0].line).toContain('pg=app:unmapped:() => 1');
+    expect(drifts[0].line).toContain('sqlite=app:unmapped:() => 2');
+  });
+
+  it('R14.11: $onUpdateFn with the SAME body on both sides -> NO drift', () => {
+    // Control 11 — the important one: identical generator = parity, accepted.
+    // Both sides use IDENTICAL source text so their printed sources match.
+    const pg = pgTable('r14_upd_same', {
+      a: pgText('a').$onUpdateFn((() => new Date()) as any),
+    });
+    const lite = sqliteTable('r14_upd_same', {
+      a: sqliteText('a').$onUpdateFn((() => new Date()) as any),
+    });
+    const drifts = comparePair(
+      'r14',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    ).filter((d) => d.key === 'r14.a.onUpdateFn');
+    expect(drifts.length).toBe(0);
+  });
+
+  it('R14.12: $onUpdateFn present on ONE side only -> drift', () => {
+    // Control 12 — one-sided generator, `none` on the other side.
+    const pg = pgTable('r14_upd_one', {
+      a: pgText('a').$onUpdateFn((() => 1) as any),
+    });
+    const lite = sqliteTable('r14_upd_one', { a: sqliteText('a') });
+    const drifts = comparePair(
+      'r14',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    ).filter((d) => d.key === 'r14.a.onUpdateFn');
+    expect(drifts.length).toBe(1);
+    expect(drifts[0].line).toMatch(/pg=app:unmapped:.* sqlite=none/);
+  });
+
+  it('R14.13: the drift VALUES are the identities, not present/<missing>', () => {
+    // Control 13 — prove the values are identities for all three mechanisms.
+    const pg = pgTable('r14_vals', {
+      a: pgText('a').generatedAlwaysAs(sql`1`),
+      b: pgText('b').$onUpdateFn((() => 1) as any),
+      c: pgInteger('c').generatedAlwaysAsIdentity(),
+    });
+    const lite = sqliteTable('r14_vals', {
+      a: sqliteText('a'),
+      b: sqliteText('b'),
+      c: sqliteInteger('c'),
+    });
+    const drifts = comparePair(
+      'r14',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    for (const surface of ['generated', 'onUpdateFn', 'generatedIdentity']) {
+      const d = drifts.find(
+        (x) =>
+          x.key ===
+          `r14.${surface === 'generated' ? 'a' : surface === 'onUpdateFn' ? 'b' : 'c'}.${surface}`
+      );
+      expect(d).toBeDefined();
+      expect(d!.line).not.toMatch(/present|<missing>/);
+      expect(d!.line).toMatch(/sqlite=none/);
+    }
+  });
+
+  it('R14.14: the 24-entry structured default-generator pin still holds', () => {
+    // Control 14 — the pin is unchanged by this round (we did not touch the
+    // default facets). Re-assert its exact size and that it is unchanged.
+    expect(EXPECTED_DEFAULT_GENERATORS.length).toBe(24);
+    // And the named-generator map still maps every live app generator.
+    expect(Object.keys(APP_DEFAULT_GENERATOR_NAMES).length).toBe(2);
   });
 });

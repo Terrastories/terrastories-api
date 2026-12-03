@@ -1150,6 +1150,20 @@ function rlsEnabled(
 //     is `undefined`; under the `primaryKey() -> none` rule they classify as
 //     `none` and produce NO drift. This is deliberate, not an oversight.
 //
+// D5. SEQUENCE-ALLOCATION difference (pg `serial` vs the SQLite rowid alias).
+//     The 15 `PgSerial` columns (`themes.id`, `attachments.id`, …) declare the
+//     same type on both sides, so the gate sees NO drift — but the id is
+//     ALLOCATED differently by the two engines: PostgreSQL draws it from a
+//     SEQUENCE (a rolled-back or failed insert still consumes a value, so ids
+//     are never reused and the sequence has gaps), while SQLite's
+//     `integer(...).primaryKey()` is a ROWID ALIAS (the id is `max(rowid)+1`,
+//     so a rolled-back insert's id IS reused; SQLite serialises writers with a
+//     database-wide lock, so its allocation is atomic). The same id therefore
+//     does NOT denote the same row across the two backends. This is an
+//     engine-level difference the gate cannot see — it compares definitions, not
+//     allocation behaviour — and it is recorded here so an omission is never
+//     mistaken for an oversight.
+//
 // D4. DEFAULT-SHAPE exceptions — the exact breakdown of the 24 columns whose pg
 //     and sqlite default SHAPES differ (all justified by exact-key
 //     KNOWN_DIFFERENCES entries):
@@ -2361,7 +2375,7 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
   {
     id: 'files.metadata.typeSig',
     reason:
-      'Option B (decided 2026-12-02): make the SQLite column sqliteText({ mode: "json" }), stop the V1 pre-encode in src/services/file.service.ts:199-201, and run a one-off PostgreSQL jsonb normalisation. V1 pre-encodes on BOTH dialects, so PostgreSQL stores a jsonb STRING today; mode:"json" changes NO DDL. Until that lands the drift remains: pg jsonb (app receives an object) vs sqlite text (app receives a JSON string). Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText); the matcher values are unchanged.',
+      'Option B (decided 2026-12-02): make the SQLite column sqliteText({ mode: "json" }), stop the V1 pre-encode in src/services/file.service.ts:199-201, and run a one-off PostgreSQL jsonb normalisation. V1 pre-encodes on BOTH dialects, so PostgreSQL stores a jsonb STRING today; mode:"json" changes NO DDL. Until that lands the drift remains: pg jsonb vs sqlite text — but the APP-VISIBLE VALUE IS THE SAME on both sides (a JSON STRING, because V1 pre-encodes before the dialect-specific storage step; the repository decodes it back at src/repositories/file.repository.ts:243-249). The difference is the COLUMN TYPE and the storage encoding, not the value the app receives. Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText); the matcher values are unchanged.',
     issue: '#192',
     match: (d) =>
       d.key === 'files.metadata.typeSig' &&
@@ -2370,7 +2384,7 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
   {
     id: 'files.cultural_restrictions.typeSig',
     reason:
-      'Same Option B decision and shape as files.metadata: pg jsonb object vs sqlite text JSON string until the SQLite column becomes sqliteText({ mode: "json" }) and the one-off PostgreSQL jsonb normalisation runs. mode:"json" changes no DDL. Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText); the matcher values are unchanged.',
+      'Same Option B decision and shape as files.metadata: pg jsonb vs sqlite text until the SQLite column becomes sqliteText({ mode: "json" }) and the one-off PostgreSQL jsonb normalisation runs. mode:"json" changes no DDL. As with files.metadata, V1 pre-encodes on BOTH dialects, so the app-visible value is a JSON STRING on both sides; the difference is the column type and the storage encoding. Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText); the matcher values are unchanged.',
     issue: '#192',
     match: (d) =>
       d.key === 'files.cultural_restrictions.typeSig' &&
@@ -2451,7 +2465,7 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
   {
     id: 'timestamp.default.sql-vs-app',
     reason:
-      'Dialect-appropriate default mechanism: pg .defaultNow() (SQL now()) vs sqlite $defaultFn(() => new Date()); both produce "now". Accepted for now. Rule fires only while a real drift of this shape exists (one-directional, shrink-only).',
+      'Dialect-appropriate default mechanism: pg .defaultNow() (SQL now()) vs sqlite $defaultFn(() => new Date()). Both produce "now", but NOT the same instant: pg now() is the TRANSACTION start time (identical for every row of a transaction), while the sqlite generator is the JS WALL CLOCK at insert time. The difference is invisible for a single-row insert and is accepted for now. Rule fires only while a real drift of this shape exists (one-directional, shrink-only).',
     issue: '#192',
     keys: TIMESTAMP_DEFAULT_KEYS,
     match: timestampDefaultRule,

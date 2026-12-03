@@ -489,7 +489,8 @@ function isAutoIncrement(column: any): boolean {
 // every node is `<kind>:<utf8ByteLength>:<payload>` and a whole SQL expression
 // is `q:` followed by its node encodings joined with `,`:
 //   kind  meaning                payload
-//   t     SQL template text      the StringChunk text, chunk.value.join('') (verbatim)
+//   t     SQL template text      the raw `value` of the chunk, StringChunk text
+//                                joined with '' (verbatim)
 //   c     column reference       chunk.name
 //   s     bound string           String(value)
 //   n     bound number           String(value)
@@ -497,8 +498,10 @@ function isAutoIncrement(column: any): boolean {
 //   p     explicit Drizzle Param <mappedType>:<mappedValue>
 //   l     bound list / array     the child node encodings joined with `,`
 //   z     null / undefined       empty
-//   x     any other chunk        the constructor name; if the chunk has a `value`,
-//                                append `:` + a total rendering of it
+//   x     any other chunk        the constructor name
+// A TOP-LEVEL SQL expression is the `q:` node sequence itself (it is not
+// wrapped twice); a SQL expression NESTED inside another expression is one
+// `q:` node in that sequence.
 // `utf8ByteLength` = Buffer.byteLength(payload, 'utf8'). A Param's mapped value
 // is `encoder.mapToDriverValue(value)` (or the raw value); a THROWING encoder
 // degrades to mappedType=mappedValue='unmappable' (the renderer never throws).
@@ -568,6 +571,8 @@ function formatSql(v: any): string {
  * `q:` + its node encodings joined with `,`. TOTAL: never throws.
  */
 function renderSql(v: any): string {
+  if (v !== null && typeof v === 'object' && Array.isArray(v.queryChunks))
+    return `q:${v.queryChunks.map(encodeNode).join(',')}`;
   return `q:${encodeNode(v)}`;
 }
 
@@ -2119,37 +2124,37 @@ const EXPECTED_DEFAULT_GENERATORS: {
 }[] = [
   {
     col: 'attachments.created_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'auditEntries.created_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'communities.created_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'communities.updated_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'communityMapConfigs.created_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'communityMapConfigs.updated_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'externalMediaLinks.created_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
@@ -2159,7 +2164,7 @@ const EXPECTED_DEFAULT_GENERATORS: {
   },
   {
     col: 'files.id',
-    pg: { db: 'sqlExpr:q:q:t:17:gen_random_uuid()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:17:gen_random_uuid()', app: 'none' },
     sqlite: { db: 'none', app: 'app:uuid-v4-weak' },
   },
   {
@@ -2169,72 +2174,72 @@ const EXPECTED_DEFAULT_GENERATORS: {
   },
   {
     col: 'places.created_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'places.updated_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'speakers.created_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'speakers.updated_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'stories.created_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'stories.updated_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'storyPlaces.created_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'storyPlaces.updated_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'storySpeakers.created_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'storySpeakers.updated_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'themes.created_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'themes.updated_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'users.created_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'users.updated_at',
-    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
 ];
@@ -3206,7 +3211,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       drifts.some(
         (d) =>
-          d.key === `neg.check.neg_ck_a_check|q:q:t:0:,c:1:a,t:9: in ('x')` &&
+          d.key === `neg.check.neg_ck_a_check|q:t:0:,c:1:a,t:9: in ('x')` &&
           /pg=present sqlite=<missing>/.test(d.line)
       )
     ).toBe(true);
@@ -3439,7 +3444,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
       drifts.some(
         (d) =>
           d.key === 'neg.b.generated' &&
-          /pg=expr:sqlExpr:q:q:t:3:'x';type:always;mode:stored sqlite=none/.test(
+          /pg=expr:sqlExpr:q:t:3:'x';type:always;mode:stored sqlite=none/.test(
             d.line
           )
       )
@@ -4438,7 +4443,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       hit.some(
         (d) =>
-          d.key.includes('where=q:q:t:0:,c:1:a,t:12: is not null') &&
+          d.key.includes('where=q:t:0:,c:1:a,t:12: is not null') &&
           /sqlite=present/.test(d.line)
       )
     ).toBe(true);
@@ -4650,10 +4655,10 @@ describe('schema dialect parity comparator (negative controls)', () => {
     const hit = drifts.filter((d) => d.key.startsWith('neg.index.'));
     expect(hit.length).toBe(2);
     expect(
-      hit.some((d) => d.key.includes('expr(q:q:t:6:lower(,c:1:a,t:1:)'))
+      hit.some((d) => d.key.includes('expr(q:t:6:lower(,c:1:a,t:1:)'))
     ).toBe(true);
     expect(
-      hit.some((d) => d.key.includes('expr(q:q:t:6:upper(,c:1:a,t:1:)'))
+      hit.some((d) => d.key.includes('expr(q:t:6:upper(,c:1:a,t:1:)'))
     ).toBe(true);
     // The old `name|undefined` collision is gone: neither key renders undefined.
     expect(hit.some((d) => d.key.includes('undefined'))).toBe(false);
@@ -5323,13 +5328,13 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     });
     const liteCol = sqliteTableConfig(lite).columns[0] as any;
     expect(defaultShape(liteCol)).toBe('sqlExpr');
-    expect(defaultGenerator(liteCol)).toBe('sqlExpr:q:q:t:5:now()');
+    expect(defaultGenerator(liteCol)).toBe('sqlExpr:q:t:5:now()');
 
     const pgNow = pgTable('a_expr_pg', {
       a: pgText('a').default(sql`now()`),
     });
     const pgNowCol = pgTableConfig(pgNow).columns[0] as any;
-    expect(defaultGenerator(pgNowCol)).toBe('sqlExpr:q:q:t:5:now()');
+    expect(defaultGenerator(pgNowCol)).toBe('sqlExpr:q:t:5:now()');
 
     const pgBad = pgTable('a_expr_bad', {
       a: pgText('a').default(sql`TIMESTAMP '2000-01-01 00:00:00'`),
@@ -5337,7 +5342,7 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     const pgBadCol = pgTableConfig(pgBad).columns[0] as any;
     // The identity DIFFERS from the now() baseline — the pin would reject it.
     expect(defaultGenerator(pgBadCol)).toBe(
-      "sqlExpr:q:q:t:31:TIMESTAMP '2000-01-01 00:00:00'"
+      "sqlExpr:q:t:31:TIMESTAMP '2000-01-01 00:00:00'"
     );
     expect(defaultGenerator(pgBadCol)).not.toBe(defaultGenerator(pgNowCol));
   });
@@ -5418,7 +5423,7 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     expect(exprHit.length).toBe(1);
     expect(exprHit[0].key).toBe('a_diff_expr.a.defaultExpr');
     expect(exprHit[0].line).toBe(
-      '[SCHEMA DRIFT] a_diff_expr.a.defaultExpr: pg=db=sqlExpr:q:q:t:5:now();app=none sqlite=db=sqlExpr:q:q:t:17:CURRENT_TIMESTAMP;app=none'
+      '[SCHEMA DRIFT] a_diff_expr.a.defaultExpr: pg=db=sqlExpr:q:t:5:now();app=none sqlite=db=sqlExpr:q:t:17:CURRENT_TIMESTAMP;app=none'
     );
 
     // Repeat for app -> .defaultFn.
@@ -5460,14 +5465,14 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     const usersCreated = observed.find((e) => e.col === 'users.created_at');
     expect(usersCreated).toBeDefined();
     expect(usersCreated!.pg).toEqual({
-      db: 'sqlExpr:q:q:t:5:now()',
+      db: 'sqlExpr:q:t:5:now()',
       app: 'none',
     });
     expect(usersCreated!.sqlite).toEqual({ db: 'none', app: 'app:now' });
     const filesId = observed.find((e) => e.col === 'files.id');
     expect(filesId).toBeDefined();
     expect(filesId!.pg).toEqual({
-      db: 'sqlExpr:q:q:t:17:gen_random_uuid()',
+      db: 'sqlExpr:q:t:17:gen_random_uuid()',
       app: 'none',
     });
     expect(filesId!.sqlite).toEqual({
@@ -5508,7 +5513,7 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
 
   it('A.10 (A4.2): a synthetic dual default is detected (facets + .dualDefault drift)', () => {
     // Control A4.2 — a synthetic SQLite column with BOTH `.$defaultFn` and
-    // `.default(sql\`0\`)`: facets must be { db: 'sqlExpr:q:q:t:1:0', app: 'app:now' }
+    // `.default(sql\`0\`)`: facets must be { db: 'sqlExpr:q:t:1:0', app: 'app:now' }
     // and the comparator must emit a `.dualDefault` drift for it.
     const lite = sqliteTable('a_dual', {
       a: sqliteText('a')
@@ -5517,7 +5522,7 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     });
     const col = sqliteTableConfig(lite).columns[0] as any;
     expect(defaultFacets(col)).toEqual({
-      db: 'sqlExpr:q:q:t:1:0',
+      db: 'sqlExpr:q:t:1:0',
       app: 'app:now',
     });
     // Primary shape is STILL `app` (the masking the facets fix).
@@ -5607,14 +5612,14 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     expect(defaultFacets(appOnlyCol)).not.toEqual(defaultFacets(dualCol));
     expect(defaultFacets(appOnlyCol)).toEqual({ db: 'none', app: 'app:now' });
     expect(defaultFacets(dualCol)).toEqual({
-      db: 'sqlExpr:q:q:t:1:0',
+      db: 'sqlExpr:q:t:1:0',
       app: 'app:now',
     });
   });
 
   it('A.14 (A4.8): a changed db facet is rejected (structured identity differs)', () => {
-    // Control A4.8 — same column with `sqlExpr:q:q:t:5:now()` vs
-    // `sqlExpr:q:q:t:24:now() + interval '1 day'` -> different structured identities.
+    // Control A4.8 — same column with `sqlExpr:q:t:5:now()` vs
+    // `sqlExpr:q:t:24:now() + interval '1 day'` -> different structured identities.
     const nowCol = sqliteTableConfig(
       sqliteTable('a_dbfacet', { a: sqliteText('a').default(sql`now()`) })
     ).columns[0] as any;
@@ -5623,9 +5628,9 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
         a: sqliteText('a').default(sql`now() + interval '1 day'`),
       })
     ).columns[0] as any;
-    expect(defaultFacets(nowCol).db).toBe('sqlExpr:q:q:t:5:now()');
+    expect(defaultFacets(nowCol).db).toBe('sqlExpr:q:t:5:now()');
     expect(defaultFacets(plusCol).db).toBe(
-      "sqlExpr:q:q:t:24:now() + interval '1 day'"
+      "sqlExpr:q:t:24:now() + interval '1 day'"
     );
     expect(defaultFacets(nowCol)).not.toEqual(defaultFacets(plusCol));
   });
@@ -5790,10 +5795,10 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const one = renderSql(sql`${col} in ${['standard, device']}`);
     const two = renderSql(sql`${col} in ${['standard', 'device']}`);
     expect(one).toBe(
-      'q:q:t:0:,c:4:kind,t:4: in ,l:21:s:16:standard, device,t:0:'
+      'q:t:0:,c:4:kind,t:4: in ,l:21:s:16:standard, device,t:0:'
     );
     expect(two).toBe(
-      'q:q:t:0:,c:4:kind,t:4: in ,l:23:s:8:standard,s:6:device,t:0:'
+      'q:t:0:,c:4:kind,t:4: in ,l:23:s:8:standard,s:6:device,t:0:'
     );
     expect(one).not.toBe(two);
     // The READABLE formatting path pins the pre-Round-15 strings.
@@ -5819,11 +5824,11 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const strParam = renderSql(sql`${col} = ${'1'}`);
     const boolParam = renderSql(sql`${col} = ${true}`);
     const litTrue = renderSql(sql`${col} = true`);
-    expect(numParam).toBe('q:q:t:0:,c:4:kind,t:3: = ,n:1:1,t:0:');
-    expect(litOne).toBe('q:q:t:0:,c:4:kind,t:4: = 1');
-    expect(strParam).toBe('q:q:t:0:,c:4:kind,t:3: = ,s:1:1,t:0:');
-    expect(boolParam).toBe('q:q:t:0:,c:4:kind,t:3: = ,b:4:true,t:0:');
-    expect(litTrue).toBe('q:q:t:0:,c:4:kind,t:7: = true');
+    expect(numParam).toBe('q:t:0:,c:4:kind,t:3: = ,n:1:1,t:0:');
+    expect(litOne).toBe('q:t:0:,c:4:kind,t:4: = 1');
+    expect(strParam).toBe('q:t:0:,c:4:kind,t:3: = ,s:1:1,t:0:');
+    expect(boolParam).toBe('q:t:0:,c:4:kind,t:3: = ,b:4:true,t:0:');
+    expect(litTrue).toBe('q:t:0:,c:4:kind,t:7: = true');
     expect(numParam).not.toBe(litOne);
     expect(numParam).not.toBe(strParam);
     expect(boolParam).not.toBe(litTrue);
@@ -5951,10 +5956,10 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const one = renderSql(sql`${col} in ${['withdrawal|str:erasure']}`);
     const two = renderSql(sql`${col} in ${['withdrawal', 'erasure']}`);
     expect(one).toBe(
-      'q:q:t:0:,c:4:kind,t:4: in ,l:27:s:22:withdrawal|str:erasure,t:0:'
+      'q:t:0:,c:4:kind,t:4: in ,l:27:s:22:withdrawal|str:erasure,t:0:'
     );
     expect(two).toBe(
-      'q:q:t:0:,c:4:kind,t:4: in ,l:27:s:10:withdrawal,s:7:erasure,t:0:'
+      'q:t:0:,c:4:kind,t:4: in ,l:27:s:10:withdrawal,s:7:erasure,t:0:'
     );
     expect(one).not.toBe(two);
     // The READABLE formatting path pins the pre-Round-15 strings.
@@ -5997,10 +6002,10 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
       sql`${col} in ${['withdrawal', 'erasure']}`.inlineParams()
     );
     expect(one).toBe(
-      'q:q:t:0:,c:4:kind,t:4: in ,l:27:s:22:withdrawal|str:erasure,t:0:'
+      'q:t:0:,c:4:kind,t:4: in ,l:27:s:22:withdrawal|str:erasure,t:0:'
     );
     expect(two).toBe(
-      'q:q:t:0:,c:4:kind,t:4: in ,l:27:s:10:withdrawal,s:7:erasure,t:0:'
+      'q:t:0:,c:4:kind,t:4: in ,l:27:s:10:withdrawal,s:7:erasure,t:0:'
     );
     expect(one).not.toBe(two);
   });
@@ -6012,9 +6017,7 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const col = pgTableConfig(pg).columns[0];
     const p = new Param('raw', { mapToDriverValue: () => 'MAPPED(raw)' });
     const rendered = renderSql(sql`${col} = ${p}`);
-    expect(rendered).toBe(
-      'q:q:t:0:,c:1:a,t:3: = ,p:18:string:MAPPED(raw),t:0:'
-    );
+    expect(rendered).toBe('q:t:0:,c:1:a,t:3: = ,p:18:string:MAPPED(raw),t:0:');
     expect(rendered).toContain('MAPPED(raw)');
     // The raw value 'raw' must not appear as the rendered value.
     expect(rendered).not.toContain('p:string:raw');
@@ -6351,7 +6354,7 @@ describe('schema dialect parity automatic-value content (#192 round 14)', () => 
     ).filter((d) => d.key === 'r14.a.generated');
     expect(drifts.length).toBe(1);
     expect(drifts[0].line).toMatch(
-      /pg=expr:sqlExpr:q:q:t:1:1;type:always;mode:stored sqlite=expr:sqlExpr:q:q:t:1:2;type:always;mode:stored/
+      /pg=expr:sqlExpr:q:t:1:1;type:always;mode:stored sqlite=expr:sqlExpr:q:t:1:2;type:always;mode:stored/
     );
   });
 

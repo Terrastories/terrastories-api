@@ -61,8 +61,16 @@
  *
  * The FIRST empty text chunk is KEPT (every live CHECK / partial-index predicate
  * / default starts with the template's empty first literal segment); only empty
- * text chunks AFTER it are dropped, so no live identity moves (R16.7 proves 0
- * nested SQL and byte-identical pins).
+ * text chunks AFTER it are dropped. That rule DOES change 10 live identities:
+ * 5 CHECKs x 2 dialects (claimTokens, communitySovereigntyRequests,
+ * exportJobs, exportTokens, loginCodes) each lost its TRAILING empty text node
+ * — a node that contributes NOTHING to the emitted SQL, because Drizzle emits
+ * a `StringChunk` as `value.join('')`. The change is SYMMETRIC across dialects
+ * (it introduces no drift), no PIN changed, and the drift count stays 41.
+ * R16.7 pins the canonical form: 0 live identities carry an inner/trailing
+ * empty text node, 62 still START with one, 100 live identities in total.
+ * (R16.7 also proves 0 NESTED SQL live, so the FLATTENING itself moves no
+ * live identity.)
  *
  * `safeIs` guards the `is()` gate: Drizzle's `is(value, type)` reads
  * `Object.getPrototypeOf(value).constructor`, which THROWS on a prototype-less
@@ -6702,6 +6710,8 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
       nestedSql: 0,
       others: [] as string[],
     };
+    /** The framed identity of every live CHECK / predicate / default. */
+    const liveIdentities: string[] = [];
     const census = (root: any): void => {
       const c = censusChunks(root);
       live.name += c.name;
@@ -6741,19 +6751,28 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
       // (d) Every CHECK expression, partial-index predicate and SQL default,
       // on BOTH dialects.
       for (const cfg of [pc, lc]) {
-        for (const c of cfg.checks ?? []) census(c.value);
+        for (const c of cfg.checks ?? []) {
+          census(c.value);
+          liveIdentities.push(renderSql(c.value));
+        }
         for (const i of cfg.indexes ?? [])
-          if (i.config.where) census(i.config.where);
+          if (i.config.where) {
+            census(i.config.where);
+            liveIdentities.push(renderSql(i.config.where));
+          }
         for (const col of cfg.columns as any[])
-          if (col.default && Array.isArray(col.default.queryChunks))
+          if (col.default && Array.isArray(col.default.queryChunks)) {
             census(col.default);
+            liveIdentities.push(renderSql(col.default));
+          }
       }
     }
     expect(checksSeen).toBe(30);
     expect(partialSeen).toBe(9);
     expect(collectRealDrifts().length).toBe(41);
-    // (e) 0 NESTED SQL chunks live: the flatten-and-merge pre-pass therefore
-    // moves no live identity (the §2.4/§3.5 evidence).
+    // (e) 0 NESTED SQL chunks live: the FLATTENING therefore moves no live
+    // identity. (The canonicalisation's rule 3 — dropping an empty text node
+    // that is not the first — DOES change 10 live identities; see (f).)
     expect(live).toEqual({
       name: 0,
       aliased: 0,
@@ -6763,6 +6782,18 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
       nestedSql: 0,
       others: [],
     });
+    // (f) CANONICAL FORM (the Rule-3 effect, pinned): no live identity carries
+    // an inner/trailing empty text node. Under the Round-15 renderer 10 did
+    // (5 CHECKs x 2 dialects: claimTokens, communitySovereigntyRequests,
+    // exportJobs, exportTokens, loginCodes); each lost ONLY its trailing empty
+    // node, which contributes nothing to the emitted SQL. 62 live identities
+    // still START with an empty text node — the first node is deliberately
+    // kept — and no PIN changed.
+    expect(liveIdentities.length).toBe(100);
+    expect(liveIdentities.filter((id) => id.includes(',t:0:')).length).toBe(0);
+    expect(liveIdentities.filter((id) => id.startsWith('q:t:0:')).length).toBe(
+      62
+    );
     // Not vacuous: the SAME walker sees each of the three discriminated kinds
     // exactly once in a synthetic expression, plus StringChunks and a Param,
     // and the aliased inner SQL is counted as one nested SQL — so the live

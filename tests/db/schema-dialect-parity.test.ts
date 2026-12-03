@@ -466,41 +466,54 @@ function isAutoIncrement(column: any): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// SQL-expression renderer (STRUCTURAL)
+// SQL-expression renderers (Round 15): a FRAMED identity renderer (`renderSql`)
+// and a readable FORMATTING path (`formatSql`), over the same chunk walker.
 // ---------------------------------------------------------------------------
 //
 // A SQL expression is an object graph of `queryChunks`. The pg and sqlite
 // dialects build DIFFERENT column chunk classes (`ExtraConfigColumn` vs
 // `SQLiteText`/`SQLiteInteger`) for the same concept, so a chunk is recognised
 // as a COLUMN structurally — never by class name — and rendered by SQL NAME.
-// `renderSql` is TOTAL: it must never throw on any chunk shape.
 //
-// RENDERER CONTRACT (the reason this renderer is STRUCTURAL, not textual):
-//   - SQL TEMPLATE TEXT (a `StringChunk`, an object with `.value`) is rendered
-//     VERBATIM — it is the literal SQL the template author wrote.
-//   - every BOUND value (a raw JS string / number / boolean chunk) is
-//     TYPE-TAGGED (`str:` / `num:` / `bool:`), so a bound number can never
-//     render like the same number written in the SQL text, and a bound string
-//     `'1'` can never render like a bound number `1`.
-//   - an ARRAY chunk LENGTH-PREFIXES every element (`[<bytes>:<rendered>|…]`),
-//     so a value that itself contains the `|` separator can never collide with
-//     two elements — a reader sees exactly how many bytes each element occupies.
-//   - an explicit `Param` renders its ENCODER-MAPPED value
-//     (`param:<mapped-type>:<mapped-value>`), i.e. what Drizzle actually sends,
-//     and a throwing encoder degrades to `<unmappable>` rather than throwing.
-// The column check MUST precede the `.value` fallback (a `StringChunk` is an
-// object with `.value` and must keep rendering its text verbatim), and the
-// raw-value checks MUST precede the `.value` fallback too.
+// WHY FRAMED (Round 15, Blocker A): the previous structural renderer emitted a
+// column as `«kind»` and passed `StringChunk` SQL text verbatim, concatenating
+// chunks without a boundary. Two DIFFERENT chunk structures could therefore
+// render to the SAME identity string:
+//   - pg   sql`'${col}' = '«kind»'`  (a quoted column compared to a string)
+//   - lite sql`'«kind»' = '«kind»'`  (a string compared to a string)
+// both rendered `'«kind»' = '«kind»'`, though the two predicates mean different
+// things; adjacent bound values had the same defect (`${'a'}${'b'}` vs
+// `${'astr:b'}`). The framed grammar below makes the identity UNAMBIGUOUS.
 //
-// This renderer is used for CHECK expressions, partial-index predicates, index
-// expression columns and SQL-expression defaults. The previous renderer joined
-// array chunks with `', '` and rendered raw values with `String(value)`, so
-// `inArray(col, ['standard, device'])` and `inArray(col, ['standard','device'])`
-// — which admit DIFFERENT rows — rendered identically. The structural renderer
-// closes that blind spot. On the LIVE schema it is behaviour-preserving: 0
-// identity strings and 0 cross-dialect equality verdicts change (the real
-// predicates carry no bound parameters — 0 `Param` chunks — so the tagged
-// branches never fire on real data; see the controls).
+// THE FRAMED GRAMMAR (`renderSql` — the IDENTITY renderer; TOTAL, never throws):
+// every node is `<kind>:<utf8ByteLength>:<payload>` and a whole SQL expression
+// is `q:` followed by its node encodings joined with `,`:
+//   kind  meaning                payload
+//   t     SQL template text      the StringChunk text, chunk.value.join('') (verbatim)
+//   c     column reference       chunk.name
+//   s     bound string           String(value)
+//   n     bound number           String(value)
+//   b     bound boolean          String(value)
+//   p     explicit Drizzle Param <mappedType>:<mappedValue>
+//   l     bound list / array     the child node encodings joined with `,`
+//   z     null / undefined       empty
+//   x     any other chunk        the constructor name; if the chunk has a `value`,
+//                                append `:` + a total rendering of it
+// `utf8ByteLength` = Buffer.byteLength(payload, 'utf8'). A Param's mapped value
+// is `encoder.mapToDriverValue(value)` (or the raw value); a THROWING encoder
+// degrades to mappedType=mappedValue='unmappable' (the renderer never throws).
+// Because every node declares its kind AND its payload length, and nodes are
+// joined with `,`, two different chunk structures can never collide.
+//
+// `formatSql` is the human-readable FORMATTING path: a verbatim copy of the
+// pre-Round-15 structural renderer (`str:` / `num:` / `bool:` tags, `«name»`
+// for columns, text verbatim), with ONE fix — a `StringChunk` renders as
+// `chunk.value.join('')` (not `String(v.value)`, which comma-joins). It is used
+// for the readable pins (EXPECTED_PARTIAL_PREDICATES) and reporting only, NEVER
+// for identity.
+//
+// `renderSqlOld` (near the Round-12 controls) is the deliberately lossy
+// historical baseline kept only for the old-vs-new control.
 
 function isColumnChunk(v: any): boolean {
   return (
@@ -512,30 +525,25 @@ function isColumnChunk(v: any): boolean {
   );
 }
 
-function renderSql(v: any): string {
+/**
+ * The human-READABLE formatting path (reporting / readable pins only). A
+ * verbatim copy of the pre-Round-15 structural renderer, with ONE fix: a
+ * `StringChunk` renders as `chunk.value.join('')` (NOT `String(v.value)`, which
+ * comma-joins a multi-element chunk). Never used for identity.
+ */
+function formatSql(v: any): string {
   if (v === null || v === undefined) return '';
-  // A raw JS value chunk is a BOUND VALUE: tag it with its type so a bound
-  // number can never render like the same number written in the SQL text.
   if (typeof v === 'string') return `str:${v}`;
   if (typeof v === 'number') return `num:${v}`;
   if (typeof v === 'boolean') return `bool:${v}`;
-  // An array chunk is a BOUND LIST: LENGTH-PREFIX every element so the element
-  // boundaries are unambiguous. A value that itself contains the `|` separator
-  // can never collide with two elements, because each element declares exactly
-  // how many UTF-8 bytes it occupies (`<byteLength>:<rendered>`).
   if (Array.isArray(v))
     return `[${v
       .map((e) => {
-        const enc = renderSql(e);
+        const enc = formatSql(e);
         return `${Buffer.byteLength(enc, 'utf8')}:${enc}`;
       })
       .join('|')}]`;
   if (isColumnChunk(v)) return `«${v.name}»`;
-  // Drizzle's explicit `Param` is a bound parameter with a driver type. Render
-  // the ENCODER-MAPPED value (what Drizzle actually sends —
-  // `drizzle-orm/sql/sql.js` renders `chunk.encoder.mapToDriverValue(chunk.value)`),
-  // and never let a throwing encoder break the gate. The TYPE TAG describes the
-  // MAPPED value, not the raw one.
   if (is(v, Param)) {
     let mapped: unknown;
     try {
@@ -548,10 +556,64 @@ function renderSql(v: any): string {
     return `param:${mapped === null ? 'null' : typeof mapped}:${String(mapped)}`;
   }
   if (Array.isArray(v.queryChunks))
-    return v.queryChunks.map(renderSql).join('');
-  // A `StringChunk` is the SQL TEXT of the template: render it verbatim.
-  if (v.value !== undefined) return String(v.value);
+    return v.queryChunks.map(formatSql).join('');
+  if (v.value !== undefined)
+    return Array.isArray(v.value) ? v.value.join('') : String(v.value);
   return `<${v?.constructor?.name ?? 'unknown'}>`;
+}
+
+/**
+ * The FRAMED, unambiguous IDENTITY renderer (grammar in the header comment).
+ * Every node is `<kind>:<utf8ByteLength>:<payload>`; a whole expression is
+ * `q:` + its node encodings joined with `,`. TOTAL: never throws.
+ */
+function renderSql(v: any): string {
+  return `q:${encodeNode(v)}`;
+}
+
+function encodeNode(v: any): string {
+  // A whole nested SQL expression is itself a `q:` node sequence.
+  if (v !== null && typeof v === 'object' && Array.isArray(v.queryChunks)) {
+    return `q:${v.queryChunks.map(encodeNode).join(',')}`;
+  }
+  if (v === null || v === undefined) return node('z', '');
+  // A raw JS value chunk is a BOUND VALUE, tagged by type.
+  if (typeof v === 'string') return node('s', String(v));
+  if (typeof v === 'number') return node('n', String(v));
+  if (typeof v === 'boolean') return node('b', String(v));
+  // An array chunk is a BOUND LIST: each child is a self-delimiting node.
+  if (Array.isArray(v)) return node('l', v.map(encodeNode).join(','));
+  if (isColumnChunk(v)) return node('c', v.name);
+  if (is(v, Param)) {
+    let mappedType: string;
+    let mappedValue: string;
+    try {
+      const mapped = v.encoder?.mapToDriverValue
+        ? v.encoder.mapToDriverValue(v.value)
+        : v.value;
+      mappedType = mapped === null ? 'null' : typeof mapped;
+      mappedValue = String(mapped);
+    } catch {
+      mappedType = 'unmappable';
+      mappedValue = 'unmappable';
+    }
+    // `mappedType` never contains `:`, so `<type>:<value>` is unambiguous.
+    return node('p', `${mappedType}:${mappedValue}`);
+  }
+  // A `StringChunk` is the SQL TEXT of the template: render it verbatim.
+  if (v.value !== undefined)
+    return node(
+      't',
+      Array.isArray(v.value) ? v.value.join('') : String(v.value)
+    );
+  // Any other chunk: the constructor name, plus a total rendering of `value`.
+  const ctor = v?.constructor?.name ?? 'unknown';
+  if (v.value !== undefined) return node('x', `${ctor}:${renderSql(v.value)}`);
+  return node('x', ctor);
+}
+
+function node(kind: string, payload: string): string {
+  return `${kind}:${Buffer.byteLength(payload, 'utf8')}:${payload}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -590,17 +652,49 @@ function indexOrderToken(col: any): string {
   return `asc=${orderTok}|nulls=${nullsTok}`;
 }
 
-/** One index column, comparable across dialects. */
-function indexColumnToken(col: any): string {
-  if (typeof col?.name === 'string') {
-    return `${col.name}|${indexOrderToken(col)}`;
-  }
-  // An expression column (`sql\`lower(x)\``) has no `name`: render the chunk.
-  return `expr(${renderSql(col)})`;
+// The ACCESS METHOD (pg `IndexBuilder.config.method`, default `'btree'`). pg's
+// default B-tree IS sqlite's only index kind (sqlite has no access-method
+// concept), so an absent / `'btree'` method normalizes to `default` on both
+// dialects; any other method (`hash`, `gist`, …) renders its name.
+function usingTok(cfg: any): string {
+  const method = cfg?.method;
+  return method === undefined || method === null || method === 'btree'
+    ? 'default'
+    : String(method);
 }
 
-function indexColumnsToken(columns: any[]): string {
-  return (columns ?? []).map(indexColumnToken).join(',');
+// `ON ONLY` (pg `IndexBuilder.config.only`). `.using(method, …)` sets
+// `only = true` upstream (an `only` quirk), so an access-method change ALWAYS
+// moves this slot too. sqlite has no `ON ONLY` concept -> `default`.
+function onlyTok(cfg: any): string {
+  return cfg?.only === true ? 'only' : 'default';
+}
+
+// The OPERATOR CLASS (pg `ExtraConfigColumn.indexConfig.opClass`). Read from
+// the SAME `indexConfig` object as `indexOrderToken`. Absent / null -> the
+// default operator class; otherwise the op-class name. sqlite columns carry no
+// `indexConfig`, so they always normalize to `default`.
+function opclassTok(col: any): string {
+  const opClass = col?.indexConfig?.opClass;
+  return opClass === undefined || opClass === null
+    ? 'default'
+    : String(opClass);
+}
+
+/** One NON-UNIQUE index column, comparable across dialects. */
+function indexColumnToken(col: any, r: (v: any) => string = renderSql): string {
+  if (typeof col?.name === 'string') {
+    return `${col.name}|${indexOrderToken(col)}|opclass=${opclassTok(col)}`;
+  }
+  // An expression column (`sql\`lower(x)\``) has no `name`: render the chunk.
+  return `expr(${r(col)})`;
+}
+
+function indexColumnsToken(
+  columns: any[],
+  r: (v: any) => string = renderSql
+): string {
+  return (columns ?? []).map((c) => indexColumnToken(c, r)).join(',');
 }
 
 /**
@@ -609,19 +703,25 @@ function indexColumnsToken(columns: any[]): string {
  * meaningless here and must NOT be appended: doing so made a column-level
  * `.unique()` and an equivalent table-level unique constraint/index over the
  * same column(s) compare unequal on a `asc=default|nulls=default` suffix that
- * neither rule actually has.
+ * neither rule actually has. The `opclass` slot IS kept (an operator class is
+ * semantic for a unique rule too), so the column token is `<colName>|opclass=<tok>`.
  */
-function uniqueColumnsToken(columns: any[]): string {
+function uniqueColumnsToken(
+  columns: any[],
+  r: (v: any) => string = renderSql
+): string {
   return (columns ?? [])
     .map((c: any) =>
-      typeof c?.name === 'string' ? c.name : `expr(${renderSql(c)})`
+      typeof c?.name === 'string'
+        ? `${c.name}|opclass=${opclassTok(c)}`
+        : `expr(${r(c)})`
     )
     .join(',');
 }
 
-function whereToken(where: any): string {
+function whereToken(where: any, r: (v: any) => string = renderSql): string {
   // A unique CONSTRAINT cannot be partial, so an absent predicate is ''.
-  return where === undefined || where === null ? '' : renderSql(where);
+  return where === undefined || where === null ? '' : r(where);
 }
 
 // The index NAME as a SQL identifier string, or a deterministic placeholder.
@@ -636,15 +736,24 @@ function indexName(name: any): string {
   return typeof name === 'string' && name.length > 0 ? name : '<unnamed-index>';
 }
 
-function uniqueKeys(config: any): Set<string> {
-  // Identity: `name|cols|where=<rendered|''>|nnd=<bool>`. The predicate and
-  // `nullsNotDistinct` are app-visible (a partial unique index on sqlite vs a
-  // full unique constraint on pg accepts different inserts), so they are part
-  // of the identity, not decoration.
+function uniqueKeys(
+  config: any,
+  r: (v: any) => string = renderSql
+): Set<string> {
+  // Identity (unique INDEX):
+  //   `name|cols|where=<rendered>|using=<tok>|only=<tok>|nnd=<bool>`.
+  // Identity (unique CONSTRAINT and column-level `.unique()`):
+  //   `name|cols|where=|using=default|only=default|nnd=<bool>`.
+  // The predicate, `nullsNotDistinct`, the ACCESS METHOD and `ON ONLY` are all
+  // app-visible (a partial / hash / ON-ONLY unique index on one side vs a full
+  // default unique constraint on the other accepts different inserts or loses
+  // ordering), so they are part of the identity, not decoration. A constraint
+  // and a column-level `.unique()` can never be partial / hash / ON-ONLY, so
+  // their `using`/`only` slots are the fixed `default` and `where=` is empty.
   const set = new Set<string>();
   for (const u of config.uniqueConstraints ?? []) {
     set.add(
-      `${u.name}|${uniqueColumnsToken(u.columns)}|where=|nnd=${
+      `${u.name}|${uniqueColumnsToken(u.columns, r)}|where=|using=default|only=default|nnd=${
         u.nullsNotDistinct === true
       }`
     );
@@ -653,10 +762,11 @@ function uniqueKeys(config: any): Set<string> {
     if (i.config.unique === true) {
       set.add(
         `${indexName(i.config.name)}|${uniqueColumnsToken(
-          i.config.columns
-        )}|where=${whereToken(i.config.where)}|nnd=${
-          i.config.nullsNotDistinct === true
-        }`
+          i.config.columns,
+          r
+        )}|where=${whereToken(i.config.where, r)}|using=${usingTok(
+          i.config
+        )}|only=${onlyTok(i.config)}|nnd=${i.config.nullsNotDistinct === true}`
       );
     }
   }
@@ -664,10 +774,12 @@ function uniqueKeys(config: any): Set<string> {
   // a unique index: it sets `isUnique` on the column. Folding it in closes the
   // blind spot where removing `.unique()` from one side left the gate green. It
   // uses the SAME identity shape as the constraint and index branches
-  // (`name|cols|where=|nnd=<bool>`) so that a column-level `.unique()` on one
-  // side and a semantically equivalent table-level unique constraint / unique
-  // index over the same column(s) on the other side compare EQUAL — the gate
-  // compares the RULE, not the FORM.
+  // (`name|cols|where=|using=default|only=default|nnd=<bool>`) so that a
+  // column-level `.unique()` on one side and a semantically equivalent
+  // table-level unique constraint / unique index over the same column(s) on the
+  // other side compare EQUAL — the gate compares the RULE, not the FORM. The
+  // column list goes through `uniqueColumnsToken([c])` (yielding
+  // `<colName>|opclass=default`) so it matches the constraint/index column form.
   //   - the leading name is `column.uniqueName`, NOT the column name. Drizzle
   //     derives `<table>_<column>_unique` for a column-level `.unique()` on BOTH
   //     dialects and the repo names the SAME rule identically on both sides
@@ -679,7 +791,8 @@ function uniqueKeys(config: any): Set<string> {
   //     would otherwise produce `slug|slug|…` vs
   //     `communities_slug_unique|slug|…` — a FALSE POSITIVE on the exact
   //     form-difference this branch exists to absorb.
-  //   - `where=` is empty because a column-level `.unique()` can never be partial.
+  //   - `where=` is empty and `using`/`only` are the fixed `default` because a
+  //     column-level `.unique()` can never be partial, hash, or ON-ONLY.
   //   - the `nnd` slot is read from `column.uniqueType`, which Drizzle copies
   //     from the column builder's `config.uniqueType`
   //     (`drizzle-orm/pg-core/columns/common.js` sets
@@ -697,22 +810,31 @@ function uniqueKeys(config: any): Set<string> {
   for (const c of config.columns ?? []) {
     if (c.isUnique === true) {
       const nnd = c.uniqueType === 'not distinct';
-      set.add(`${c.uniqueName}|${c.name}|where=|nnd=${nnd}`);
+      set.add(
+        `${c.uniqueName}|${uniqueColumnsToken([c], r)}|where=|using=default|only=default|nnd=${nnd}`
+      );
     }
   }
   return set;
 }
 
-function nonUniqueIndexes(config: any): Set<string> {
-  // Identity: `name|cols|where=<rendered>` — a differing predicate on a plain
-  // index is just as invisible without it.
+function nonUniqueIndexes(
+  config: any,
+  r: (v: any) => string = renderSql
+): Set<string> {
+  // Identity: `name|cols|where=<rendered>|using=<tok>|only=<tok>` — a differing
+  // predicate, ACCESS METHOD or `ON ONLY` on a plain index is just as invisible
+  // without it (a hash index loses B-tree ordering/range capability).
   const set = new Set<string>();
   for (const i of config.indexes ?? []) {
     if (i.config.unique !== true) {
       set.add(
         `${indexName(i.config.name)}|${indexColumnsToken(
-          i.config.columns
-        )}|where=${whereToken(i.config.where)}`
+          i.config.columns,
+          r
+        )}|where=${whereToken(i.config.where, r)}|using=${usingTok(
+          i.config
+        )}|only=${onlyTok(i.config)}`
       );
     }
   }
@@ -787,14 +909,17 @@ function foreignKeys(config: any): Set<string> {
   return set;
 }
 
-function checkKeys(config: any): Set<string> {
+function checkKeys(
+  config: any,
+  r: (v: any) => string = renderSql
+): Set<string> {
   // Identity: `<name>|<rendered expression>`. Comparing the NAME alone would let
   // two different expressions sharing a name pass. The expression is rendered
   // through the dialect-agnostic chunk renderer (column chunks render by SQL
   // NAME), so the same logical predicate compares equal across dialects.
   const set = new Set<string>();
   for (const c of config.checks ?? []) {
-    set.add(`${c.name}|${renderSql(c.value)}`);
+    set.add(`${c.name}|${r(c.value)}`);
   }
   return set;
 }
@@ -910,11 +1035,14 @@ function rlsEnabled(
 // surfaces are stated here WITH the reason and the verified current state.
 // These are documentation only: NO comparison is implemented for any of them.
 //
-// 1. Index `using` METHOD (btree / hash / gin / gist ...).
-//    Performance only: the method changes HOW an index is stored and searched,
-//    not WHAT it enforces (uniqueness, column ordering) nor what the app
-//    receives. Verified today: 0 indexes in the whole schema set `using`
-//    (pg and sqlite configs both report `config.using === undefined`).
+// 1. Index `concurrently` (creation timing) and `with` (storage parameters).
+//    These are pg-ONLY index attributes with no SQLite/D1 equivalent. They are
+//    NOT in the index identity (the identity carries name, columns, predicate,
+//    access method, `ON ONLY` and operator class — the app-visible rule). This
+//    limitation is currently VACUOUS: R15.5 asserts the live schema has ZERO
+//    non-default `concurrently` / `with` values, so no real index depends on it.
+//    (The access METHOD and operator class — previously listed here as out of
+//    scope — ARE now compared: see `usingTok` / `opclassTok` and R15.3 / R15.4.)
 //
 // 2. COLUMN-LEVEL `check()` constraints (Drizzle's per-column check, as
 //    opposed to a table-level `check()`).
@@ -1502,12 +1630,15 @@ const timestampDefaultRule = (drift: Drift): boolean => {
 
 // Exactly the four themes indexes the `themes.indexes` reason names. A fifth
 // pg-only themes index must FAIL the gate, not be silently accepted.
-// Keys carry the NEW identity format: `name|cols|where=<rendered>`.
+// Keys carry the NEW identity format:
+//   `name|cols|where=<rendered>|using=<tok>|only=<tok>` with each column
+//   `<colName>|asc=<tok>|nulls=<tok>|opclass=<tok>`. All four are default
+//   b-tree, no predicate, default op-class, no ON ONLY.
 const THEMES_INDEX_KEYS = new Set<string>([
-  'themes.index.idx_themes_community_id|community_id|asc=default|nulls=default|where=',
-  'themes.index.idx_themes_active|active|asc=default|nulls=default|where=',
-  'themes.index.idx_themes_name|name|asc=default|nulls=default|where=',
-  'themes.index.idx_themes_community_active|community_id|asc=default|nulls=default,active|asc=default|nulls=default|where=',
+  'themes.index.idx_themes_community_id|community_id|asc=default|nulls=default|opclass=default|where=|using=default|only=default',
+  'themes.index.idx_themes_active|active|asc=default|nulls=default|opclass=default|where=|using=default|only=default',
+  'themes.index.idx_themes_name|name|asc=default|nulls=default|opclass=default|where=|using=default|only=default',
+  'themes.index.idx_themes_community_active|community_id|asc=default|nulls=default|opclass=default,active|asc=default|nulls=default|opclass=default|where=|using=default|only=default',
 ]);
 
 // Exactly the five UUID columns whose pg type is `uuid` and sqlite type is
@@ -1988,37 +2119,37 @@ const EXPECTED_DEFAULT_GENERATORS: {
 }[] = [
   {
     col: 'attachments.created_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'auditEntries.created_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'communities.created_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'communities.updated_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'communityMapConfigs.created_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'communityMapConfigs.updated_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'externalMediaLinks.created_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
@@ -2028,7 +2159,7 @@ const EXPECTED_DEFAULT_GENERATORS: {
   },
   {
     col: 'files.id',
-    pg: { db: 'sqlExpr:gen_random_uuid()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:17:gen_random_uuid()', app: 'none' },
     sqlite: { db: 'none', app: 'app:uuid-v4-weak' },
   },
   {
@@ -2038,72 +2169,72 @@ const EXPECTED_DEFAULT_GENERATORS: {
   },
   {
     col: 'places.created_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'places.updated_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'speakers.created_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'speakers.updated_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'stories.created_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'stories.updated_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'storyPlaces.created_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'storyPlaces.updated_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'storySpeakers.created_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'storySpeakers.updated_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'themes.created_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'themes.updated_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'users.created_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
   {
     col: 'users.updated_at',
-    pg: { db: 'sqlExpr:now()', app: 'none' },
+    pg: { db: 'sqlExpr:q:q:t:5:now()', app: 'none' },
     sqlite: { db: 'none', app: 'app:now' },
   },
 ];
@@ -3016,7 +3147,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       drifts.some(
         (d) =>
-          d.key === 'neg.index.neg_idx_a|a|asc=default|nulls=default|where=' &&
+          d.key ===
+            'neg.index.neg_idx_a|a|asc=default|nulls=default|opclass=default|where=|using=default|only=default' &&
           /pg=present sqlite=<missing>/.test(d.line)
       )
     ).toBe(true);
@@ -3074,7 +3206,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       drifts.some(
         (d) =>
-          d.key === `neg.check.neg_ck_a_check|«a» in ('x')` &&
+          d.key === `neg.check.neg_ck_a_check|q:q:t:0:,c:1:a,t:9: in ('x')` &&
           /pg=present sqlite=<missing>/.test(d.line)
       )
     ).toBe(true);
@@ -3307,7 +3439,9 @@ describe('schema dialect parity comparator (negative controls)', () => {
       drifts.some(
         (d) =>
           d.key === 'neg.b.generated' &&
-          /pg=expr:sqlExpr:'x';type:always;mode:stored sqlite=none/.test(d.line)
+          /pg=expr:sqlExpr:q:q:t:3:'x';type:always;mode:stored sqlite=none/.test(
+            d.line
+          )
       )
     ).toBe(true);
   });
@@ -3353,8 +3487,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
     // The `themes.indexes` entry names exactly four indexes. A fifth pg-only
     // index must NOT be matched by it.
     const fifthDrift: Drift = {
-      key: 'themes.index.idx_themes_created_at|created_at|asc=default|nulls=default|where=',
-      line: '[SCHEMA DRIFT] themes.index.idx_themes_created_at|created_at|asc=default|nulls=default|where=: pg=present sqlite=<missing>',
+      key: 'themes.index.idx_themes_created_at|created_at|asc=default|nulls=default|opclass=default|where=|using=default|only=default',
+      line: '[SCHEMA DRIFT] themes.index.idx_themes_created_at|created_at|asc=default|nulls=default|opclass=default|where=|using=default|only=default: pg=present sqlite=<missing>',
     };
     const themesEntry = KNOWN_DIFFERENCES.find(
       (k) => k.id === 'themes.indexes'
@@ -3396,7 +3530,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     const fifth = drifts.find(
       (d) =>
         d.key ===
-        'themes.index.idx_themes_created_at|created_at|asc=default|nulls=default|where='
+        'themes.index.idx_themes_created_at|created_at|asc=default|nulls=default|opclass=default|where=|using=default|only=default'
     );
     expect(fifth).toBeDefined();
     expect(themesEntry.match(fifth!)).toBe(false);
@@ -3433,8 +3567,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
       (k) => k.id === 'themes.indexes'
     )!;
     const reversed: Drift = {
-      key: 'themes.index.idx_themes_active|active|asc=default|nulls=default|where=',
-      line: '[SCHEMA DRIFT] themes.index.idx_themes_active|active|asc=default|nulls=default|where=: pg=<missing> sqlite=present',
+      key: 'themes.index.idx_themes_active|active|asc=default|nulls=default|opclass=default|where=|using=default|only=default',
+      line: '[SCHEMA DRIFT] themes.index.idx_themes_active|active|asc=default|nulls=default|opclass=default|where=|using=default|only=default: pg=<missing> sqlite=present',
     };
     expect(themesEntry.match(reversed)).toBe(false);
     // And no allowlist entry at all may claim the reversed gap.
@@ -3875,7 +4009,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
       const pgColU = (pc.columns as any[]).filter((c) => c.isUnique === true);
       const liteColU = (lc.columns as any[]).filter((c) => c.isUnique === true);
       for (const c of pgColU) {
-        const key = `${c.uniqueName}|${c.name}|where=|nnd=false`;
+        const key = `${c.uniqueName}|${c.name}|opclass=default|where=|using=default|only=default|nnd=false`;
         expect(pgU.has(key)).toBe(true);
         expect(liteU.has(key)).toBe(true);
         // The two dialects derive the SAME uniqueName for this column.
@@ -3953,8 +4087,12 @@ describe('schema dialect parity comparator (negative controls)', () => {
     const lc = sqliteTableConfig(lite);
     expect((pc.columns[0] as any).uniqueType).toBeUndefined();
     expect((lc.columns[0] as any).uniqueType).toBeUndefined();
-    expect([...uniqueKeys(pc)]).toEqual(['neg_uq_ord|a|where=|nnd=false']);
-    expect([...uniqueKeys(lc)]).toEqual(['neg_uq_ord|a|where=|nnd=false']);
+    expect([...uniqueKeys(pc)]).toEqual([
+      'neg_uq_ord|a|opclass=default|where=|using=default|only=default|nnd=false',
+    ]);
+    expect([...uniqueKeys(lc)]).toEqual([
+      'neg_uq_ord|a|opclass=default|where=|using=default|only=default|nnd=false',
+    ]);
     expect(
       comparePair('neg', pc, lc).filter((d) => d.key.startsWith('neg.unique.'))
     ).toEqual([]);
@@ -4009,12 +4147,15 @@ describe('schema dialect parity comparator (negative controls)', () => {
     //   sqlite: a TABLE-level `sqliteUnique('communities_slug_unique').on(t.slug)`
     // The leading name slot is `column.uniqueName`, which Drizzle derives as
     // `<table>_<column>_unique` on BOTH dialects, so both tokens are exactly
-    // `communities_slug_unique|slug|where=|nnd=false` and nothing drifts.
+    // `communities_slug_unique|slug|opclass=default|where=|using=default|only=default|nnd=false`
+    // and nothing drifts.
     //
     // This is the control the PREVIOUS commit failed: with the leading slot set
-    // to the COLUMN NAME (`c.name`) the pg token was `slug|slug|where=|nnd=false`
+    // to the COLUMN NAME (`c.name`) the pg token was
+    // `slug|slug|opclass=default|where=|using=default|only=default|nnd=false`
     // while the sqlite token was
-    // `communities_slug_unique|slug|where=|nnd=false` — a FALSE POSITIVE, i.e.
+    // `communities_slug_unique|slug|opclass=default|where=|using=default|only=default|nnd=false`
+    // — a FALSE POSITIVE, i.e.
     // exactly the form-difference this branch exists to absorb. The old control
     // only passed because it named the column `a` AND the constraint `a`.
     // NOTE: a sqlite table-level `unique()` does NOT set the column's `isUnique`
@@ -4029,7 +4170,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
     );
     const pc = pgTableConfig(pg);
     const lc = sqliteTableConfig(lite);
-    const expected = 'communities_slug_unique|slug|where=|nnd=false';
+    const expected =
+      'communities_slug_unique|slug|opclass=default|where=|using=default|only=default|nnd=false';
     expect([...uniqueKeys(pc)]).toEqual([expected]);
     expect([...uniqueKeys(lc)]).toEqual([expected]);
     expect(
@@ -4042,14 +4184,16 @@ describe('schema dialect parity comparator (negative controls)', () => {
     // a column-level `.unique()` with NO explicit name on a column `slug` in a
     // table `x`; the sqlite side is the table-level equivalent. Drizzle derives
     // `x_slug_unique` on both, so both tokens are exactly
-    // `x_slug_unique|slug|where=|nnd=false` and nothing drifts.
+    // `x_slug_unique|slug|opclass=default|where=|using=default|only=default|nnd=false`
+    // and nothing drifts.
     const pg = pgTable('x', { slug: pgText('slug').unique() });
     const lite = sqliteTable('x', { slug: sqliteText('slug') }, (t) => [
       sqliteUnique('x_slug_unique').on(t.slug),
     ]);
     const pc = pgTableConfig(pg);
     const lc = sqliteTableConfig(lite);
-    const expected = 'x_slug_unique|slug|where=|nnd=false';
+    const expected =
+      'x_slug_unique|slug|opclass=default|where=|using=default|only=default|nnd=false';
     expect([...uniqueKeys(pc)]).toEqual([expected]);
     expect([...uniqueKeys(lc)]).toEqual([expected]);
     expect(
@@ -4166,8 +4310,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
     // predicate, same `nnd=false`.
     const keys = hit.map((d) => d.key.split('.unique.')[1]).sort();
     expect(keys).toEqual([
-      'name_a|slug|where=|nnd=false',
-      'name_b|slug|where=|nnd=false',
+      'name_a|slug|opclass=default|where=|using=default|only=default|nnd=false',
+      'name_b|slug|opclass=default|where=|using=default|only=default|nnd=false',
     ]);
   });
 
@@ -4286,13 +4430,15 @@ describe('schema dialect parity comparator (negative controls)', () => {
     // The pg side has an empty predicate; the sqlite side carries one.
     expect(
       hit.some(
-        (d) => d.key.includes('where=|nnd=false') && /pg=present/.test(d.line)
+        (d) =>
+          d.key.includes('where=|using=default|only=default|nnd=false') &&
+          /pg=present/.test(d.line)
       )
     ).toBe(true);
     expect(
       hit.some(
         (d) =>
-          d.key.includes('where=«a» is not null') &&
+          d.key.includes('where=q:q:t:0:,c:1:a,t:12: is not null') &&
           /sqlite=present/.test(d.line)
       )
     ).toBe(true);
@@ -4366,8 +4512,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
     );
     const hit = drifts.filter((d) => d.key.startsWith('neg.check.'));
     expect(hit.length).toBe(2);
-    expect(hit.some((d) => d.key.includes('«a» in'))).toBe(true);
-    expect(hit.some((d) => d.key.includes('«b» in'))).toBe(true);
+    expect(hit.some((d) => d.key.includes('c:1:a,t:9: in'))).toBe(true);
+    expect(hit.some((d) => d.key.includes('c:1:b,t:9: in'))).toBe(true);
   });
 
   it('item 3: all 30 real CHECKs still compare equal today', () => {
@@ -4461,15 +4607,15 @@ describe('schema dialect parity comparator (negative controls)', () => {
       indexColumnToken(
         (pgTableConfig(pgDefault).indexes[0] as any).config.columns[0]
       )
-    ).toBe('a|asc=default|nulls=default');
+    ).toBe('a|asc=default|nulls=default|opclass=default');
     expect(
       indexColumnToken((pgTableConfig(pg).indexes[0] as any).config.columns[0])
-    ).toBe('a|asc=default|nulls=first');
+    ).toBe('a|asc=default|nulls=first|opclass=default');
     expect(
       indexColumnToken(
         (sqliteTableConfig(lite).indexes[0] as any).config.columns[0]
       )
-    ).toBe('a|asc=default|nulls=default');
+    ).toBe('a|asc=default|nulls=default|opclass=default');
     const drifts = comparePair(
       'neg',
       pgTableConfig(pg),
@@ -4503,8 +4649,12 @@ describe('schema dialect parity comparator (negative controls)', () => {
     );
     const hit = drifts.filter((d) => d.key.startsWith('neg.index.'));
     expect(hit.length).toBe(2);
-    expect(hit.some((d) => d.key.includes('lower(«a»)'))).toBe(true);
-    expect(hit.some((d) => d.key.includes('upper(«a»)'))).toBe(true);
+    expect(
+      hit.some((d) => d.key.includes('expr(q:q:t:6:lower(,c:1:a,t:1:)'))
+    ).toBe(true);
+    expect(
+      hit.some((d) => d.key.includes('expr(q:q:t:6:upper(,c:1:a,t:1:)'))
+    ).toBe(true);
     // The old `name|undefined` collision is gone: neither key renders undefined.
     expect(hit.some((d) => d.key.includes('undefined'))).toBe(false);
   });
@@ -5173,13 +5323,13 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     });
     const liteCol = sqliteTableConfig(lite).columns[0] as any;
     expect(defaultShape(liteCol)).toBe('sqlExpr');
-    expect(defaultGenerator(liteCol)).toBe('sqlExpr:now()');
+    expect(defaultGenerator(liteCol)).toBe('sqlExpr:q:q:t:5:now()');
 
     const pgNow = pgTable('a_expr_pg', {
       a: pgText('a').default(sql`now()`),
     });
     const pgNowCol = pgTableConfig(pgNow).columns[0] as any;
-    expect(defaultGenerator(pgNowCol)).toBe('sqlExpr:now()');
+    expect(defaultGenerator(pgNowCol)).toBe('sqlExpr:q:q:t:5:now()');
 
     const pgBad = pgTable('a_expr_bad', {
       a: pgText('a').default(sql`TIMESTAMP '2000-01-01 00:00:00'`),
@@ -5187,7 +5337,7 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     const pgBadCol = pgTableConfig(pgBad).columns[0] as any;
     // The identity DIFFERS from the now() baseline — the pin would reject it.
     expect(defaultGenerator(pgBadCol)).toBe(
-      "sqlExpr:TIMESTAMP '2000-01-01 00:00:00'"
+      "sqlExpr:q:q:t:31:TIMESTAMP '2000-01-01 00:00:00'"
     );
     expect(defaultGenerator(pgBadCol)).not.toBe(defaultGenerator(pgNowCol));
   });
@@ -5268,7 +5418,7 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     expect(exprHit.length).toBe(1);
     expect(exprHit[0].key).toBe('a_diff_expr.a.defaultExpr');
     expect(exprHit[0].line).toBe(
-      '[SCHEMA DRIFT] a_diff_expr.a.defaultExpr: pg=db=sqlExpr:now();app=none sqlite=db=sqlExpr:CURRENT_TIMESTAMP;app=none'
+      '[SCHEMA DRIFT] a_diff_expr.a.defaultExpr: pg=db=sqlExpr:q:q:t:5:now();app=none sqlite=db=sqlExpr:q:q:t:17:CURRENT_TIMESTAMP;app=none'
     );
 
     // Repeat for app -> .defaultFn.
@@ -5309,12 +5459,15 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     const observed = observedDefaultGenerators();
     const usersCreated = observed.find((e) => e.col === 'users.created_at');
     expect(usersCreated).toBeDefined();
-    expect(usersCreated!.pg).toEqual({ db: 'sqlExpr:now()', app: 'none' });
+    expect(usersCreated!.pg).toEqual({
+      db: 'sqlExpr:q:q:t:5:now()',
+      app: 'none',
+    });
     expect(usersCreated!.sqlite).toEqual({ db: 'none', app: 'app:now' });
     const filesId = observed.find((e) => e.col === 'files.id');
     expect(filesId).toBeDefined();
     expect(filesId!.pg).toEqual({
-      db: 'sqlExpr:gen_random_uuid()',
+      db: 'sqlExpr:q:q:t:17:gen_random_uuid()',
       app: 'none',
     });
     expect(filesId!.sqlite).toEqual({
@@ -5355,7 +5508,7 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
 
   it('A.10 (A4.2): a synthetic dual default is detected (facets + .dualDefault drift)', () => {
     // Control A4.2 — a synthetic SQLite column with BOTH `.$defaultFn` and
-    // `.default(sql\`0\`)`: facets must be { db: 'sqlExpr:0', app: 'app:now' }
+    // `.default(sql\`0\`)`: facets must be { db: 'sqlExpr:q:q:t:1:0', app: 'app:now' }
     // and the comparator must emit a `.dualDefault` drift for it.
     const lite = sqliteTable('a_dual', {
       a: sqliteText('a')
@@ -5363,7 +5516,10 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
         .default(sql`0`),
     });
     const col = sqliteTableConfig(lite).columns[0] as any;
-    expect(defaultFacets(col)).toEqual({ db: 'sqlExpr:0', app: 'app:now' });
+    expect(defaultFacets(col)).toEqual({
+      db: 'sqlExpr:q:q:t:1:0',
+      app: 'app:now',
+    });
     // Primary shape is STILL `app` (the masking the facets fix).
     expect(defaultShape(col)).toBe('app');
 
@@ -5451,14 +5607,14 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     expect(defaultFacets(appOnlyCol)).not.toEqual(defaultFacets(dualCol));
     expect(defaultFacets(appOnlyCol)).toEqual({ db: 'none', app: 'app:now' });
     expect(defaultFacets(dualCol)).toEqual({
-      db: 'sqlExpr:0',
+      db: 'sqlExpr:q:q:t:1:0',
       app: 'app:now',
     });
   });
 
   it('A.14 (A4.8): a changed db facet is rejected (structured identity differs)', () => {
-    // Control A4.8 — same column with `sqlExpr:now()` vs
-    // `sqlExpr:now() + interval '1 day'` -> different structured identities.
+    // Control A4.8 — same column with `sqlExpr:q:q:t:5:now()` vs
+    // `sqlExpr:q:q:t:24:now() + interval '1 day'` -> different structured identities.
     const nowCol = sqliteTableConfig(
       sqliteTable('a_dbfacet', { a: sqliteText('a').default(sql`now()`) })
     ).columns[0] as any;
@@ -5467,8 +5623,10 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
         a: sqliteText('a').default(sql`now() + interval '1 day'`),
       })
     ).columns[0] as any;
-    expect(defaultFacets(nowCol).db).toBe('sqlExpr:now()');
-    expect(defaultFacets(plusCol).db).toBe("sqlExpr:now() + interval '1 day'");
+    expect(defaultFacets(nowCol).db).toBe('sqlExpr:q:q:t:5:now()');
+    expect(defaultFacets(plusCol).db).toBe(
+      "sqlExpr:q:q:t:24:now() + interval '1 day'"
+    );
     expect(defaultFacets(nowCol)).not.toEqual(defaultFacets(plusCol));
   });
 
@@ -5523,47 +5681,75 @@ const EXPECTED_PARTIAL_PREDICATES: string[] = [
   '«reset_password_token» IS NOT NULL',
 ];
 
-describe('schema dialect parity structural SQL renderer (#192 round 12)', () => {
-  it('B.1: the real schema identity sets are IDENTICAL under the old and new renderer', () => {
-    // Control 1 — for every table pair, the unique/index/check identity sets
-    // computed with the NEW renderer equal those the OLD renderer produced.
-    // (The OLD renderer is reimplemented locally as `renderSqlOld` above.)
-    const eqSet = (a: Set<string>, b: Set<string>) =>
-      a.size === b.size && [...a].every((x) => b.has(x));
-    // uniqueKeys/nonUniqueIndexes use renderSql internally; recompute index/check
-    // with each renderer explicitly.
-    let changed = 0;
-    for (const [, { pg, sqlite }] of realPairs()) {
-      if (!pg || !sqlite) continue;
-      for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
-        const newChk = new Set<string>();
-        const oldChk = new Set<string>();
-        for (const c of cfg.checks ?? []) {
-          newChk.add(`${c.name}|${renderSql(c.value)}`);
-          oldChk.add(`${c.name}|${renderSqlOld(c.value)}`);
-        }
-        if (!eqSet(newChk, oldChk)) changed++;
-        // index where-predicates
-        const newIdx = new Set<string>();
-        const oldIdx = new Set<string>();
-        for (const i of cfg.indexes ?? []) {
-          const w = i.config.where;
-          newIdx.add(`${i.config.name}|${w == null ? '' : renderSql(w)}`);
-          oldIdx.add(`${i.config.name}|${w == null ? '' : renderSqlOld(w)}`);
-        }
-        if (!eqSet(newIdx, oldIdx)) changed++;
-      }
+// Compute, for every real table pair and every identity surface (unique /
+// index / check), the OLD (renderSqlOld) and NEW (renderSql) pg-vs-sqlite
+// equality VERDICT, plus whether framing SPLIT any set (newSet.size >=
+// oldSet.size must hold; a split is a size increase, never a merge). Shared by
+// the redefined B.1 / B.15 and by R15.6.
+function framingVerdicts(): {
+  changedVerdicts: number;
+  splitViolations: string[];
+} {
+  const eqSet = (a: Set<string>, b: Set<string>) =>
+    a.size === b.size && [...a].every((x) => b.has(x));
+  let changedVerdicts = 0;
+  const splitViolations: string[] = [];
+  for (const [base, { pg, sqlite }] of realPairs()) {
+    if (!pg || !sqlite) continue;
+    const pc = pgTableConfig(pg);
+    const lc = sqliteTableConfig(sqlite);
+    const surfaces: [string, (c: any, r: (v: any) => string) => Set<string>][] =
+      [
+        ['unique', uniqueKeys],
+        ['index', nonUniqueIndexes],
+        ['check', checkKeys],
+      ];
+    for (const [name, build] of surfaces) {
+      const pgOld = build(pc, renderSqlOld);
+      const pgNew = build(pc, renderSql);
+      const liteOld = build(lc, renderSqlOld);
+      const liteNew = build(lc, renderSql);
+      if (eqSet(pgOld, liteOld) !== eqSet(pgNew, liteNew)) changedVerdicts++;
+      if (pgNew.size < pgOld.size)
+        splitViolations.push(`${base}.${name}.pg ${pgOld.size}->${pgNew.size}`);
+      if (liteNew.size < liteOld.size)
+        splitViolations.push(
+          `${base}.${name}.sqlite ${liteOld.size}->${liteNew.size}`
+        );
     }
-    expect(changed).toBe(0);
+  }
+  return { changedVerdicts, splitViolations };
+}
+
+describe('schema dialect parity structural SQL renderer (#192 round 12)', () => {
+  it('B.1: framing changes NO live pg-vs-sqlite verdict and can only SPLIT (never merge)', () => {
+    // Control 1 (REDEFINED, Round 15) — the framed renderer necessarily changes
+    // the identity STRINGS, so comparing raw strings is meaningless. Instead:
+    //   - for every real table pair and every identity surface (unique / index /
+    //     check), compute the OLD (renderSqlOld) and NEW (renderSql) pg-vs-sqlite
+    //     equality VERDICT and require 0 changed verdicts;
+    //   - assert the framing can only SPLIT, never merge: for every surface and
+    //     side, newSet.size >= oldSet.size.
+    // A live split does NOT occur (the live schema has no colliding predicates —
+    // 0 Param / 0 array chunks, see B.7 / B.14); the split case is covered by the
+    // synthetic controls R15.1 / R15.2.
+    const { changedVerdicts, splitViolations } = framingVerdicts();
+    expect(changedVerdicts).toBe(0);
+    expect(splitViolations).toEqual([]);
     // And the comparator's set surfaces (unique/index/check) are unchanged:
     // the live drift count stays 41 (asserted by the main gate).
     expect(collectRealDrifts().length).toBe(41);
   });
 
-  it('B.2: the 9 real partial-index predicates render EXACTLY the pinned strings and compare EQUAL', () => {
+  it('B.2: the 9 real partial-index predicates render EXACTLY the pinned readable strings and compare EQUAL', () => {
     // Control 2 — keep the existing "9 real partial indexes compare equal"
-    // control AND pin the 9 expected rendered strings.
-    const rendered: string[] = [];
+    // control AND pin the 9 expected READABLE strings (via `formatSql`); also
+    // assert the 9 FRAMED index identities (name + framed predicate, via
+    // `renderSql`) are pairwise DISTINCT. (Two real predicates share the same
+    // readable text `«state» = 'notice'` but live on DIFFERENT indexes, so the
+    // framed identity includes the index name to stay distinct.)
+    const readable: string[] = [];
+    const framed: string[] = [];
     for (const [, { pg, sqlite }] of realPairs()) {
       if (!pg || !sqlite) continue;
       const pc = pgTableConfig(pg);
@@ -5571,7 +5757,8 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
       const liteIdx = lc.indexes ?? [];
       for (const i of pc.indexes ?? []) {
         if (i.config.where) {
-          rendered.push(renderSql(i.config.where));
+          readable.push(formatSql(i.config.where));
+          framed.push(`${i.config.name}|${renderSql(i.config.where)}`);
           const key = `${i.config.name}|${indexColumnsToken(
             i.config.columns
           )}|where=${whereToken(i.config.where)}`;
@@ -5586,10 +5773,13 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
         }
       }
     }
-    expect(rendered.length).toBe(9);
-    expect([...rendered].sort()).toEqual(
+    expect(readable.length).toBe(9);
+    expect([...readable].sort()).toEqual(
       [...EXPECTED_PARTIAL_PREDICATES].sort()
     );
+    // The 9 FRAMED index identities are pairwise distinct (no two real partial
+    // indexes collide under framing).
+    expect(new Set(framed).size).toBe(9);
   });
 
   it('B.3: array element boundaries are preserved (one comma-element vs two elements differ)', () => {
@@ -5599,9 +5789,20 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const col = pgTableConfig(pg).columns[0];
     const one = renderSql(sql`${col} in ${['standard, device']}`);
     const two = renderSql(sql`${col} in ${['standard', 'device']}`);
-    expect(one).toBe('«kind» in [20:str:standard, device]');
-    expect(two).toBe('«kind» in [12:str:standard|10:str:device]');
+    expect(one).toBe(
+      'q:q:t:0:,c:4:kind,t:4: in ,l:21:s:16:standard, device,t:0:'
+    );
+    expect(two).toBe(
+      'q:q:t:0:,c:4:kind,t:4: in ,l:23:s:8:standard,s:6:device,t:0:'
+    );
     expect(one).not.toBe(two);
+    // The READABLE formatting path pins the pre-Round-15 strings.
+    expect(formatSql(sql`${col} in ${['standard, device']}`)).toBe(
+      '«kind» in [20:str:standard, device]'
+    );
+    expect(formatSql(sql`${col} in ${['standard', 'device']}`)).toBe(
+      '«kind» in [12:str:standard|10:str:device]'
+    );
     // The OLD renderer collapsed them (both '«kind» in standard, device').
     expect(renderSqlOld(sql`${col} in ${['standard, device']}`)).toBe(
       renderSqlOld(sql`${col} in ${['standard', 'device']}`)
@@ -5618,14 +5819,20 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const strParam = renderSql(sql`${col} = ${'1'}`);
     const boolParam = renderSql(sql`${col} = ${true}`);
     const litTrue = renderSql(sql`${col} = true`);
-    expect(numParam).toBe('«kind» = num:1');
-    expect(litOne).toBe('«kind» = 1');
-    expect(strParam).toBe('«kind» = str:1');
-    expect(boolParam).toBe('«kind» = bool:true');
-    expect(litTrue).toBe('«kind» = true');
+    expect(numParam).toBe('q:q:t:0:,c:4:kind,t:3: = ,n:1:1,t:0:');
+    expect(litOne).toBe('q:q:t:0:,c:4:kind,t:4: = 1');
+    expect(strParam).toBe('q:q:t:0:,c:4:kind,t:3: = ,s:1:1,t:0:');
+    expect(boolParam).toBe('q:q:t:0:,c:4:kind,t:3: = ,b:4:true,t:0:');
+    expect(litTrue).toBe('q:q:t:0:,c:4:kind,t:7: = true');
     expect(numParam).not.toBe(litOne);
     expect(numParam).not.toBe(strParam);
     expect(boolParam).not.toBe(litTrue);
+    // The READABLE formatting path pins the pre-Round-15 strings.
+    expect(formatSql(sql`${col} = ${1}`)).toBe('«kind» = num:1');
+    expect(formatSql(sql`${col} = 1`)).toBe('«kind» = 1');
+    expect(formatSql(sql`${col} = ${'1'}`)).toBe('«kind» = str:1');
+    expect(formatSql(sql`${col} = ${true}`)).toBe('«kind» = bool:true');
+    expect(formatSql(sql`${col} = true`)).toBe('«kind» = true');
     // The OLD renderer collapsed the number/string/bool params into the literal.
     expect(renderSqlOld(sql`${col} = ${1}`)).toBe(
       renderSqlOld(sql`${col} = 1`)
@@ -5673,12 +5880,12 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
       d.key.startsWith('b_mismatch_param.check.')
     );
     expect(hit.length).toBe(2); // pg variant + sqlite variant (set difference)
-    // The pg identity carries num:1, the sqlite identity str:1.
+    // The pg identity carries n:1:1, the sqlite identity s:1:1.
     expect(
-      hit.some((d) => d.key.includes('num:1') && /pg=present/.test(d.line))
+      hit.some((d) => d.key.includes('n:1:1') && /pg=present/.test(d.line))
     ).toBe(true);
     expect(
-      hit.some((d) => d.key.includes('str:1') && /sqlite=present/.test(d.line))
+      hit.some((d) => d.key.includes('s:1:1') && /sqlite=present/.test(d.line))
     ).toBe(true);
   });
 
@@ -5728,11 +5935,11 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     expect(() => renderSql(sql`x`)).not.toThrow();
     expect(() => renderSql(new Param(1))).not.toThrow();
     // Spot-check a couple of the total values.
-    expect(renderSql(undefined)).toBe('');
-    expect(renderSql(null)).toBe('');
-    expect(renderSql(0)).toBe('num:0');
-    expect(renderSql('')).toBe('str:');
-    expect(renderSql([])).toBe('[]');
+    expect(renderSql(undefined)).toBe('q:z:0:');
+    expect(renderSql(null)).toBe('q:z:0:');
+    expect(renderSql(0)).toBe('q:n:1:0');
+    expect(renderSql('')).toBe('q:s:0:');
+    expect(renderSql([])).toBe('q:l:0:');
   });
 
   it('B.9 (B3.1): a delimiter-bearing array element is distinguished from two elements', () => {
@@ -5743,9 +5950,20 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const col = pgTableConfig(pg).columns[0];
     const one = renderSql(sql`${col} in ${['withdrawal|str:erasure']}`);
     const two = renderSql(sql`${col} in ${['withdrawal', 'erasure']}`);
-    expect(one).toBe('«kind» in [26:str:withdrawal|str:erasure]');
-    expect(two).toBe('«kind» in [14:str:withdrawal|11:str:erasure]');
+    expect(one).toBe(
+      'q:q:t:0:,c:4:kind,t:4: in ,l:27:s:22:withdrawal|str:erasure,t:0:'
+    );
+    expect(two).toBe(
+      'q:q:t:0:,c:4:kind,t:4: in ,l:27:s:10:withdrawal,s:7:erasure,t:0:'
+    );
     expect(one).not.toBe(two);
+    // The READABLE formatting path pins the pre-Round-15 strings.
+    expect(formatSql(sql`${col} in ${['withdrawal|str:erasure']}`)).toBe(
+      '«kind» in [26:str:withdrawal|str:erasure]'
+    );
+    expect(formatSql(sql`${col} in ${['withdrawal', 'erasure']}`)).toBe(
+      '«kind» in [14:str:withdrawal|11:str:erasure]'
+    );
     // The Round-12 renderer (elements joined with `|`, each `str:<value>`)
     // COLLAPSED both to `[str:withdrawal|str:erasure]` — the blind spot this
     // length-prefixing closes. (The pre-structural `renderSqlOld` joined with
@@ -5778,8 +5996,12 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const two = renderSql(
       sql`${col} in ${['withdrawal', 'erasure']}`.inlineParams()
     );
-    expect(one).toBe('«kind» in [26:str:withdrawal|str:erasure]');
-    expect(two).toBe('«kind» in [14:str:withdrawal|11:str:erasure]');
+    expect(one).toBe(
+      'q:q:t:0:,c:4:kind,t:4: in ,l:27:s:22:withdrawal|str:erasure,t:0:'
+    );
+    expect(two).toBe(
+      'q:q:t:0:,c:4:kind,t:4: in ,l:27:s:10:withdrawal,s:7:erasure,t:0:'
+    );
     expect(one).not.toBe(two);
   });
 
@@ -5790,10 +6012,16 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const col = pgTableConfig(pg).columns[0];
     const p = new Param('raw', { mapToDriverValue: () => 'MAPPED(raw)' });
     const rendered = renderSql(sql`${col} = ${p}`);
-    expect(rendered).toBe('«a» = param:string:MAPPED(raw)');
+    expect(rendered).toBe(
+      'q:q:t:0:,c:1:a,t:3: = ,p:18:string:MAPPED(raw),t:0:'
+    );
     expect(rendered).toContain('MAPPED(raw)');
     // The raw value 'raw' must not appear as the rendered value.
-    expect(rendered).not.toContain('param:string:raw');
+    expect(rendered).not.toContain('p:string:raw');
+    // The READABLE formatting path still renders the readable value.
+    expect(formatSql(sql`${col} = ${p}`)).toBe(
+      '«a» = param:string:MAPPED(raw)'
+    );
   });
 
   it('B.12 (B3.4): a throwing encoder does not break the gate', () => {
@@ -5809,16 +6037,21 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
       out = renderSql(p);
     }).not.toThrow();
     expect(typeof out).toBe('string');
-    expect(out).toBe('param:string:<unmappable>');
+    expect(out).toBe('q:p:21:unmappable:unmappable');
+    // The READABLE formatting path degrades to the readable `<unmappable>`.
+    expect(formatSql(p)).toBe('param:string:<unmappable>');
   });
 
   it('B.13 (B3.5): a Param TYPE TAG describes the MAPPED value', () => {
     // Control B3.5 — raw number 1, encoder maps it to the STRING '1': the type
     // tag is `string`, not `number`.
     const p = new Param(1, { mapToDriverValue: () => '1' });
-    expect(renderSql(p)).toBe('param:string:1');
+    expect(renderSql(p)).toBe('q:p:8:string:1');
     // Contrast: without an encoder the raw number keeps `number`.
-    expect(renderSql(new Param(1))).toBe('param:number:1');
+    expect(renderSql(new Param(1))).toBe('q:p:8:number:1');
+    // The READABLE formatting path pins the readable values.
+    expect(formatSql(p)).toBe('param:string:1');
+    expect(formatSql(new Param(1))).toBe('param:number:1');
   });
 
   it('B.14 (B3.6): the live schema has ZERO array chunks and ZERO Param chunks', () => {
@@ -5863,49 +6096,188 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     expect(paramChunks).toBe(0);
   });
 
-  it('B.15 (B3.8): old-vs-new identity comparison — 0 strings and 0 verdicts changed', () => {
-    // Control B3.8 — recompute the FULL check/index identity sets with the OLD
-    // and NEW renderer across all 25 pairs: 0 identity strings changed and 0
-    // cross-dialect equality verdicts changed.
-    const eqSet = (a: Set<string>, b: Set<string>) =>
-      a.size === b.size && [...a].every((x) => b.has(x));
-    let changedStrings = 0;
-    let changedVerdicts = 0;
+  it('B.15 (B3.8): old-vs-new identity comparison — 0 verdicts changed, framing only splits', () => {
+    // Control B3.8 (REDEFINED, Round 15) — the framed renderer changes the
+    // identity STRINGS, so a raw string compare is meaningless. Recompute the
+    // FULL unique/index/check identity sets with the OLD (renderSqlOld) and NEW
+    // (renderSql) renderer across all 25 pairs: 0 cross-dialect equality
+    // VERDICTS changed, and framing only SPLITS (newSet.size >= oldSet.size).
+    const { changedVerdicts, splitViolations } = framingVerdicts();
+    expect(changedVerdicts).toBe(0);
+    expect(splitViolations).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R15 (Round 15): the FRAMED identity renderer + index access method / operator
+// class / ON ONLY. These controls prove the two Round-14 blockers are closed.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity framed SQL identity + index access method (#192 round 15)', () => {
+  it('R15.1: a column reference vs literal SQL text no longer share one identity', () => {
+    // Blocker A's exact counterexample. pg compares a quoted column to a string;
+    // sqlite compares a string to a string. Under the OLD renderer both rendered
+    // `'«kind»' = '«kind»'` (a collision); the FRAMED renderer distinguishes them.
+    const pg = pgTable('r15_col', { kind: pgText('kind') });
+    const col = pgTableConfig(pg).columns[0];
+    const pgExpr = sql`'${col}' = '«kind»'`;
+    const liteExpr = sql`'«kind»' = '«kind»'`;
+    expect(renderSql(pgExpr)).not.toBe(renderSql(liteExpr));
+    // The OLD renderer was blind (documents the fixed blind spot).
+    expect(renderSqlOld(pgExpr)).toBe(renderSqlOld(liteExpr));
+  });
+
+  it('R15.2: adjacent bound values are distinguished (no boundary collision)', () => {
+    // Blocker A's second counterexample: `${'a'}${'b'}` (TWO values) vs
+    // `${'astr:b'}` (ONE value) collided under the Round-12 structural renderer
+    // (str: tags joined with no boundary -> both `str:astr:b`); framing splits.
+    const two = sql`${'a'}${'b'}`;
+    const one = sql`${'astr:b'}`;
+    expect(renderSql(two)).not.toBe(renderSql(one));
+    // The Round-12 renderer (str: tags, no element boundary) COLLAPSED both to
+    // `str:astr:b` — the blind spot the framed length-prefixed nodes close.
+    const round12 = (v: any): string => {
+      if (Array.isArray(v)) return `[${v.map(round12).join('|')}]`;
+      if (typeof v === 'string') return `str:${v}`;
+      if (isColumnChunk(v)) return `«${v.name}»`;
+      if (Array.isArray(v.queryChunks))
+        return v.queryChunks.map(round12).join('');
+      if (v.value !== undefined)
+        return Array.isArray(v.value) ? v.value.join('') : String(v.value);
+      return `<${v?.constructor?.name ?? 'unknown'}>`;
+    };
+    expect(round12(two)).toBe(round12(one));
+    expect(round12(two)).toBe('str:astr:b');
+    // (The pre-structural `renderSqlOld` joined raw strings with no tag and so
+    // happened to differ here — 'ab' vs 'astr:b'; it is not the renderer that
+    // collided. The collision was the Round-12 `str:` renderer above.)
+    expect(renderSqlOld(two)).not.toBe(renderSqlOld(one));
+  });
+
+  it('R15.3: the access METHOD is part of the index identity (btree vs hash)', () => {
+    // Blocker B — a hash index loses B-tree ordering/range capability, so the
+    // access method MUST be in the identity. Built with BUILDER columns inside
+    // the table callback (a runtime column has no `indexConfig`).
+    const pg = pgTable('r15_method', { name: pgText('name') }, (t) => [
+      pgIndex('i_btree').on(t.name),
+      pgIndex('i_hash').using('hash', t.name),
+    ]);
+    const lite = sqliteTable(
+      'r15_method',
+      { name: sqliteText('name') },
+      (t) => [sqliteIndex('i_btree').on(t.name)]
+    );
+    const pgKeys = nonUniqueIndexes(pgTableConfig(pg));
+    const liteKeys = nonUniqueIndexes(sqliteTableConfig(lite));
+    const btree = [...pgKeys].find((k) => k.startsWith('i_btree|'))!;
+    const hash = [...pgKeys].find((k) => k.startsWith('i_hash|'))!;
+    expect(btree).toContain('using=default');
+    expect(hash).toContain('using=hash');
+    expect(btree).not.toBe(hash);
+    // Cross-dialect equivalence survives: the pg btree identity equals the
+    // equivalent SQLITE btree identity.
+    const liteBtree = [...liteKeys].find((k) => k.startsWith('i_btree|'))!;
+    expect(btree).toBe(liteBtree);
+  });
+
+  it('R15.4: the operator CLASS is part of the index identity', () => {
+    // A different operator class changes the index's comparison semantics, so it
+    // MUST be in the identity (read from the same `indexConfig` as the order).
+    const pg = pgTable('r15_op', { name: pgText('name') }, (t) => [
+      pgIndex('i_op').on(t.name.op('text_pattern_ops')),
+      pgIndex('i_nop').on(t.name),
+    ]);
+    const keys = nonUniqueIndexes(pgTableConfig(pg));
+    const op = [...keys].find((k) => k.startsWith('i_op|'))!;
+    const nop = [...keys].find((k) => k.startsWith('i_nop|'))!;
+    expect(op).toContain('opclass=text_pattern_ops');
+    expect(nop).toContain('opclass=default');
+    expect(op).not.toBe(nop);
+  });
+
+  it('R15.5: every live index attribute is default (concurrently / with are vacuous)', () => {
+    // Over every real table pair: every pg index normalizes to
+    // `using=default|only=default`, every index column to `opclass=default`;
+    // every sqlite index likewise; and there are ZERO non-default
+    // `concurrently` / `with` values (the documented out-of-scope limitation is
+    // therefore currently vacuous).
+    let nonDefaultMethod = 0;
+    let nonDefaultOnly = 0;
+    let nonDefaultOpclass = 0;
+    let concurrently = 0;
+    let withValues = 0;
     for (const [, { pg, sqlite }] of realPairs()) {
       if (!pg || !sqlite) continue;
-      const pc = pgTableConfig(pg);
-      const lc = sqliteTableConfig(sqlite);
-      for (const [pcfg, lcfg] of [
-        [pc, lc],
-        [lc, pc],
-      ]) {
-        const newChk = new Set<string>();
-        const oldChk = new Set<string>();
-        for (const c of (pcfg.checks ?? []) as any[]) {
-          newChk.add(`${c.name}|${renderSql(c.value)}`);
-          oldChk.add(`${c.name}|${renderSqlOld(c.value)}`);
+      for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
+        for (const i of cfg.indexes ?? []) {
+          if (usingTok(i.config) !== 'default') nonDefaultMethod++;
+          if (onlyTok(i.config) !== 'default') nonDefaultOnly++;
+          // `concurrently` / `with` are pg-only index attributes (absent on the
+          // sqlite config type); read them through an `any` cast.
+          const raw = i.config as any;
+          if (raw.concurrently) concurrently++;
+          if (raw.with) withValues++;
+          for (const col of i.config.columns ?? [])
+            if (opclassTok(col) !== 'default') nonDefaultOpclass++;
         }
-        if (!eqSet(newChk, oldChk)) changedStrings++;
-        const newIdx = new Set<string>();
-        const oldIdx = new Set<string>();
-        for (const i of (pcfg.indexes ?? []) as any[]) {
-          const w = i.config.where;
-          newIdx.add(`${i.config.name}|${w == null ? '' : renderSql(w)}`);
-          oldIdx.add(`${i.config.name}|${w == null ? '' : renderSqlOld(w)}`);
-        }
-        if (!eqSet(newIdx, oldIdx)) changedStrings++;
       }
-      // Cross-dialect equality verdict: does the pg check set equal the sqlite
-      // check set, under each renderer? Must match.
-      const verdict = (r: (v: any) => string): boolean =>
-        eqSet(
-          new Set((pc.checks ?? []).map((c: any) => `${c.name}|${r(c.value)}`)),
-          new Set((lc.checks ?? []).map((c: any) => `${c.name}|${r(c.value)}`))
-        );
-      if (verdict(renderSql) !== verdict(renderSqlOld)) changedVerdicts++;
     }
-    expect(changedStrings).toBe(0);
+    expect(nonDefaultMethod).toBe(0);
+    expect(nonDefaultOnly).toBe(0);
+    expect(nonDefaultOpclass).toBe(0);
+    expect(concurrently).toBe(0);
+    expect(withValues).toBe(0);
+  });
+
+  it('R15.6: framing never merges and changes no live verdict (explicit Round-15 restatement)', () => {
+    // The verdict/size assertions of the redefined B.1 / B.15, stated once more
+    // as an explicit Round-15 control: 0 changed verdicts, and
+    // newSet.size >= oldSet.size for every surface and side.
+    const { changedVerdicts, splitViolations } = framingVerdicts();
     expect(changedVerdicts).toBe(0);
+    expect(splitViolations).toEqual([]);
+  });
+
+  it('R15.7: the readable formatting path is unchanged (and still collides on the pair)', () => {
+    // The 9 pinned readable partial predicates still match `formatSql` exactly.
+    const readable: string[] = [];
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      for (const i of pgTableConfig(pg).indexes ?? [])
+        if (i.config.where) readable.push(formatSql(i.config.where));
+    }
+    expect(readable.length).toBe(9);
+    expect([...readable].sort()).toEqual(
+      [...EXPECTED_PARTIAL_PREDICATES].sort()
+    );
+    // `formatSql` of the Blocker-A counterexample pair is still EQUAL — proving
+    // the collision lives in the IDENTITY renderer only, and the formatting path
+    // stays human-readable.
+    const pg = pgTable('r15_fmt', { kind: pgText('kind') });
+    const col = pgTableConfig(pg).columns[0];
+    expect(formatSql(sql`'${col}' = '«kind»'`)).toBe(
+      formatSql(sql`'«kind»' = '«kind»'`)
+    );
+  });
+
+  it('R15.8: the framed renderer is TOTAL (never throws) across chunk shapes', () => {
+    // The totality sweep, re-pointed at the FRAMED `renderSql`.
+    expect(() => renderSql(undefined)).not.toThrow();
+    expect(() => renderSql(null)).not.toThrow();
+    expect(() => renderSql(0)).not.toThrow();
+    expect(() => renderSql('')).not.toThrow();
+    expect(() => renderSql([])).not.toThrow();
+    expect(() => renderSql({})).not.toThrow();
+    expect(() => renderSql(sql`x`)).not.toThrow();
+    expect(() => renderSql(new Param(1))).not.toThrow();
+    expect(() =>
+      renderSql(
+        new Param('x', {
+          mapToDriverValue: () => {
+            throw new Error('x');
+          },
+        })
+      )
+    ).not.toThrow();
   });
 });
 
@@ -5979,7 +6351,7 @@ describe('schema dialect parity automatic-value content (#192 round 14)', () => 
     ).filter((d) => d.key === 'r14.a.generated');
     expect(drifts.length).toBe(1);
     expect(drifts[0].line).toMatch(
-      /pg=expr:sqlExpr:1;type:always;mode:stored sqlite=expr:sqlExpr:2;type:always;mode:stored/
+      /pg=expr:sqlExpr:q:q:t:1:1;type:always;mode:stored sqlite=expr:sqlExpr:q:q:t:1:2;type:always;mode:stored/
     );
   });
 

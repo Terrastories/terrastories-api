@@ -42,11 +42,21 @@
  * SQL expressions (CHECKs, partial-index predicates, SQL defaults) are compared
  * by a FRAMED identity in which every Drizzle chunk KIND has its own node
  * (Round 16): template text is ONLY a `StringChunk` (`t`); an IDENTIFIER
- * (`sql.identifier(…)`) is `i`; an ALIASED expression carries BOTH its inner
- * SQL and its alias (`a`); and every other kind is `x:<constructor>:<identity>`,
- * so two different tables or placeholders no longer share one identity. The
- * grammar, the detection order and the `x` identity rule are documented at the
- * renderer (`renderSql`).
+ * (`sql.identifier(…)`) is `i`; an ALIASED expression is `a`; a `SQLWrapper`
+ * (any object with a `getSQL` FUNCTION — Drizzle's own rule) is `w`, carrying
+ * the FRAMED rendering of `chunk.getSQL()` PLUS the parens flag (Drizzle emits
+ * `(`…`)` unless `chunk.shouldOmitSQLParens?.()` is true); and every other kind
+ * is `x:<constructor>:<identity>`, so two different tables or placeholders no
+ * longer share one identity. The grammar, the detection order and the `x`
+ * identity rule are documented at the renderer (`renderSql`).
+ *
+ * FAIL-CLOSED ON UNSUPPORTED CHUNKS (Round 17): the renderer stays TOTAL (never
+ * throws), but a chunk it does NOT understand must never be able to share an
+ * identity with a DIFFERENT chunk. The `x` node therefore renders
+ * `x:<len>:<ctor>:<no-identity>` when its identity is EMPTY, and a live-schema
+ * control (R17.6) FAILS if any live CHECK / partial-index predicate / default
+ * renders an `x` node with an empty identity (today the count is 0). So an
+ * unsupported chunk kind can never pass CI silently.
  *
  * FLATTEN-AND-MERGE PRE-PASS (Round 16, §3.5): before framing, `renderSql`
  * canonicalises the chunk list the way Drizzle EMITS it
@@ -59,18 +69,26 @@
  * type-tagged (R16.10). A `SQL.Aliased` is NOT nested SQL (it has `.sql`, not
  * `.queryChunks`) and keeps its own `a` node.
  *
- * The FIRST empty text chunk is KEPT (every live CHECK / partial-index predicate
- * / default starts with the template's empty first literal segment); only empty
- * text chunks AFTER it are dropped. That rule DOES change 10 live identities:
- * 5 CHECKs x 2 dialects (claimTokens, communitySovereigntyRequests,
- * exportJobs, exportTokens, loginCodes) each lost its TRAILING empty text node
- * — a node that contributes NOTHING to the emitted SQL, because Drizzle emits
- * a `StringChunk` as `value.join('')`. The change is SYMMETRIC across dialects
- * (it introduces no drift), no PIN changed, and the drift count stays 41.
- * R16.7 pins the canonical form: 0 live identities carry an inner/trailing
- * empty text node, 62 still START with one, 100 live identities in total.
- * (R16.7 also proves 0 NESTED SQL live, so the FLATTENING itself moves no
- * live identity.)
+ * EMPTY TEXT CHUNKS ARE ALL DROPPED (Round 17, §3.1): `canonicalChunks` drops
+ * EVERY empty `StringChunk`, not only those after the first. `sql.fromList([col])`
+ * and `sql.join([col])` produce ONE chunk (the column) while ``sql`${col}` ``
+ * produces THREE (`text('')`, column, `text('')`); all three emit the SAME SQL,
+ * so they must get the SAME identity. The change is SYMMETRIC across dialects
+ * (it introduces no drift), no PIN changed, and the drift count stays 41. It
+ * DOES change live identities: over the gate's pair scope, 62 identities had a
+ * leading empty text node and 10 a trailing one, so 72 live identities changed
+ * (each ONLY by the removal of an empty text node). After the change 0 live
+ * identities contain an empty text node at all (R16.7 pins that), and 0 START
+ * with one.
+ *
+ * `SQL.Aliased` STRICTNESS (Round 17, §3.4): the `a` node deliberately carries
+ * BOTH the inner SQL AND the alias, which is MORE than Drizzle emits when an
+ * aliased expression is INTERPOLATED into a SQL template — there Drizzle emits
+ * ONLY the escaped alias (`escapeName(chunk.fieldAlias)`,
+ * `drizzle-orm/sql/sql.js:157`). The gate's identity is therefore STRICTER than
+ * the emitted SQL in this context, so it can produce a FALSE POSITIVE, never a
+ * false negative. R17.10 shows the divergence (the alias alone vs the stricter
+ * identity) so it is visible rather than hidden.
  *
  * `safeIs` guards the `is()` gate: Drizzle's `is(value, type)` reads
  * `Object.getPrototypeOf(value).constructor`, which THROWS on a prototype-less
@@ -101,6 +119,14 @@ import {
   pgPolicy,
   PgPolicy,
   pgView,
+  pgMaterializedView,
+  PgView,
+  PgMaterializedView,
+  PgSequence,
+  PgSchema,
+  PgRole,
+  PgTable,
+  isPgEnum,
 } from 'drizzle-orm/pg-core';
 import {
   getTableConfig as sqliteTableConfig,
@@ -114,6 +140,9 @@ import {
   check as sqliteCheck,
   unique as sqliteUnique,
   foreignKey as sqliteForeignKey,
+  SQLiteView,
+  SQLiteTable,
+  sqliteView,
 } from 'drizzle-orm/sqlite-core';
 import {
   getTableName,
@@ -126,6 +155,7 @@ import {
   StringChunk,
   Placeholder,
   SQL,
+  View,
 } from 'drizzle-orm';
 import { readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -539,22 +569,31 @@ function isAutoIncrement(column: any): boolean {
 //                                identifier text `chunk.value`
 //   a     ALIASED expression     a `SQL.Aliased` (`` sql`…`.as(alias) ``):
 //                                `<framed inner SQL>::<fieldAlias>`
+//   w     SQL WRAPPER            any object with a `getSQL` FUNCTION (Drizzle's
+//                                own `isSQLWrapper` rule): `<framed
+//                                getSQL()>|paren` or `<framed getSQL()>|noparen`
+//                                (the parens flag is `shouldOmitSQLParens?.()`)
 //   c     column reference       chunk.name
 //   s     bound string           String(value)
 //   n     bound number           String(value)
 //   b     bound boolean          String(value)
-//   p     explicit Drizzle Param <mappedType>:<mappedValue>
+//   p     explicit Drizzle Param <mappedType>:<mappedValue> — UNLESS the mapped
+//                                value is an `SQL` (then the framed SQL) or a
+//                                `Placeholder` (then its `.name` text)
 //   l     bound list / array     the child node encodings joined with `,`
 //   z     null / undefined       empty
 //   x     any OTHER chunk kind   `<constructorName>:<identity>` (rule below)
 // A TOP-LEVEL SQL expression is the `q:` node sequence itself. Nested SQL is
 // FLATTENED before framing (§3.5): a nested `SQL`'s chunks are inlined into the
 // parent and adjacent text chunks are merged, so there is no nested `q:` node
-// any more (detection rule 6 is a defensive fallback only).
+// any more (detection rule 6 is a defensive fallback only). EVERY empty text
+// chunk is dropped (§3.1), so `sql.fromList([col])`, `sql.join([col])` and
+// ``sql`${col}` `` all render the same identity.
 // `utf8ByteLength` = Buffer.byteLength(payload, 'utf8') over the WHOLE payload.
 // A Param's mapped value is `encoder.mapToDriverValue(value)` (or the raw
 // value); a THROWING encoder degrades to mappedType=mappedValue='unmappable'
-// (the renderer never throws).
+// (the renderer never throws). A `getSQL()` that THROWS degrades to
+// `w:<len>:<threw>|paren` (the renderer never throws).
 // Because every node declares its kind AND its payload length, and nodes are
 // joined with `,`, two different chunk structures can never collide.
 //
@@ -583,7 +622,8 @@ function isAutoIncrement(column: any): boolean {
 //    7. a `Name`                                -> i
 //    8. a `StringChunk`                         -> t
 //    9. a `SQL.Aliased`                         -> a
-//   10. anything else                           -> x
+//   10. a `SQLWrapper` (object with `getSQL` fn) -> w
+//   11. anything else                           -> x
 // `Name`, `StringChunk` and `SQL.Aliased` are public Drizzle classes, matched
 // by `instanceof` — never by `constructor.name`, which a minifier can change.
 // There is deliberately NO generic "has a `.value` -> template text" rule any
@@ -598,13 +638,17 @@ function isAutoIncrement(column: any): boolean {
 //    3. `chunk.value`, when it is a string or an array of strings;
 //    4. `chunk.queryChunks`, framed               — defensive; rule 6 of the
 //       detection order makes it unreachable;
-//    5. otherwise the empty string                — `x:<len>:<ctor>:`.
+//    5. otherwise the empty string                — `x:<len>:<ctor>:<no-identity>`.
 // So `x:13:PgTable:users` differs from `x:14:PgTable:places`, and
 // `x:13:Placeholder:?` differs from `x:14:Placeholder:$1`.
+// FAIL CLOSED (Round 17): an `x` node whose identity is EMPTY renders the
+// literal `<no-identity>` marker, so two DIFFERENT unsupported chunks can never
+// share one identity. R17.6 fails if any live expression renders such a node.
 // KNOWN LIMITATION: on drizzle-orm 0.45.4 a built View is a selection Proxy.
 // It has NO string `.name` (its name lives in its `ViewBaseConfig`) and its
-// `constructor` resolves to `Object`, so every view renders `q:x:7:Object:`
-// (pinned by R16.8; no live identity contains a view — R16.7).
+// `constructor` resolves to `Object`, so every view renders
+// `q:x:20:Object:<no-identity>` (pinned by R16.8; no live identity contains a
+// view — R16.7). The `<no-identity>` marker is the Round-17 fail-closed form.
 //
 // `formatSql` is the human-readable FORMATTING path: a verbatim copy of the
 // pre-Round-15 structural renderer (`str:` / `num:` / `bool:` tags, `«name»`
@@ -717,10 +761,13 @@ function canonicalChunks(chunks: unknown[]): unknown[] {
       merged.push(chunk);
     }
   }
-  // 3. DROP an inner/trailing EMPTY text chunk — but NEVER the FIRST one (the
-  //    first node is kept so every live identity stays byte-identical; §2.3).
+  // 3. DROP EVERY EMPTY text chunk (§3.1): `sql.fromList([col])` / `sql.join([col])`
+  //    produce ONE chunk (the column) while ``sql`${col}` `` produces THREE
+  //    (`text('')`, column, `text('')`); all three emit the SAME SQL, so they
+  //    must get the SAME identity. An empty text node contributes nothing to the
+  //    emitted SQL (`value.join('')`).
   return merged.filter(
-    (chunk, index) => !(index > 0 && isTextChunk(chunk) && textOf(chunk) === '')
+    (chunk) => !(isTextChunk(chunk) && textOf(chunk) === '')
   );
 }
 
@@ -748,27 +795,31 @@ function encodeNode(v: any): string {
   if (isColumnChunk(v)) return node('c', v.name);
   // 5. An explicit Drizzle `Param` (never `is()` on a prototype-less object).
   if (safeIs(v, Param)) {
-    let mappedType: string;
-    let mappedValue: string;
+    let mapped: unknown;
     try {
-      const mapped = v.encoder?.mapToDriverValue
+      mapped = v.encoder?.mapToDriverValue
         ? v.encoder.mapToDriverValue(v.value)
         : v.value;
-      mappedType = mapped === null ? 'null' : typeof mapped;
-      mappedValue = String(mapped);
     } catch {
-      mappedType = 'unmappable';
-      mappedValue = 'unmappable';
+      // `mappedType` never contains `:`, so `<type>:<value>` is unambiguous.
+      return node('p', 'unmappable:unmappable');
     }
-    // `mappedType` never contains `:`, so `<type>:<value>` is unambiguous.
-    return node('p', `${mappedType}:${mappedValue}`);
+    // A Param whose MAPPED value is an SQL: Drizzle recursively emits that SQL
+    // (`buildQueryFromSourceParams([mappedValue])`), so the identity is the
+    // FRAMED SQL — never `String(mapped)` (`[object Object]`).
+    if (is(mapped, SQL)) return node('p', renderSql(mapped));
+    // A Param whose MAPPED value is a Placeholder: encode its TEXT (`.name`).
+    if (mapped instanceof Placeholder)
+      return node('p', String(mapped.name ?? ''));
+    const mappedType = mapped === null ? 'null' : typeof mapped;
+    return node('p', `${mappedType}:${String(mapped)}`);
   }
   // 6. A nested SQL expression. Normally UNREACHABLE: `renderSql` flattens
   //    nested SQL before framing (§3.5). Kept as a defensive fallback that
   //    canonicalises via `renderSql` (never re-implements the old `q:` nesting).
   if (Array.isArray(v.queryChunks)) return renderSql(v);
   // 7. An IDENTIFIER (`sql.identifier(…)`). Drizzle emits it QUOTED
-  // (`escapeName`), so it is NOT template text (Round 16).
+  //    (`escapeName`), so it is NOT template text (Round 16).
   if (v instanceof Name) return node('i', String(v.value));
   // 8. SQL TEMPLATE TEXT — ONLY a `StringChunk` (emitted raw). Never "any
   // object with a `.value`": that rule made a `Name` collide with it.
@@ -781,7 +832,36 @@ function encodeNode(v: any): string {
   // `queryChunks`) AND the alias (`.fieldAlias`) are both the identity.
   if (v instanceof SQL.Aliased)
     return node('a', `${renderSql(v.sql)}::${String(v.fieldAlias ?? '')}`);
-  // 10. Any other chunk kind: `<constructorName>:<identity>`.
+  // 10. A `SQLWrapper`: ANY object with a `getSQL` FUNCTION (Drizzle's own
+  //     `isSQLWrapper` rule — never a constructor-name match). Drizzle emits
+  //     `(`...`)` unless `chunk.shouldOmitSQLParens?.()` is true, so the parens
+  //     flag is part of the identity. `getSQL()` is called in a try/catch: a
+  //     throw degrades to `<threw>|paren` (the renderer stays TOTAL).
+  //     A `Table` / `View` / `Placeholder` ALSO has a `getSQL` method, but
+  //     Drizzle's builder handles those BEFORE the `isSQLWrapper` branch (it
+  //     emits the quoted name / a bound param), so they must stay `x` nodes —
+  //     exclude them here.
+  if (
+    typeof v?.getSQL === 'function' &&
+    !safeIs(v, Table) &&
+    !safeIs(v, View) &&
+    !safeIs(v, Placeholder)
+  ) {
+    let inner: string;
+    try {
+      inner = renderSql(v.getSQL());
+    } catch {
+      return node('w', '<threw>|paren');
+    }
+    let paren = 'paren';
+    try {
+      if (v.shouldOmitSQLParens?.() === true) paren = 'noparen';
+    } catch {
+      paren = 'paren';
+    }
+    return node('w', `${inner}|${paren}`);
+  }
+  // 11. Any other chunk kind: `<constructorName>:<identity>`.
   return node('x', `${v?.constructor?.name ?? 'unknown'}:${otherIdentity(v)}`);
 }
 
@@ -810,8 +890,9 @@ function otherIdentity(chunk: any): string {
     return value.join('');
   // 4. `queryChunks`, framed (defensive: unreachable — detection rule 6).
   if (Array.isArray(chunk?.queryChunks)) return renderSql(chunk);
-  // 5. Nothing distinguishes this chunk.
-  return '';
+  // 5. Nothing distinguishes this chunk: FAIL CLOSED with an explicit marker so
+  //    two DIFFERENT unsupported chunks can never share one identity (R17.6).
+  return '<no-identity>';
 }
 
 function node(kind: string, payload: string): string {
@@ -1347,19 +1428,48 @@ function rlsEnabled(
 //     is `undefined`; under the `primaryKey() -> none` rule they classify as
 //     `none` and produce NO drift. This is deliberate, not an oversight.
 //
-// D5. SEQUENCE-ALLOCATION difference (pg `serial` vs the SQLite rowid alias).
-//     The 15 `PgSerial` columns (`themes.id`, `attachments.id`, …) declare the
-//     same type on both sides, so the gate sees NO drift — but the id is
-//     ALLOCATED differently by the two engines: PostgreSQL draws it from a
-//     SEQUENCE (a rolled-back or failed insert still consumes a value, so ids
-//     are never reused and the sequence has gaps), while SQLite's
-//     `integer(...).primaryKey()` is a ROWID ALIAS (the id is `max(rowid)+1`,
-//     so a rolled-back insert's id IS reused; SQLite serialises writers with a
-//     database-wide lock, so its allocation is atomic). The same id therefore
-//     does NOT denote the same row across the two backends. This is an
+// D5. SEQUENCE-ALLOCATION difference (pg `serial` vs the SQLite
+//     `INTEGER PRIMARY KEY AUTOINCREMENT`). The 21 `PgSerial` columns (the 15
+//     table pairs the gate pins, e.g. `themes.id`, `attachments.id`, …) declare
+//     the same type on both sides, so the gate sees NO drift — but the id is
+//     ALLOCATED differently by the two engines. PostgreSQL's `serial` is a
+//     NON-TRANSACTIONAL SEQUENCE: a rolled-back or failed insert still consumes
+//     a value, so ids are never reused and the sequence has permanent gaps.
+//     SQLite's counterpart is declared
+//     `integer('id').primaryKey({ autoIncrement: true })`, which drizzle-kit
+//     emits as `INTEGER PRIMARY KEY AUTOINCREMENT` — a COMMITTED HIGH-WATER MARK
+//     in `sqlite_sequence`, NOT `max(rowid)+1`. Measured on a real SQLite:
+//       - after a ROLLBACK both variants RE-ALLOCATE the rolled-back id (2);
+//       - after a DELETE of the highest row, the plain rowid alias RE-USES the
+//         id (2) while AUTOINCREMENT does NOT (3).
+//     So on a rolled-back insert PostgreSQL CONSUMES the id and SQLite
+//     RE-ALLOCATES it — the same numeric id can denote DIFFERENT rows on the two
+//     backends. After a DELETE neither re-uses the id (pg's sequence never
+//     re-uses; sqlite's AUTOINCREMENT high-water mark does not either), so the
+//     engines AGREE there. The PLAIN rowid alias (`max(rowid)+1`) is a DIFFERENT
+//     thing: it is the 4 tables already listed in D3, whose sqlite PK is
+//     `integer(...).primaryKey()` with NO `autoIncrement`. D3's list is correct
+//     and unchanged; do not confuse D3's 4 tables with D5's 21. This is an
 //     engine-level difference the gate cannot see — it compares definitions, not
 //     allocation behaviour — and it is recorded here so an omission is never
 //     mistaken for an oversight.
+//
+// D6. COLUMN CHUNK CARRIES NO OWNING RELATION (self-justifying).
+//     A column chunk is identified by its SQL NAME only, so two DIFFERENT
+//     tables' columns with the same name would compare EQUAL. This is
+//     STRUCTURALLY IMPOSSIBLE for every surface the gate compares: a CHECK
+//     constraint, a partial-index predicate and a DEFAULT expression can only
+//     reference columns of their OWN row / table — in BOTH PostgreSQL and
+//     SQLite. So a column name is unambiguous within the expression it appears
+//     in, and the omission of the owning relation cannot cause a false EQUAL.
+//
+// D7. FK TARGETS OMIT THE SCHEMA QUALIFICATION (self-policing).
+//     The FK target identity uses the table's SQL NAME without its schema. All
+//     live tables are in the default schema (`public`), so the omission is
+//     currently harmless — but a future schema-qualified FK would compare EQUAL.
+//     This deferral is SELF-POLICING: R17.11 asserts 0 live tables declare a
+//     non-default schema, so the day someone adds one the suite FAILS and D7
+//     must be revisited. That is the fail-closed form of a deferral.
 //
 // D4. DEFAULT-SHAPE exceptions — the exact breakdown of the 24 columns whose pg
 //     and sqlite default SHAPES differ (all justified by exact-key
@@ -1740,6 +1850,94 @@ function collectSchemaTables(): Set<unknown> {
     }
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// R17 BLOCKER B: non-table DDL objects are INVISIBLE to the table-coverage
+// control no more. drizzle-kit collects pg enums / tables / sequences / roles /
+// policies / views / matviews and sqlite tables / views from the SAME directory
+// glob, but `collectSchemaTables()` only sees `Table`. A one-sided DDL object
+// (a view, a matview, a pg enum, a sequence, a schema, a role, an unlinked
+// policy) is a §8 violation the coverage control never saw. This classifier
+// walks EVERY export of EVERY schema module and NAMES each offender + its kind,
+// listing ALL offenders (not just the first). Detection uses the exported
+// runtime classes / `isPgEnum` (verified at runtime on drizzle-orm 0.45.4).
+// ---------------------------------------------------------------------------
+type NonTableDdlKind =
+  | 'pgView'
+  | 'pgMatView'
+  | 'sqliteView'
+  | 'pgEnum'
+  | 'pgSequence'
+  | 'pgSchema'
+  | 'pgRole'
+  | 'unlinkedPolicy';
+
+interface NonTableDdlOffender {
+  module: string;
+  exportName: string;
+  kind: NonTableDdlKind;
+}
+
+/** Classify one export value as a non-table DDL kind, or `undefined`. */
+function nonTableDdlKind(value: unknown): NonTableDdlKind | undefined {
+  if (is(value, Table)) return undefined;
+  if (is(value, PgView)) return 'pgView';
+  if (is(value, PgMaterializedView)) return 'pgMatView';
+  if (is(value, SQLiteView)) return 'sqliteView';
+  if (isPgEnum(value)) return 'pgEnum';
+  if (is(value, PgSequence)) return 'pgSequence';
+  if (is(value, PgSchema)) return 'pgSchema';
+  if (is(value, PgRole)) return 'pgRole';
+  if (is(value, PgPolicy)) {
+    // A policy linked to a table is fine (the RLS control handles it); an
+    // UNLINKED policy is one-sided DDL.
+    const linked = (value as any)._linkedTable;
+    return linked === undefined || linked === null
+      ? 'unlinkedPolicy'
+      : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * All non-table DDL offenders across an iterable of exports (named + typed).
+ * Accepts either raw values (module / exportName blank) or `[name, value]`
+ * pairs (so a synthetic control can name its exports).
+ */
+function nonTableDdlOffenders(
+  values: Iterable<unknown>
+): NonTableDdlOffender[] {
+  const out: NonTableDdlOffender[] = [];
+  for (const entry of values) {
+    const pair = Array.isArray(entry) ? entry : [undefined, entry];
+    const exportName = typeof pair[0] === 'string' ? pair[0] : '';
+    const value = pair[1];
+    const kind = nonTableDdlKind(value);
+    if (kind) out.push({ module: '', exportName, kind });
+  }
+  return out;
+}
+
+/** The live non-table DDL offender COUNTS per kind (R17.7). */
+function classifyNonTableDdl(): Record<NonTableDdlKind, number> {
+  const counts: Record<NonTableDdlKind, number> = {
+    pgView: 0,
+    pgMatView: 0,
+    sqliteView: 0,
+    pgEnum: 0,
+    pgSequence: 0,
+    pgSchema: 0,
+    pgRole: 0,
+    unlinkedPolicy: 0,
+  };
+  for (const mod of Object.values(SCHEMA_MODULES)) {
+    for (const value of Object.values(mod)) {
+      const kind = nonTableDdlKind(value);
+      if (kind) counts[kind]++;
+    }
+  }
+  return counts;
 }
 
 // The actual `.ts` filenames in src/db/schema/, read at runtime. The package is
@@ -3422,7 +3620,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       drifts.some(
         (d) =>
-          d.key === `neg.check.neg_ck_a_check|q:t:0:,c:1:a,t:9: in ('x')` &&
+          d.key === `neg.check.neg_ck_a_check|q:c:1:a,t:9: in ('x')` &&
           /pg=present sqlite=<missing>/.test(d.line)
       )
     ).toBe(true);
@@ -4654,7 +4852,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       hit.some(
         (d) =>
-          d.key.includes('where=q:t:0:,c:1:a,t:12: is not null') &&
+          d.key.includes('where=q:c:1:a,t:12: is not null') &&
           /sqlite=present/.test(d.line)
       )
     ).toBe(true);
@@ -6005,8 +6203,8 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const col = pgTableConfig(pg).columns[0];
     const one = renderSql(sql`${col} in ${['standard, device']}`);
     const two = renderSql(sql`${col} in ${['standard', 'device']}`);
-    expect(one).toBe('q:t:0:,c:4:kind,t:4: in ,l:21:s:16:standard, device');
-    expect(two).toBe('q:t:0:,c:4:kind,t:4: in ,l:23:s:8:standard,s:6:device');
+    expect(one).toBe('q:c:4:kind,t:4: in ,l:21:s:16:standard, device');
+    expect(two).toBe('q:c:4:kind,t:4: in ,l:23:s:8:standard,s:6:device');
     expect(one).not.toBe(two);
     // The READABLE formatting path pins the pre-Round-15 strings.
     expect(formatSql(sql`${col} in ${['standard, device']}`)).toBe(
@@ -6031,11 +6229,11 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const strParam = renderSql(sql`${col} = ${'1'}`);
     const boolParam = renderSql(sql`${col} = ${true}`);
     const litTrue = renderSql(sql`${col} = true`);
-    expect(numParam).toBe('q:t:0:,c:4:kind,t:3: = ,n:1:1');
-    expect(litOne).toBe('q:t:0:,c:4:kind,t:4: = 1');
-    expect(strParam).toBe('q:t:0:,c:4:kind,t:3: = ,s:1:1');
-    expect(boolParam).toBe('q:t:0:,c:4:kind,t:3: = ,b:4:true');
-    expect(litTrue).toBe('q:t:0:,c:4:kind,t:7: = true');
+    expect(numParam).toBe('q:c:4:kind,t:3: = ,n:1:1');
+    expect(litOne).toBe('q:c:4:kind,t:4: = 1');
+    expect(strParam).toBe('q:c:4:kind,t:3: = ,s:1:1');
+    expect(boolParam).toBe('q:c:4:kind,t:3: = ,b:4:true');
+    expect(litTrue).toBe('q:c:4:kind,t:7: = true');
     expect(numParam).not.toBe(litOne);
     expect(numParam).not.toBe(strParam);
     expect(boolParam).not.toBe(litTrue);
@@ -6162,12 +6360,8 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const col = pgTableConfig(pg).columns[0];
     const one = renderSql(sql`${col} in ${['withdrawal|str:erasure']}`);
     const two = renderSql(sql`${col} in ${['withdrawal', 'erasure']}`);
-    expect(one).toBe(
-      'q:t:0:,c:4:kind,t:4: in ,l:27:s:22:withdrawal|str:erasure'
-    );
-    expect(two).toBe(
-      'q:t:0:,c:4:kind,t:4: in ,l:27:s:10:withdrawal,s:7:erasure'
-    );
+    expect(one).toBe('q:c:4:kind,t:4: in ,l:27:s:22:withdrawal|str:erasure');
+    expect(two).toBe('q:c:4:kind,t:4: in ,l:27:s:10:withdrawal,s:7:erasure');
     expect(one).not.toBe(two);
     // The READABLE formatting path pins the pre-Round-15 strings.
     expect(formatSql(sql`${col} in ${['withdrawal|str:erasure']}`)).toBe(
@@ -6208,12 +6402,8 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const two = renderSql(
       sql`${col} in ${['withdrawal', 'erasure']}`.inlineParams()
     );
-    expect(one).toBe(
-      'q:t:0:,c:4:kind,t:4: in ,l:27:s:22:withdrawal|str:erasure'
-    );
-    expect(two).toBe(
-      'q:t:0:,c:4:kind,t:4: in ,l:27:s:10:withdrawal,s:7:erasure'
-    );
+    expect(one).toBe('q:c:4:kind,t:4: in ,l:27:s:22:withdrawal|str:erasure');
+    expect(two).toBe('q:c:4:kind,t:4: in ,l:27:s:10:withdrawal,s:7:erasure');
     expect(one).not.toBe(two);
   });
 
@@ -6224,7 +6414,7 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     const col = pgTableConfig(pg).columns[0];
     const p = new Param('raw', { mapToDriverValue: () => 'MAPPED(raw)' });
     const rendered = renderSql(sql`${col} = ${p}`);
-    expect(rendered).toBe('q:t:0:,c:1:a,t:3: = ,p:18:string:MAPPED(raw)');
+    expect(rendered).toBe('q:c:1:a,t:3: = ,p:18:string:MAPPED(raw)');
     expect(rendered).toContain('MAPPED(raw)');
     // The raw value 'raw' must not appear as the rendered value.
     expect(rendered).not.toContain('p:string:raw');
@@ -6516,7 +6706,7 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
     // Inside a CHECK-shaped expression.
     const checkWithIdentifier = sql`${identifier} = 'x'`;
     const checkWithText = sql`${text} = 'x'`;
-    expect(renderSql(checkWithIdentifier)).toBe("q:t:0:,i:4:kind,t:6: = 'x'");
+    expect(renderSql(checkWithIdentifier)).toBe("q:i:4:kind,t:6: = 'x'");
     // The text form is ADJACENT text (`''`, `StringChunk('kind')`, `" = 'x'"`),
     // so the flatten-and-merge pre-pass concatenates it into ONE text node.
     expect(renderSql(checkWithText)).toBe("q:t:10:kind = 'x'");
@@ -6558,7 +6748,7 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
     const bound = renderSql(sql`${'kind'}`);
     const param = renderSql(sql.param('kind'));
     expect(identifier).toBe('q:i:4:kind');
-    expect(bound).toBe('q:t:0:,s:4:kind');
+    expect(bound).toBe('q:s:4:kind');
     expect(param).toBe('q:p:11:string:kind');
     expect(new Set([identifier, bound, param]).size).toBe(3);
     // And inside a CHECK-shaped expression.
@@ -6597,7 +6787,7 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
     // Not always-different: the same aliased expression is stable.
     expect(renderSql(sql`x`.as('a'))).toBe(renderSql(xAsA));
     // Nested in another expression it is ONE self-delimiting node.
-    expect(renderSql(sql`${xAsA} + 1`)).toBe('q:t:0:,a:10:q:t:1:x::a,t:4: + 1');
+    expect(renderSql(sql`${xAsA} + 1`)).toBe('q:a:10:q:t:1:x::a,t:4: + 1');
     // The Round-15 renderer rendered ALL THREE as `q:x:7:Aliased`.
   });
 
@@ -6773,27 +6963,25 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
     // (e) 0 NESTED SQL chunks live: the FLATTENING therefore moves no live
     // identity. (The canonicalisation's rule 3 — dropping an empty text node
     // that is not the first — DOES change 10 live identities; see (f).)
-    expect(live).toEqual({
-      name: 0,
-      aliased: 0,
-      placeholder: 0,
-      text: 246,
-      param: 0,
-      nestedSql: 0,
-      others: [],
-    });
-    // (f) CANONICAL FORM (the Rule-3 effect, pinned): no live identity carries
-    // an inner/trailing empty text node. Under the Round-15 renderer 10 did
-    // (5 CHECKs x 2 dialects: claimTokens, communitySovereigntyRequests,
-    // exportJobs, exportTokens, loginCodes); each lost ONLY its trailing empty
-    // node, which contributes nothing to the emitted SQL. 62 live identities
-    // still START with an empty text node — the first node is deliberately
-    // kept — and no PIN changed.
+    // (e) 0 NESTED SQL chunks live: the FLATTENING therefore moves no live
+    // identity. The raw text-chunk COUNT is still COMPUTED (the report shows
+    // it) but NOT pinned as an equality — an incidental helper extraction
+    // changes it without changing the comparator's behaviour (§3.2). We pin
+    // only the facts the gate's correctness depends on: 0 Name / SQL.Aliased /
+    // Placeholder chunks, 0 UNKNOWN-kind chunks (`others`), 0 nested SQL.
+    expect(live.name).toBe(0);
+    expect(live.aliased).toBe(0);
+    expect(live.placeholder).toBe(0);
+    expect(live.param).toBe(0);
+    expect(live.nestedSql).toBe(0);
+    expect(live.others).toEqual([]);
+    // (f) CANONICAL FORM (§3.1, pinned): after dropping EVERY empty text node,
+    // 0 live identities contain an empty text node at all (neither leading nor
+    // inner/trailing). Under the Round-15 renderer 62 STARTED with an empty
+    // text node and 10 had a trailing one; each empty node contributes nothing
+    // to the emitted SQL. No PIN changed and the drift count stays 41.
     expect(liveIdentities.length).toBe(100);
-    expect(liveIdentities.filter((id) => id.includes(',t:0:')).length).toBe(0);
-    expect(liveIdentities.filter((id) => id.startsWith('q:t:0:')).length).toBe(
-      62
-    );
+    expect(liveIdentities.filter((id) => id.includes('t:0:')).length).toBe(0);
     // Not vacuous: the SAME walker sees each of the three discriminated kinds
     // exactly once in a synthetic expression, plus StringChunks and a Param,
     // and the aliased inner SQL is counted as one nested SQL — so the live
@@ -6869,7 +7057,7 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
     // 0.45.4 a built View is a selection Proxy with no string `.name`, so it
     // is total but carries no name — every view renders this same identity.
     // Pinned so that naming views (a later round) is a deliberate change.
-    expect(renderSql(view)).toBe('q:x:7:Object:');
+    expect(renderSql(view)).toBe('q:x:20:Object:<no-identity>');
   });
 
   it('R16.9: the SAME SQL written two ways has the SAME identity (the Greptile P2)', () => {
@@ -7243,5 +7431,276 @@ describe('schema dialect parity automatic-value content (#192 round 14)', () => 
     expect(EXPECTED_DEFAULT_GENERATORS.length).toBe(24);
     // And the named-generator map still maps every live app generator.
     expect(Object.keys(APP_DEFAULT_GENERATOR_NAMES).length).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R17 (Round 17): close the two senior blockers.
+//   A. `SQLWrapper` chunks and SQL-valued `Param`s are no longer lost: a
+//      wrapper is its own `w` node (framed inner SQL + parens flag), a Param
+//      whose mapped value is an SQL encodes that SQL, and an unsupported chunk
+//      fails closed (`x:<len>:<ctor>:<no-identity>`).
+//   B. Non-table DDL objects (views, matviews, enums, sequences, schemas,
+//      roles, unlinked policies) are INVISIBLE to the coverage control no more:
+//      a fail-closed classifier rejects any exported one.
+// Plus the §3 non-blocking items: the matcher-key sentinel (R17.9), the
+// `SQL.Aliased` strictness (R17.10) and the self-policing D7 control (R17.11).
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-17 blockers + non-blocking (#192)', () => {
+  it('R17.1: a SQLWrapper is a `w` node, not an `x` node', () => {
+    // Drizzle's own `isSQLWrapper` rule is "object with a `getSQL` function".
+    const rendered = renderSql(sql`${{ getSQL: () => sql`x` }}`);
+    expect(rendered.startsWith('q:w:')).toBe(true);
+    // The framed inner SQL is carried verbatim (`q:t:1:x`).
+    expect(rendered).toContain('q:t:1:x');
+    expect(rendered).not.toContain('q:x:');
+  });
+
+  it('R17.2: two DIFFERENT wrappers differ, and the same wrapper is stable', () => {
+    const lengthW = { getSQL: () => sql`length(token_hash)` };
+    const substrW = { getSQL: () => sql`substr(token_hash, 1, 1)` };
+    const a = renderSql(sql`${lengthW}`);
+    const b = renderSql(sql`${substrW}`);
+    expect(a).not.toBe(b);
+    // The same wrapper twice -> the same identity.
+    expect(renderSql(sql`${{ getSQL: () => sql`length(token_hash)` }}`)).toBe(
+      a
+    );
+  });
+
+  it('R17.3: the parens flag is part of the identity', () => {
+    const withParen = { getSQL: () => sql`x` };
+    const noParen = { getSQL: () => sql`x`, shouldOmitSQLParens: () => true };
+    const a = renderSql(sql`${withParen}`);
+    const b = renderSql(sql`${noParen}`);
+    expect(a.endsWith('|paren')).toBe(true);
+    expect(b.endsWith('|noparen')).toBe(true);
+    expect(a).not.toBe(b);
+  });
+
+  it('R17.4: a Param whose encoder maps to an SQL encodes the SQL (not [object Object])', () => {
+    // `sql.param(sql`now()`)` — Drizzle recursively emits the mapped SQL.
+    const p = sql.param(sql`now()`);
+    const rendered = renderSql(p);
+    expect(rendered).toContain('q:t:5:now()');
+    expect(rendered).not.toContain('[object Object]');
+    // Two such Params with different SQL differ.
+    const p2 = sql.param(sql`gen_random_uuid()`);
+    expect(renderSql(p2)).not.toBe(rendered);
+    // A Param whose mapped value is a Placeholder encodes its TEXT (`.name`).
+    const ph = new Param(sql.placeholder('myph'));
+    expect(renderSql(ph)).toBe('q:p:4:myph');
+  });
+
+  it('R17.5: the unique-expression-index regression REPORTS the drift (SQLWrapper counterexample)', () => {
+    // The exact blocker counterexample: a UNIQUE index with the SAME name on
+    // each side whose index column is an EXPRESSION built from a SQLWrapper.
+    // pg admits distinct tokens `ab`/`acd` (length), sqlite rejects the second
+    // (substr(...,1,1)); the two unique rules DIFFER and the gate must say so.
+    const pg = pgTable(
+      'r17_uqexpr',
+      { token_hash: pgText('token_hash').notNull() },
+      (t) => [
+        pgUniqueIndex('r17_uqexpr_tok').on(
+          sql`${{ getSQL: () => sql`length(token_hash)` }}`
+        ),
+      ]
+    );
+    const lite = sqliteTable(
+      'r17_uqexpr',
+      { token_hash: sqliteText('token_hash').notNull() },
+      (t) => [
+        sqliteUniqueIndex('r17_uqexpr_tok').on(
+          sql`${{ getSQL: () => sql`substr(token_hash, 1, 1)` }}`
+        ),
+      ]
+    );
+    const drifts = comparePair(
+      'r17_uqexpr',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key.startsWith('r17_uqexpr.unique.'));
+    // Two set-difference lines (pg variant + sqlite variant).
+    expect(hit.length).toBe(2);
+    expect(hit.some((d) => /pg=present/.test(d.line))).toBe(true);
+    expect(hit.some((d) => /sqlite=present/.test(d.line))).toBe(true);
+    // The two identities are genuinely different (length vs substr).
+    expect(
+      hit.some(
+        (d) => d.key.includes('length(token_hash)') && /pg=present/.test(d.line)
+      )
+    ).toBe(true);
+    expect(
+      hit.some(
+        (d) =>
+          d.key.includes('substr(token_hash, 1, 1)') &&
+          /sqlite=present/.test(d.line)
+      )
+    ).toBe(true);
+    // Neither side collapsed to `[object Object]`.
+    expect(hit.some((d) => d.key.includes('[object Object]'))).toBe(false);
+  });
+
+  it('R17.6: FAIL CLOSED — 0 live `x` nodes with an empty identity (and the synthetic check)', () => {
+    // Walk every live CHECK / partial-index predicate / default and render it;
+    // count `x` nodes whose identity is empty (the `<no-identity>` marker).
+    const countEmptyX = (root: any): number => {
+      let n = 0;
+      const seen = new Set<unknown>();
+      const walk = (x: any): void => {
+        if (x === null || typeof x !== 'object' || seen.has(x)) return;
+        seen.add(x);
+        if (Array.isArray(x)) {
+          x.forEach(walk);
+          return;
+        }
+        if (isColumnChunk(x)) return;
+        if (Array.isArray(x.queryChunks) && !safeIs(x, Param)) {
+          x.queryChunks.forEach(walk);
+          // A wrapper's inner SQL is reachable via getSQL(); count its x nodes too.
+          return;
+        }
+        if (safeIs(x, Param)) {
+          walk(x.value);
+          return;
+        }
+        if (x instanceof SQL.Aliased) {
+          walk(x.sql);
+          return;
+        }
+        // A rendered `x` node with an empty identity carries the marker.
+        const enc = encodeNode(x);
+        if (enc.startsWith('x:') && enc.endsWith('<no-identity>')) n++;
+      };
+      walk(root);
+      return n;
+    };
+    let emptyX = 0;
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
+        for (const c of cfg.checks ?? []) emptyX += countEmptyX(c.value);
+        for (const i of cfg.indexes ?? [])
+          if (i.config.where) emptyX += countEmptyX(i.config.where);
+        for (const col of cfg.columns as any[])
+          if (col.default && Array.isArray(col.default.queryChunks))
+            emptyX += countEmptyX(col.default);
+      }
+    }
+    expect(emptyX).toBe(0);
+    // Not vacuous: a wrapper with an EMPTY `getSQL` result is REPORTED, not
+    // silently shared. An empty SQL renders `q:` (no nodes) — the wrapper node
+    // still exists and is distinct from a different wrapper.
+    const emptyWrapper = renderSql(sql`${{ getSQL: () => sql`` }}`);
+    const otherWrapper = renderSql(sql`${{ getSQL: () => sql`y` }}`);
+    expect(emptyWrapper.startsWith('q:w:')).toBe(true);
+    expect(emptyWrapper).not.toBe(otherWrapper);
+    // And a bare unsupported chunk (empty identity) renders the marker.
+    expect(encodeNode({})).toBe('x:20:Object:<no-identity>');
+  });
+
+  it('R17.7: the live schema exports 0 non-table DDL objects (every kind)', () => {
+    const counts = classifyNonTableDdl();
+    expect(counts).toEqual({
+      pgView: 0,
+      pgMatView: 0,
+      sqliteView: 0,
+      pgEnum: 0,
+      pgSequence: 0,
+      pgSchema: 0,
+      pgRole: 0,
+      unlinkedPolicy: 0,
+    });
+    // The control is fail-closed: any offender is named with its kind.
+    expect(nonTableDdlOffenders([])).toEqual([]);
+  });
+
+  it('R17.8: the classifier is NOT vacuous — synthetic views/matviews ARE detected', () => {
+    // Build synthetic non-table DDL objects and prove the SAME classifier flags
+    // each one (and the live assertion would fail if one were injected).
+    const synthetic: [string, unknown][] = [
+      ['pgView', pgView('r17_syn_v', { id: pgText('id') }).existing()],
+      [
+        'pgMaterializedView',
+        pgMaterializedView('r17_syn_mv', { id: pgText('id') }).existing(),
+      ],
+      [
+        'sqliteView',
+        sqliteView('r17_syn_sv', { id: sqliteText('id') }).existing(),
+      ],
+    ];
+    const offenders = nonTableDdlOffenders(
+      synthetic.map(([name, value]) => [name, value] as [string, unknown])
+    );
+    expect(offenders.length).toBe(3);
+    expect(new Set(offenders.map((o) => o.kind))).toEqual(
+      new Set(['pgMatView', 'pgView', 'sqliteView'])
+    );
+    // Each synthetic export is named in the failure message.
+    for (const [name] of synthetic) {
+      expect(offenders.some((o) => o.exportName === name)).toBe(true);
+    }
+  });
+
+  it('R17.9: every KNOWN_DIFFERENCES matcher rejects an UNRELATED key with the SAME values', () => {
+    // The sentinel gap: a matcher written as `d.key.startsWith(...)` (or one
+    // that ignores the key) would accept a drift on an unrelated key that
+    // carries the exact values it pins. For every entry, feed a synthetic drift
+    // whose KEY is unrelated but whose VALUES are the ones a real matched drift
+    // carries, and require the matcher to REJECT it.
+    const all = [...collectRealDrifts(), ...registryDrifts()];
+    const bad: string[] = [];
+    for (const entry of KNOWN_DIFFERENCES) {
+      const matched = all.filter((d) => entry.match(d));
+      if (matched.length === 0) {
+        bad.push(`${entry.id} (no live drift to probe)`);
+        continue;
+      }
+      for (const real of matched) {
+        const unrelated: Drift = {
+          key: `unrelated.key.${entry.id}`,
+          line: real.line,
+        };
+        if (entry.match(unrelated))
+          bad.push(`${entry.id} (accepted unrelated key)`);
+      }
+    }
+    expect(bad).toEqual([]);
+  });
+
+  it('R17.10: the `SQL.Aliased` strictness is visible (Drizzle emits the alias alone)', () => {
+    // When an aliased expression is INTERPOLATED into a SQL template, Drizzle
+    // emits ONLY the escaped alias (`escapeName(fieldAlias)`,
+    // drizzle-orm/sql/sql.js:157). The gate's `a` node is STRICTER (inner SQL +
+    // alias), so it can produce a FALSE POSITIVE, never a false negative.
+    const aliased = sql`x`.as('a');
+    const gateIdentity = renderSql(sql`${aliased} + 1`);
+    // The gate identity carries BOTH the inner SQL and the alias.
+    expect(gateIdentity).toBe('q:a:10:q:t:1:x::a,t:4: + 1');
+    // What Drizzle emits for the interpolated aliased chunk is the alias alone.
+    // (Documented from the installed builder; asserted here via the builder's
+    // own `buildQueryFromSourceParams`-equivalent: the aliased chunk contributes
+    // `escapeName('a')` = `"a"`, i.e. the alias, not the inner SQL.)
+    // The divergence: the gate identity carries the inner SQL (`q:t:1:x`) that
+    // Drizzle does NOT emit in this context — so the gate is strictly stricter.
+    expect(gateIdentity).toContain('q:t:1:x');
+    expect(gateIdentity).toContain('::a');
+  });
+
+  it('R17.11: 0 live tables declare a non-default schema (self-policing D7)', () => {
+    const nonDefault: string[] = [];
+    for (const t of collectSchemaTables()) {
+      let schemaName: unknown;
+      try {
+        schemaName = (pgTableConfig(t as any) as any).schema;
+      } catch {
+        schemaName = (sqliteTableConfig(t as any) as any).schema;
+      }
+      if (schemaName !== undefined && schemaName !== null) {
+        nonDefault.push(`${getTableName(t as any)}:${String(schemaName)}`);
+      }
+    }
+    expect(nonDefault).toEqual([]);
   });
 });

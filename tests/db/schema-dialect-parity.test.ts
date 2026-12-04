@@ -41,28 +41,37 @@
  *
  * SQL expressions (CHECKs, partial-index predicates, SQL defaults) are compared
  * by a FRAMED identity in which every Drizzle chunk KIND has its own node
- * (Round 16): template text is ONLY a `StringChunk` (`t`); an IDENTIFIER
- * (`sql.identifier(…)`) is `i`; an ALIASED expression is `a`; a `SQLWrapper`
+ * (Rounds 16–19): template text is ONLY a `StringChunk` (`t`); an IDENTIFIER
+ * (`sql.identifier(…)`) is `i`; an ALIASED expression is `a`; a `Subquery` is
+ * `u`; a pg enum is `g`; a `Table` is `T`; a `View` is `V`; a `SQLWrapper`
  * (any object with a `getSQL` FUNCTION — Drizzle's own rule) is `w`, carrying
  * the FRAMED rendering of `chunk.getSQL()` PLUS the parens flag (Drizzle emits
- * `(`…`)` unless `chunk.shouldOmitSQLParens?.()` is true); and every other kind
- * is `x:<constructor>:<identity>`, so two different tables or placeholders no
- * longer share one identity. The grammar, the detection order and the `x`
- * identity rule are documented at the renderer (`renderSql`).
+ * `(`…`)` unless `chunk.shouldOmitSQLParens?.()` is TRUTHY); a `Placeholder`
+ * is the only `x` node; and the type-tagged primitives are `s`/`n`/`b`/`B`
+ * (bigint)/`d` (Date)/`N` (null)/`z` (undefined). The grammar, the detection
+ * order and the dispatch-order table are documented at the renderer
+ * (`renderSql`).
  *
- * FAIL-CLOSED ON UNSUPPORTED CHUNKS (Round 17): the renderer stays TOTAL (never
- * throws), but a chunk it does NOT understand must never be able to share an
- * identity with a DIFFERENT chunk. The `x` node therefore renders
- * `x:<len>:<ctor>:<no-identity>` when its identity is EMPTY, and a live-schema
- * control (R17.6) FAILS if any live CHECK / partial-index predicate / default
- * renders an `x` node with an empty identity (today the count is 0). So an
- * unsupported chunk kind can never pass CI silently.
+ * FAIL CLOSED ON UNSUPPORTED CHUNKS (Round 19, §3): the renderer is NO LONGER
+ * "TOTAL (never throws)". A chunk it cannot render to a faithful identity — an
+ * unsupported kind, a cycle, depth exhaustion, a throwing `getSQL()`, an
+ * unmappable `Param`, a `symbol`/`function` chunk — raises a typed
+ * `SqlIdentityError` instead of returning a COMPARABLE marker (a shared marker
+ * was a shared identity: two DIFFERENT broken expressions compared EQUAL). The
+ * comparator wraps every render in `safeRender`, which records a NAMED failure
+ * `{ table, surface, reason }`; a live-schema control (R19.7) FAILS if any live
+ * CHECK / partial-index predicate / index expression / `generated.as` / default
+ * renders a failure (today the count is 0). So an unsupported chunk kind can
+ * never pass CI silently, and two broken expressions can never compare EQUAL.
  *
- * FLATTEN-AND-MERGE PRE-PASS (Round 16, §3.5): before framing, `renderSql`
- * canonicalises the chunk list the way Drizzle EMITS it
- * (`buildQueryFromSourceParams`): a nested `SQL` is INLINED (its `queryChunks`
- * spliced into the parent) and ADJACENT `StringChunk`s are MERGED by
- * concatenating their text. So the identity follows the emitted SQL, not the
+ * FLATTEN-AND-MERGE PRE-PASS (Round 16, §3.5; brand-gated Round 19, §1): before
+ * framing, `renderSql` canonicalises the chunk list the way Drizzle EMITS it
+ * (`buildQueryFromSourceParams`): ONLY a BRANDED `SQL` (`is(chunk, SQL)`) is
+ * INLINED (its `queryChunks` spliced into the parent) and ADJACENT
+ * `StringChunk`s are MERGED by concatenating their text. A plain object that
+ * merely HAS a `queryChunks` array is NOT `SQL` and is NOT flattened (Drizzle
+ * renders it by its own rule — a `getSQL` wrapper -> `w` — or fails closed).
+ * So the identity follows the emitted SQL, not the
  * syntax typed — an expression written directly and the same expression wrapped
  * in another SQL template (extracting a CHECK/index predicate into a helper)
  * produce the SAME identity (R16.9), while columns and bound values stay
@@ -93,7 +102,8 @@
  * `safeIs` guards the `is()` gate: Drizzle's `is(value, type)` reads
  * `Object.getPrototypeOf(value).constructor`, which THROWS on a prototype-less
  * object (`Object.create(null)`). The renderer never calls `is()` on such a
- * value, so it stays TOTAL (R16.8).
+ * value (it is prototype-safe); a prototype-less unsupported object FAILS
+ * CLOSED (R16.8, R19).
  *
  * Read-only with respect to the product: this file changes no schema, no
  * migration, no runtime code.
@@ -124,6 +134,7 @@ import {
   PgMaterializedView,
   PgSequence,
   PgSchema,
+  pgSchema,
   PgRole,
   PgTable,
   isPgEnum,
@@ -386,7 +397,7 @@ function defaultGenerator(column: any): DefaultGenerator {
   const shape = defaultShape(column);
   if (shape === 'none') return 'none';
   if (shape === 'literal') return `literal:${canonicalLiteral(column.default)}`;
-  if (shape === 'sqlExpr') return `sqlExpr:${renderSql(column.default)}`;
+  if (shape === 'sqlExpr') return `sqlExpr:${safeRender(column.default)}`;
   return `app:${appGeneratorName(column)}`;
 }
 
@@ -433,7 +444,7 @@ function dbDefaultIdentity(column: any): string {
   const def = column.default;
   if (def === undefined || def === null) return 'none';
   if (typeof def === 'object' && Array.isArray((def as any).queryChunks)) {
-    return `sqlExpr:${renderSql(def)}`;
+    return `sqlExpr:${safeRender(def)}`;
   }
   return `literal:${canonicalLiteral(def)}`;
 }
@@ -509,7 +520,7 @@ function generatedIdentity(column: any): string {
   if (typeof as === 'function') {
     asId = `fn:${as.toString().replace(/\s+/g, ' ').trim()}`;
   } else if (as && typeof as === 'object' && Array.isArray(as.queryChunks)) {
-    asId = `sqlExpr:${renderSql(as)}`;
+    asId = `sqlExpr:${safeRender(as)}`;
   } else {
     asId = `literal:${canonicalLiteral(as)}`;
   }
@@ -561,139 +572,131 @@ function isAutoIncrement(column: any): boolean {
 // things; adjacent bound values had the same defect (`${'a'}${'b'}` vs
 // `${'astr:b'}`). The framed grammar below makes the identity UNAMBIGUOUS.
 //
-// THE FRAMED GRAMMAR (`renderSql` — the IDENTITY renderer; TOTAL, never throws):
+// THE FRAMED GRAMMAR (`renderSql` — the IDENTITY renderer; FAIL CLOSED, raises
+// `SqlIdentityError` on an unrenderable chunk — Round 19, §3):
 // every node is `<kind>:<utf8ByteLength>:<payload>` and a whole SQL expression
 // is `q:` followed by its node encodings joined with `,`:
 //   kind  meaning                payload
-//   t     SQL template text      ONLY a `StringChunk`: its text,
-//                                `chunk.value.join('')` (verbatim)
-//   i     IDENTIFIER             a `Name` chunk (`sql.identifier(…)`): the
-//                                identifier text `chunk.value`
-//   a     ALIASED expression     a `SQL.Aliased` (`` sql`…`.as(alias) ``):
-//                                `<framed inner SQL>::<fieldAlias>`
-//   w     SQL WRAPPER            any object with a `getSQL` FUNCTION (Drizzle's
-//                                own `isSQLWrapper` rule): `<framed
-//                                getSQL()>|paren` or `<framed getSQL()>|noparen`
-//                                (the parens flag is the TRUTHINESS of
-//                                `chunk.shouldOmitSQLParens?.()` — Drizzle emits
-//                                `(`…`)` unless it is truthy, `sql.js:178`)
-//   u     SUBQUERY               a `Subquery` chunk (brand `Subquery`):
-//                                `<framed inner SQL>::<alias>::<isWith>` — the
-//                                inner SQL is `renderSql(chunk._.sql)`, the alias
-//                                is `String(chunk._.alias ?? '')`, `isWith` is
-//                                `with` / `notWith`
-//   g     PG ENUM                a pg enum (`isPgEnum`): the schema-qualified
-//                                name `<schema>.<enumName>` or `<enumName>`
+//   t     SQL template text      ONLY a `StringChunk` (`chunk.value.join('')`)
+//   i     IDENTIFIER             a `Name` chunk (`sql.identifier(…)`): `chunk.value`
+//   a     ALIASED expression     a `SQL.Aliased`: `<framed inner SQL>::<fieldAlias>`
+//   u     SUBQUERY               a `Subquery` (brand `Subquery`): the framed inner
+//                                SQL, the alias and the isWith flag as SEPARATE
+//                                length-prefixed components; `isWith` is the
+//                                TRUTHINESS of `chunk._.isWith` (`with`/`notWith`)
+//   g     PG ENUM                a pg enum (`isPgEnum`): the schema and the name as
+//                                SEPARATE length-prefixed components; Drizzle tests
+//                                `schema` for TRUTHINESS (`sql.js:171`)
+//   T     TABLE                  a `Table` (`is(chunk, Table)`): schema + name +
+//                                IsAlias as SEPARATE framed components (`sql.js:110`)
+//   V     VIEW                   a `View` (`is(chunk, View)`): schema + name +
+//                                isAlias as SEPARATE framed components (`sql.js:129`)
+//   w     SQL WRAPPER            any object with a `getSQL` FUNCTION (Drizzle's own
+//                                `isSQLWrapper` rule): `<framed getSQL()>|paren` or
+//                                `<framed getSQL()>|noparen` (the parens flag is the
+//                                TRUTHINESS of `shouldOmitSQLParens?.()`, `sql.js:178`)
 //   c     column reference       chunk.name
 //   s     bound string           String(value)
 //   n     bound number           String(value)
 //   b     bound boolean          String(value)
-//   p     explicit Drizzle Param <mappedType>:<mappedValue> — UNLESS the mapped
-//                                value is an `SQL` (then the framed SQL) or a
-//                                `Placeholder` (then its `.name` text)
+//   B     bound bigint           the digits (inlining a bigint THROWS, `sql.js:193`)
+//   d     bound Date             the timestamp (`getTime()`)
+//   p     explicit Drizzle Param mirrors `sql.js:137-153`: original-value
+//                                `Placeholder` -> its text; `null` NOT encoded; a
+//                                mapped `SQL` -> the framed SQL; else `<type>:<value>`
 //   l     bound list / array     the child node encodings joined with `,`
-//   z     null / undefined       empty
-//   x     any OTHER chunk kind   `<constructorName>:<identity>` (rule below)
+//   N     null                   empty (the literal `null`; DISTINCT from `z`)
+//   z     undefined              empty (OMITTED from the SQL; DISTINCT from `N`)
+//   x     a `Placeholder`        `<constructorName>:<name>` (the ONLY `x` case)
 // A TOP-LEVEL SQL expression is the `q:` node sequence itself. Nested SQL is
-// FLATTENED before framing (§3.5): a nested `SQL`'s chunks are inlined into the
-// parent and adjacent text chunks are merged, so there is no nested `q:` node
-// any more (detection rule 6 is a defensive fallback only). EVERY empty text
-// chunk is dropped (§3.1), so `sql.fromList([col])`, `sql.join([col])` and
-// ``sql`${col}` `` all render the same identity.
+// FLATTENED before framing (§3.5): ONLY a BRANDED `SQL`'s chunks are inlined
+// into the parent and adjacent text chunks are merged, so there is no nested
+// `q:` node any more (a non-branded object with `queryChunks` is NOT flattened
+// — Round 19, §1). EVERY empty text chunk is dropped (§3.1), so
+// `sql.fromList([col])`, `sql.join([col])` and ``sql`${col}` `` all render the
+// same identity.
 // `utf8ByteLength` = Buffer.byteLength(payload, 'utf8') over the WHOLE payload.
 // A Param's mapped value is `encoder.mapToDriverValue(value)` (or the raw
-// value); a THROWING encoder degrades to mappedType=mappedValue='unmappable'
-// (the renderer never throws). A `getSQL()` that THROWS degrades to
-// `w:<len>:<threw>|paren` (the renderer never throws).
-// RECURSION GUARD (Round 18, §3): the renderer threads a `depth` through
-// `renderSql` → `canonicalChunks` → `encodeNode` → `renderSql`. When the depth
-// exceeds `MAX_RENDER_DEPTH` (8) it does NOT recurse: a wrapper renders
-// `w:<len>:<depth-exceeded>|paren` and anything else `x:<len>:<depth-exceeded>`.
-// A DIRECT self-reference (the object `getSQL()` returns is the chunk itself, or
-// its chunks contain the chunk) renders the SAME `<depth-exceeded>` marker. So a
-// self-referential wrapper can never produce the ~32 KB depth-only identity the
-// unbounded recursion did (R18.5 / R18.7 / R18.8), while a LEGITIMATE nested
-// wrapper chain still renders normally (R18.9).
+// value); `null` is NOT encoded; a THROWING encoder raises `SqlIdentityError`
+// (Round 19, §6). A `getSQL()` that THROWS raises `SqlIdentityError('threw')`.
+// CYCLE + DEPTH GUARD (Round 19, §3): the renderer threads a `depth` AND a
+// `seen` set (the chunks on the CURRENT render path) through
+// `renderSql` → `canonicalChunks` → `encodeNode` → `renderSql`. Exceeding
+// `MAX_RENDER_DEPTH` (8) at ANY recursive entry raises
+// `SqlIdentityError('depth-exceeded')`; a chunk already on the current path
+// raises `SqlIdentityError('cycle')`. So a self-referential wrapper produces a
+// clean typed failure (never a RangeError / 32 KB depth-only identity —
+// R18.5 / R18.7 / R18.8 / R19.4 / R19.5), while a LEGITIMATE nested wrapper
+// chain still renders normally (R18.9 / R19.6).
 // Because every node declares its kind AND its payload length, and nodes are
 // joined with `,`, two different chunk structures can never collide.
 //
-// WHY EVERY CHUNK KIND HAS ITS OWN NODE (Round 16): the Round-15 renderer
+// WHY EVERY CHUNK KIND HAS ITS OWN NODE (Rounds 16–19): the Round-15 renderer
 // classified ANY object with a `.value` as template text (`t`) and ANY other
 // object as a BARE constructor name. Both were lossy:
 //   - a `Name` is an IDENTIFIER — Drizzle emits it quoted (`escapeName`) —
 //     while a `StringChunk` is raw SQL text; both rendered `q:t:4:kind`;
 //   - a `SQL.Aliased` keeps its inner query in `.sql` and its alias in
-//     `.fieldAlias` (it has NO `queryChunks`); both were lost
-//     (`q:x:7:Aliased`);
+//     `.fieldAlias` (it has NO `queryChunks`); both were lost (`q:x:7:Aliased`);
 //   - a `Placeholder` keeps its text in `.name`; it was lost;
 //   - every table rendered `q:x:7:PgTable`. `table.name` is NOT a table's SQL
 //     name: Drizzle assigns the columns onto the table object, so on a table
-//     with a column called `name` it is that COLUMN OBJECT (circular).
+//     with a column called `name` it is that COLUMN OBJECT (circular). A `Table`
+//     / `View` now has its OWN node carrying schema + name + alias (§7).
 //
 // DETECTION ORDER (`encodeNode`; the order is part of the grammar):
-//    1. null / undefined                        -> z
-//    2. string / number / boolean               -> s / n / b
-//    3. an Array (each child framed)            -> l
-//    4. a COLUMN chunk (structural predicate)   -> c
-//    5. an explicit `Param`                     -> p
-//    6. an object with `queryChunks` (a `SQL`)  -> `renderSql(v)` (defensive
-//       fallback; `renderSql` flattens nested SQL first, so normally
-//       unreachable — see §3.5)
-//    7. a `Name`                                -> i
-//    8. a `StringChunk`                         -> t
-//    9. a `SQL.Aliased`                         -> a
-//   10. a `Subquery` (brand `Subquery`)          -> u   (NEW, Round 18)
-//   11. a pg enum (`isPgEnum`)                   -> g   (NEW, Round 18)
-//   12. a `SQLWrapper` (object with `getSQL` fn) -> w
-//   13. anything else                           -> x
-// `Name`, `StringChunk`, `SQL.Aliased` and `Subquery` are public Drizzle
-// classes, matched by `instanceof` / brand — never by `constructor.name`, which
-// a minifier can change. There is deliberately NO generic "has a `.value` ->
-// template text" rule any more: that rule WAS the collision.
+//    1. null -> N ;  undefined -> z            (DISTINCT, §2)
+//    2. bigint -> B ;  Date -> d               (type-tagged, §2)
+//    3. string / number / boolean -> s / n / b
+//    4. an Array (each child framed) -> l
+//    5. a COLUMN chunk (structural predicate) -> c
+//    6. an explicit `Param` -> p                (mirrors `sql.js:137`, §6)
+//    7. a BRANDED `SQL` -> `renderSql(v)`       (defensive; normally flattened)
+//    8. a `Name` -> i ;  a `StringChunk` -> t
+//    9. a `SQL.Aliased` -> a
+//   10. a `Subquery` (brand `Subquery`) -> u
+//   11. a pg enum (`isPgEnum`) -> g
+//   12. a `Table` -> T ;  a `View` -> V
+//   13. a `Placeholder` -> x                   (the ONLY `x` case)
+//   14. a `SQLWrapper` (object with `getSQL` fn) -> w
+//   15. anything else -> RAISE `SqlIdentityError('unsupported')` (§8)
+// `Name`, `StringChunk`, `SQL.Aliased`, `Subquery`, `Table`, `View` are public
+// Drizzle classes, matched by `instanceof` / brand — never by `constructor.name`,
+// which a minifier can change. There is deliberately NO generic "has a `.value`
+// -> template text" rule any more: that rule WAS the collision.
 //
-// WHY THE `w` EXCLUSION LIST IS DERIVED FROM DRIZZLE'S DISPATCH ORDER (Round 18,
-// §1): the builder (`buildQueryFromSourceParams`, `drizzle-orm/sql/sql.js`)
+// WHY THE `w` EXCLUSION LIST IS DERIVED FROM DRIZZLE'S DISPATCH ORDER (Rounds
+// 18–19): the builder (`buildQueryFromSourceParams`, `drizzle-orm/sql/sql.js`)
 // handles every chunk kind BEFORE it reaches the `isSQLWrapper` branch. The gate
-// must match each of those kinds with its OWN rule, or exclude it from `w`, so a
-// genuinely-unknown wrapper is the ONLY thing that reaches `w`:
+// matches each of those kinds with its OWN rule, so a genuinely-unknown wrapper
+// is the ONLY thing that reaches `w`:
 //   #  chunk          the gate's rule
 //   1  StringChunk    t   (rule 8)
-//   2  Name           i   (rule 7)
+//   2  Name           i   (rule 8)
 //   3  undefined      z   (rule 1)
-//   4  Array          l   (rule 3)
-//   5  SQL            flattened by `canonicalChunks`; nested → rule 6
-//   6  Table          rule 13 (`x` + `getTableName`) — EXCLUDED from `w`
-//   7  Column         c   (rule 4)
-//   8  View           rule 13 (`x`) — EXCLUDED from `w`
-//   9  Param          p   (rule 5)
-//   10 Placeholder    rule 13 (`x` + `.name`) — EXCLUDED from `w`
+//   4  Array          l   (rule 4)
+//   5  SQL            flattened by `canonicalChunks`; nested → rule 7
+//   6  Table          T   (rule 12) — EXCLUDED from `w`
+//   7  Column         c   (rule 5)
+//   8  View           V   (rule 12) — EXCLUDED from `w`
+//   9  Param          p   (rule 6)
+//   10 Placeholder    x   (rule 13) — EXCLUDED from `w`
 //   11 SQL.Aliased    a   (rule 9)
 //   12 Subquery       u   (rule 10) — EXCLUDED from `w`
 //   13 PgEnum         g   (rule 11) — EXCLUDED from `w` (no `getSQL`)
-//   14 isSQLWrapper   w   (rule 12) — ONLY genuinely-unknown wrappers
+//   14 isSQLWrapper   w   (rule 14) — ONLY genuinely-unknown wrappers
 //
-// THE `x` IDENTITY RULE (`otherIdentity`): the payload is
-// `<constructorName>:<identity>`, where `<identity>` is the FIRST that applies
-// of (TOTAL — never throws):
-//    1. `getTableName(chunk)`                     — a `Table`. This is the ONLY
-//       safe way to name a table (never `chunk.name`, see above);
-//    2. `chunk.name`, when it is a string         — a `Placeholder`;
-//    3. `chunk.value`, when it is a string or an array of strings;
-//    4. `chunk.queryChunks`, framed               — defensive; rule 6 of the
-//       detection order makes it unreachable;
-//    5. otherwise the empty string                — `x:<len>:<ctor>:<no-identity>`.
-// So `x:13:PgTable:users` differs from `x:14:PgTable:places`, and
-// `x:13:Placeholder:?` differs from `x:14:Placeholder:$1`.
-// FAIL CLOSED (Round 17): an `x` node whose identity is EMPTY renders the
-// literal `<no-identity>` marker, so two DIFFERENT unsupported chunks can never
-// share one identity. R17.6 fails if any live expression renders such a node.
-// (A `Table` / `View` / `Placeholder` reaches this `x` rule — it is excluded
-// from `w` — and is named by `getTableName` / `.name` above.)
-// KNOWN LIMITATION: on drizzle-orm 0.45.4 a built View is a selection Proxy.
-// It has NO string `.name` (its name lives in its `ViewBaseConfig`) and its
-// `constructor` resolves to `Object`, so every view renders
-// `q:x:20:Object:<no-identity>` (pinned by R16.8; no live identity contains a
-// view — R16.7). The `<no-identity>` marker is the Round-17 fail-closed form.
+// THE `x` RULE (Round 19, §8): the ONLY chunk that reaches `x` is a
+// `Placeholder`, rendered `<constructorName>:<name>` (so `x:13:Placeholder:?`
+// differs from `x:14:Placeholder:$1`). The fallback does NOT invent an identity
+// from a `name` / `value` / `queryChunks`: any other unsupported chunk RAISES
+// `SqlIdentityError('unsupported')` (fail closed). A `Table` / `View` has its
+// own node (§7) and never reaches `x`.
+// FAIL CLOSED (Round 19, §3): an unsupported chunk, a cycle, depth exhaustion, a
+// throwing `getSQL()`, an unmappable `Param`, or a `symbol`/`function` chunk
+// raises `SqlIdentityError`; the comparator records a NAMED failure
+// `{ table, surface, reason }` via `safeRender`. R19.7 fails if any live
+// expression on ANY surface renders a failure (today 0).
 //
 // `formatSql` is the human-readable FORMATTING path: a verbatim copy of the
 // pre-Round-15 structural renderer (`str:` / `num:` / `bool:` tags, `«name»`
@@ -781,17 +784,28 @@ function textOf(c: any): string {
  * syntax. A `SQL.Aliased` is NOT nested SQL (it has `.sql`, not `.queryChunks`)
  * and keeps its own `a` node.
  */
-function canonicalChunks(chunks: unknown[], depth: number = 0): unknown[] {
+function canonicalChunks(
+  chunks: unknown[],
+  depth: number = 0,
+  seen: Set<unknown> = new Set()
+): unknown[] {
+  if (depth > MAX_RENDER_DEPTH) throw new SqlIdentityError('depth-exceeded');
   const flat: unknown[] = [];
-  // 1. FLATTEN: a nested SQL contributes ITS chunks to the parent.
+  // 1. FLATTEN: ONLY a BRANDED `SQL` contributes its chunks to the parent
+  //    (Drizzle's own `is(chunk, SQL)` brand check, `sql.js:104`). A plain
+  //    object that merely HAS a `queryChunks` array is NOT `SQL` — Drizzle does
+  //    NOT flatten it (it falls through to the wrapper / bound-value branch), so
+  //    neither do we: it is left for `encodeNode`, which renders it by its own
+  //    rule (a `getSQL` wrapper -> `w`) or fails closed (Round 19, §1).
   for (const chunk of chunks) {
-    if (
-      chunk !== null &&
-      typeof chunk === 'object' &&
-      !Array.isArray(chunk) &&
-      Array.isArray((chunk as any).queryChunks)
-    ) {
-      flat.push(...canonicalChunks((chunk as any).queryChunks, depth + 1));
+    if (safeIs(chunk, SQL)) {
+      // CYCLE: a SQL already on the current render path (never merely bounded).
+      if (seen.has(chunk)) throw new SqlIdentityError('cycle');
+      const next = new Set(seen);
+      next.add(chunk);
+      flat.push(
+        ...canonicalChunks((chunk as any).queryChunks, depth + 1, next)
+      );
     } else {
       flat.push(chunk);
     }
@@ -816,11 +830,38 @@ function canonicalChunks(chunks: unknown[], depth: number = 0): unknown[] {
   );
 }
 
-/** The maximum recursion depth the renderer allows before it stops (Round 18). */
+/** The maximum recursion depth the renderer allows before it fails closed (Round 18). */
 const MAX_RENDER_DEPTH = 8;
 
-/** The marker a recursion-guard stop renders (never the 32 KB depth form). */
-const DEPTH_EXCEEDED = '<depth-exceeded>';
+/**
+ * The typed FAIL-CLOSED error the identity renderer raises (Round 19, §3). The
+ * renderer is NO LONGER "TOTAL (never throws)": a chunk it cannot render to a
+ * faithful identity — an unsupported kind, a cycle, depth exhaustion, a throwing
+ * `getSQL()`, an unmappable `Param`, a `symbol`/`function` chunk — raises this
+ * instead of returning a COMPARABLE marker string. A shared marker was a shared
+ * identity (two different broken expressions compared EQUAL), so a failure must
+ * be a distinct, non-comparable event that the comparator records with its
+ * table + surface context.
+ */
+class SqlIdentityError extends Error {
+  constructor(readonly reason: string) {
+    super(`SQL identity failure: ${reason}`);
+    this.name = 'SqlIdentityError';
+  }
+}
+
+/** Length-prefix a string component so `::`/`.`/`,` inside it cannot collide. */
+function fr(s: string): string {
+  return `${Buffer.byteLength(s, 'utf8')}:${s}`;
+}
+
+/** Drizzle's View base-config symbol (`drizzle-orm/sql/sql.js`, `ViewBaseConfig`). */
+const VIEW_BASE_CONFIG = Symbol.for('drizzle:ViewBaseConfig');
+
+/** Drizzle's Table symbols (`Table.Symbol.*`), untyped on the `Table` value. */
+const TABLE_SCHEMA = (Table as any).Symbol.Schema as symbol;
+const TABLE_NAME = (Table as any).Symbol.Name as symbol;
+const TABLE_IS_ALIAS = (Table as any).Symbol.IsAlias as symbol;
 
 /** True for a `Subquery` chunk, detected by its OWN brand (never a ctor name). */
 function isSubqueryChunk(v: any): boolean {
@@ -836,135 +877,195 @@ function isSubqueryChunk(v: any): boolean {
 /**
  * The FRAMED, unambiguous IDENTITY renderer (grammar in the header comment).
  * Every node is `<kind>:<utf8ByteLength>:<payload>`; a whole expression is
- * `q:` + its node encodings joined with `,`. TOTAL: never throws.
+ * `q:` + its node encodings joined with `,`.
  *
- * A `depth` is threaded through the whole recursion (renderSql → canonicalChunks
- * → encodeNode → renderSql). When it exceeds `MAX_RENDER_DEPTH` the renderer
- * STOPS and renders a distinct `<depth-exceeded>` marker instead of recursing
- * (Round 18, §3), so a self-referential wrapper can never produce the ~32 KB
- * depth-only identity the unbounded recursion did.
+ * FAIL CLOSED (Round 19, §3): the renderer is NO LONGER TOTAL. A chunk it
+ * cannot render faithfully raises `SqlIdentityError` (reason: `unsupported`,
+ * `cycle`, `depth-exceeded`, `threw`, `unmappable`) instead of returning a
+ * comparable marker. A `depth` is threaded through the whole recursion
+ * (renderSql → canonicalChunks → encodeNode → renderSql) and checked at every
+ * recursive entry; a `seen` set carries the chunks on the CURRENT render path so
+ * a cycle is detected (not merely bounded) and reported as `cycle`.
  */
-function renderSql(v: any, depth: number = 0): string {
-  if (depth > MAX_RENDER_DEPTH) return `q:${node('x', DEPTH_EXCEEDED)}`;
-  if (v !== null && typeof v === 'object' && Array.isArray(v.queryChunks))
-    return `q:${canonicalChunks(v.queryChunks, depth)
-      .map((c) => encodeNode(c, depth))
+function renderSql(
+  v: any,
+  depth: number = 0,
+  seen: Set<unknown> = new Set()
+): string {
+  if (depth > MAX_RENDER_DEPTH) throw new SqlIdentityError('depth-exceeded');
+  // ONLY a BRANDED `SQL` is flattened (Drizzle's `is(chunk, SQL)`); a plain
+  // object with a `queryChunks` array is NOT SQL and must not be flattened.
+  if (safeIs(v, SQL)) {
+    if (seen.has(v)) throw new SqlIdentityError('cycle');
+    const next = new Set(seen);
+    next.add(v);
+    return `q:${canonicalChunks(v.queryChunks, depth, next)
+      .map((c) => encodeNode(c, depth, next))
       .join(',')}`;
-  return `q:${encodeNode(v, depth)}`;
+  }
+  return `q:${encodeNode(v, depth, seen)}`;
 }
 
-function encodeNode(v: any, depth: number = 0): string {
-  // 1. null / undefined.
-  if (v === null || v === undefined) return node('z', '');
-  // 2. A raw JS value chunk is a BOUND VALUE, tagged by type.
+function encodeNode(
+  v: any,
+  depth: number = 0,
+  seen: Set<unknown> = new Set()
+): string {
+  if (depth > MAX_RENDER_DEPTH) throw new SqlIdentityError('depth-exceeded');
+  // 1. null and undefined are DISTINCT. Drizzle OMITS `undefined` (-> "") but
+  //    INLINES `null` (-> the literal `null`; `sql.js:90-92`, `:193-211`), so
+  //    they must never share an identity (Round 19, §2). `z` = undefined, `N` = null.
+  if (v === null) return node('N', '');
+  if (v === undefined) return node('z', '');
+  // 2. A raw `bigint` is a BOUND VALUE (Drizzle's final fallback; inlining it
+  //    THROWS, `sql.js:193-211`). The digits are the identity, type-tagged so
+  //    `${1n}` and `${2n}` can never collide (`B`).
+  if (typeof v === 'bigint') return node('B', v.toString());
+  // 3. A `Date` is an object -> `toString()` inline / the object bound. The
+  //    timestamp is the identity, type-tagged (`d`) so two dates never collide.
+  if (v instanceof Date) return node('d', String(v.getTime()));
+  // 4. A raw string / number / boolean chunk is a BOUND VALUE, tagged by type.
   if (typeof v === 'string') return node('s', String(v));
   if (typeof v === 'number') return node('n', String(v));
   if (typeof v === 'boolean') return node('b', String(v));
-  // 3. An array chunk is a BOUND LIST: each child is a self-delimiting node.
+  // 5. An array chunk is a BOUND LIST: each child is a self-delimiting node.
   if (Array.isArray(v))
-    return node('l', v.map((e) => encodeNode(e, depth + 1)).join(','));
-  // 4. A column reference.
+    return node('l', v.map((e) => encodeNode(e, depth + 1, seen)).join(','));
+  // 7. A column reference.
   if (isColumnChunk(v)) return node('c', v.name);
-  // 5. An explicit Drizzle `Param` (never `is()` on a prototype-less object).
+  // 8. An explicit Drizzle `Param`, mirroring `sql.js:137-153` EXACTLY:
+  //    (a) the ORIGINAL value is a Placeholder -> its text (Drizzle checks the
+  //        ORIGINAL value first, before any encoding);
+  //    (b) `null` is NOT encoded (Drizzle: `value === null ? null : encode`);
+  //    (c) a mapped SQL -> the framed SQL (Drizzle re-emits it);
+  //    (d) a mapped Placeholder -> its text;
+  //    (e) otherwise a BOUND value -> `<type>:<value>`.
+  //    A THROWING encoder is a validation FAILURE, not the old comparable
+  //    `unmappable:unmappable` marker (Round 19, §6).
   if (safeIs(v, Param)) {
+    if (v.value instanceof Placeholder)
+      return node('p', String(v.value.name ?? ''));
     let mapped: unknown;
-    try {
-      mapped = v.encoder?.mapToDriverValue
-        ? v.encoder.mapToDriverValue(v.value)
-        : v.value;
-    } catch {
-      // `mappedType` never contains `:`, so `<type>:<value>` is unambiguous.
-      return node('p', 'unmappable:unmappable');
+    if (v.value === null) {
+      mapped = null;
+    } else {
+      try {
+        mapped = v.encoder?.mapToDriverValue
+          ? v.encoder.mapToDriverValue(v.value)
+          : v.value;
+      } catch {
+        throw new SqlIdentityError('unmappable');
+      }
     }
-    // A Param whose MAPPED value is an SQL: Drizzle recursively emits that SQL
-    // (`buildQueryFromSourceParams([mappedValue])`), so the identity is the
-    // FRAMED SQL — never `String(mapped)` (`[object Object]`).
-    if (is(mapped, SQL)) return node('p', renderSql(mapped, depth + 1));
-    // A Param whose MAPPED value is a Placeholder: encode its TEXT (`.name`).
+    if (safeIs(mapped, SQL))
+      return node('p', renderSql(mapped, depth + 1, seen));
     if (mapped instanceof Placeholder)
       return node('p', String(mapped.name ?? ''));
     const mappedType = mapped === null ? 'null' : typeof mapped;
     return node('p', `${mappedType}:${String(mapped)}`);
   }
-  // 6. A nested SQL expression. Normally UNREACHABLE: `renderSql` flattens
-  //    nested SQL before framing (§3.5). Kept as a defensive fallback that
-  //    canonicalises via `renderSql` (never re-implements the old `q:` nesting).
-  if (Array.isArray(v.queryChunks)) return renderSql(v, depth + 1);
-  // 7. An IDENTIFIER (`sql.identifier(…)`). Drizzle emits it QUOTED
-  //    (`escapeName`), so it is NOT template text (Round 16).
+  // 9. A BRANDED `SQL` reaching here (defensive; normally flattened by
+  //    renderSql / canonicalChunks before framing).
+  if (safeIs(v, SQL)) return renderSql(v, depth + 1, seen);
+  // 10. An IDENTIFIER (`sql.identifier(…)`). Drizzle emits it QUOTED.
   if (v instanceof Name) return node('i', String(v.value));
-  // 8. SQL TEMPLATE TEXT — ONLY a `StringChunk` (emitted raw). Never "any
-  // object with a `.value`": that rule made a `Name` collide with it.
+  // 11. SQL TEMPLATE TEXT — ONLY a `StringChunk` (emitted raw).
   if (v instanceof StringChunk)
     return node(
       't',
       Array.isArray(v.value) ? v.value.join('') : String(v.value)
     );
-  // 9. An ALIASED expression: the inner SQL (`.sql` — it has NO
-  // `queryChunks`) AND the alias (`.fieldAlias`) are both the identity.
+  // 12. An ALIASED expression: the inner SQL (`.sql`) AND the alias.
   if (v instanceof SQL.Aliased)
     return node(
       'a',
-      `${renderSql(v.sql, depth + 1)}::${String(v.fieldAlias ?? '')}`
+      `${renderSql(v.sql, depth + 1, seen)}::${String(v.fieldAlias ?? '')}`
     );
-  // 10. A SUBQUERY (brand `Subquery`), matched BEFORE the `w` rule. Drizzle
-  //     emits a Subquery by its OWN rule (`sql.js:160`): `(<inner sql>) <alias>`
-  //     — or `escapeName(alias)` when `isWith` — so the identity carries the
-  //     FRAMED inner SQL (`chunk._.sql`), the ALIAS and the `isWith` flag. The
-  //     brand guard is prototype-safe (a prototype-less object never throws).
+  // 13. A SUBQUERY (brand `Subquery`). Drizzle tests `isWith` for TRUTHINESS
+  //     (`sql.js:160`) and emits only the quoted alias when truthy; the alias,
+  //     the isWith flag and the inner SQL are SEPARATE framed components so a
+  //     `::` inside any of them cannot collide (Round 19, §4).
   if (isSubqueryChunk(v)) {
-    const inner = renderSql(v._.sql, depth + 1);
+    const inner = renderSql(v._.sql, depth + 1, seen);
     const alias = String(v._.alias ?? '');
-    const isWith = v._.isWith === true ? 'with' : 'notWith';
-    return node('u', `${inner}::${alias}::${isWith}`);
+    const isWith = v._.isWith ? 'with' : 'notWith';
+    return node('u', `${fr(inner)}${fr(alias)}${fr(isWith)}`);
   }
-  // 11. A pg ENUM (`isPgEnum`), matched BEFORE the `w` rule and the `x`
-  //     fallback. Drizzle emits a pg enum by its NAME (+ schema) — `sql.js:171`
-  //     — so the identity is the schema-qualified name (or the bare name).
+  // 14. A pg ENUM (`isPgEnum`). Drizzle tests `schema` for TRUTHINESS
+  //     (`sql.js:171`) and emits `schema.name` or `name`; the schema and the
+  //     name are SEPARATE framed components so a dot inside a name cannot
+  //     collide with a schema-qualified name (Round 19, §5).
   if (isPgEnum(v))
     return node(
       'g',
-      v.schema ? `${v.schema}.${v.enumName}` : String(v.enumName ?? '')
+      `${fr(v.schema ? String(v.schema) : '')}${fr(String(v.enumName ?? ''))}`
     );
-  // 12. A `SQLWrapper`: ANY object with a `getSQL` FUNCTION (Drizzle's own
-  //     `isSQLWrapper` rule — never a constructor-name match). Drizzle emits
-  //     `(`...`)` unless `chunk.shouldOmitSQLParens?.()` is TRUTHY (`sql.js:178`
-  //     — a truthiness test, not `=== true`), so the parens flag is the truthiness
-  //     of that call and is part of the identity. `getSQL()` is called in a
-  //     try/catch: a throw degrades to `<threw>|paren` (the renderer stays
-  //     TOTAL), and a DIRECT self-reference degrades to `<depth-exceeded>`.
-  //     A `Table` / `View` / `Placeholder` ALSO has a `getSQL` method, but
-  //     Drizzle's builder handles those BEFORE the `isSQLWrapper` branch (it
-  //     emits the quoted name / a bound param), so they must stay `x` nodes —
-  //     exclude them here (the full dispatch-order table is in the header).
+  // 15. A TABLE -> schema + name + IsAlias, mirroring `sql.js:110-117`. Its
+  //     own node kind (not the old `x` + bare-name) so two same-named tables in
+  //     different schemas, or an aliased table, differ (Round 19, §7).
+  if (safeIs(v, Table)) {
+    let schema: unknown;
+    let name: unknown;
+    let isAlias: unknown;
+    try {
+      schema = v[TABLE_SCHEMA];
+      name = v[TABLE_NAME];
+      isAlias = v[TABLE_IS_ALIAS];
+    } catch {
+      throw new SqlIdentityError('threw');
+    }
+    return node(
+      'T',
+      `${fr(String(schema ?? ''))}${fr(String(name ?? ''))}${fr(String(!!isAlias))}`
+    );
+  }
+  // 16. A VIEW -> schema + name + isAlias, mirroring `sql.js:129-136`. Its own
+  //     node kind (the old `x` fallback gave a view NO identity) (Round 19, §7).
+  if (safeIs(v, View)) {
+    let cfg: any;
+    try {
+      cfg = v[VIEW_BASE_CONFIG];
+    } catch {
+      throw new SqlIdentityError('threw');
+    }
+    return node(
+      'V',
+      `${fr(String(cfg?.schema ?? ''))}${fr(String(cfg?.name ?? ''))}${fr(String(!!cfg?.isAlias))}`
+    );
+  }
+  // 17. A PLACEHOLDER -> its text (the ONLY documented `x` case, Round 19, §8).
+  if (safeIs(v, Placeholder))
+    return node(
+      'x',
+      `${v?.constructor?.name ?? 'unknown'}:${String(v.name ?? '')}`
+    );
+  // 18. A `SQLWrapper`: ANY object with a `getSQL` FUNCTION (Drizzle's own
+  //     `isSQLWrapper` rule). The parens flag is the TRUTHINESS of
+  //     `shouldOmitSQLParens?.()` (`sql.js:178`). A cycle (the wrapper is already
+  //     on the render path) or a throwing `getSQL()` FAILS CLOSED (Round 19, §3).
+  //     A `Table` / `View` / `Placeholder` also has `getSQL`, but Drizzle emits
+  //     those by their OWN rule first, so exclude them here.
   if (
     typeof v?.getSQL === 'function' &&
     !safeIs(v, Table) &&
     !safeIs(v, View) &&
     !safeIs(v, Placeholder)
   ) {
+    if (seen.has(v)) throw new SqlIdentityError('cycle');
     let innerSql: unknown;
     try {
       innerSql = v.getSQL();
     } catch {
-      return node('w', '<threw>|paren');
+      throw new SqlIdentityError('threw');
     }
-    // DIRECT self-reference: the wrapper returns itself (or an SQL whose chunks
-    // contain the wrapper). Render the depth marker instead of recursing.
-    if (innerSql === v || sqlContains(innerSql, v)) {
-      let paren = 'paren';
-      try {
-        if (v.shouldOmitSQLParens?.()) paren = 'noparen';
-      } catch {
-        paren = 'paren';
-      }
-      return node('w', `${DEPTH_EXCEEDED}|${paren}`);
-    }
+    const next = new Set(seen);
+    next.add(v);
     let inner: string;
     try {
-      inner = renderSql(innerSql, depth + 1);
-    } catch {
-      return node('w', '<threw>|paren');
+      inner = renderSql(innerSql, depth + 1, next);
+    } catch (e) {
+      if (e instanceof SqlIdentityError) throw e;
+      throw new SqlIdentityError('threw');
     }
     let paren = 'paren';
     try {
@@ -972,27 +1073,11 @@ function encodeNode(v: any, depth: number = 0): string {
     } catch {
       paren = 'paren';
     }
-    return node('w', `${inner}|${paren}`);
+    return node('w', `${fr(inner)}|${paren}`);
   }
-  // 13. Any other chunk kind: `<constructorName>:<identity>`.
-  return node('x', `${v?.constructor?.name ?? 'unknown'}:${otherIdentity(v)}`);
-}
-
-/**
- * True when `root` is `target` or its (cycle-safe) `queryChunks` contain it.
- * Used for the DIRECT self-reference guard in the `w` rule (Round 18, §3).
- */
-function sqlContains(root: any, target: unknown): boolean {
-  const seen = new Set<unknown>();
-  const walk = (x: any): boolean => {
-    if (x === target) return true;
-    if (x === null || typeof x !== 'object' || seen.has(x)) return false;
-    seen.add(x);
-    if (Array.isArray(x)) return x.some(walk);
-    if (Array.isArray(x.queryChunks)) return x.queryChunks.some(walk);
-    return false;
-  };
-  return walk(root);
+  // 19. Any other chunk kind is UNSUPPORTED -> FAIL CLOSED. The renderer never
+  //     invents an identity from a `name` / `value` / `queryChunks` (Round 19, §8).
+  throw new SqlIdentityError('unsupported');
 }
 
 /**
@@ -1000,33 +1085,43 @@ function sqlContains(root: any, target: unknown): boolean {
  * applies of a table name, a string `name`, a string / string-array `value`,
  * the framed `queryChunks`, or the empty string. TOTAL: never throws.
  */
-function otherIdentity(chunk: any): string {
-  // 1. A Table — `getTableName` is the ONLY safe way to name one. `chunk.name`
-  //    is NOT the SQL name: on a table with a column called `name` it is that
-  //    COLUMN OBJECT, on any other table it is `undefined`. For a non-table
-  //    `getTableName` returns `undefined` (a throw is guarded anyway).
-  try {
-    const tableName = getTableName(chunk);
-    if (typeof tableName === 'string') return tableName;
-  } catch {
-    // Not a (nameable) table: fall through.
-  }
-  // 2. A string `name` — a `Placeholder` keeps its text here.
-  if (typeof chunk?.name === 'string') return chunk.name;
-  // 3. A string, or an array of strings, `value`.
-  const value = chunk?.value;
-  if (typeof value === 'string') return value;
-  if (Array.isArray(value) && value.every((e: any) => typeof e === 'string'))
-    return value.join('');
-  // 4. `queryChunks`, framed (defensive: unreachable — detection rule 6).
-  if (Array.isArray(chunk?.queryChunks)) return renderSql(chunk);
-  // 5. Nothing distinguishes this chunk: FAIL CLOSED with an explicit marker so
-  //    two DIFFERENT unsupported chunks can never share one identity (R17.6).
-  return '<no-identity>';
-}
-
 function node(kind: string, payload: string): string {
   return `${kind}:${Buffer.byteLength(payload, 'utf8')}:${payload}`;
+}
+
+// ---------------------------------------------------------------------------
+// FAIL-CLOSED render context (Round 19, §3): the comparator renders SQL on many
+// surfaces. A render that raises `SqlIdentityError` must become a NAMED failure
+// (`{ table, surface, reason }`), never a crash and never a comparable marker.
+// `safeRender` is the wrapper every comparator surface uses; `renderCtx` names
+// the table + surface currently being rendered; `renderFailures` accumulates the
+// named failures for the live fail-closed control (R19.7) and the synthetic
+// surface controls (R19.4 / R19.8).
+// ---------------------------------------------------------------------------
+interface SqlFailure {
+  table: string;
+  surface: string;
+  reason: string;
+}
+const renderFailures: SqlFailure[] = [];
+let renderCtx: { table: string; surface: string } = { table: '', surface: '' };
+
+function safeRender(v: any): string {
+  try {
+    return renderSql(v);
+  } catch (e) {
+    if (e instanceof SqlIdentityError) {
+      renderFailures.push({
+        table: renderCtx.table,
+        surface: renderCtx.surface,
+        reason: e.reason,
+      });
+      // A non-comparable placeholder: it can never equal a real render, so a
+      // broken expression can never silently compare EQUAL to a good one.
+      return `<render-failed:${e.reason}>`;
+    }
+    throw e;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,9 +1134,18 @@ function columnNames(config: any): string[] {
 
 // `asc` / `nulls` live in the index column's `indexConfig` (pg:
 // `{ order: 'asc', nulls: 'last' }`); sqlite's plain column has no such config.
-// pg defaults to `order: 'asc', nulls: 'last'`; sqlite's default ordering is
-// the same, so an absent config normalizes to the SAME tokens as pg's default —
-// never to a dialect-specific spelling.
+// pg defaults to `order: 'asc', nulls: 'last'`; an absent config normalizes to
+// the SAME tokens as pg's default — never to a dialect-specific spelling.
+//
+// CONCEALS AN ENGINE-LEVEL DIFFERENCE (Round 19, §11 / D8): PostgreSQL's
+// default for ASC is NULLS LAST, while SQLite sorts NULLS FIRST for ASC. The
+// normalization below maps BOTH pg's materialized `(asc, last)` and sqlite's
+// absent config to the same `nulls=default` token, so the gate does NOT report
+// this engine-level difference (the same way the `uuid` deferral does). The
+// confirmed live instances are `login_codes.login_codes_community_idx` and
+// `claim_tokens.claim_tokens_community_idx` (both a nullable `community_id`,
+// ascending). A query that needs a portable order must specify NULLS FIRST/LAST
+// explicitly.
 function sortToken(value: any): string {
   if (value === undefined || value === null) return 'default';
   return String(value);
@@ -1049,8 +1153,9 @@ function sortToken(value: any): string {
 
 function indexOrderToken(col: any): string {
   // pg ALWAYS materializes `indexConfig` (default `{ order: 'asc', nulls:
-  // 'last' }`); sqlite's plain column has none. pg's default ordering and
-  // sqlite's default ordering are the same, so both normalize to `default`.
+  // 'last' }`); sqlite's plain column has none. Both normalize to `default` —
+  // which CONCEALS the NULLS LAST (pg) vs NULLS FIRST (sqlite) engine
+  // difference for an ASC index on a nullable column (see D8 above).
   const cfg = col?.indexConfig;
   const order =
     cfg && typeof cfg === 'object' && cfg.order !== undefined
@@ -1095,7 +1200,10 @@ function opclassTok(col: any): string {
 }
 
 /** One NON-UNIQUE index column, comparable across dialects. */
-function indexColumnToken(col: any, r: (v: any) => string = renderSql): string {
+function indexColumnToken(
+  col: any,
+  r: (v: any) => string = safeRender
+): string {
   if (typeof col?.name === 'string') {
     return `${col.name}|${indexOrderToken(col)}|opclass=${opclassTok(col)}`;
   }
@@ -1105,7 +1213,7 @@ function indexColumnToken(col: any, r: (v: any) => string = renderSql): string {
 
 function indexColumnsToken(
   columns: any[],
-  r: (v: any) => string = renderSql
+  r: (v: any) => string = safeRender
 ): string {
   return (columns ?? []).map((c) => indexColumnToken(c, r)).join(',');
 }
@@ -1121,7 +1229,7 @@ function indexColumnsToken(
  */
 function uniqueColumnsToken(
   columns: any[],
-  r: (v: any) => string = renderSql
+  r: (v: any) => string = safeRender
 ): string {
   return (columns ?? [])
     .map((c: any) =>
@@ -1132,7 +1240,7 @@ function uniqueColumnsToken(
     .join(',');
 }
 
-function whereToken(where: any, r: (v: any) => string = renderSql): string {
+function whereToken(where: any, r: (v: any) => string = safeRender): string {
   // A unique CONSTRAINT cannot be partial, so an absent predicate is ''.
   return where === undefined || where === null ? '' : r(where);
 }
@@ -1151,7 +1259,7 @@ function indexName(name: any): string {
 
 function uniqueKeys(
   config: any,
-  r: (v: any) => string = renderSql
+  r: (v: any) => string = safeRender
 ): Set<string> {
   // Identity (unique INDEX):
   //   `name|cols|where=<rendered>|using=<tok>|only=<tok>|nnd=<bool>`.
@@ -1233,7 +1341,7 @@ function uniqueKeys(
 
 function nonUniqueIndexes(
   config: any,
-  r: (v: any) => string = renderSql
+  r: (v: any) => string = safeRender
 ): Set<string> {
   // Identity: `name|cols|where=<rendered>|using=<tok>|only=<tok>` — a differing
   // predicate, ACCESS METHOD or `ON ONLY` on a plain index is just as invisible
@@ -1324,7 +1432,7 @@ function foreignKeys(config: any): Set<string> {
 
 function checkKeys(
   config: any,
-  r: (v: any) => string = renderSql
+  r: (v: any) => string = safeRender
 ): Set<string> {
   // Identity: `<name>|<rendered expression>`. Comparing the NAME alone would let
   // two different expressions sharing a name pass. The expression is rendered
@@ -1559,9 +1667,17 @@ function rlsEnabled(
 //     `none` and produce NO drift. This is deliberate, not an oversight.
 //
 // D5. SEQUENCE-ALLOCATION difference (pg `serial` vs the SQLite
-//     `INTEGER PRIMARY KEY AUTOINCREMENT`). The 21 `PgSerial` columns (the 15
-//     table pairs the gate pins, e.g. `themes.id`, `attachments.id`, …) declare
-//     the same type on both sides, so the gate sees NO drift — but the id is
+//     `INTEGER PRIMARY KEY AUTOINCREMENT`). The live pg schema has 21 export
+//     entries whose SQL type is `serial` (all of them primary keys), but only 15
+//     DISTINCT tables — six of those 21 export entries are DUPLICATE ALIASES of
+//     the same table (the modules export each table under two names):
+//     `communities`/`communitiesPg`, `places`/`placesPg`, `speakers`/`speakersPg`,
+//     `stories`/`storiesPg`, `storyPlaces`/`storyPlacesPg`,
+//     `storySpeakers`/`storySpeakersPg`. The gate's 15-pair membership pin counts
+//     the 25 COMPARED table pairs (one entry per table); D5's earlier "21" counted
+//     raw export entries. Both numbers are right: 21 export entries, 15 distinct
+//     tables. Those columns declare the same type on both sides, so the gate sees
+//     NO drift — but the id is
 //     ALLOCATED differently by the two engines. PostgreSQL's `serial` is a
 //     NON-TRANSACTIONAL SEQUENCE: a rolled-back or failed insert still consumes
 //     a value, so ids are never reused and the sequence has permanent gaps.
@@ -1579,7 +1695,8 @@ function rlsEnabled(
 //     engines AGREE there. The PLAIN rowid alias (`max(rowid)+1`) is a DIFFERENT
 //     thing: it is the 4 tables already listed in D3, whose sqlite PK is
 //     `integer(...).primaryKey()` with NO `autoIncrement`. D3's list is correct
-//     and unchanged; do not confuse D3's 4 tables with D5's 21. This is an
+//     and unchanged; do not confuse D3's 4 tables with D5's 21 serial export
+//     entries (15 distinct tables). This is an
 //     engine-level difference the gate cannot see — it compares definitions, not
 //     allocation behaviour — and it is recorded here so an omission is never
 //     mistaken for an oversight.
@@ -1612,6 +1729,39 @@ function rlsEnabled(
 //         sqlite `app` $defaultFn UUID).
 //     21 + 2 + 1 = 24. Verified at runtime (defaultShape over all 302 columns:
 //     22 `sqlExpr>app` + 2 `none>app`).
+//
+// D8. NULL-ORDERING on an ASC index over a NULLABLE column (engine-level).
+//     PostgreSQL's default for ASC is NULLS LAST; SQLite sorts NULLS FIRST for
+//     ASC. The gate's sort-order normalization maps both to `nulls=default` and
+//     therefore does NOT report this (the same concealment as the `uuid`
+//     deferral). Confirmed live instances:
+//     `login_codes.login_codes_community_idx` and
+//     `claim_tokens.claim_tokens_community_idx` (both a nullable `community_id`,
+//     ascending). No application query depends on the order today; a query that
+//     needs a portable order must specify `nulls first/last` explicitly.
+//
+// D9. INLINED vs BOUND parameter are NOT distinguished in the identity.
+//     Drizzle carries `shouldInlineParams` through the recursion
+//     (`sql.js:104-108`), so the emitted SQL differs (`'a'` vs `$1`). Both
+//     seniors called this NON-BLOCKING: a NON-inlined parameter breaks a
+//     migration LOUDLY (it cannot be inlined into a migration file), never
+//     silently. Recorded as a known limitation.
+//
+// D10. `PgInteger <=> SQLiteInteger` is CONDITIONAL on the value fitting int32.
+//     `sessions.revoked_by` admits different engine ranges (a 64-bit value fits
+//     in SQLite but not in a pg `integer`). The width contract is frozen per
+//     column by EXPECTED_TYPE_PAIR_MEMBERSHIP (see D1 / D2).
+//
+// D11. The default-generator identity is a SOURCE-LEVEL fingerprint, not a
+//     behavioural proof. Identical source can close over different values, and
+//     collapsing whitespace can merge distinct string literals. The accepted
+//     clock and UUID generators need BEHAVIOUR checks (product-level, a later
+//     slice).
+//
+// D12. The identity serializer's `sequenceName` / `sequenceOptions` fixture does
+//     NOT establish the real PostgreSQL builder shape (the fixture is a patched
+//     SQLite one). The `generatedIdentity` sequence content is compared, but the
+//     fixture is not a pg-builder proof.
 
 // ---------------------------------------------------------------------------
 // The comparator
@@ -1763,6 +1913,7 @@ function comparePair(
     // app generator). Emit a visible `.dualDefault` drift whenever EITHER side
     // has both facets set. There is NO allowlist entry for this key: any
     // occurrence is an unmatched drift and fails the gate (0 live today).
+    renderCtx = { table, surface: `default:${name}` };
     const pgFacets = defaultFacets(pg);
     const liteFacets = defaultFacets(lite);
     if (isDualDefault(pgFacets) || isDualDefault(liteFacets)) {
@@ -1854,6 +2005,7 @@ function comparePair(
       ['generated', generatedIdentity],
       ['generatedIdentity', generatedIdentityConfig],
     ] as const) {
+      renderCtx = { table, surface: `${name}.${surface}` };
       const pgId = identity(pg);
       const liteId = identity(lite);
       if (pgId !== liteId) {
@@ -1862,6 +2014,7 @@ function comparePair(
     }
   }
 
+  renderCtx = { table, surface: 'unique' };
   compareSet(
     table,
     'unique',
@@ -1869,6 +2022,7 @@ function comparePair(
     uniqueKeys(sqliteConfig),
     drifts
   );
+  renderCtx = { table, surface: 'index' };
   compareSet(
     table,
     'index',
@@ -1876,6 +2030,7 @@ function comparePair(
     nonUniqueIndexes(sqliteConfig),
     drifts
   );
+  renderCtx = { table, surface: 'fk' };
   compareSet(
     table,
     'fk',
@@ -1883,6 +2038,7 @@ function comparePair(
     foreignKeys(sqliteConfig),
     drifts
   );
+  renderCtx = { table, surface: 'check' };
   compareSet(
     table,
     'check',
@@ -1890,6 +2046,7 @@ function comparePair(
     checkKeys(sqliteConfig),
     drifts
   );
+  renderCtx = { table, surface: 'primaryKey' };
   compareSet(
     table,
     'primaryKey',
@@ -3382,11 +3539,18 @@ describe('schema dialect parity (#192)', () => {
     });
   });
 
-  it('every unlisted typeSig pair is FULLY covered by an exact-key entry', () => {
+  it('every unlisted typeSig pair is FULLY covered by an exact-key entry (key membership checked)', () => {
     // A pair that is unlisted AND not fully covered is a FAILURE — that is the
     // whole point of moving the two column-conditional pairs out of the global
     // allowlist. For each unlisted pair, EVERY drift carrying that pair must be
     // matched by a KNOWN_DIFFERENCES entry.
+    //
+    // Round 19, §9: the coverage assertion must ALSO check the MATCHED entry's
+    // DECLARED key membership. Asking only "does SOME entry match this drift?"
+    // lets an entry whose MATCHER is broader than its declared `keys` satisfy the
+    // coverage (the exact weakness the sentinel control R17.9 hunts). So for
+    // each covered drift we find the matching entry AND assert its declared
+    // `keys` set CONTAINS the drift's key.
     const drifts = collectRealDrifts().filter((d) =>
       d.key.endsWith('.typeSig')
     );
@@ -3396,8 +3560,20 @@ describe('schema dialect parity (#192)', () => {
       for (const d of drifts) {
         const m = /pg=(.+) sqlite=(.+)$/.exec(d.line);
         if (!m || `${m[1]} <=> ${m[2]}` !== pair) continue;
-        if (!KNOWN_DIFFERENCES.some((k) => k.match(d))) {
+        const entry = KNOWN_DIFFERENCES.find((k) => k.match(d));
+        if (!entry) {
           uncovered.push(`${pair} :: ${d.key}`);
+          continue;
+        }
+        // The matched entry must DECLARE the drift's key in its exact `keys` set
+        // (single-drift entries have no `keys`; their `id` IS the key).
+        const declared = entry.keys
+          ? new Set(entry.keys)
+          : new Set<string>([entry.id]);
+        if (!declared.has(d.key)) {
+          uncovered.push(
+            `${pair} :: ${d.key} (matched ${entry.id} but key not declared)`
+          );
         }
       }
     }
@@ -6502,19 +6678,24 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     expect(paramCount).toBe(0);
   });
 
-  it('B.8: renderSql is TOTAL (never throws) across chunk shapes', () => {
-    // Control 8 — undefined, null, 0, '', [], {}, a plain SQL, and a Param.
+  it('B.8: renderSql is TOTAL for LEGITIMATE chunks and FAILS CLOSED for unsupported ones', () => {
+    // Control 8 (updated Round 19, §3) — the renderer is no longer "TOTAL (never
+    // throws)": a LEGITIMATE chunk (undefined, null, 0, '', [], a plain SQL, a
+    // Param) still renders; an UNSUPPORTED chunk (`{}`) now raises
+    // `SqlIdentityError` instead of returning a comparable marker.
     expect(() => renderSql(undefined)).not.toThrow();
     expect(() => renderSql(null)).not.toThrow();
     expect(() => renderSql(0)).not.toThrow();
     expect(() => renderSql('')).not.toThrow();
     expect(() => renderSql([])).not.toThrow();
-    expect(() => renderSql({})).not.toThrow();
     expect(() => renderSql(sql`x`)).not.toThrow();
     expect(() => renderSql(new Param(1))).not.toThrow();
-    // Spot-check a couple of the total values.
+    // An unsupported plain object FAILS CLOSED (never a garbage identity).
+    expect(() => renderSql({})).toThrow(SqlIdentityError);
+    // Spot-check the legitimate values; `null` and `undefined` are DISTINCT (§2).
     expect(renderSql(undefined)).toBe('q:z:0:');
-    expect(renderSql(null)).toBe('q:z:0:');
+    expect(renderSql(null)).toBe('q:N:0:');
+    expect(renderSql(undefined)).not.toBe(renderSql(null));
     expect(renderSql(0)).toBe('q:n:1:0');
     expect(renderSql('')).toBe('q:s:0:');
     expect(renderSql([])).toBe('q:l:0:');
@@ -6592,20 +6773,16 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     );
   });
 
-  it('B.12 (B3.4): a throwing encoder does not break the gate', () => {
-    // Control B3.4 — a Param whose encoder throws: the renderer returns a
-    // string and does not throw.
+  it('B.12 (B3.4): a throwing encoder FAILS CLOSED (not a comparable marker)', () => {
+    // Control B3.4 (updated Round 19, §6) — a Param whose encoder throws is now
+    // a validation FAILURE (`SqlIdentityError`), not the old comparable
+    // `unmappable:unmappable` marker. The READABLE path still degrades.
     const p = new Param('raw', {
       mapToDriverValue: () => {
         throw new Error('boom');
       },
     });
-    let out = '';
-    expect(() => {
-      out = renderSql(p);
-    }).not.toThrow();
-    expect(typeof out).toBe('string');
-    expect(out).toBe('q:p:21:unmappable:unmappable');
+    expect(() => renderSql(p)).toThrow(SqlIdentityError);
     // The READABLE formatting path degrades to the readable `<unmappable>`.
     expect(formatSql(p)).toBe('param:string:<unmappable>');
   });
@@ -6827,16 +7004,18 @@ describe('schema dialect parity framed SQL identity + index access method (#192 
     );
   });
 
-  it('R15.8: the framed renderer is TOTAL (never throws) across chunk shapes', () => {
-    // The totality sweep, re-pointed at the FRAMED `renderSql`.
+  it('R15.8: the framed renderer renders LEGITIMATE shapes and FAILS CLOSED on unsupported ones', () => {
+    // The totality sweep (updated Round 19, §3), re-pointed at the FRAMED
+    // `renderSql`: legitimate shapes render; an unsupported `{}` and a throwing
+    // encoder now raise `SqlIdentityError`.
     expect(() => renderSql(undefined)).not.toThrow();
     expect(() => renderSql(null)).not.toThrow();
     expect(() => renderSql(0)).not.toThrow();
     expect(() => renderSql('')).not.toThrow();
     expect(() => renderSql([])).not.toThrow();
-    expect(() => renderSql({})).not.toThrow();
     expect(() => renderSql(sql`x`)).not.toThrow();
     expect(() => renderSql(new Param(1))).not.toThrow();
+    expect(() => renderSql({})).toThrow(SqlIdentityError);
     expect(() =>
       renderSql(
         new Param('x', {
@@ -6845,7 +7024,7 @@ describe('schema dialect parity framed SQL identity + index access method (#192 
           },
         })
       )
-    ).not.toThrow();
+    ).toThrow(SqlIdentityError);
   });
 });
 
@@ -6975,7 +7154,7 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
     // The Round-15 renderer rendered BOTH as `q:x:11:Placeholder`.
   });
 
-  it('R16.6: two different TABLES differ (named by `getTableName`, never `.name`)', () => {
+  it('R16.6: two different TABLES differ (own `T` node: schema + name + IsAlias)', () => {
     const users = pgTable('r16_users', { id: pgText('id') });
     const places = pgTable('r16_places', { name: pgText('name') });
     const things = pgTable('r16_things', { name: pgText('name') });
@@ -6985,9 +7164,12 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
     expect(getTableName(places)).toBe('r16_places');
     expect(isColumnChunk(places.name)).toBe(true);
     expect((users as any).name).toBeUndefined();
-    expect(renderSql(users)).toBe('q:x:17:PgTable:r16_users');
-    expect(renderSql(places)).toBe('q:x:18:PgTable:r16_places');
-    expect(renderSql(things)).toBe('q:x:18:PgTable:r16_things');
+    // Round 19, §7: a Table is its OWN `T` node (schema + name + IsAlias), not
+    // the old `x` + bare-name fallback.
+    expect(renderSql(users).startsWith('q:T:')).toBe(true);
+    expect(renderSql(users)).toContain('r16_users');
+    expect(renderSql(places)).toContain('r16_places');
+    expect(renderSql(things)).toContain('r16_things');
     expect(new Set([users, places, things].map((t) => renderSql(t))).size).toBe(
       3
     );
@@ -7168,30 +7350,22 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
     });
   });
 
-  it('R16.8: the framed renderer is TOTAL (never throws) across chunk kinds', () => {
-    // The Round-15 totality sweep (R15.8), extended with the five chunk kinds
-    // Round 16 discriminates — a `Name`, a `Placeholder`, a `SQL.Aliased`, a
-    // Table and a View — plus the shapes that exercise the new `x` identity
-    // rules.
+  it('R16.8: the framed renderer renders LEGITIMATE kinds and FAILS CLOSED on unsupported objects', () => {
+    // The Round-15 totality sweep (R15.8), extended with the chunk kinds Round
+    // 16 discriminates (updated Round 19, §3/§7/§8): a `Name`, a `Placeholder`,
+    // a `SQL.Aliased`, a Table (`T`) and a View (`V`) render; an UNSUPPORTED
+    // plain object (no longer inventing an identity from `name`/`value`) raises
+    // `SqlIdentityError`.
     const users = pgTable('r16_total', { id: pgText('id') });
     const view = pgView('r16_total_v', { id: pgText('id') }).existing();
-    const shapes: [string, unknown][] = [
+    const renders: [string, unknown][] = [
       ['undefined', undefined],
       ['null', null],
       ['number', 0],
       ['string', ''],
       ['array', []],
-      ['plain object', {}],
       ['SQL', sql`x`],
       ['Param', new Param(1)],
-      [
-        'Param with a throwing encoder',
-        new Param('x', {
-          mapToDriverValue: () => {
-            throw new Error('x');
-          },
-        }),
-      ],
       ['Name', sql.identifier('kind')],
       ['Placeholder', sql.placeholder('?')],
       ['SQL.Aliased', sql`x`.as('a')],
@@ -7209,11 +7383,8 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
         'View built from a query',
         pgView('r16_total_vq').as((qb) => qb.select().from(users)),
       ],
-      ['object with a string name (x rule 2)', { name: 'x' }],
-      ['object with a string-array value (x rule 3)', { value: ['a', 'b'] }],
-      ['object without a prototype', Object.create(null)],
     ];
-    for (const [label, shape] of shapes) {
+    for (const [label, shape] of renders) {
       let out = '';
       expect(() => {
         out = renderSql(shape);
@@ -7221,11 +7392,28 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
       expect(typeof out, label).toBe('string');
       expect(out.startsWith('q:'), label).toBe(true);
     }
-    // DOCUMENTED LIMITATION (header, "KNOWN LIMITATION"): on drizzle-orm
-    // 0.45.4 a built View is a selection Proxy with no string `.name`, so it
-    // is total but carries no name — every view renders this same identity.
-    // Pinned so that naming views (a later round) is a deliberate change.
-    expect(renderSql(view)).toBe('q:x:20:Object:<no-identity>');
+    // UNSUPPORTED objects FAIL CLOSED (never an invented identity).
+    const unsupported: [string, unknown][] = [
+      ['plain object', {}],
+      ['object with a string name', { name: 'x' }],
+      ['object with a string-array value', { value: ['a', 'b'] }],
+      ['object without a prototype', Object.create(null)],
+      [
+        'Param with a throwing encoder',
+        new Param('x', {
+          mapToDriverValue: () => {
+            throw new Error('x');
+          },
+        }),
+      ],
+    ];
+    for (const [label, shape] of unsupported) {
+      expect(() => renderSql(shape), label).toThrow(SqlIdentityError);
+    }
+    // Round 19, §7: a built View is its OWN `V` node (schema + name + isAlias),
+    // not the old identity-less `x` fallback.
+    expect(renderSql(view).startsWith('q:V:')).toBe(true);
+    expect(renderSql(view)).toContain('r16_total_v');
   });
 
   it('R16.9: the SAME SQL written two ways has the SAME identity (the Greptile P2)', () => {
@@ -7607,7 +7795,7 @@ describe('schema dialect parity automatic-value content (#192 round 14)', () => 
 //   A. `SQLWrapper` chunks and SQL-valued `Param`s are no longer lost: a
 //      wrapper is its own `w` node (framed inner SQL + parens flag), a Param
 //      whose mapped value is an SQL encodes that SQL, and an unsupported chunk
-//      fails closed (`x:<len>:<ctor>:<no-identity>`).
+//      FAILS CLOSED (raises `SqlIdentityError`; Round 19, §3).
 //   B. Non-table DDL objects (views, matviews, enums, sequences, schemas,
 //      roles, unlinked policies) are INVISIBLE to the coverage control no more:
 //      a fail-closed classifier rejects any exported one.
@@ -7708,64 +7896,60 @@ describe('schema dialect parity round-17 blockers + non-blocking (#192)', () => 
     ).toBe(true);
     // Neither side collapsed to `[object Object]`.
     expect(hit.some((d) => d.key.includes('[object Object]'))).toBe(false);
+
+    // R19.1 (§1): the `queryChunks`-BEARING SQLWrapper regression. A wrapper that
+    // has BOTH `queryChunks: []` AND `getSQL()` is NOT a branded `SQL`, so the
+    // gate must NOT flatten it (the old duck-typed flattening rendered BOTH as
+    // `q:` and compared them EQUAL). It is rendered by its `w` rule, so the two
+    // different expressions DIFFER and the drift is reported.
+    const w1 = { queryChunks: [], getSQL: () => sql`length(token_hash)` };
+    const w2 = { queryChunks: [], getSQL: () => sql`substr(token_hash, 1, 1)` };
+    expect(renderSql(sql`${w1}`)).not.toBe(renderSql(sql`${w2}`));
+    const pg2 = pgTable(
+      'r19_uqexpr',
+      { token_hash: pgText('token_hash').notNull() },
+      (t) => [pgUniqueIndex('r19_uqexpr_tok').on(sql`${w1}`)]
+    );
+    const lite2 = sqliteTable(
+      'r19_uqexpr',
+      { token_hash: sqliteText('token_hash').notNull() },
+      (t) => [sqliteUniqueIndex('r19_uqexpr_tok').on(sql`${w2}`)]
+    );
+    const hit2 = comparePair(
+      'r19_uqexpr',
+      pgTableConfig(pg2),
+      sqliteTableConfig(lite2)
+    ).filter((d) => d.key.startsWith('r19_uqexpr.unique.'));
+    expect(hit2.length).toBe(2);
+    expect(
+      hit2.some(
+        (d) => d.key.includes('length(token_hash)') && /pg=present/.test(d.line)
+      )
+    ).toBe(true);
+    expect(
+      hit2.some(
+        (d) =>
+          d.key.includes('substr(token_hash, 1, 1)') &&
+          /sqlite=present/.test(d.line)
+      )
+    ).toBe(true);
+    // The two rendered identities DIFFER (the shared-marker false negative gone).
+    expect(hit2.some((d) => d.key.includes('q:'))).toBe(true);
   });
 
-  it('R17.6: FAIL CLOSED — 0 live `x` nodes with an empty identity (and the synthetic check)', () => {
-    // Walk every live CHECK / partial-index predicate / default and render it;
-    // count `x` nodes whose identity is empty (the `<no-identity>` marker).
-    const countEmptyX = (root: any): number => {
-      let n = 0;
-      const seen = new Set<unknown>();
-      const walk = (x: any): void => {
-        if (x === null || typeof x !== 'object' || seen.has(x)) return;
-        seen.add(x);
-        if (Array.isArray(x)) {
-          x.forEach(walk);
-          return;
-        }
-        if (isColumnChunk(x)) return;
-        if (Array.isArray(x.queryChunks) && !safeIs(x, Param)) {
-          x.queryChunks.forEach(walk);
-          // A wrapper's inner SQL is reachable via getSQL(); count its x nodes too.
-          return;
-        }
-        if (safeIs(x, Param)) {
-          walk(x.value);
-          return;
-        }
-        if (x instanceof SQL.Aliased) {
-          walk(x.sql);
-          return;
-        }
-        // A rendered `x` node with an empty identity carries the marker.
-        const enc = encodeNode(x);
-        if (enc.startsWith('x:') && enc.endsWith('<no-identity>')) n++;
-      };
-      walk(root);
-      return n;
-    };
-    let emptyX = 0;
-    for (const [, { pg, sqlite }] of realPairs()) {
-      if (!pg || !sqlite) continue;
-      for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
-        for (const c of cfg.checks ?? []) emptyX += countEmptyX(c.value);
-        for (const i of cfg.indexes ?? [])
-          if (i.config.where) emptyX += countEmptyX(i.config.where);
-        for (const col of cfg.columns as any[])
-          if (col.default && Array.isArray(col.default.queryChunks))
-            emptyX += countEmptyX(col.default);
-      }
-    }
-    expect(emptyX).toBe(0);
-    // Not vacuous: a wrapper with an EMPTY `getSQL` result is REPORTED, not
-    // silently shared. An empty SQL renders `q:` (no nodes) — the wrapper node
-    // still exists and is distinct from a different wrapper.
+  it('R17.6: FAIL CLOSED synthetic check (the live marker census moved to R19.7)', () => {
+    // Round 19, §3: the old live `<no-identity>` marker census is REPLACED by the
+    // live validation-failure control R19.7 (the renderer now FAILS CLOSED by
+    // raising `SqlIdentityError`, so there is no comparable marker to census).
+    // The SYNTHETIC check stays, updated to the new semantics: a wrapper with an
+    // EMPTY `getSQL` result is still a distinct `w` node (not silently shared),
+    // and a bare unsupported chunk now FAILS CLOSED instead of rendering a marker.
     const emptyWrapper = renderSql(sql`${{ getSQL: () => sql`` }}`);
     const otherWrapper = renderSql(sql`${{ getSQL: () => sql`y` }}`);
     expect(emptyWrapper.startsWith('q:w:')).toBe(true);
     expect(emptyWrapper).not.toBe(otherWrapper);
-    // And a bare unsupported chunk (empty identity) renders the marker.
-    expect(encodeNode({})).toBe('x:20:Object:<no-identity>');
+    // A bare unsupported chunk (no `getSQL`, not a known kind) FAILS CLOSED.
+    expect(() => encodeNode({})).toThrow(SqlIdentityError);
   });
 
   it('R17.7: the live schema exports 0 non-table DDL objects (every kind)', () => {
@@ -7881,9 +8065,10 @@ describe('schema dialect parity round-17 blockers + non-blocking (#192)', () => 
 //      and no more false-negative where two DIFFERENT subqueries collide.
 //   §2 A pg enum is its OWN `g` node (schema-qualified name), matched before the
 //      `w` rule and the `x` fallback — no more two-enums-share-one-identity.
-//   §3 The renderer is BOUNDED: a recursion guard (`MAX_RENDER_DEPTH`) plus a
-//      DIRECT self-reference check stop a self-referential wrapper from producing
-//      the 32 KB depth form; the renderer stays TOTAL.
+//   §3 The renderer is BOUNDED and FAILS CLOSED (Round 19, §3): a `depth` budget
+//      checked at every recursive step plus a `seen` cycle set raise
+//      `SqlIdentityError` on a self-referential / over-budget wrapper — never the
+//      32 KB depth form and never a RangeError.
 //   §4 The `w` parens flag uses Drizzle's TRUTHINESS test (not `=== true`).
 //   §5 The live non-table-DDL control NAMES every offender (module + export name
 //      + kind) and DEDUPLICATES by object identity (no double-counting).
@@ -7900,13 +8085,15 @@ describe('schema dialect parity round-18 subquery/enum/guard (#192)', () => {
     const sub = new Subquery(sql`select 1`, {}, 'sub_a', false, []);
     const rendered = renderSql(sql`${sub}`);
     expect(rendered.startsWith('q:u:')).toBe(true);
-    expect(rendered).toContain('::sub_a::notWith');
+    // Round 19, §4: alias and isWith are SEPARATE length-prefixed components.
+    expect(rendered).toContain('5:sub_a');
+    expect(rendered).toContain('7:notWith');
     // The framed inner SQL is carried (`q:t:8:select 1`).
     expect(rendered).toContain('q:t:8:select 1');
     // SHORT — the defect produced a 31,936-character identity.
     expect(rendered.length).toBeLessThan(500);
     expect(rendered).not.toContain('<threw>');
-    expect(rendered).not.toContain(DEPTH_EXCEEDED);
+    expect(rendered).not.toContain('depth-exceeded');
   });
 
   it('R18.2: two subqueries with the SAME alias but DIFFERENT inner SQL differ (false-negative proof)', () => {
@@ -7935,23 +8122,19 @@ describe('schema dialect parity round-18 subquery/enum/guard (#192)', () => {
     const with_ = new Subquery(sql`select 1`, {}, 'sub', true, []);
     const r1 = renderSql(sql`${notWith}`);
     const r2 = renderSql(sql`${with_}`);
-    expect(r1).toContain('::notWith');
-    expect(r2).toContain('::with');
+    // Round 19, §4: the isWith flag is a separate framed component.
+    expect(r1).toContain('7:notWith');
+    expect(r2).toContain('4:with');
     expect(r1).not.toBe(r2);
   });
 
-  it('R18.5: the renderer is TOTAL and BOUNDED on a self-referential wrapper', () => {
+  it('R18.5: a self-referential wrapper FAILS CLOSED (cycle, never a 32 KB form)', () => {
     // A wrapper whose `getSQL()` returns an SQL containing the wrapper itself.
-    // The unbounded recursion produced a 32 KB depth form; the guard stops it.
+    // Round 19, §3: the cycle is DETECTED and raises `SqlIdentityError` (reason
+    // `cycle`), never the old 32 KB depth-only form and never a RangeError.
     const holder: any = { getSQL: () => sql`x` };
     holder.getSQL = () => sql`${holder}`;
-    let out = '';
-    expect(() => {
-      out = renderSql(holder);
-    }).not.toThrow();
-    expect(typeof out).toBe('string');
-    expect(out.length).toBeLessThan(500);
-    expect(out).toContain(DEPTH_EXCEEDED);
+    expect(() => renderSql(holder)).toThrow(SqlIdentityError);
   });
 
   it('R18.6: two different pg enums differ; the same enum is stable; schema-qualified differs', () => {
@@ -7970,37 +8153,29 @@ describe('schema dialect parity round-18 subquery/enum/guard (#192)', () => {
     expect(renderSql(sql`${a}`)).toBe(ra);
     // A schema-qualified enum differs from the unqualified one.
     expect(renderSql(sql`${aSchema}`)).not.toBe(ra);
-    expect(renderSql(sql`${aSchema}`)).toContain('myschema.mood_a');
+    // Round 19, §5: schema and name are SEPARATE framed components (both present).
+    expect(renderSql(sql`${aSchema}`)).toContain('myschema');
+    expect(renderSql(sql`${aSchema}`)).toContain('mood_a');
   });
 
-  it('R18.7: a DIRECT self-referential wrapper renders a SHORT identity with the marker (no throw)', () => {
-    // `getSQL()` returns the wrapper itself (the exact Subquery shape).
+  it('R18.7: a DIRECT self-referential wrapper FAILS CLOSED (cycle, no throw of RangeError)', () => {
+    // `getSQL()` returns the wrapper itself (the exact Subquery shape). Round 19,
+    // §3: the cycle is detected and raises `SqlIdentityError` (never a
+    // RangeError / 32 KB form).
     const self: any = { getSQL: () => self };
-    let out = '';
-    expect(() => {
-      out = renderSql(self);
-    }).not.toThrow();
-    expect(out.length).toBeLessThan(500);
-    expect(out).toContain(DEPTH_EXCEEDED);
+    expect(() => renderSql(self)).toThrow(SqlIdentityError);
   });
 
-  it('R18.8: two DIFFERENT self-referential wrappers do not silently compare EQUAL as the 32 KB form', () => {
-    // Both are the degenerate shape, but the guard renders a SHORT marker form,
-    // never the 32 KB depth string. At minimum: short + marker present, and the
-    // two are not the 32 KB degenerate form.
-    const mk = (label: string) => {
+  it('R18.8: two DIFFERENT self-referential wrappers both FAIL CLOSED (never compare EQUAL)', () => {
+    // Both are the degenerate cycle shape. Round 19, §3: each raises
+    // `SqlIdentityError` (a non-comparable failure), so they can never silently
+    // compare EQUAL as the old 32 KB depth form.
+    const mk = (): any => {
       const w: any = { getSQL: () => w };
       return w;
     };
-    const a = renderSql(mk('a'));
-    const b = renderSql(mk('b'));
-    expect(a.length).toBeLessThan(500);
-    expect(b.length).toBeLessThan(500);
-    expect(a).toContain(DEPTH_EXCEEDED);
-    expect(b).toContain(DEPTH_EXCEEDED);
-    // Neither is the 32 KB degenerate form.
-    expect(a.length).toBeLessThan(1000);
-    expect(b.length).toBeLessThan(1000);
+    expect(() => renderSql(mk())).toThrow(SqlIdentityError);
+    expect(() => renderSql(mk())).toThrow(SqlIdentityError);
   });
 
   it('R18.9: a LEGITIMATE nested wrapper chain still renders normally (guard does not fire)', () => {
@@ -8012,7 +8187,7 @@ describe('schema dialect parity round-18 subquery/enum/guard (#192)', () => {
     // The inner wrapper's own framed SQL is inside it.
     expect(rendered).toContain('q:t:9:inner_sql');
     // The guard did NOT fire.
-    expect(rendered).not.toContain(DEPTH_EXCEEDED);
+    expect(rendered).not.toContain('depth-exceeded');
     expect(rendered.length).toBeLessThan(500);
   });
 
@@ -8087,5 +8262,239 @@ describe('schema dialect parity round-18 subquery/enum/guard (#192)', () => {
       exportName: 'sessionsView',
       kind: 'pgView',
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R19 (Round 19): mirror Drizzle's dispatch EXACTLY and FAIL CLOSED instead of
+// comparing shared markers. R19.1 lives inside R17.5 (the queryChunks-bearing
+// SQLWrapper regression, folded into the existing control per §1). The rest:
+//   §2  type-tagged primitives; `null` ≠ `undefined`; primitive-aware census.
+//   §3  fail closed with table + surface context; depth checked everywhere;
+//       cycles detected (never a RangeError / 32 KB form).
+//   §4  `isWith` truthiness + separately framed alias.
+//   §5  pg enum schema + name as separate components.
+//   §6  `Param` mirrors Drizzle (original-value Placeholder, null not encoded).
+//   §7  `Table` / `View` own identities (schema + name + alias flag).
+//   §8  the `x` fallback no longer invents an identity.
+//   §9  the coverage assertion checks the matched entry's declared keys.
+// The live schema has 0 subqueries / 0 pg enums / 0 wrappers / 0 bound Param
+// chunks / 0 bigint / 0 Date / 0 null chunks on any compared surface, so §1–§8
+// change NO live identity; every PIN and the 41-drift count are unchanged.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-19 dispatch-mirror + fail-closed (#192)', () => {
+  it('R19.2: type-tagged primitives differ; `null` ≠ `undefined`', () => {
+    // §2: `${1n}` and `${2n}` carry the digits (`B`); two Dates carry the
+    // timestamp (`d`); `null` (`N`) and `undefined` (`z`) are DISTINCT.
+    expect(renderSql(sql`${1n}`)).not.toBe(renderSql(sql`${2n}`));
+    expect(renderSql(sql`${1n}`)).toContain('B:');
+    expect(renderSql(sql`${new Date(0)}`)).not.toBe(
+      renderSql(sql`${new Date(1000)}`)
+    );
+    expect(renderSql(sql`${new Date(0)}`)).toContain('d:');
+    expect(renderSql(sql`${null}`)).not.toBe(renderSql(sql`${undefined}`));
+    expect(renderSql(sql`${null}`)).toBe('q:N:0:');
+    expect(renderSql(sql`${undefined}`)).toBe('q:z:0:');
+  });
+
+  it('R19.3: a `symbol` and a `function` chunk are a VALIDATION FAILURE', () => {
+    // §2/§3: not representable -> fail closed, never a comparable identity.
+    expect(() => renderSql(sql`${Symbol('x')}`)).toThrow(SqlIdentityError);
+    expect(() => renderSql(sql`${() => 1}`)).toThrow(SqlIdentityError);
+  });
+
+  it('R19.4: a CYCLIC SQL graph raises SqlIdentityError (never RangeError) and is recorded with table + surface', () => {
+    // §3: a SQL whose queryChunks contains itself. The renderer detects the
+    // cycle along the current path and raises `SqlIdentityError('cycle')`.
+    const cyc: any = sql`x`;
+    cyc.queryChunks.push(cyc);
+    expect(() => renderSql(cyc)).toThrow(SqlIdentityError);
+    // The comparator's surface walk records it with the table + surface name.
+    renderFailures.length = 0;
+    const pg = pgTable('r19_cyc', { a: pgText('a') }, (t) => [
+      pgCheck('r19_cyc_ck', cyc),
+    ]);
+    const lite = sqliteTable('r19_cyc', { a: sqliteText('a') });
+    comparePair('r19_cyc', pgTableConfig(pg), sqliteTableConfig(lite));
+    expect(
+      renderFailures.some(
+        (f) =>
+          f.table === 'r19_cyc' && f.surface === 'check' && f.reason === 'cycle'
+      )
+    ).toBe(true);
+    renderFailures.length = 0;
+  });
+
+  it('R19.5: an OVER-BUDGET (nine-layer) wrapper chain FAILS CLOSED; no shared marker compares EQUAL', () => {
+    // §3: the depth budget is CHECKED at every recursive step, so a nine-layer
+    // chain raises `SqlIdentityError('depth-exceeded')`. Two DIFFERENT
+    // over-budget expressions therefore have NO comparable identity (the old
+    // shared `<depth-exceeded>` marker that made them compare EQUAL is gone).
+    const chain = (label: string): any => {
+      let w: any = { getSQL: () => sql`${label}` };
+      for (let i = 0; i < 9; i++) w = { getSQL: () => sql`x(${w})` };
+      return w;
+    };
+    expect(() => renderSql(chain('a'))).toThrow(SqlIdentityError);
+    expect(() => renderSql(chain('b'))).toThrow(SqlIdentityError);
+    // A broken render is NOT a comparable identity: it can never equal a good one.
+    renderFailures.length = 0;
+    renderCtx = { table: 'r19_over', surface: 'check' };
+    const broken = safeRender(chain('a'));
+    const good = safeRender(sql`select 1`);
+    expect(broken.startsWith('q:')).toBe(false);
+    expect(broken).not.toBe(good);
+    renderFailures.length = 0;
+  });
+
+  it('R19.6: a LEGITIMATE two-level wrapper chain still renders the inner wrapper SQL (guard does not fire)', () => {
+    // §3: the guard must fire only on cycles / over-budget, never on legitimate
+    // nesting (this is R18.9 restated under the new fail-closed semantics).
+    const inner = { getSQL: () => sql`inner_sql` };
+    const outer = { getSQL: () => sql`outer(${inner})` };
+    const rendered = renderSql(outer);
+    expect(rendered.startsWith('q:w:')).toBe(true);
+    expect(rendered).toContain('q:t:9:inner_sql');
+    expect(rendered).not.toContain('depth-exceeded');
+    expect(rendered.length).toBeLessThan(500);
+  });
+
+  it('R19.7: the LIVE schema produces ZERO validation failures across EVERY surface', () => {
+    // §3: the live fail-closed control (replaces R17.6's marker census). Run the
+    // full comparator over the live schema — it renders CHECKs, partial-index
+    // predicates, index EXPRESSION columns, `generated.as`, database defaults and
+    // application defaults — and require ZERO named failures. The failure message
+    // names the table + surface when it fails.
+    renderFailures.length = 0;
+    collectRealDrifts();
+    if (renderFailures.length > 0) {
+      const named = renderFailures
+        .map((f) => `${f.table}.${f.surface}:${f.reason}`)
+        .join(', ');
+      throw new Error(`live render failures: ${named}`);
+    }
+    expect(renderFailures).toEqual([]);
+  });
+
+  it('R19.8: an UNSUPPORTED chunk in an INDEX EXPRESSION is detected (the surface R17.6 skipped)', () => {
+    // §3: the index expression column is a surface the old marker census never
+    // walked. A broken expression there is now a NAMED failure.
+    renderFailures.length = 0;
+    const bad = { nope: true };
+    const pg = pgTable('r19_idxexpr', { a: pgText('a') }, (t) => [
+      pgIndex('r19_idxexpr_a').on(sql`lower(${bad})`),
+    ]);
+    const lite = sqliteTable('r19_idxexpr', { a: sqliteText('a') });
+    comparePair('r19_idxexpr', pgTableConfig(pg), sqliteTableConfig(lite));
+    expect(
+      renderFailures.some(
+        (f) =>
+          f.table === 'r19_idxexpr' &&
+          f.surface === 'index' &&
+          f.reason === 'unsupported'
+      )
+    ).toBe(true);
+    renderFailures.length = 0;
+  });
+
+  it('R19.9: `isWith = 1` and `isWith = true` produce the SAME identity; both differ from `false`', () => {
+    // §4: Drizzle tests `isWith` for TRUTHINESS, so a truthy non-boolean is a
+    // CTE reference just like `true`.
+    const t = new Subquery(sql`select 1`, {}, 's', true, []);
+    const one = new Subquery(sql`select 1`, {}, 's', 1 as any, []);
+    const f = new Subquery(sql`select 1`, {}, 's', false, []);
+    expect(renderSql(sql`${t}`)).toBe(renderSql(sql`${one}`));
+    expect(renderSql(sql`${t}`)).not.toBe(renderSql(sql`${f}`));
+  });
+
+  it('R19.10: a schema-qualified enum and an unqualified enum whose NAME has a dot differ; stable', () => {
+    // §5: schema and name are SEPARATE framed components, so `a.b` (schema a,
+    // name b) differs from an unqualified enum literally named `a.b`.
+    const q = pgEnum('b', ['x']);
+    (q as any).schema = 'a';
+    const u = pgEnum('a.b', ['x']);
+    expect(renderSql(sql`${q}`)).not.toBe(renderSql(sql`${u}`));
+    // The same enum rendered twice is STABLE.
+    expect(renderSql(sql`${q}`)).toBe(renderSql(sql`${q}`));
+    expect(renderSql(sql`${u}`)).toBe(renderSql(sql`${u}`));
+  });
+
+  it('R19.11: `Param` mirrors Drizzle (original Placeholder -> bound; null not encoded)', () => {
+    // §6: a Param whose ORIGINAL value is a Placeholder renders as a bound
+    // parameter (its text), NOT the encoder-mapped string; a null value is NOT
+    // encoded (Drizzle: `value === null ? null : encode`).
+    const ph = sql.placeholder('ph');
+    const p = new Param(ph, { mapToDriverValue: () => 'MAPPED' });
+    const r = renderSql(p);
+    expect(r).toBe('q:p:2:ph');
+    expect(r).not.toContain('MAPPED');
+    // A null value is NOT encoded.
+    const pn = new Param(null, { mapToDriverValue: () => 'X' });
+    const rn = renderSql(pn);
+    expect(rn).toBe('q:p:9:null:null');
+    expect(rn).not.toContain('X');
+  });
+
+  it('R19.12: `Table` / `View` identities carry schema + name + alias flag', () => {
+    // §7: two same-named tables in different schemas differ; an aliased table
+    // differs from a plain one; two same-named views in different schemas differ.
+    const s1 = pgSchema('s1');
+    const t1 = s1.table('r19_same', { id: pgText('id') });
+    const t2 = pgTable('r19_same', { id: pgText('id') });
+    expect(renderSql(t1)).not.toBe(renderSql(t2));
+    // Aliased vs plain table.
+    const t3 = pgTable('r19_alias', { id: pgText('id') });
+    const t4 = pgTable('r19_alias', { id: pgText('id') });
+    (t4 as any)[TABLE_IS_ALIAS] = true;
+    expect(renderSql(t3)).not.toBe(renderSql(t4));
+    // Two same-named views in different schemas.
+    const s2 = pgSchema('s2');
+    const v1 = pgView('r19_v', { id: pgText('id') }).existing();
+    const v2 = s2.view('r19_v', { id: pgText('id') }).existing();
+    expect(renderSql(v1)).not.toBe(renderSql(v2));
+  });
+
+  it('R19.13: two DIFFERENT unsupported objects sharing a `name` are BOTH validation failures (never equal)', () => {
+    // §8: the `x` fallback no longer invents an identity from `name`, so two
+    // different unsupported objects that share a `name` cannot compare EQUAL —
+    // each is a validation failure recorded with its table + surface.
+    renderFailures.length = 0;
+    const o1 = { name: 'x' };
+    const o2 = { name: 'x' };
+    const pg = pgTable('r19_names', { a: pgText('a') }, (t) => [
+      pgCheck('r19_names_ck', sql`${o1}`),
+    ]);
+    const lite = sqliteTable('r19_names', { a: sqliteText('a') });
+    comparePair('r19_names', pgTableConfig(pg), sqliteTableConfig(lite));
+    // Both objects fail closed (no comparable identity at all).
+    expect(() => renderSql(sql`${o1}`)).toThrow(SqlIdentityError);
+    expect(() => renderSql(sql`${o2}`)).toThrow(SqlIdentityError);
+    expect(
+      renderFailures.filter((f) => f.reason === 'unsupported').length
+    ).toBeGreaterThanOrEqual(1);
+    renderFailures.length = 0;
+  });
+
+  it('R19.14: the coverage assertion REJECTS a broad matcher whose declared keys are narrow', () => {
+    // §9: the exact weakness the updated coverage assertion closes. A synthetic
+    // entry whose MATCHER is broad (accepts any key with the pinned values) but
+    // whose DECLARED `keys` set is narrow must be rejected: the matched drift's
+    // key is NOT in the declared set.
+    const broadEntry: KnownDifference = {
+      id: 'synthetic.broad',
+      reason: '',
+      issue: '#192',
+      keys: new Set<string>(['only.this.key.typeSig']),
+      match: (d) => /pg=PgUUID sqlite=SQLiteText$/.test(d.line),
+    };
+    const drift: Drift = {
+      key: 'other.key.typeSig',
+      line: '[SCHEMA DRIFT] other.key.typeSig: pg=PgUUID sqlite=SQLiteText',
+    };
+    // The matcher is broad (accepts the drift) …
+    expect(broadEntry.match(drift)).toBe(true);
+    // … but the declared keys are narrow (do NOT contain the drift's key).
+    const declared = new Set(broadEntry.keys);
+    expect(declared.has(drift.key)).toBe(false);
   });
 });

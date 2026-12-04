@@ -1687,14 +1687,16 @@ function foreignKeys(config: any): Set<string> {
     const onDelete = normalizeAction(fk.onDelete ?? ref.onDelete);
     const onUpdate = normalizeAction(fk.onUpdate ?? ref.onUpdate);
     const name = foreignKeyName(fk, ref);
-    // Round 21, §2: FRAME the WHOLE identity with `frameParts(...)`, so every
-    // component (constraint name, from-list, target table, to-list, actions) is
-    // length-prefixed and the token is INJECTIVE. `fromList`/`toList` are the
-    // column names, EACH already `fr()`-framed and joined with `,` (the length
-    // prefix makes the join unambiguous). A positional parse must use
-    // `unframeParts` (the FIX 1 / R20.8 controls do).
-    const fromList = fromCols.map((c: string) => fr(c)).join(',');
-    const toList = toCols.map((c: string) => fr(c)).join(',');
+    // Round 21, §2 / Round 21b: FRAME the WHOLE identity with `frameParts(...)`,
+    // so every component (constraint name, from-list, target table, to-list,
+    // actions) is length-prefixed and the token is INJECTIVE. `fromList`/`toList`
+    // are themselves `frameParts(...)` of the column names (each `fr()`-framed and
+    // joined with `|`), so ONE decoder (`unframeParts`) reads every level of the
+    // identity — a composite list round-trips and a column name containing `|`/`,`
+    // cannot collide (R21.14). A positional parse must use `unframeParts` (the
+    // FIX 1 / R20.8 controls do), never `split('|')`.
+    const fromList = frameParts(...fromCols);
+    const toList = frameParts(...toCols);
     set.add(frameParts(name, fromList, toTable, toList, onDelete, onUpdate));
   }
   return set;
@@ -2080,11 +2082,15 @@ function rlsEnabled(
 //     live tables declare a non-default schema), so the omission is currently
 //     harmless and self-policing.
 //
-// D18. RESOLVED (Round 21, §2). The FK token is now FRAMED with `frameParts(...)`:
-//     every component (constraint name, from-list, target table, to-list, actions)
-//     is length-prefixed, so the token is INJECTIVE and a name containing `|`/`,`
-//     can never collide. A positional parse goes through `unframeParts` (the FIX 1
-//     / R20.8 controls do), never `split('|')`.
+// D18. RESOLVED (Round 21, §2; encoding unified Round 21b). The FK token is FRAMED
+//     with `frameParts(...)`: every component (constraint name, from-list, target
+//     table, to-list, actions) is length-prefixed, so the token is INJECTIVE and a
+//     name containing `|`/`,` can never collide. The from-/to column LISTS are
+//     themselves `frameParts(...)` (`|`-joined `fr()` frames), so ONE decoder
+//     (`unframeParts`) reads every level of the identity — a composite list
+//     round-trips and a column named `a,b` cannot collide with `a`,`b` (R21.14).
+//     A positional parse goes through `unframeParts` (the FIX 1 / R20.8 controls
+//     do), never `split('|')`.
 //
 // D19. THE FINGERPRINT IS TRANSFORMER-DEPENDENT (Round 21, §1). `fn.toString()`
 //     returns the TRANSFORMER's re-print of the function, NOT the file's original
@@ -8726,18 +8732,38 @@ describe('schema dialect parity round-19 dispatch-mirror + fail-closed (#192)', 
     renderFailures.length = 0;
   });
 
-  it('R19.5: an OVER-BUDGET (nine-layer) wrapper chain FAILS CLOSED; no shared marker compares EQUAL', () => {
-    // §3: the depth budget is CHECKED at every recursive step, so a nine-layer
-    // chain raises `SqlIdentityError('depth-exceeded')`. Two DIFFERENT
-    // over-budget expressions therefore have NO comparable identity (the old
-    // shared `<depth-exceeded>` marker that made them compare EQUAL is gone).
+  it('R19.5: an OVER-BUDGET (nine-layer) wrapper chain FAILS CLOSED with reason `depth-exceeded`; no shared marker compares EQUAL', () => {
+    // §3: the depth budget is CHECKED at every recursive step, so a GENUINE
+    // nine-layer chain raises `SqlIdentityError('depth-exceeded')` — NOT `cycle`.
+    // Each iteration captures the PREVIOUS wrapper in a separate constant, so the
+    // chain really nests nine levels and never points back at itself (the old
+    // `w = { getSQL: () => sql`x(${w})` }` closed over the reassigned variable and
+    // built a self-referential cycle, so the depth guard was never exercised).
+    // Two DIFFERENT over-budget expressions therefore have NO comparable identity
+    // (the old shared `<depth-exceeded>` marker that made them compare EQUAL is
+    // gone).
     const chain = (label: string): any => {
       let w: any = { getSQL: () => sql`${label}` };
-      for (let i = 0; i < 9; i++) w = { getSQL: () => sql`x(${w})` };
+      for (let i = 0; i < 9; i++) {
+        const prev = w;
+        w = { getSQL: () => sql`x(${prev})` };
+      }
       return w;
     };
-    expect(() => renderSql(chain('a'))).toThrow(SqlIdentityError);
-    expect(() => renderSql(chain('b'))).toThrow(SqlIdentityError);
+    // Assert the error REASON is `depth-exceeded`, not merely that *some*
+    // SqlIdentityError was raised (the old assertions accepted any reason, so the
+    // control still passed if the depth guard were deleted).
+    const reasonOf = (fn: () => void): string => {
+      try {
+        fn();
+      } catch (e) {
+        if (e instanceof SqlIdentityError) return e.reason;
+        throw e;
+      }
+      throw new Error('expected a SqlIdentityError');
+    };
+    expect(reasonOf(() => renderSql(chain('a')))).toBe('depth-exceeded');
+    expect(reasonOf(() => renderSql(chain('b')))).toBe('depth-exceeded');
     // A broken render is NOT a comparable identity: it can never equal a good one.
     renderFailures.length = 0;
     renderCtx = { table: 'r19_over', surface: 'check' };
@@ -9018,8 +9044,9 @@ describe('schema dialect parity round-20 param/column/fk/generator mirror (#192)
   });
 
   it('R20.8: an FK whose source column list is ["a,b"] differs from one whose source column list is ["a","b"]', () => {
-    // §4: each column name is FRAMED before joining, so a single column named
-    // `a,b` (`3:a,b`) differs from two columns `a`,`b` (`1:a,1:b`).
+    // §4: each column name is FRAMED before joining (Round 21b: the list is
+    // `frameParts(...)`, `|`-joined), so a single column named `a,b` (`3:a,b`)
+    // differs from two columns `a`,`b` (`1:a|1:b`).
     const target = pgTable('r20_fk_target', {
       a: pgText('a'),
       b: pgText('b'),
@@ -9046,7 +9073,7 @@ describe('schema dialect parity round-20 param/column/fk/generator mirror (#192)
     });
     expect(one).not.toEqual(two);
     expect([...one][0]).toContain('3:a,b');
-    expect([...two][0]).toContain('1:a,1:b');
+    expect([...two][0]).toContain('1:a|1:b');
     // The component ORDER is unchanged (target table at framed index [2]); a
     // positional parse now goes through `unframeParts` (Round 21, §2 / D21).
     expect(unframeParts([...one][0])[2]).toBe('r20_fk_target');
@@ -9271,5 +9298,87 @@ describe('schema dialect parity round-21 lossless fingerprint + injective identi
       expect(g.pg.app).not.toContain('unmapped');
       expect(g.sqlite.app).not.toContain('unmapped');
     }
+  });
+
+  it('R21.13: the DEPTH GUARD is what fires — nine levels fail with `depth-exceeded` while two levels still render', () => {
+    // Proves the depth guard (not a cycle) is the mechanism: a genuine nine-level
+    // wrapper chain (each level captures the previous wrapper) fails with the
+    // NAMED reason `depth-exceeded`, while a two-level chain renders normally
+    // (R19.6 covers the two-level render; both are kept).
+    const chain = (levels: number): any => {
+      let w: any = { getSQL: () => sql`leaf` };
+      for (let i = 0; i < levels; i++) {
+        const prev = w;
+        w = { getSQL: () => sql`x(${prev})` };
+      }
+      return w;
+    };
+    const reasonOf = (fn: () => void): string => {
+      try {
+        fn();
+      } catch (e) {
+        if (e instanceof SqlIdentityError) return e.reason;
+        throw e;
+      }
+      throw new Error('expected a SqlIdentityError');
+    };
+    expect(reasonOf(() => renderSql(chain(9)))).toBe('depth-exceeded');
+    // Two levels is well within budget and renders (does not throw).
+    const rendered = renderSql(chain(2));
+    expect(rendered.startsWith('q:w:')).toBe(true);
+    expect(rendered).not.toContain('depth-exceeded');
+  });
+
+  it('R21.14: a COMPOSITE FK column list round-trips and a delimiter-bearing name cannot collide', () => {
+    // The FK from/to column lists are FRAMED with `frameParts(...)` (Round 21b),
+    // so ONE decoder (`unframeParts`) reads every level. A composite list whose
+    // columns carry `,` round-trips EXACTLY, and a single column named `a,b`
+    // cannot share an identity with two columns `a`,`b`.
+    const target = pgTable('r21_fk_target', {
+      x: pgText('x'),
+      y: pgText('y'),
+      z: pgText('z'),
+    });
+    const mk = (from: any[], to: any[]) => ({
+      getName: () => 'r21_fk',
+      onDelete: 'cascade',
+      onUpdate: 'no action',
+      columns: from,
+      reference: () => ({
+        name: 'r21_fk',
+        columns: from,
+        foreignTable: target,
+        foreignColumns: to,
+      }),
+    });
+    const composite = foreignKeys({
+      foreignKeys: [
+        mk([{ name: 'a,b' }, { name: 'c' }], [{ name: 'x,y' }, { name: 'z' }]),
+      ],
+    });
+    const key = [...composite][0];
+    // from-list is framed index [1], to-list is framed index [3].
+    expect(unframeParts(unframeParts(key)[1])).toEqual(['a,b', 'c']);
+    expect(unframeParts(unframeParts(key)[3])).toEqual(['x,y', 'z']);
+    // A single column `a,b` differs from two columns `a`,`b`.
+    const single = foreignKeys({
+      foreignKeys: [mk([{ name: 'a,b' }], [{ name: 'x,y' }])],
+    });
+    const pair = foreignKeys({
+      foreignKeys: [
+        mk([{ name: 'a' }, { name: 'b' }], [{ name: 'x' }, { name: 'y' }]),
+      ],
+    });
+    expect([...single][0]).not.toBe([...pair][0]);
+    expect(unframeParts(unframeParts([...single][0])[1])).toEqual(['a,b']);
+    expect(unframeParts(unframeParts([...pair][0])[1])).toEqual(['a', 'b']);
+  });
+
+  it('R21.15: `unframeParts` throws LOUDLY on a malformed string (D21)', () => {
+    // D21 promises a decode failure is LOUD (a positional parse is a bug). Each
+    // malformed shape raises a plain Error — never a silent partial decode.
+    expect(() => unframeParts('x:abc')).toThrow(); // non-numeric length
+    expect(() => unframeParts('9:abc')).toThrow(); // truncated payload (9 promised, 3 delivered)
+    expect(() => unframeParts('3:abc3:def')).toThrow(); // missing "|" separator
   });
 });

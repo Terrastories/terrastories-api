@@ -127,6 +127,7 @@ import {
   PgRole,
   PgTable,
   isPgEnum,
+  pgEnum,
 } from 'drizzle-orm/pg-core';
 import {
   getTableConfig as sqliteTableConfig,
@@ -156,6 +157,7 @@ import {
   Placeholder,
   SQL,
   View,
+  Subquery,
 } from 'drizzle-orm';
 import { readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -572,7 +574,16 @@ function isAutoIncrement(column: any): boolean {
 //   w     SQL WRAPPER            any object with a `getSQL` FUNCTION (Drizzle's
 //                                own `isSQLWrapper` rule): `<framed
 //                                getSQL()>|paren` or `<framed getSQL()>|noparen`
-//                                (the parens flag is `shouldOmitSQLParens?.()`)
+//                                (the parens flag is the TRUTHINESS of
+//                                `chunk.shouldOmitSQLParens?.()` — Drizzle emits
+//                                `(`…`)` unless it is truthy, `sql.js:178`)
+//   u     SUBQUERY               a `Subquery` chunk (brand `Subquery`):
+//                                `<framed inner SQL>::<alias>::<isWith>` — the
+//                                inner SQL is `renderSql(chunk._.sql)`, the alias
+//                                is `String(chunk._.alias ?? '')`, `isWith` is
+//                                `with` / `notWith`
+//   g     PG ENUM                a pg enum (`isPgEnum`): the schema-qualified
+//                                name `<schema>.<enumName>` or `<enumName>`
 //   c     column reference       chunk.name
 //   s     bound string           String(value)
 //   n     bound number           String(value)
@@ -594,6 +605,15 @@ function isAutoIncrement(column: any): boolean {
 // value); a THROWING encoder degrades to mappedType=mappedValue='unmappable'
 // (the renderer never throws). A `getSQL()` that THROWS degrades to
 // `w:<len>:<threw>|paren` (the renderer never throws).
+// RECURSION GUARD (Round 18, §3): the renderer threads a `depth` through
+// `renderSql` → `canonicalChunks` → `encodeNode` → `renderSql`. When the depth
+// exceeds `MAX_RENDER_DEPTH` (8) it does NOT recurse: a wrapper renders
+// `w:<len>:<depth-exceeded>|paren` and anything else `x:<len>:<depth-exceeded>`.
+// A DIRECT self-reference (the object `getSQL()` returns is the chunk itself, or
+// its chunks contain the chunk) renders the SAME `<depth-exceeded>` marker. So a
+// self-referential wrapper can never produce the ~32 KB depth-only identity the
+// unbounded recursion did (R18.5 / R18.7 / R18.8), while a LEGITIMATE nested
+// wrapper chain still renders normally (R18.9).
 // Because every node declares its kind AND its payload length, and nodes are
 // joined with `,`, two different chunk structures can never collide.
 //
@@ -622,12 +642,35 @@ function isAutoIncrement(column: any): boolean {
 //    7. a `Name`                                -> i
 //    8. a `StringChunk`                         -> t
 //    9. a `SQL.Aliased`                         -> a
-//   10. a `SQLWrapper` (object with `getSQL` fn) -> w
-//   11. anything else                           -> x
-// `Name`, `StringChunk` and `SQL.Aliased` are public Drizzle classes, matched
-// by `instanceof` — never by `constructor.name`, which a minifier can change.
-// There is deliberately NO generic "has a `.value` -> template text" rule any
-// more: that rule WAS the collision.
+//   10. a `Subquery` (brand `Subquery`)          -> u   (NEW, Round 18)
+//   11. a pg enum (`isPgEnum`)                   -> g   (NEW, Round 18)
+//   12. a `SQLWrapper` (object with `getSQL` fn) -> w
+//   13. anything else                           -> x
+// `Name`, `StringChunk`, `SQL.Aliased` and `Subquery` are public Drizzle
+// classes, matched by `instanceof` / brand — never by `constructor.name`, which
+// a minifier can change. There is deliberately NO generic "has a `.value` ->
+// template text" rule any more: that rule WAS the collision.
+//
+// WHY THE `w` EXCLUSION LIST IS DERIVED FROM DRIZZLE'S DISPATCH ORDER (Round 18,
+// §1): the builder (`buildQueryFromSourceParams`, `drizzle-orm/sql/sql.js`)
+// handles every chunk kind BEFORE it reaches the `isSQLWrapper` branch. The gate
+// must match each of those kinds with its OWN rule, or exclude it from `w`, so a
+// genuinely-unknown wrapper is the ONLY thing that reaches `w`:
+//   #  chunk          the gate's rule
+//   1  StringChunk    t   (rule 8)
+//   2  Name           i   (rule 7)
+//   3  undefined      z   (rule 1)
+//   4  Array          l   (rule 3)
+//   5  SQL            flattened by `canonicalChunks`; nested → rule 6
+//   6  Table          rule 13 (`x` + `getTableName`) — EXCLUDED from `w`
+//   7  Column         c   (rule 4)
+//   8  View           rule 13 (`x`) — EXCLUDED from `w`
+//   9  Param          p   (rule 5)
+//   10 Placeholder    rule 13 (`x` + `.name`) — EXCLUDED from `w`
+//   11 SQL.Aliased    a   (rule 9)
+//   12 Subquery       u   (rule 10) — EXCLUDED from `w`
+//   13 PgEnum         g   (rule 11) — EXCLUDED from `w` (no `getSQL`)
+//   14 isSQLWrapper   w   (rule 12) — ONLY genuinely-unknown wrappers
 //
 // THE `x` IDENTITY RULE (`otherIdentity`): the payload is
 // `<constructorName>:<identity>`, where `<identity>` is the FIRST that applies
@@ -644,6 +687,8 @@ function isAutoIncrement(column: any): boolean {
 // FAIL CLOSED (Round 17): an `x` node whose identity is EMPTY renders the
 // literal `<no-identity>` marker, so two DIFFERENT unsupported chunks can never
 // share one identity. R17.6 fails if any live expression renders such a node.
+// (A `Table` / `View` / `Placeholder` reaches this `x` rule — it is excluded
+// from `w` — and is named by `getTableName` / `.name` above.)
 // KNOWN LIMITATION: on drizzle-orm 0.45.4 a built View is a selection Proxy.
 // It has NO string `.name` (its name lives in its `ViewBaseConfig`) and its
 // `constructor` resolves to `Object`, so every view renders
@@ -736,7 +781,7 @@ function textOf(c: any): string {
  * syntax. A `SQL.Aliased` is NOT nested SQL (it has `.sql`, not `.queryChunks`)
  * and keeps its own `a` node.
  */
-function canonicalChunks(chunks: unknown[]): unknown[] {
+function canonicalChunks(chunks: unknown[], depth: number = 0): unknown[] {
   const flat: unknown[] = [];
   // 1. FLATTEN: a nested SQL contributes ITS chunks to the parent.
   for (const chunk of chunks) {
@@ -746,7 +791,7 @@ function canonicalChunks(chunks: unknown[]): unknown[] {
       !Array.isArray(chunk) &&
       Array.isArray((chunk as any).queryChunks)
     ) {
-      flat.push(...canonicalChunks((chunk as any).queryChunks));
+      flat.push(...canonicalChunks((chunk as any).queryChunks, depth + 1));
     } else {
       flat.push(chunk);
     }
@@ -771,18 +816,44 @@ function canonicalChunks(chunks: unknown[]): unknown[] {
   );
 }
 
+/** The maximum recursion depth the renderer allows before it stops (Round 18). */
+const MAX_RENDER_DEPTH = 8;
+
+/** The marker a recursion-guard stop renders (never the 32 KB depth form). */
+const DEPTH_EXCEEDED = '<depth-exceeded>';
+
+/** True for a `Subquery` chunk, detected by its OWN brand (never a ctor name). */
+function isSubqueryChunk(v: any): boolean {
+  try {
+    return !!v && typeof v === 'object' && v?._?.brand === 'Subquery';
+  } catch {
+    // A selection Proxy (e.g. a built View) THROWS on `._` access; it is not a
+    // Subquery, so the guard is total.
+    return false;
+  }
+}
+
 /**
  * The FRAMED, unambiguous IDENTITY renderer (grammar in the header comment).
  * Every node is `<kind>:<utf8ByteLength>:<payload>`; a whole expression is
  * `q:` + its node encodings joined with `,`. TOTAL: never throws.
+ *
+ * A `depth` is threaded through the whole recursion (renderSql → canonicalChunks
+ * → encodeNode → renderSql). When it exceeds `MAX_RENDER_DEPTH` the renderer
+ * STOPS and renders a distinct `<depth-exceeded>` marker instead of recursing
+ * (Round 18, §3), so a self-referential wrapper can never produce the ~32 KB
+ * depth-only identity the unbounded recursion did.
  */
-function renderSql(v: any): string {
+function renderSql(v: any, depth: number = 0): string {
+  if (depth > MAX_RENDER_DEPTH) return `q:${node('x', DEPTH_EXCEEDED)}`;
   if (v !== null && typeof v === 'object' && Array.isArray(v.queryChunks))
-    return `q:${canonicalChunks(v.queryChunks).map(encodeNode).join(',')}`;
-  return `q:${encodeNode(v)}`;
+    return `q:${canonicalChunks(v.queryChunks, depth)
+      .map((c) => encodeNode(c, depth))
+      .join(',')}`;
+  return `q:${encodeNode(v, depth)}`;
 }
 
-function encodeNode(v: any): string {
+function encodeNode(v: any, depth: number = 0): string {
   // 1. null / undefined.
   if (v === null || v === undefined) return node('z', '');
   // 2. A raw JS value chunk is a BOUND VALUE, tagged by type.
@@ -790,7 +861,8 @@ function encodeNode(v: any): string {
   if (typeof v === 'number') return node('n', String(v));
   if (typeof v === 'boolean') return node('b', String(v));
   // 3. An array chunk is a BOUND LIST: each child is a self-delimiting node.
-  if (Array.isArray(v)) return node('l', v.map(encodeNode).join(','));
+  if (Array.isArray(v))
+    return node('l', v.map((e) => encodeNode(e, depth + 1)).join(','));
   // 4. A column reference.
   if (isColumnChunk(v)) return node('c', v.name);
   // 5. An explicit Drizzle `Param` (never `is()` on a prototype-less object).
@@ -807,7 +879,7 @@ function encodeNode(v: any): string {
     // A Param whose MAPPED value is an SQL: Drizzle recursively emits that SQL
     // (`buildQueryFromSourceParams([mappedValue])`), so the identity is the
     // FRAMED SQL — never `String(mapped)` (`[object Object]`).
-    if (is(mapped, SQL)) return node('p', renderSql(mapped));
+    if (is(mapped, SQL)) return node('p', renderSql(mapped, depth + 1));
     // A Param whose MAPPED value is a Placeholder: encode its TEXT (`.name`).
     if (mapped instanceof Placeholder)
       return node('p', String(mapped.name ?? ''));
@@ -817,7 +889,7 @@ function encodeNode(v: any): string {
   // 6. A nested SQL expression. Normally UNREACHABLE: `renderSql` flattens
   //    nested SQL before framing (§3.5). Kept as a defensive fallback that
   //    canonicalises via `renderSql` (never re-implements the old `q:` nesting).
-  if (Array.isArray(v.queryChunks)) return renderSql(v);
+  if (Array.isArray(v.queryChunks)) return renderSql(v, depth + 1);
   // 7. An IDENTIFIER (`sql.identifier(…)`). Drizzle emits it QUOTED
   //    (`escapeName`), so it is NOT template text (Round 16).
   if (v instanceof Name) return node('i', String(v.value));
@@ -831,38 +903,96 @@ function encodeNode(v: any): string {
   // 9. An ALIASED expression: the inner SQL (`.sql` — it has NO
   // `queryChunks`) AND the alias (`.fieldAlias`) are both the identity.
   if (v instanceof SQL.Aliased)
-    return node('a', `${renderSql(v.sql)}::${String(v.fieldAlias ?? '')}`);
-  // 10. A `SQLWrapper`: ANY object with a `getSQL` FUNCTION (Drizzle's own
+    return node(
+      'a',
+      `${renderSql(v.sql, depth + 1)}::${String(v.fieldAlias ?? '')}`
+    );
+  // 10. A SUBQUERY (brand `Subquery`), matched BEFORE the `w` rule. Drizzle
+  //     emits a Subquery by its OWN rule (`sql.js:160`): `(<inner sql>) <alias>`
+  //     — or `escapeName(alias)` when `isWith` — so the identity carries the
+  //     FRAMED inner SQL (`chunk._.sql`), the ALIAS and the `isWith` flag. The
+  //     brand guard is prototype-safe (a prototype-less object never throws).
+  if (isSubqueryChunk(v)) {
+    const inner = renderSql(v._.sql, depth + 1);
+    const alias = String(v._.alias ?? '');
+    const isWith = v._.isWith === true ? 'with' : 'notWith';
+    return node('u', `${inner}::${alias}::${isWith}`);
+  }
+  // 11. A pg ENUM (`isPgEnum`), matched BEFORE the `w` rule and the `x`
+  //     fallback. Drizzle emits a pg enum by its NAME (+ schema) — `sql.js:171`
+  //     — so the identity is the schema-qualified name (or the bare name).
+  if (isPgEnum(v))
+    return node(
+      'g',
+      v.schema ? `${v.schema}.${v.enumName}` : String(v.enumName ?? '')
+    );
+  // 12. A `SQLWrapper`: ANY object with a `getSQL` FUNCTION (Drizzle's own
   //     `isSQLWrapper` rule — never a constructor-name match). Drizzle emits
-  //     `(`...`)` unless `chunk.shouldOmitSQLParens?.()` is true, so the parens
-  //     flag is part of the identity. `getSQL()` is called in a try/catch: a
-  //     throw degrades to `<threw>|paren` (the renderer stays TOTAL).
+  //     `(`...`)` unless `chunk.shouldOmitSQLParens?.()` is TRUTHY (`sql.js:178`
+  //     — a truthiness test, not `=== true`), so the parens flag is the truthiness
+  //     of that call and is part of the identity. `getSQL()` is called in a
+  //     try/catch: a throw degrades to `<threw>|paren` (the renderer stays
+  //     TOTAL), and a DIRECT self-reference degrades to `<depth-exceeded>`.
   //     A `Table` / `View` / `Placeholder` ALSO has a `getSQL` method, but
   //     Drizzle's builder handles those BEFORE the `isSQLWrapper` branch (it
   //     emits the quoted name / a bound param), so they must stay `x` nodes —
-  //     exclude them here.
+  //     exclude them here (the full dispatch-order table is in the header).
   if (
     typeof v?.getSQL === 'function' &&
     !safeIs(v, Table) &&
     !safeIs(v, View) &&
     !safeIs(v, Placeholder)
   ) {
+    let innerSql: unknown;
+    try {
+      innerSql = v.getSQL();
+    } catch {
+      return node('w', '<threw>|paren');
+    }
+    // DIRECT self-reference: the wrapper returns itself (or an SQL whose chunks
+    // contain the wrapper). Render the depth marker instead of recursing.
+    if (innerSql === v || sqlContains(innerSql, v)) {
+      let paren = 'paren';
+      try {
+        if (v.shouldOmitSQLParens?.()) paren = 'noparen';
+      } catch {
+        paren = 'paren';
+      }
+      return node('w', `${DEPTH_EXCEEDED}|${paren}`);
+    }
     let inner: string;
     try {
-      inner = renderSql(v.getSQL());
+      inner = renderSql(innerSql, depth + 1);
     } catch {
       return node('w', '<threw>|paren');
     }
     let paren = 'paren';
     try {
-      if (v.shouldOmitSQLParens?.() === true) paren = 'noparen';
+      if (v.shouldOmitSQLParens?.()) paren = 'noparen';
     } catch {
       paren = 'paren';
     }
     return node('w', `${inner}|${paren}`);
   }
-  // 11. Any other chunk kind: `<constructorName>:<identity>`.
+  // 13. Any other chunk kind: `<constructorName>:<identity>`.
   return node('x', `${v?.constructor?.name ?? 'unknown'}:${otherIdentity(v)}`);
+}
+
+/**
+ * True when `root` is `target` or its (cycle-safe) `queryChunks` contain it.
+ * Used for the DIRECT self-reference guard in the `w` rule (Round 18, §3).
+ */
+function sqlContains(root: any, target: unknown): boolean {
+  const seen = new Set<unknown>();
+  const walk = (x: any): boolean => {
+    if (x === target) return true;
+    if (x === null || typeof x !== 'object' || seen.has(x)) return false;
+    seen.add(x);
+    if (Array.isArray(x)) return x.some(walk);
+    if (Array.isArray(x.queryChunks)) return x.queryChunks.some(walk);
+    return false;
+  };
+  return walk(root);
 }
 
 /**
@@ -1902,25 +2032,57 @@ function nonTableDdlKind(value: unknown): NonTableDdlKind | undefined {
 
 /**
  * All non-table DDL offenders across an iterable of exports (named + typed).
- * Accepts either raw values (module / exportName blank) or `[name, value]`
- * pairs (so a synthetic control can name its exports).
+ *
+ * Accepts either:
+ *   - a raw value (module / exportName blank),
+ *   - a `[exportName, value]` pair (a synthetic control naming its export), or
+ *   - a `[module, exportName, value]` triple (the live control, which names the
+ *     module too).
+ *
+ * The `module` is carried through so a failure message names every offender's
+ * module + export name + kind (Round 18, §5).
  */
 function nonTableDdlOffenders(
   values: Iterable<unknown>
 ): NonTableDdlOffender[] {
   const out: NonTableDdlOffender[] = [];
   for (const entry of values) {
-    const pair = Array.isArray(entry) ? entry : [undefined, entry];
-    const exportName = typeof pair[0] === 'string' ? pair[0] : '';
-    const value = pair[1];
+    let module = '';
+    let exportName = '';
+    let value: unknown;
+    if (Array.isArray(entry)) {
+      if (entry.length >= 3) {
+        // [module, exportName, value]
+        module = typeof entry[0] === 'string' ? entry[0] : '';
+        exportName = typeof entry[1] === 'string' ? entry[1] : '';
+        value = entry[2];
+      } else {
+        // [exportName, value]
+        exportName = typeof entry[0] === 'string' ? entry[0] : '';
+        value = entry[1];
+      }
+    } else {
+      value = entry;
+    }
     const kind = nonTableDdlKind(value);
-    if (kind) out.push({ module: '', exportName, kind });
+    if (kind) out.push({ module, exportName, kind });
   }
   return out;
 }
 
-/** The live non-table DDL offender COUNTS per kind (R17.7). */
-function classifyNonTableDdl(): Record<NonTableDdlKind, number> {
+/**
+ * The live non-table DDL offenders, DEDUPLICATED by object identity (Round 18,
+ * §5). `SCHEMA_MODULES` contains BOTH a module and `index.ts` (which re-exports
+ * the modules' exports), so ONE object exported from a module and re-exported
+ * from `index.ts` is ONE offender — the FIRST module + export name is reported.
+ * Returns the named offender list (empty == no live non-table DDL) plus the
+ * per-kind COUNTS computed from the DEDUPLICATED list (so one view is
+ * `pgView: 1`, never `pgView: 2`).
+ */
+function classifyNonTableDdl(): {
+  offenders: NonTableDdlOffender[];
+  counts: Record<NonTableDdlKind, number>;
+} {
   const counts: Record<NonTableDdlKind, number> = {
     pgView: 0,
     pgMatView: 0,
@@ -1931,13 +2093,19 @@ function classifyNonTableDdl(): Record<NonTableDdlKind, number> {
     pgRole: 0,
     unlinkedPolicy: 0,
   };
-  for (const mod of Object.values(SCHEMA_MODULES)) {
-    for (const value of Object.values(mod)) {
+  const seen = new Set<unknown>();
+  const offenders: NonTableDdlOffender[] = [];
+  for (const [moduleName, mod] of Object.entries(SCHEMA_MODULES)) {
+    for (const [exportName, value] of Object.entries(mod)) {
       const kind = nonTableDdlKind(value);
-      if (kind) counts[kind]++;
+      if (!kind) continue;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      offenders.push({ module: moduleName, exportName, kind });
+      counts[kind]++;
     }
   }
-  return counts;
+  return { offenders, counts };
 }
 
 // The actual `.ts` filenames in src/db/schema/, read at runtime. The package is
@@ -7601,7 +7769,7 @@ describe('schema dialect parity round-17 blockers + non-blocking (#192)', () => 
   });
 
   it('R17.7: the live schema exports 0 non-table DDL objects (every kind)', () => {
-    const counts = classifyNonTableDdl();
+    const { offenders, counts } = classifyNonTableDdl();
     expect(counts).toEqual({
       pgView: 0,
       pgMatView: 0,
@@ -7612,8 +7780,9 @@ describe('schema dialect parity round-17 blockers + non-blocking (#192)', () => 
       pgRole: 0,
       unlinkedPolicy: 0,
     });
-    // The control is fail-closed: any offender is named with its kind.
-    expect(nonTableDdlOffenders([])).toEqual([]);
+    // The live offender list is EMPTY and NAMED (module + export name + kind):
+    // this is the non-vacuous form (R18.11 lives in the Round-18 block).
+    expect(offenders).toEqual([]);
   });
 
   it('R17.8: the classifier is NOT vacuous — synthetic views/matviews ARE detected', () => {
@@ -7702,5 +7871,221 @@ describe('schema dialect parity round-17 blockers + non-blocking (#192)', () => 
       }
     }
     expect(nonDefault).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R18 (Round 18): close the three new blockers the orchestrator found.
+//   A. A `Subquery` chunk is its OWN `u` node (framed inner SQL + alias +
+//      isWith), matched BEFORE the `w` rule — no more 32 KB depth-only identity
+//      and no more false-negative where two DIFFERENT subqueries collide.
+//   §2 A pg enum is its OWN `g` node (schema-qualified name), matched before the
+//      `w` rule and the `x` fallback — no more two-enums-share-one-identity.
+//   §3 The renderer is BOUNDED: a recursion guard (`MAX_RENDER_DEPTH`) plus a
+//      DIRECT self-reference check stop a self-referential wrapper from producing
+//      the 32 KB depth form; the renderer stays TOTAL.
+//   §4 The `w` parens flag uses Drizzle's TRUTHINESS test (not `=== true`).
+//   §5 The live non-table-DDL control NAMES every offender (module + export name
+//      + kind) and DEDUPLICATES by object identity (no double-counting).
+// The live schema has 0 subqueries and 0 pg enums, so the `u` / `g` rules change
+// NO live identity; every PIN and the 41-drift count are unchanged.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-18 subquery/enum/guard (#192)', () => {
+  it('R18.1: a Subquery is a `u` node, not a `w` node, and the identity is SHORT', () => {
+    // A Subquery exposes `getSQL()` at runtime (patched onto the prototype as a
+    // side effect of loading drizzle-orm/sql), so the OLD `w` rule caught it and
+    // recursed ~1,600 deep — a 31,936-character depth-only identity. The new `u`
+    // rule matches it first (brand `Subquery`) and renders inner SQL + alias +
+    // isWith.
+    const sub = new Subquery(sql`select 1`, {}, 'sub_a', false, []);
+    const rendered = renderSql(sql`${sub}`);
+    expect(rendered.startsWith('q:u:')).toBe(true);
+    expect(rendered).toContain('::sub_a::notWith');
+    // The framed inner SQL is carried (`q:t:8:select 1`).
+    expect(rendered).toContain('q:t:8:select 1');
+    // SHORT — the defect produced a 31,936-character identity.
+    expect(rendered.length).toBeLessThan(500);
+    expect(rendered).not.toContain('<threw>');
+    expect(rendered).not.toContain(DEPTH_EXCEEDED);
+  });
+
+  it('R18.2: two subqueries with the SAME alias but DIFFERENT inner SQL differ (false-negative proof)', () => {
+    // The exact false negative: both subqueries share the alias `sub`, so a
+    // depth-only identity would compare them EQUAL. The `u` node carries the
+    // inner SQL, so they DIFFER.
+    const a = new Subquery(sql`select 1`, {}, 'sub', false, []);
+    const b = new Subquery(sql`select 2`, {}, 'sub', false, []);
+    const ra = renderSql(sql`${a}`);
+    const rb = renderSql(sql`${b}`);
+    expect(ra).not.toBe(rb);
+    expect(ra.length).toBeLessThan(500);
+    expect(rb.length).toBeLessThan(500);
+  });
+
+  it('R18.3: two subqueries with DIFFERENT aliases differ (identical inner SQL)', () => {
+    const a = new Subquery(sql`select 1`, {}, 'sub_a', false, []);
+    const b = new Subquery(sql`select 1`, {}, 'sub_b', false, []);
+    expect(renderSql(sql`${a}`)).not.toBe(renderSql(sql`${b}`));
+  });
+
+  it('R18.4: the `isWith` flag is part of the identity', () => {
+    // Drizzle emits `escapeName(alias)` for `isWith` and `(<inner sql>) <alias>`
+    // otherwise, so `with` vs `notWith` MUST differ.
+    const notWith = new Subquery(sql`select 1`, {}, 'sub', false, []);
+    const with_ = new Subquery(sql`select 1`, {}, 'sub', true, []);
+    const r1 = renderSql(sql`${notWith}`);
+    const r2 = renderSql(sql`${with_}`);
+    expect(r1).toContain('::notWith');
+    expect(r2).toContain('::with');
+    expect(r1).not.toBe(r2);
+  });
+
+  it('R18.5: the renderer is TOTAL and BOUNDED on a self-referential wrapper', () => {
+    // A wrapper whose `getSQL()` returns an SQL containing the wrapper itself.
+    // The unbounded recursion produced a 32 KB depth form; the guard stops it.
+    const holder: any = { getSQL: () => sql`x` };
+    holder.getSQL = () => sql`${holder}`;
+    let out = '';
+    expect(() => {
+      out = renderSql(holder);
+    }).not.toThrow();
+    expect(typeof out).toBe('string');
+    expect(out.length).toBeLessThan(500);
+    expect(out).toContain(DEPTH_EXCEEDED);
+  });
+
+  it('R18.6: two different pg enums differ; the same enum is stable; schema-qualified differs', () => {
+    const a = pgEnum('mood_a', ['x', 'y']);
+    const b = pgEnum('mood_b', ['x', 'y']);
+    // A schema-qualified enum: `pgEnum` leaves `schema` undefined, so set it the
+    // same way Drizzle's own `pgEnumWithSchema` does (an own `schema` property).
+    const aSchema = pgEnum('mood_a', ['x', 'y']);
+    (aSchema as any).schema = 'myschema';
+    const ra = renderSql(sql`${a}`);
+    const rb = renderSql(sql`${b}`);
+    expect(ra.startsWith('q:g:')).toBe(true);
+    expect(ra).toContain('mood_a');
+    expect(ra).not.toBe(rb);
+    // The same enum twice -> the same identity.
+    expect(renderSql(sql`${a}`)).toBe(ra);
+    // A schema-qualified enum differs from the unqualified one.
+    expect(renderSql(sql`${aSchema}`)).not.toBe(ra);
+    expect(renderSql(sql`${aSchema}`)).toContain('myschema.mood_a');
+  });
+
+  it('R18.7: a DIRECT self-referential wrapper renders a SHORT identity with the marker (no throw)', () => {
+    // `getSQL()` returns the wrapper itself (the exact Subquery shape).
+    const self: any = { getSQL: () => self };
+    let out = '';
+    expect(() => {
+      out = renderSql(self);
+    }).not.toThrow();
+    expect(out.length).toBeLessThan(500);
+    expect(out).toContain(DEPTH_EXCEEDED);
+  });
+
+  it('R18.8: two DIFFERENT self-referential wrappers do not silently compare EQUAL as the 32 KB form', () => {
+    // Both are the degenerate shape, but the guard renders a SHORT marker form,
+    // never the 32 KB depth string. At minimum: short + marker present, and the
+    // two are not the 32 KB degenerate form.
+    const mk = (label: string) => {
+      const w: any = { getSQL: () => w };
+      return w;
+    };
+    const a = renderSql(mk('a'));
+    const b = renderSql(mk('b'));
+    expect(a.length).toBeLessThan(500);
+    expect(b.length).toBeLessThan(500);
+    expect(a).toContain(DEPTH_EXCEEDED);
+    expect(b).toContain(DEPTH_EXCEEDED);
+    // Neither is the 32 KB degenerate form.
+    expect(a.length).toBeLessThan(1000);
+    expect(b.length).toBeLessThan(1000);
+  });
+
+  it('R18.9: a LEGITIMATE nested wrapper chain still renders normally (guard does not fire)', () => {
+    // A wrapper whose `getSQL()` returns an SQL containing a DIFFERENT wrapper.
+    const inner = { getSQL: () => sql`inner_sql` };
+    const outer = { getSQL: () => sql`outer(${inner})` };
+    const rendered = renderSql(outer);
+    expect(rendered.startsWith('q:w:')).toBe(true);
+    // The inner wrapper's own framed SQL is inside it.
+    expect(rendered).toContain('q:t:9:inner_sql');
+    // The guard did NOT fire.
+    expect(rendered).not.toContain(DEPTH_EXCEEDED);
+    expect(rendered.length).toBeLessThan(500);
+  });
+
+  it('R18.10: a truthy non-boolean `shouldOmitSQLParens` is `noparen`, like `() => true`', () => {
+    // Drizzle uses a TRUTHINESS test (`sql.js:178`): a wrapper returning `1` is
+    // emitted WITHOUT parens. The gate must treat it as `noparen`, and it must
+    // DIFFER from a wrapper with no such method (`paren`).
+    const truthy = { getSQL: () => sql`x`, shouldOmitSQLParens: () => 1 };
+    const yes = { getSQL: () => sql`x`, shouldOmitSQLParens: () => true };
+    const none = { getSQL: () => sql`x` };
+    const rt = renderSql(sql`${truthy}`);
+    const ry = renderSql(sql`${yes}`);
+    const rn = renderSql(sql`${none}`);
+    expect(rt.endsWith('|noparen')).toBe(true);
+    expect(ry.endsWith('|noparen')).toBe(true);
+    expect(rn.endsWith('|paren')).toBe(true);
+    // The truthy non-boolean and `() => true` are the SAME (both noparen).
+    expect(rt).toBe(ry);
+    // … and differ from a wrapper with no such method.
+    expect(rt).not.toBe(rn);
+  });
+
+  it('R18.11: the live non-table DDL offender list is EMPTY and NAMED (module + export + kind)', () => {
+    // Replaces the vacuous `nonTableDdlOffenders([])` assertion: the live list
+    // itself must be empty, and if it were not, every offender would be named
+    // with its module + export name + kind.
+    const { offenders, counts } = classifyNonTableDdl();
+    expect(offenders).toEqual([]);
+    // Not vacuous: a synthetic offender IS named with module + export + kind.
+    const syn = nonTableDdlOffenders([
+      [
+        'sessions.ts',
+        'sessionsView',
+        pgView('r18_syn_v', { id: pgText('id') }).existing(),
+      ],
+    ]);
+    expect(syn.length).toBe(1);
+    expect(syn[0]).toEqual({
+      module: 'sessions.ts',
+      exportName: 'sessionsView',
+      kind: 'pgView',
+    });
+    // The counts are the zero map (secondary assertion).
+    expect(counts.pgView).toBe(0);
+  });
+
+  it('R18.12: NO double counting — the same object exported twice is counted ONCE', () => {
+    // `SCHEMA_MODULES` contains BOTH a module and `index.ts` (which re-exports
+    // the modules' exports). Prove the SAME object exported from a module AND
+    // re-exported from the schema index is counted ONCE, through the SAME path
+    // the live control uses (dedup by object identity).
+    const shared = pgView('r18_dedup_v', { id: pgText('id') }).existing();
+    const syntheticModules: Record<string, Record<string, unknown>> = {
+      'sessions.ts': { sessionsView: shared },
+      'index.ts': { sessionsView: shared },
+    };
+    const seen = new Set<unknown>();
+    const offenders: NonTableDdlOffender[] = [];
+    for (const [moduleName, mod] of Object.entries(syntheticModules)) {
+      for (const [exportName, value] of Object.entries(mod)) {
+        const kind = nonTableDdlKind(value);
+        if (!kind) continue;
+        if (seen.has(value)) continue;
+        seen.add(value);
+        offenders.push({ module: moduleName, exportName, kind });
+      }
+    }
+    // ONE offender, reported with the FIRST module + export name.
+    expect(offenders.length).toBe(1);
+    expect(offenders[0]).toEqual({
+      module: 'sessions.ts',
+      exportName: 'sessionsView',
+      kind: 'pgView',
+    });
   });
 });

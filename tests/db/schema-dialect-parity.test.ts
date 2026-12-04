@@ -105,6 +105,23 @@
  * value (it is prototype-safe); a prototype-less unsupported object FAILS
  * CLOSED (R16.8, R19).
  *
+ * ROUND 21 (the twenty-first round) closes two reviewer blockers with two
+ * losslessness fixes, without moving any verdict:
+ *   - GENERATOR FINGERPRINT IS THE EXACT SOURCE (§1): `generatorSource(fn)` is
+ *     `fn.toString()` VERBATIM (no whitespace collapsing, no quote/regex
+ *     scanning), so two generators that BEHAVE differently can never compare
+ *     EQUAL; a non-function / a throwing `toString()` / a `[native code]`
+ *     (bound) source FAILS CLOSED (`SqlIdentityError('unmappable'`, D20). The
+ *     fingerprint is the TRANSFORMER's re-print (D19).
+ *   - COMPOSITE IDENTITIES ARE INJECTIVE (§2): primary keys, unique/index column
+ *     lists, unique/index rules, foreign keys and CHECKs are built with
+ *     `frameParts(...)` (each component `fr()`-length-prefixed), so a component
+ *     containing `|`/`,` can never collide; a positional parse uses
+ *     `unframeParts` (D21).
+ *   - A mapped `Param` whose `JSON.stringify` yields `undefined` FAILS CLOSED
+ *     with a NAMED error (§4), and the wrapper's `shouldOmitSQLParens()` runs
+ *     BEFORE `getSQL()` (§5, Drizzle's order).
+ *
  * Read-only with respect to the product: this file changes no schema, no
  * migration, no runtime code.
  */
@@ -350,75 +367,62 @@ type DefaultGenerator =
   'none' | `literal:${string}` | `sqlExpr:${string}` | `app:${string}`;
 
 // The `$defaultFn` generators in the live schema, keyed by the generator's
-// runtime source (whitespace-collapsed OUTSIDE literals via `generatorSource`)
-// and mapped to a stable, human-meaningful name. The name is what the pin
-// records; the source is what the map is keyed by. A generator whose source is
-// NOT in this map is `unmapped` and therefore cannot silently inherit an
-// accepted exception. Keys are generated from the runtime and pasted verbatim
-// (normalised via `generatorSource`), so a pure reformat outside a literal does
-// not break the pin but any semantic change does.
-//   - `now`          : `() => new Date()` (the 23 timestamp app defaults).
+// EXACT runtime source (`fn.toString()`, verbatim — Round 21, §1) and mapped to
+// a stable, human-meaningful name. The name is what the pin records; the source
+// is what the map is keyed by. A generator whose source is NOT in this map is
+// `unmapped` and therefore cannot silently inherit an accepted exception. Keys
+// are the TRANSFORMER's re-print of the function (NOT the file's original text)
+// and are pasted verbatim from the runtime under vitest (the stable CI runner —
+// D19): a transformer change makes the generator UNMAPPED and the 24-entry pin
+// FAILS LOUDLY, so a human re-maps and re-pins (fail loud, not fail silent).
+//   - `now`          : `() => /* @__PURE__ */ new Date()` (the 23 timestamp app
+//     defaults; the `/* @__PURE__ */` annotation is added by the transform).
 //   - `uuid-v4-weak` : the Math.random()-based UUID v4 generator on `files.id`.
 //     The weakness (Math.random(), NOT a CSPRNG) is a known, separately tracked
 //     issue; the name records it honestly and this slice does NOT change the
 //     product code.
 const APP_DEFAULT_GENERATOR_NAMES: Record<string, string> = {
   '() => /* @__PURE__ */ new Date()': 'now',
-  '() => { return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace( /[xy]/g, function(c) { const r = Math.random() * 16 | 0; const v = c === "x" ? r : r & 3 | 8; return v.toString(16); } ); }':
+  '() => {\n      return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(\n        /[xy]/g,\n        function(c) {\n          const r = Math.random() * 16 | 0;\n          const v = c === "x" ? r : r & 3 | 8;\n          return v.toString(16);\n        }\n      );\n    }':
     'uuid-v4-weak',
 };
 
 /**
- * The runtime source of a generator function (`$defaultFn` or `$onUpdateFn`),
- * with whitespace collapsed OUTSIDE string / template literals only (Round 20,
- * §5). Inside a `'…'` / `"…"` / `` `…` `` literal the whitespace is DATA and is
- * preserved verbatim (a backslash escapes the next character); a run of
- * whitespace outside a literal collapses to one space and the ends are trimmed.
- * So a pure reformat outside a literal maps to the SAME source, while a change
- * INSIDE a literal (`() => 'a  b'` vs `() => 'a b'`) stays distinct. Shared by
- * the named-generator map below and by `onUpdateIdentity` so both mechanisms
- * key on the SAME stable source form.
+ * The EXACT runtime source of a generator function (`$defaultFn` or
+ * `$onUpdateFn`) — `fn.toString()` VERBATIM (Round 21, §1). No whitespace
+ * collapsing, no reformatting, no quote/regex scanning: the source is the
+ * fingerprint, so two generators that BEHAVE differently (a regex literal with
+ * significant whitespace, a nested template literal, an unmapped source) can
+ * never compare EQUAL. The source is the TRANSFORMER's re-print of the function
+ * (D19), not the file's original text.
+ *
+ * FAILS CLOSED (`SqlIdentityError('unmappable')`) when:
+ *   - `fn` is not a function;
+ *   - `fn.toString()` THROWS;
+ *   - the source contains `[native code]` (a bound / native function). Every
+ *     bound function prints the SAME text, so two DIFFERENT bound generators
+ *     would otherwise compare EQUAL and their behaviour would be invisible
+ *     (D20).
  */
 function generatorSource(fn: (...args: any[]) => any): string {
-  const src = fn.toString();
-  let out = '';
-  let quote: string | null = null;
-  let escaped = false;
-  let pendingSpace = false;
-  for (let i = 0; i < src.length; i++) {
-    const ch = src[i];
-    if (quote) {
-      out += ch;
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'" || ch === '`') {
-      if (pendingSpace && out.length > 0) out += ' ';
-      pendingSpace = false;
-      quote = ch;
-      out += ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      pendingSpace = true;
-      continue;
-    }
-    if (pendingSpace && out.length > 0) out += ' ';
-    pendingSpace = false;
-    out += ch;
+  if (typeof fn !== 'function') throw new SqlIdentityError('unmappable');
+  let src: string;
+  try {
+    src = fn.toString();
+  } catch {
+    throw new SqlIdentityError('unmappable');
   }
-  return out;
+  if (src.includes('[native code]')) throw new SqlIdentityError('unmappable');
+  return src;
 }
 
-/** The stable NAME for a generator, or `unmapped:<source>` when unknown. */
+/** The stable NAME for a generator, or `unmapped:<EXACT source>` when unknown. */
 function generatorName(fn: (...args: any[]) => any): string {
   const src = generatorSource(fn);
   return APP_DEFAULT_GENERATOR_NAMES[src] ?? `unmapped:${src}`;
 }
 
-/** The whitespace-collapsed runtime source of a column's `$defaultFn` generator. */
+/** The EXACT runtime source of a column's `$defaultFn` generator. */
 function appGeneratorSource(column: any): string {
   return generatorSource(column.defaultFn);
 }
@@ -908,6 +912,57 @@ function fr(s: string): string {
   return `${Buffer.byteLength(s, 'utf8')}:${s}`;
 }
 
+/**
+ * Frame a sequence of components into ONE self-delimiting identity string
+ * (Round 21, §2). Each component is `fr()`-framed (UTF-8 byte length + payload)
+ * and the frames are joined with `|`. Because every component carries its own
+ * byte length, the join is UNAMBIGUOUS even when a component itself contains
+ * `|` or `,` — a composite identity is INJECTIVE (two different component
+ * lists can never share a framed string).
+ */
+function frameParts(...parts: string[]): string {
+  return parts.map((p) => fr(p)).join('|');
+}
+
+/**
+ * Decode a `frameParts` string back into its components (Round 21, §2). Each
+ * component is `<byteLength>:<payload>`; the length is read by BYTE
+ * (`Buffer.byteLength`) so a multi-byte payload is sliced correctly. Throws a
+ * plain `Error` on a MALFORMED string (a missing `:`, a non-numeric length, a
+ * truncated payload, or a missing `|` separator) — a positional parse of an
+ * identity is a bug, so a decode failure must be loud.
+ */
+function unframeParts(s: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < s.length) {
+    const colon = s.indexOf(':', i);
+    if (colon === -1) throw new Error('unframeParts: missing ":"');
+    const lenStr = s.slice(i, colon);
+    if (!/^\d+$/.test(lenStr)) {
+      throw new Error('unframeParts: non-numeric length');
+    }
+    const len = Number(lenStr);
+    // Slice by BYTE length: walk the payload by UTF-8 byte count.
+    let byteEnd = colon + 1;
+    let bytes = 0;
+    while (bytes < len && byteEnd < s.length) {
+      const code = s.codePointAt(byteEnd)!;
+      const chLen = code > 0xffff ? 2 : 1;
+      bytes += Buffer.byteLength(String.fromCodePoint(code), 'utf8');
+      byteEnd += chLen;
+    }
+    if (bytes !== len) throw new Error('unframeParts: truncated payload');
+    out.push(s.slice(colon + 1, byteEnd));
+    i = byteEnd;
+    if (i < s.length) {
+      if (s[i] !== '|') throw new Error('unframeParts: missing "|" separator');
+      i++;
+    }
+  }
+  return out;
+}
+
 /** Drizzle's View base-config symbol (`drizzle-orm/sql/sql.js`, `ViewBaseConfig`). */
 const VIEW_BASE_CONFIG = Symbol.for('drizzle:ViewBaseConfig');
 
@@ -990,8 +1045,17 @@ function inlineParamContent(value: unknown): string {
     }
     if (asString === '[object Object]') {
       try {
-        return JSON.stringify(value);
-      } catch {
+        const json = JSON.stringify(value);
+        // Round 21, §4: `JSON.stringify` can return `undefined` (e.g. an object
+        // whose `toJSON()` yields `undefined`). That would flow into `fr()` and
+        // surface as a raw `TypeError`, BYPASSING the gate's named-failure path.
+        // Validate it as a STRING and fail closed with a NAMED error instead.
+        if (typeof json !== 'string') {
+          throw new SqlIdentityError('unmappable');
+        }
+        return json;
+      } catch (e) {
+        if (e instanceof SqlIdentityError) throw e;
         throw new SqlIdentityError('unmappable');
       }
     }
@@ -1187,6 +1251,20 @@ function encodeNode(
     !safeIs(v, Placeholder)
   ) {
     if (seen.has(v)) throw new SqlIdentityError('cycle');
+    // Round 21, §5: Drizzle calls `shouldOmitSQLParens()` FIRST
+    // (`drizzle-orm/sql/sql.js:177`), then `getSQL()`. A wrapper whose hook
+    // depends on state changed by `getSQL()` therefore renders differently if we
+    // call `getSQL()` first, so evaluate the parens hook BEFORE `getSQL()`.
+    let paren = 'paren';
+    try {
+      if (v.shouldOmitSQLParens?.()) paren = 'noparen';
+    } catch {
+      // Round 20, §2: Drizzle PROPAGATES the exception (`sql.js:177-183`), so a
+      // wrapper whose `shouldOmitSQLParens()` throws is a validation FAILURE —
+      // never the comparable `paren` marker (which made a throwing wrapper and
+      // one returning false compare EQUAL).
+      throw new SqlIdentityError('threw');
+    }
     let innerSql: unknown;
     try {
       innerSql = v.getSQL();
@@ -1200,16 +1278,6 @@ function encodeNode(
       inner = renderSql(innerSql, depth + 1, next);
     } catch (e) {
       if (e instanceof SqlIdentityError) throw e;
-      throw new SqlIdentityError('threw');
-    }
-    let paren = 'paren';
-    try {
-      if (v.shouldOmitSQLParens?.()) paren = 'noparen';
-    } catch {
-      // Round 20, §2: Drizzle PROPAGATES the exception (`sql.js:177-183`), so a
-      // wrapper whose `shouldOmitSQLParens()` throws is a validation FAILURE —
-      // never the comparable `paren` marker (which made a throwing wrapper and
-      // one returning false compare EQUAL).
       throw new SqlIdentityError('threw');
     }
     return node('w', `${fr(inner)}|${paren}`);
@@ -1316,7 +1384,7 @@ function sortToken(value: any): string {
   return String(value);
 }
 
-function indexOrderToken(col: any): string {
+function indexAscTok(col: any): string {
   // pg ALWAYS materializes `indexConfig` (default `{ order: 'asc', nulls:
   // 'last' }`); sqlite's plain column has none. Both normalize to `default` —
   // which CONCEALS the NULLS LAST (pg) vs NULLS FIRST (sqlite) engine
@@ -1326,13 +1394,16 @@ function indexOrderToken(col: any): string {
     cfg && typeof cfg === 'object' && cfg.order !== undefined
       ? cfg.order
       : undefined;
+  return order === 'asc' ? 'default' : sortToken(order);
+}
+
+function indexNullsTok(col: any): string {
+  const cfg = col?.indexConfig;
   const nulls =
     cfg && typeof cfg === 'object' && cfg.nulls !== undefined
       ? cfg.nulls
       : undefined;
-  const orderTok = order === 'asc' ? 'default' : sortToken(order);
-  const nullsTok = nulls === 'last' ? 'default' : sortToken(nulls);
-  return `asc=${orderTok}|nulls=${nullsTok}`;
+  return nulls === 'last' ? 'default' : sortToken(nulls);
 }
 
 // The ACCESS METHOD (pg `IndexBuilder.config.method`, default `'btree'`). pg's
@@ -1364,16 +1435,21 @@ function opclassTok(col: any): string {
     : String(opClass);
 }
 
-/** One NON-UNIQUE index column, comparable across dialects. */
+/** One NON-UNIQUE index column, comparable across dialects (Round 21, §2). */
 function indexColumnToken(
   col: any,
   r: (v: any) => string = safeRender
 ): string {
   if (typeof col?.name === 'string') {
-    return `${col.name}|${indexOrderToken(col)}|opclass=${opclassTok(col)}`;
+    return frameParts(
+      col.name,
+      `asc=${indexAscTok(col)}`,
+      `nulls=${indexNullsTok(col)}`,
+      `opclass=${opclassTok(col)}`
+    );
   }
   // An expression column (`sql\`lower(x)\``) has no `name`: render the chunk.
-  return `expr(${r(col)})`;
+  return frameParts('expr', r(col));
 }
 
 function indexColumnsToken(
@@ -1390,7 +1466,9 @@ function indexColumnsToken(
  * `.unique()` and an equivalent table-level unique constraint/index over the
  * same column(s) compare unequal on a `asc=default|nulls=default` suffix that
  * neither rule actually has. The `opclass` slot IS kept (an operator class is
- * semantic for a unique rule too), so the column token is `<colName>|opclass=<tok>`.
+ * semantic for a unique rule too). Each column token is FRAMED (Round 21, §2):
+ * `frameParts(colName, 'opclass=<tok>')`, so a column name containing `|`/`,`
+ * can never collide with the op-class slot or the next column.
  */
 function uniqueColumnsToken(
   columns: any[],
@@ -1399,8 +1477,8 @@ function uniqueColumnsToken(
   return (columns ?? [])
     .map((c: any) =>
       typeof c?.name === 'string'
-        ? `${c.name}|opclass=${opclassTok(c)}`
-        : `expr(${r(c)})`
+        ? frameParts(c.name, `opclass=${opclassTok(c)}`)
+        : frameParts('expr', r(c))
     )
     .join(',');
 }
@@ -1426,33 +1504,44 @@ function uniqueKeys(
   config: any,
   r: (v: any) => string = safeRender
 ): Set<string> {
-  // Identity (unique INDEX):
-  //   `name|cols|where=<rendered>|using=<tok>|only=<tok>|nnd=<bool>`.
+  // Identity (unique INDEX), FRAMED (Round 21, §2):
+  //   `frameParts(name, colsToken, 'where=<rendered>', 'using=<tok>',
+  //               'only=<tok>', 'nnd=<bool>')`.
   // Identity (unique CONSTRAINT and column-level `.unique()`):
-  //   `name|cols|where=|using=default|only=default|nnd=<bool>`.
+  //   `frameParts(name, colsToken, 'where=', 'using=default', 'only=default',
+  //               'nnd=<bool>')`.
   // The predicate, `nullsNotDistinct`, the ACCESS METHOD and `ON ONLY` are all
   // app-visible (a partial / hash / ON-ONLY unique index on one side vs a full
   // default unique constraint on the other accepts different inserts or loses
   // ordering), so they are part of the identity, not decoration. A constraint
   // and a column-level `.unique()` can never be partial / hash / ON-ONLY, so
   // their `using`/`only` slots are the fixed `default` and `where=` is empty.
+  // `colsToken` (the column tokens joined with `,`) is framed as ONE component,
+  // so the outer `|` join is unambiguous even when a column name holds `|`/`,`.
   const set = new Set<string>();
   for (const u of config.uniqueConstraints ?? []) {
     set.add(
-      `${u.name}|${uniqueColumnsToken(u.columns, r)}|where=|using=default|only=default|nnd=${
-        u.nullsNotDistinct === true
-      }`
+      frameParts(
+        u.name,
+        uniqueColumnsToken(u.columns, r),
+        'where=',
+        'using=default',
+        'only=default',
+        `nnd=${u.nullsNotDistinct === true}`
+      )
     );
   }
   for (const i of config.indexes ?? []) {
     if (i.config.unique === true) {
       set.add(
-        `${indexName(i.config.name)}|${uniqueColumnsToken(
-          i.config.columns,
-          r
-        )}|where=${whereToken(i.config.where, r)}|using=${usingTok(
-          i.config
-        )}|only=${onlyTok(i.config)}|nnd=${i.config.nullsNotDistinct === true}`
+        frameParts(
+          indexName(i.config.name),
+          uniqueColumnsToken(i.config.columns, r),
+          `where=${whereToken(i.config.where, r)}`,
+          `using=${usingTok(i.config)}`,
+          `only=${onlyTok(i.config)}`,
+          `nnd=${i.config.nullsNotDistinct === true}`
+        )
       );
     }
   }
@@ -1474,9 +1563,8 @@ function uniqueKeys(
   //     pg and sqlite). The column name is NOT the constraint name: a pg
   //     column-level `.unique('communities_slug_unique')` on `slug` versus a
   //     sqlite table-level `sqliteUnique('communities_slug_unique').on(t.slug)`
-  //     would otherwise produce `slug|slug|…` vs
-  //     `communities_slug_unique|slug|…` — a FALSE POSITIVE on the exact
-  //     form-difference this branch exists to absorb.
+  //     would otherwise produce a FALSE POSITIVE on the exact form-difference
+  //     this branch exists to absorb.
   //   - `where=` is empty and `using`/`only` are the fixed `default` because a
   //     column-level `.unique()` can never be partial, hash, or ON-ONLY.
   //   - the `nnd` slot is read from `column.uniqueType`, which Drizzle copies
@@ -1497,7 +1585,14 @@ function uniqueKeys(
     if (c.isUnique === true) {
       const nnd = c.uniqueType === 'not distinct';
       set.add(
-        `${c.uniqueName}|${uniqueColumnsToken([c], r)}|where=|using=default|only=default|nnd=${nnd}`
+        frameParts(
+          c.uniqueName,
+          uniqueColumnsToken([c], r),
+          'where=',
+          'using=default',
+          'only=default',
+          `nnd=${nnd}`
+        )
       );
     }
   }
@@ -1508,19 +1603,23 @@ function nonUniqueIndexes(
   config: any,
   r: (v: any) => string = safeRender
 ): Set<string> {
-  // Identity: `name|cols|where=<rendered>|using=<tok>|only=<tok>` — a differing
-  // predicate, ACCESS METHOD or `ON ONLY` on a plain index is just as invisible
-  // without it (a hash index loses B-tree ordering/range capability).
+  // Identity, FRAMED (Round 21, §2):
+  //   `frameParts(name, colsToken, 'where=<rendered>', 'using=<tok>',
+  //               'only=<tok>')` — a differing predicate, ACCESS METHOD or
+  // `ON ONLY` on a plain index is just as invisible without it (a hash index
+  // loses B-tree ordering/range capability). `colsToken` is framed as ONE
+  // component so a column name holding `|`/`,` can never collide.
   const set = new Set<string>();
   for (const i of config.indexes ?? []) {
     if (i.config.unique !== true) {
       set.add(
-        `${indexName(i.config.name)}|${indexColumnsToken(
-          i.config.columns,
-          r
-        )}|where=${whereToken(i.config.where, r)}|using=${usingTok(
-          i.config
-        )}|only=${onlyTok(i.config)}`
+        frameParts(
+          indexName(i.config.name),
+          indexColumnsToken(i.config.columns, r),
+          `where=${whereToken(i.config.where, r)}`,
+          `using=${usingTok(i.config)}`,
+          `only=${onlyTok(i.config)}`
+        )
       );
     }
   }
@@ -1588,17 +1687,15 @@ function foreignKeys(config: any): Set<string> {
     const onDelete = normalizeAction(fk.onDelete ?? ref.onDelete);
     const onUpdate = normalizeAction(fk.onUpdate ?? ref.onUpdate);
     const name = foreignKeyName(fk, ref);
-    // Round 20, §4: FRAME each column name with `fr()` before joining, so a
-    // source column list `['a,b']` (ONE column literally named `a,b`) differs
-    // from `['a','b']` (TWO columns). The component ORDER and the `|`
-    // separators are unchanged (the FIX 1 control parses the target table as
-    // `key.split('|')[2]`). D18: the constraint-name and target-table components
-    // are still separated by a bare `|`.
-    set.add(
-      `${name}|${fromCols.map((c: string) => fr(c)).join(',')}|${toTable}|${toCols
-        .map((c: string) => fr(c))
-        .join(',')}|${onDelete}|${onUpdate}`
-    );
+    // Round 21, §2: FRAME the WHOLE identity with `frameParts(...)`, so every
+    // component (constraint name, from-list, target table, to-list, actions) is
+    // length-prefixed and the token is INJECTIVE. `fromList`/`toList` are the
+    // column names, EACH already `fr()`-framed and joined with `,` (the length
+    // prefix makes the join unambiguous). A positional parse must use
+    // `unframeParts` (the FIX 1 / R20.8 controls do).
+    const fromList = fromCols.map((c: string) => fr(c)).join(',');
+    const toList = toCols.map((c: string) => fr(c)).join(',');
+    set.add(frameParts(name, fromList, toTable, toList, onDelete, onUpdate));
   }
   return set;
 }
@@ -1607,13 +1704,14 @@ function checkKeys(
   config: any,
   r: (v: any) => string = safeRender
 ): Set<string> {
-  // Identity: `<name>|<rendered expression>`. Comparing the NAME alone would let
-  // two different expressions sharing a name pass. The expression is rendered
-  // through the dialect-agnostic chunk renderer (column chunks render by SQL
-  // NAME), so the same logical predicate compares equal across dialects.
+  // Identity, FRAMED (Round 21, §2): `frameParts(name, rendered)`. Comparing the
+  // NAME alone would let two different expressions sharing a name pass. The
+  // expression is rendered through the dialect-agnostic chunk renderer (column
+  // chunks render by SQL NAME), so the same logical predicate compares equal
+  // across dialects.
   const set = new Set<string>();
   for (const c of config.checks ?? []) {
-    set.add(`${c.name}|${r(c.value)}`);
+    set.add(frameParts(c.name, r(c.value)));
   }
   return set;
 }
@@ -1660,11 +1758,13 @@ function sqliteTypeSignature(column: any): string {
   return columnType;
 }
 
-// A composite primary key is an ORDERED sequence of column names.
+// A composite primary key is an ORDERED sequence of column names, FRAMED
+// (Round 21, §2): `frameParts(...columnNames)`, so a single column named `a,b`
+// differs from two columns `a`,`b`.
 function primaryKeyKeys(config: any): Set<string> {
   const set = new Set<string>();
   for (const pk of config.primaryKeys ?? []) {
-    set.add((pk.columns ?? []).map((c: any) => c.name).join(','));
+    set.add(frameParts(...(pk.columns ?? []).map((c: any) => c.name)));
   }
   return set;
 }
@@ -1951,11 +2051,12 @@ function rlsEnabled(
 //     The live schema has 0 columns with `generated`, so this changes no live
 //     identity. Revisit when a supported `generated.as` contract exists.
 //
-// D14. An app generator is compared by its NORMALISED SOURCE (Round 20, §5).
-//     Two generators with the SAME source but different captured values are
-//     indistinguishable. The live schema's two mapped generators — `new Date()`
-//     and the Math.random UUID — are pure, and an unmapped generator fails
-//     loudly as `app:unmapped:<source>`, so this cannot silently hide a change
+// D14. An app generator is compared by its EXACT SOURCE (Round 21, §1). Two
+//     generators with the SAME source but different captured values are
+//     indistinguishable (the captured-value limitation is unchanged). The live
+//     schema's two mapped generators — `new Date()` and the Math.random UUID —
+//     are pure, and an unmapped generator fails loudly as
+//     `app:unmapped:<EXACT source>`, so this cannot silently hide a change
 //     today. A behavioural proof is a product-level concern (see D11).
 //
 // D15. The column identity ALWAYS carries the owning table's SQL name, which is
@@ -1967,9 +2068,11 @@ function rlsEnabled(
 // D16. A string `Param` and an object whose `toString()` is the same string emit
 //     the SAME SQL in Drizzle (both `escapeString(...)` of that string) but get
 //     DIFFERENT identities here, because the KIND is part of the identity (Round
-//     20, §1). This is a false POSITIVE — the loud direction — recorded so nobody
-//     "fixes" it later by dropping the kind (which would re-open the
-//     `{a:1}`/`{b:2}` false negative).
+//     20, §1). This is a false POSITIVE — the loud direction. The kind is kept as
+//     a CONSERVATIVE STRUCTURAL CHECK (a number `1` vs the string `'1'` differ,
+//     even though Drizzle emits different SQL for them anyway); dropping it would
+//     NOT re-open the `{a:1}`/`{b:2}` hole — the framed JSON CONTENTS already
+//     differ — but keeping it is the safe, loud direction, so it stays.
 //
 // D17. The column identity carries the table's SQL NAME but not its SCHEMA: a
 //     PostgreSQL table with an explicit schema would qualify the column
@@ -1977,11 +2080,35 @@ function rlsEnabled(
 //     live tables declare a non-default schema), so the omission is currently
 //     harmless and self-policing.
 //
-// D18. The FK token's constraint-name and target-table components are still
-//     separated by a bare `|` (Round 20, §4): a name containing `|` could
-//     collide. Every live FK name and table name is a simple identifier, and
-//     re-shaping the whole token would break the positional parse in the FIX 1
-//     control (`key.split('|')[2]`).
+// D18. RESOLVED (Round 21, §2). The FK token is now FRAMED with `frameParts(...)`:
+//     every component (constraint name, from-list, target table, to-list, actions)
+//     is length-prefixed, so the token is INJECTIVE and a name containing `|`/`,`
+//     can never collide. A positional parse goes through `unframeParts` (the FIX 1
+//     / R20.8 controls do), never `split('|')`.
+//
+// D19. THE FINGERPRINT IS TRANSFORMER-DEPENDENT (Round 21, §1). `fn.toString()`
+//     returns the TRANSFORMER's re-print of the function, NOT the file's original
+//     text: under vitest the live `now` generator prints `() => /* @__PURE__ */ new
+//     Date()` (the `/* @__PURE__ */` annotation is added by the transform) and the
+//     UUID generator prints the transformer's re-print; under a different runner
+//     (e.g. `tsx`) the same function prints `()=>new Date`. The gate's stable
+//     runtime is the one CI uses (vitest). The map keys are pinned to that
+//     rendering, and a transformer change makes the generator UNMAPPED → the
+//     24-entry pin FAILS LOUDLY → a human re-maps and re-pins (fail loud, not fail
+//     silent).
+//
+// D20. A NATIVE / BOUND GENERATOR FAILS CLOSED (Round 21, §1). Every bound
+//     function prints the SAME `[native code]` text, so two DIFFERENT bound
+//     generators would otherwise compare EQUAL and their behaviour would be
+//     invisible. `generatorSource` raises `SqlIdentityError('unmappable')` on a
+//     `[native code]` source (and on a non-function / a throwing `toString()`).
+//
+// D21. THE COMPOSITE IDENTITIES ARE FRAMED, SO THEY ARE INJECTIVE (Round 21, §2).
+//     Primary keys, unique/index column lists, unique/index rules, foreign keys
+//     and CHECKs are all built with `frameParts(...)`, so a component containing
+//     `|` or `,` can never collide with a neighbour. A POSITIONAL parse of an
+//     identity is a BUG: use `unframeParts` (which decodes by BYTE length and
+//     throws on a malformed string).
 
 // ---------------------------------------------------------------------------
 // The comparator
@@ -2589,15 +2716,18 @@ const timestampDefaultRule = (drift: Drift): boolean => {
 
 // Exactly the four themes indexes the `themes.indexes` reason names. A fifth
 // pg-only themes index must FAIL the gate, not be silently accepted.
-// Keys carry the NEW identity format:
-//   `name|cols|where=<rendered>|using=<tok>|only=<tok>` with each column
-//   `<colName>|asc=<tok>|nulls=<tok>|opclass=<tok>`. All four are default
-//   b-tree, no predicate, default op-class, no ON ONLY.
+// Keys carry the NEW FRAMED identity format (Round 21, §2):
+//   `frameParts(name, colsToken, 'where=<rendered>', 'using=<tok>',
+//               'only=<tok>')` with each column token
+//   `frameParts(colName, 'asc=<tok>', 'nulls=<tok>', 'opclass=<tok>')` and
+//   `colsToken` the column tokens joined with `,`. All four are default
+//   b-tree, no predicate, default op-class, no ON ONLY. PASTED VERBATIM from
+//   the runtime drift keys (never hand-written).
 const THEMES_INDEX_KEYS = new Set<string>([
-  'themes.index.idx_themes_community_id|community_id|asc=default|nulls=default|opclass=default|where=|using=default|only=default',
-  'themes.index.idx_themes_active|active|asc=default|nulls=default|opclass=default|where=|using=default|only=default',
-  'themes.index.idx_themes_name|name|asc=default|nulls=default|opclass=default|where=|using=default|only=default',
-  'themes.index.idx_themes_community_active|community_id|asc=default|nulls=default|opclass=default,active|asc=default|nulls=default|opclass=default|where=|using=default|only=default',
+  'themes.index.23:idx_themes_community_id|66:12:community_id|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default',
+  'themes.index.17:idx_themes_active|59:6:active|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default',
+  'themes.index.15:idx_themes_name|57:4:name|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default',
+  'themes.index.27:idx_themes_community_active|126:12:community_id|11:asc=default|13:nulls=default|15:opclass=default,6:active|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default',
 ]);
 
 // Exactly the five UUID columns whose pg type is `uuid` and sqlite type is
@@ -4126,7 +4256,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
       drifts.some(
         (d) =>
           d.key ===
-            'neg.index.neg_idx_a|a|asc=default|nulls=default|opclass=default|where=|using=default|only=default' &&
+            'neg.index.9:neg_idx_a|54:1:a|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default' &&
           /pg=present sqlite=<missing>/.test(d.line)
       )
     ).toBe(true);
@@ -4185,8 +4315,10 @@ describe('schema dialect parity comparator (negative controls)', () => {
       drifts.some(
         (d) =>
           d.key ===
-            `neg.check.neg_ck_a_check|q:c:11:6:neg_ck1:a,t:9: in ('x')` &&
-          /pg=present sqlite=<missing>/.test(d.line)
+            `neg.check.${frameParts(
+              'neg_ck_a_check',
+              "q:c:11:6:neg_ck1:a,t:9: in ('x')"
+            )}` && /pg=present sqlite=<missing>/.test(d.line)
       )
     ).toBe(true);
   });
@@ -4466,8 +4598,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
     // The `themes.indexes` entry names exactly four indexes. A fifth pg-only
     // index must NOT be matched by it.
     const fifthDrift: Drift = {
-      key: 'themes.index.idx_themes_created_at|created_at|asc=default|nulls=default|opclass=default|where=|using=default|only=default',
-      line: '[SCHEMA DRIFT] themes.index.idx_themes_created_at|created_at|asc=default|nulls=default|opclass=default|where=|using=default|only=default: pg=present sqlite=<missing>',
+      key: 'themes.index.21:idx_themes_created_at|64:10:created_at|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default',
+      line: '[SCHEMA DRIFT] themes.index.21:idx_themes_created_at|64:10:created_at|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default: pg=present sqlite=<missing>',
     };
     const themesEntry = KNOWN_DIFFERENCES.find(
       (k) => k.id === 'themes.indexes'
@@ -4509,7 +4641,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     const fifth = drifts.find(
       (d) =>
         d.key ===
-        'themes.index.idx_themes_created_at|created_at|asc=default|nulls=default|opclass=default|where=|using=default|only=default'
+        'themes.index.21:idx_themes_created_at|64:10:created_at|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default'
     );
     expect(fifth).toBeDefined();
     expect(themesEntry.match(fifth!)).toBe(false);
@@ -4546,8 +4678,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
       (k) => k.id === 'themes.indexes'
     )!;
     const reversed: Drift = {
-      key: 'themes.index.idx_themes_active|active|asc=default|nulls=default|opclass=default|where=|using=default|only=default',
-      line: '[SCHEMA DRIFT] themes.index.idx_themes_active|active|asc=default|nulls=default|opclass=default|where=|using=default|only=default: pg=<missing> sqlite=present',
+      key: 'themes.index.17:idx_themes_active|59:6:active|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default',
+      line: '[SCHEMA DRIFT] themes.index.17:idx_themes_active|59:6:active|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default: pg=<missing> sqlite=present',
     };
     expect(themesEntry.match(reversed)).toBe(false);
     // And no allowlist entry at all may claim the reversed gap.
@@ -4731,13 +4863,13 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(hit.length).toBe(2);
     expect(
       hit.some(
-        (d) => d.key.includes('|neg_fk_tgt_a_pg|') && /pg=present/.test(d.line)
+        (d) => d.key.includes('neg_fk_tgt_a_pg') && /pg=present/.test(d.line)
       )
     ).toBe(true);
     expect(
       hit.some(
         (d) =>
-          d.key.includes('|neg_fk_tgt_b_lite|') && /sqlite=present/.test(d.line)
+          d.key.includes('neg_fk_tgt_b_lite') && /sqlite=present/.test(d.line)
       )
     ).toBe(true);
     // The broken `[object Object]` / `undefined` target must not reappear.
@@ -4834,8 +4966,12 @@ describe('schema dialect parity comparator (negative controls)', () => {
     );
     const hit = drifts.filter((d) => d.key.startsWith('neg.fk.'));
     expect(hit.length).toBe(2);
-    expect(hit.some((d) => d.key.includes('|2:id|'))).toBe(true);
-    expect(hit.some((d) => d.key.includes('|3:alt|'))).toBe(true);
+    // The referenced-column lists are FRAMED components (Round 21, §2): decode
+    // the to-list (framed index [3]) and split its `fr()`-framed column names.
+    const toColsOf = (key: string): string[] =>
+      unframeParts(unframeParts(key.split('.fk.')[1])[3]);
+    expect(hit.some((d) => toColsOf(d.key).includes('id'))).toBe(true);
+    expect(hit.some((d) => toColsOf(d.key).includes('alt'))).toBe(true);
   });
 
   it('FIX 1: every real FK token carries a REAL target table name (never [object Object]/undefined)', () => {
@@ -4849,7 +4985,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
       for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
         for (const key of foreignKeys(cfg)) {
           fkCount++;
-          const toTable = key.split('|')[2];
+          const toTable = unframeParts(key)[2];
           expect(toTable).not.toBe('');
           expect(toTable).not.toBe('[object Object]');
           expect(toTable).not.toBe('undefined');
@@ -4988,7 +5124,14 @@ describe('schema dialect parity comparator (negative controls)', () => {
       const pgColU = (pc.columns as any[]).filter((c) => c.isUnique === true);
       const liteColU = (lc.columns as any[]).filter((c) => c.isUnique === true);
       for (const c of pgColU) {
-        const key = `${c.uniqueName}|${c.name}|opclass=default|where=|using=default|only=default|nnd=false`;
+        const key = frameParts(
+          c.uniqueName,
+          uniqueColumnsToken([c]),
+          'where=',
+          'using=default',
+          'only=default',
+          'nnd=false'
+        );
         expect(pgU.has(key)).toBe(true);
         expect(liteU.has(key)).toBe(true);
         // The two dialects derive the SAME uniqueName for this column.
@@ -5050,7 +5193,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
       )
     ).toBe(true);
     // Same explicit name on BOTH sides, so the drift is carried by nnd only.
-    const names = hit.map((d) => d.key.split('.unique.')[1].split('|')[0]);
+    const names = hit.map((d) => unframeParts(d.key.split('.unique.')[1])[0]);
     expect(new Set(names)).toEqual(new Set(['neg_uq_nnd']));
   });
 
@@ -5067,10 +5210,10 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect((pc.columns[0] as any).uniqueType).toBeUndefined();
     expect((lc.columns[0] as any).uniqueType).toBeUndefined();
     expect([...uniqueKeys(pc)]).toEqual([
-      'neg_uq_ord|a|opclass=default|where=|using=default|only=default|nnd=false',
+      '10:neg_uq_ord|22:1:a|15:opclass=default|6:where=|13:using=default|12:only=default|9:nnd=false',
     ]);
     expect([...uniqueKeys(lc)]).toEqual([
-      'neg_uq_ord|a|opclass=default|where=|using=default|only=default|nnd=false',
+      '10:neg_uq_ord|22:1:a|15:opclass=default|6:where=|13:using=default|12:only=default|9:nnd=false',
     ]);
     expect(
       comparePair('neg', pc, lc).filter((d) => d.key.startsWith('neg.unique.'))
@@ -5125,15 +5268,14 @@ describe('schema dialect parity comparator (negative controls)', () => {
     //   pg:     a COLUMN-level `.unique('communities_slug_unique')` on `slug`
     //   sqlite: a TABLE-level `sqliteUnique('communities_slug_unique').on(t.slug)`
     // The leading name slot is `column.uniqueName`, which Drizzle derives as
-    // `<table>_<column>_unique` on BOTH dialects, so both tokens are exactly
-    // `communities_slug_unique|slug|opclass=default|where=|using=default|only=default|nnd=false`
+    // `<table>_<column>_unique` on BOTH dialects, so both FRAMED tokens are
+    // exactly
+    // `23:communities_slug_unique|25:4:slug|15:opclass=default|6:where=|13:using=default|12:only=default|9:nnd=false`
     // and nothing drifts.
     //
     // This is the control the PREVIOUS commit failed: with the leading slot set
-    // to the COLUMN NAME (`c.name`) the pg token was
-    // `slug|slug|opclass=default|where=|using=default|only=default|nnd=false`
-    // while the sqlite token was
-    // `communities_slug_unique|slug|opclass=default|where=|using=default|only=default|nnd=false`
+    // to the COLUMN NAME (`c.name`) the pg token's name component was `slug`
+    // while the sqlite token's was `communities_slug_unique`
     // — a FALSE POSITIVE, i.e.
     // exactly the form-difference this branch exists to absorb. The old control
     // only passed because it named the column `a` AND the constraint `a`.
@@ -5150,7 +5292,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     const pc = pgTableConfig(pg);
     const lc = sqliteTableConfig(lite);
     const expected =
-      'communities_slug_unique|slug|opclass=default|where=|using=default|only=default|nnd=false';
+      '23:communities_slug_unique|25:4:slug|15:opclass=default|6:where=|13:using=default|12:only=default|9:nnd=false';
     expect([...uniqueKeys(pc)]).toEqual([expected]);
     expect([...uniqueKeys(lc)]).toEqual([expected]);
     expect(
@@ -5162,8 +5304,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
     // Control 2 — auto-derived names. Neither side names the rule: the pg side is
     // a column-level `.unique()` with NO explicit name on a column `slug` in a
     // table `x`; the sqlite side is the table-level equivalent. Drizzle derives
-    // `x_slug_unique` on both, so both tokens are exactly
-    // `x_slug_unique|slug|opclass=default|where=|using=default|only=default|nnd=false`
+    // `x_slug_unique` on both, so both FRAMED tokens are exactly
+    // `13:x_slug_unique|25:4:slug|15:opclass=default|6:where=|13:using=default|12:only=default|9:nnd=false`
     // and nothing drifts.
     const pg = pgTable('x', { slug: pgText('slug').unique() });
     const lite = sqliteTable('x', { slug: sqliteText('slug') }, (t) => [
@@ -5172,7 +5314,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     const pc = pgTableConfig(pg);
     const lc = sqliteTableConfig(lite);
     const expected =
-      'x_slug_unique|slug|opclass=default|where=|using=default|only=default|nnd=false';
+      '13:x_slug_unique|25:4:slug|15:opclass=default|6:where=|13:using=default|12:only=default|9:nnd=false';
     expect([...uniqueKeys(pc)]).toEqual([expected]);
     expect([...uniqueKeys(lc)]).toEqual([expected]);
     expect(
@@ -5203,7 +5345,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       hit.some(
         (d) =>
-          d.key.includes('|slug|') &&
+          d.key.includes('4:slug|') &&
           d.key.includes('neg_uq_form_b_slug_unique') &&
           /pg=present/.test(d.line)
       )
@@ -5211,7 +5353,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       hit.some(
         (d) =>
-          d.key.includes('|other|') &&
+          d.key.includes('5:other|') &&
           d.key.includes('neg_uq_form_b_other_unique') &&
           /sqlite=present/.test(d.line)
       )
@@ -5276,21 +5418,19 @@ describe('schema dialect parity comparator (negative controls)', () => {
     const hit = drifts.filter((d) => d.key.startsWith('neg.unique.'));
     expect(hit.length).toBe(2);
     expect(
-      hit.some(
-        (d) => d.key.includes('name_a|slug|') && /pg=present/.test(d.line)
-      )
+      hit.some((d) => d.key.includes('6:name_a|') && /pg=present/.test(d.line))
     ).toBe(true);
     expect(
       hit.some(
-        (d) => d.key.includes('name_b|slug|') && /sqlite=present/.test(d.line)
+        (d) => d.key.includes('6:name_b|') && /sqlite=present/.test(d.line)
       )
     ).toBe(true);
     // Both tokens agree on everything EXCEPT the name: same column, same empty
     // predicate, same `nnd=false`.
     const keys = hit.map((d) => d.key.split('.unique.')[1]).sort();
     expect(keys).toEqual([
-      'name_a|slug|opclass=default|where=|using=default|only=default|nnd=false',
-      'name_b|slug|opclass=default|where=|using=default|only=default|nnd=false',
+      '6:name_a|25:4:slug|15:opclass=default|6:where=|13:using=default|12:only=default|9:nnd=false',
+      '6:name_b|25:4:slug|15:opclass=default|6:where=|13:using=default|12:only=default|9:nnd=false',
     ]);
   });
 
@@ -5410,14 +5550,15 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(
       hit.some(
         (d) =>
-          d.key.includes('where=|using=default|only=default|nnd=false') &&
-          /pg=present/.test(d.line)
+          d.key.includes(
+            '6:where=|13:using=default|12:only=default|9:nnd=false'
+          ) && /pg=present/.test(d.line)
       )
     ).toBe(true);
     expect(
       hit.some(
         (d) =>
-          d.key.includes('where=q:c:17:11:neg_partial1:a,t:12: is not null') &&
+          d.key.includes('q:c:17:11:neg_partial1:a,t:12: is not null') &&
           /sqlite=present/.test(d.line)
       )
     ).toBe(true);
@@ -5528,8 +5669,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
     const pgKeys = primaryKeyKeys(pgTableConfig(pg));
     const liteKeys = primaryKeyKeys(sqliteTableConfig(lite));
     // The composite PK is an ORDERED sequence: [a,b] != [b,a].
-    expect([...pgKeys]).toEqual(['a,b']);
-    expect([...liteKeys]).toEqual(['b,a']);
+    expect([...pgKeys]).toEqual(['1:a|1:b']);
+    expect([...liteKeys]).toEqual(['1:b|1:a']);
     const drifts = comparePair(
       'neg',
       pgTableConfig(pg),
@@ -5539,12 +5680,13 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(hit.length).toBe(2);
     expect(
       hit.some(
-        (d) => d.key === 'neg.primaryKey.a,b' && /pg=present/.test(d.line)
+        (d) => d.key === 'neg.primaryKey.1:a|1:b' && /pg=present/.test(d.line)
       )
     ).toBe(true);
     expect(
       hit.some(
-        (d) => d.key === 'neg.primaryKey.b,a' && /sqlite=present/.test(d.line)
+        (d) =>
+          d.key === 'neg.primaryKey.1:b|1:a' && /sqlite=present/.test(d.line)
       )
     ).toBe(true);
   });
@@ -5590,15 +5732,15 @@ describe('schema dialect parity comparator (negative controls)', () => {
       indexColumnToken(
         (pgTableConfig(pgDefault).indexes[0] as any).config.columns[0]
       )
-    ).toBe('a|asc=default|nulls=default|opclass=default');
+    ).toBe('1:a|11:asc=default|13:nulls=default|15:opclass=default');
     expect(
       indexColumnToken((pgTableConfig(pg).indexes[0] as any).config.columns[0])
-    ).toBe('a|asc=default|nulls=first|opclass=default');
+    ).toBe('1:a|11:asc=default|11:nulls=first|15:opclass=default');
     expect(
       indexColumnToken(
         (sqliteTableConfig(lite).indexes[0] as any).config.columns[0]
       )
-    ).toBe('a|asc=default|nulls=default|opclass=default');
+    ).toBe('1:a|11:asc=default|13:nulls=default|15:opclass=default');
     const drifts = comparePair(
       'neg',
       pgTableConfig(pg),
@@ -5633,13 +5775,13 @@ describe('schema dialect parity comparator (negative controls)', () => {
     const hit = drifts.filter((d) => d.key.startsWith('neg.index.'));
     expect(hit.length).toBe(2);
     expect(
-      hit.some((d) =>
-        d.key.includes('expr(q:t:6:lower(,c:18:12:neg_expr_idx1:a,t:1:)')
+      hit.some(
+        (d) => d.key.includes('4:expr|') && d.key.includes('q:t:6:lower(')
       )
     ).toBe(true);
     expect(
-      hit.some((d) =>
-        d.key.includes('expr(q:t:6:upper(,c:18:12:neg_expr_idx1:a,t:1:)')
+      hit.some(
+        (d) => d.key.includes('4:expr|') && d.key.includes('q:t:6:upper(')
       )
     ).toBe(true);
     // The old `name|undefined` collision is gone: neither key renders undefined.
@@ -6076,7 +6218,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
       if (!pg || !sqlite) continue;
       for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
         for (const key of foreignKeys(cfg)) {
-          const name = key.split('|')[0];
+          const name = unframeParts(key)[0];
           expect(name.length).toBeGreaterThan(0);
           expect(name).not.toBe('undefined');
           expect(name).not.toBe('[object Object]');
@@ -7156,14 +7298,16 @@ describe('schema dialect parity framed SQL identity + index access method (#192 
     );
     const pgKeys = nonUniqueIndexes(pgTableConfig(pg));
     const liteKeys = nonUniqueIndexes(sqliteTableConfig(lite));
-    const btree = [...pgKeys].find((k) => k.startsWith('i_btree|'))!;
-    const hash = [...pgKeys].find((k) => k.startsWith('i_hash|'))!;
+    const btree = [...pgKeys].find((k) => unframeParts(k)[0] === 'i_btree')!;
+    const hash = [...pgKeys].find((k) => unframeParts(k)[0] === 'i_hash')!;
     expect(btree).toContain('using=default');
     expect(hash).toContain('using=hash');
     expect(btree).not.toBe(hash);
     // Cross-dialect equivalence survives: the pg btree identity equals the
     // equivalent SQLITE btree identity.
-    const liteBtree = [...liteKeys].find((k) => k.startsWith('i_btree|'))!;
+    const liteBtree = [...liteKeys].find(
+      (k) => unframeParts(k)[0] === 'i_btree'
+    )!;
     expect(btree).toBe(liteBtree);
   });
 
@@ -7175,8 +7319,8 @@ describe('schema dialect parity framed SQL identity + index access method (#192 
       pgIndex('i_nop').on(t.name),
     ]);
     const keys = nonUniqueIndexes(pgTableConfig(pg));
-    const op = [...keys].find((k) => k.startsWith('i_op|'))!;
-    const nop = [...keys].find((k) => k.startsWith('i_nop|'))!;
+    const op = [...keys].find((k) => unframeParts(k)[0] === 'i_op')!;
+    const nop = [...keys].find((k) => unframeParts(k)[0] === 'i_nop')!;
     expect(op).toContain('opclass=text_pattern_ops');
     expect(nop).toContain('opclass=default');
     expect(op).not.toBe(nop);
@@ -8903,16 +9047,19 @@ describe('schema dialect parity round-20 param/column/fk/generator mirror (#192)
     expect(one).not.toEqual(two);
     expect([...one][0]).toContain('3:a,b');
     expect([...two][0]).toContain('1:a,1:b');
-    // The component ORDER and `|` separators are unchanged (target table at [2]).
-    expect([...one][0].split('|')[2]).toBe('r20_fk_target');
+    // The component ORDER is unchanged (target table at framed index [2]); a
+    // positional parse now goes through `unframeParts` (Round 21, §2 / D21).
+    expect(unframeParts([...one][0])[2]).toBe('r20_fk_target');
   });
 
-  it('R20.9: the generator source normaliser preserves whitespace INSIDE a literal, collapses it outside', () => {
-    // §5: `() => 'a  b'` and `() => 'a b'` are DIFFERENT sources (the whitespace
-    // is DATA, preserved verbatim); whitespace OUTSIDE a literal collapses to one
-    // space (a pure reformat maps to the SAME source). The multi-line body below
-    // normalises to the exact one-line form, proving the outside-literal collapse
-    // without relying on a literal double space (which a formatter would remove).
+  it('R20.9: the generator fingerprint is the EXACT source text (superseded by R21.1–R21.3)', () => {
+    // Round 20, §5 collapsed whitespace OUTSIDE literals; Round 21, §1 removed
+    // that lossy normaliser entirely (it could not see regex literals and tracked
+    // only one quote state). The fingerprint is now `fn.toString()` VERBATIM, so
+    // this control asserts the lossless contract: a change ANYWHERE in the source
+    // (inside or outside a literal) yields a DIFFERENT source, and the source is
+    // returned verbatim (a multi-line body keeps its newlines). The dedicated
+    // regex / nested-template / unmapped regressions are R21.1–R21.3.
     expect(generatorSource(() => 'a  b')).not.toBe(
       generatorSource(() => 'a b')
     );
@@ -8920,9 +9067,8 @@ describe('schema dialect parity round-20 param/column/fk/generator mirror (#192)
     const multi = generatorSource(function () {
       return new Date();
     });
-    // No whitespace RUN remains outside a literal (fully collapsed + trimmed).
-    expect(multi).toBe(multi.replace(/\s+/g, ' ').trim());
-    expect(multi).not.toContain('\n');
+    // VERBATIM: the newlines and indentation of the body are preserved.
+    expect(multi).toContain('\n');
     expect(multi).toContain('return');
   });
 
@@ -8942,5 +9088,188 @@ describe('schema dialect parity round-20 param/column/fk/generator mirror (#192)
     }
     expect(reason).toBe('unsupported');
     expect(() => generatedIdentity(col)).toThrow(SqlIdentityError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R21 (Round 21): a LOSSLESS generator fingerprint and INJECTIVE composite
+// identities (sol's two blockers + two adjudications).
+//   R21.1–R21.3  the generator fingerprint is the EXACT source (regex / nested
+//                template / unmapped all stay distinct).
+//   R21.4        a native / bound generator FAILS CLOSED.
+//   R21.5–R21.8  composite identities are FRAMED, so the PK / unique / index /
+//                FK collisions are impossible.
+//   R21.9        a mapped `Param` whose `JSON.stringify` yields `undefined` FAILS
+//                CLOSED with a NAMED error.
+//   R21.10       the wrapper's `shouldOmitSQLParens()` runs BEFORE `getSQL()`.
+//   R21.11–R21.12 the FIX 1 FK control and the default-generator pin still hold.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-21 lossless fingerprint + injective identities (#192)', () => {
+  it('R21.1: a generator whose REGEX literal differs only in whitespace produces DIFFERENT identities', () => {
+    // The old scanner treated the regex's spaces as formatting and collapsed them,
+    // so `() => /a  b/.source` and `() => /a b/.source` compared EQUAL. The exact
+    // source keeps them distinct (the regex literal is DATA).
+    const a = () => /a  b/.source;
+    const b = () => /a b/.source;
+    expect(generatorSource(a)).not.toBe(generatorSource(b));
+    expect(generatorName(a)).not.toBe(generatorName(b));
+  });
+
+  it('R21.2: a generator whose NESTED TEMPLATE literal carries significant whitespace produces DIFFERENT identities', () => {
+    // The old scanner tracked ONE quote state, so the backtick that opens the
+    // inner template ended the outer one and the inner whitespace was collapsed.
+    const a = () => `x ${`a  b`} y`;
+    const b = () => `x ${`a b`} y`;
+    expect(generatorSource(a)).not.toBe(generatorSource(b));
+  });
+
+  it('R21.3: an unmapped generator identity is its EXACT source (two different unmapped generators differ)', () => {
+    const a = () => /a  b/.source;
+    const b = () => /a b/.source;
+    // Both are unmapped, so their identities are `unmapped:<EXACT source>`.
+    expect(generatorName(a)).not.toBe(generatorName(b));
+    expect(generatorName(a)).toContain('unmapped:');
+  });
+
+  it('R21.4: a native / bound generator FAILS CLOSED with SqlIdentityError', () => {
+    // Every bound function prints the SAME `[native code]` text, so two different
+    // bound generators would otherwise compare EQUAL (D20).
+    const bound = (() => 1).bind(null);
+    expect(() => generatorSource(bound)).toThrow(SqlIdentityError);
+    // A non-function also fails closed.
+    expect(() => generatorSource(42 as any)).toThrow(SqlIdentityError);
+  });
+
+  it("R21.5: a PK over ['a,b'] differs from a PK over ['a','b']", () => {
+    const one = { primaryKeys: [{ columns: [{ name: 'a,b' }] }] };
+    const two = { primaryKeys: [{ columns: [{ name: 'a' }, { name: 'b' }] }] };
+    expect([...primaryKeyKeys(one)][0]).not.toBe([...primaryKeyKeys(two)][0]);
+    // The framed PK decodes back to its ordered column names.
+    expect(unframeParts([...primaryKeyKeys(two)][0])).toEqual(['a', 'b']);
+  });
+
+  it('R21.6: a unique rule over one column named `a|opclass=default,b` differs from one over `a`,`b`', () => {
+    const one = [{ name: 'a|opclass=default,b' }];
+    const two = [{ name: 'a' }, { name: 'b' }];
+    expect(uniqueColumnsToken(one)).not.toBe(uniqueColumnsToken(two));
+  });
+
+  it('R21.7: the same collision is impossible for a NON-UNIQUE index column list', () => {
+    const one = [{ name: 'a|asc=default|nulls=default|opclass=default,b' }];
+    const two = [{ name: 'a' }, { name: 'b' }];
+    expect(indexColumnsToken(one)).not.toBe(indexColumnsToken(two));
+  });
+
+  it("R21.8: sol's FK collision differs (constraint name / target table / actions all framed)", () => {
+    // FK A: constraint `n` over `a`, targeting the table `x|1:b|y`.
+    // FK B: constraint `n|1:a|x` over `b`, targeting the table `y`.
+    // Both carry the same referenced column and the same actions; only the framed
+    // components differ, so the tokens must differ.
+    const targetA = pgTable('x|1:b|y', { b: pgText('b') });
+    const targetB = pgTable('y', { b: pgText('b') });
+    const mkFk = (
+      name: string,
+      from: string,
+      foreignTable: unknown,
+      to: string
+    ) => ({
+      name,
+      columns: [{ name: from }],
+      onDelete: 'cascade',
+      onUpdate: 'no action',
+      getName: () => name,
+      reference: () => ({
+        name,
+        foreignTable,
+        foreignColumns: [{ name: to }],
+      }),
+    });
+    const cfgA = { foreignKeys: [mkFk('n', 'a', targetA, 'b')] };
+    const cfgB = { foreignKeys: [mkFk('n|1:a|x', 'b', targetB, 'b')] };
+    expect([...foreignKeys(cfgA)][0]).not.toBe([...foreignKeys(cfgB)][0]);
+  });
+
+  it('R21.9: a mapped `Param` whose `JSON.stringify` yields `undefined` FAILS CLOSED with a NAMED SqlIdentityError', () => {
+    // Round 20, adjudication: `JSON.stringify` returning `undefined` flowed into
+    // `fr()` as a raw `TypeError`, BYPASSING the named-failure path. It is now a
+    // NAMED `SqlIdentityError('unmappable')`.
+    const weird = { toJSON: () => undefined };
+    let reason = '';
+    try {
+      inlineParamContent(weird);
+    } catch (e) {
+      expect(e).toBeInstanceOf(SqlIdentityError);
+      reason = (e as SqlIdentityError).reason;
+    }
+    expect(reason).toBe('unmappable');
+    // The whole render surfaces the NAMED failure, never a raw TypeError.
+    let caught: unknown = null;
+    try {
+      renderSql(sql`${sql.param(weird)}`);
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(SqlIdentityError);
+  });
+
+  it("R21.10: the wrapper's `shouldOmitSQLParens()` is called BEFORE `getSQL()`", () => {
+    // Drizzle calls the parens hook first (`drizzle-orm/sql/sql.js:177`); a
+    // wrapper whose hook depends on state changed by `getSQL()` must render the
+    // same way here.
+    const calls: string[] = [];
+    const wrapper = {
+      getSQL: () => {
+        calls.push('getSQL');
+        return sql`x`;
+      },
+      shouldOmitSQLParens: () => {
+        calls.push('hook');
+        return false;
+      },
+    };
+    renderSql(sql`${wrapper}`);
+    expect(calls).toEqual(['hook', 'getSQL']);
+  });
+
+  it('R21.11: the FIX 1 FK control still sees every target table through `unframeParts` (98 tokens, 7 target tables)', () => {
+    let fkCount = 0;
+    const targets = new Set<string>();
+    for (const [, { pg, sqlite }] of realPairs()) {
+      if (!pg || !sqlite) continue;
+      for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
+        for (const key of foreignKeys(cfg)) {
+          fkCount++;
+          const toTable = unframeParts(key)[2];
+          expect(toTable).not.toBe('');
+          expect(toTable).not.toBe('[object Object]');
+          expect(toTable).not.toBe('undefined');
+          targets.add(toTable);
+        }
+      }
+    }
+    expect(fkCount).toBe(98); // 49 per dialect
+    expect([...targets].sort()).toEqual([
+      'communities',
+      'export_jobs',
+      'files',
+      'places',
+      'speakers',
+      'stories',
+      'users',
+    ]);
+  });
+
+  it('R21.12: the live default-generator pin still names exactly `app:now` / `app:uuid-v4-weak` (24 entries, same names)', () => {
+    expect(EXPECTED_DEFAULT_GENERATORS.length).toBe(24);
+    expect(Object.keys(APP_DEFAULT_GENERATOR_NAMES).length).toBe(2);
+    const names = new Set(
+      Object.values(APP_DEFAULT_GENERATOR_NAMES).map((n) => `app:${n}`)
+    );
+    expect(names).toEqual(new Set(['app:now', 'app:uuid-v4-weak']));
+    // Every live app generator resolves to a NAMED (never `unmapped`) generator.
+    for (const g of EXPECTED_DEFAULT_GENERATORS) {
+      expect(g.pg.app).not.toContain('unmapped');
+      expect(g.sqlite.app).not.toContain('unmapped');
+    }
   });
 });

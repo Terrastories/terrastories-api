@@ -34,10 +34,12 @@
  * generator's NAMED identity). All three are 0-live today (blind-spot fix).
  *
  * A column that declares BOTH a database default AND an app generator is a
- * cross-dialect divergence by itself (SQLite evaluates `col.default` first;
- * PostgreSQL evaluates `col.defaultFn` first — see the renderer/facets notes),
- * so it is a HARD drift under the `.dualDefault` key with NO allowlist entry
- * (0 live occurrences today).
+ * cross-dialect divergence by itself (PostgreSQL evaluates `col.defaultFn`
+ * first — the app generator wins; SQLite evaluates `col.default` first — a
+ * non-null database default is sent as a bound parameter, a null one is skipped
+ * and the app generator runs; see the renderer/facets notes), so it is a HARD
+ * drift under the `.dualDefault` key with NO allowlist entry (0 live occurrences
+ * today). The DDL surface differs on both sides regardless of the runtime path.
  *
  * SQL expressions (CHECKs, partial-index predicates, SQL defaults) are compared
  * by a FRAMED identity in which every Drizzle chunk KIND has its own node
@@ -427,6 +429,50 @@ const APP_DEFAULT_GENERATOR_NAMES: Record<string, string> = {
     'uuid-v4-weak',
 };
 
+// ---------------------------------------------------------------------------
+// APPROVED-GENERATOR BEHAVIOUR CONTRACT (Round 23, §1 / R23.1).
+// ---------------------------------------------------------------------------
+//
+// The SOURCE fingerprint (`APP_DEFAULT_GENERATOR_NAMES`) proves only that a
+// generator's printed body matches an approved entry; it says NOTHING about the
+// generator's LEXICAL ENVIRONMENT. A factory that closes over a different
+// binding (e.g. a `Date` subclass returning epoch zero) prints the SAME source
+// as the approved `now` generator while BEHAVING differently. This map is the
+// second, independent gate: keyed by the SAME approved names, each contract
+// EXECUTES the generator and checks the accepted clock / UUID contract. It is a
+// SEPARATE gate — the `app:now` / `app:uuid-v4-weak` identity text is UNCHANGED
+// and no behaviour token is added to the identity. Only the two APPROVED,
+// reviewed generators are ever executed (an UNMAPPED generator is skipped by the
+// live census, never run), so this stays safe.
+type BehaviourResult = { ok: boolean; reason: string };
+type BehaviourContract = (fn: () => unknown) => BehaviourResult;
+
+const UUID_V4_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+const APP_GENERATOR_BEHAVIOUR: Record<string, BehaviourContract> = {
+  // The accepted clock: a `Date` within 60 s of now (the tolerance absorbs CI
+  // clock jitter; epoch zero is ~56 years away and fails by a wide margin).
+  now: (fn) => {
+    const value = fn();
+    if (!(value instanceof Date)) return { ok: false, reason: 'not-a-date' };
+    if (Math.abs(Date.now() - value.getTime()) > 60_000)
+      return { ok: false, reason: 'not-current' };
+    return { ok: true, reason: '' };
+  },
+  // The accepted UUID v4: two DIFFERENT, well-formed v4 strings.
+  'uuid-v4-weak': (fn) => {
+    const a = fn();
+    const b = fn();
+    if (typeof a !== 'string' || typeof b !== 'string')
+      return { ok: false, reason: 'not-a-string' };
+    if (!UUID_V4_RE.test(a) || !UUID_V4_RE.test(b))
+      return { ok: false, reason: 'not-a-uuid' };
+    if (a === b) return { ok: false, reason: 'constant' };
+    return { ok: true, reason: '' };
+  },
+};
+
 /**
  * The EXACT runtime source of a generator function (`$defaultFn` or
  * `$onUpdateFn`) — `Function.prototype.toString.call(fn)` VERBATIM (Round 21,
@@ -505,20 +551,26 @@ function defaultGenerator(column: any): DefaultGenerator {
 //                          / `.defaultRandom()`), emitted as DDL.
 //   - `column.defaultFn`  is the APPLICATION generator (`.$defaultFn(…)`),
 //                          evaluated in JS at insert time.
-// A column may declare BOTH. The two dialects then resolve it DIFFERENTLY:
-//   - SQLite (`node_modules/drizzle-orm/sqlite-core/dialect.js`) evaluates
-//     `col.default` FIRST; the `$defaultFn` is never called when a database
-//     default is present.
-//   - PostgreSQL (`node_modules/drizzle-orm/pg-core/dialect.js`) evaluates
-//     `col.defaultFn` FIRST; the declared database default is not consulted.
-// So a column with BOTH produces DIFFERENT values on the two dialects — a
-// first-class SPEC-V2 §8 violation. `defaultShape()` (the mutually-exclusive
-// primary shape that drives the `.default` drift key and the allowlist) returns
-// `app` as soon as `defaultFn` is a function and never looks at `column.default`,
-// so it is BLIND to a hidden database default. The gate therefore compares the
-// two mechanisms INDEPENDENTLY, as a structured pair `{ db, app }`, and treats a
-// dual default (both facets set) as a HARD drift (`.dualDefault`) rather than a
-// pinned state.
+// A column may declare BOTH. The two dialects then resolve it DIFFERENTLY
+// (verified against the dialect sources, Round 23, §7 / R23.7):
+//   - PostgreSQL (`node_modules/drizzle-orm/pg-core/dialect.js:377-388`) tests
+//     `col.defaultFn` FIRST: the APP GENERATOR WINS; a database default is used
+//     only when there is NO app generator (then the literal `default` keyword is
+//     emitted).
+//   - SQLite (`node_modules/drizzle-orm/sqlite-core/dialect.js:364-376`) tests
+//     `col.default` first: a NON-NULL database default is sent as an EXPLICIT
+//     bound parameter (the database default is NOT used at runtime); a NULL
+//     database default is SKIPPED and the app generator is used instead.
+// So a dual default DIVERGES whenever the database default is NON-NULL (pg writes
+// the app value, sqlite writes the default value) and COINCIDES when it is NULL
+// (both write the app value). Either way the DDL surface differs on both sides,
+// so a dual default (both facets set) is a HARD drift (`.dualDefault`) with NO
+// allowlist entry — the conservative rejection is unchanged. `defaultShape()`
+// (the mutually-exclusive primary shape that drives the `.default` drift key and
+// the allowlist) returns `app` as soon as `defaultFn` is a function and never
+// looks at `column.default`, so it is BLIND to a hidden database default. The
+// gate therefore compares the two mechanisms INDEPENDENTLY, as a structured
+// pair `{ db, app }`.
 interface DefaultFacets {
   /** The DATABASE default: `none` | `literal:<canonical>` | `sqlExpr:<rendered>`. */
   db: string;
@@ -576,11 +628,13 @@ function defaultFacets(column: any): DefaultFacets {
 /**
  * True when a column declares BOTH a database default AND an app generator.
  *
- * A column with BOTH `default: null` AND a `$defaultFn` now has
- * `db = 'literal:null'` (≠ `none`) → it is FLAGGED as a dual default (Round 22,
- * §1). That is CORRECT: SQLite evaluates `col.default` first and writes NULL;
- * PostgreSQL evaluates `defaultFn` first and writes the generated value — a real
- * divergence. No live column is affected (0 live dual defaults today).
+ * A column with BOTH `default: null` AND a `$defaultFn` has `db = 'literal:null'`
+ * (≠ `none`) → it is FLAGGED as a dual default (Round 22, §1; the rejection is
+ * UNCHANGED in Round 23, §7). The DDL surface differs on both sides regardless
+ * of which runtime path wins, so the conservative rejection stands. (For a NULL
+ * database default the two engines actually COINCIDE at runtime — both use the
+ * app generator — but the DDL still differs, so it is still rejected.) No live
+ * column is affected (0 live dual defaults today).
  */
 function isDualDefault(facets: DefaultFacets): boolean {
   return facets.db !== 'none' && facets.app !== 'none';
@@ -1256,7 +1310,7 @@ function encodeNode(
   //    FAILURE, not the old comparable `unmappable:unmappable` marker
   //    (Round 19, §6 / Round 20, §1).
   if (safeIs(v, Param)) {
-    if (v.value instanceof Placeholder)
+    if (safeIs(v.value, Placeholder))
       return node('p', `orig:${String(v.value.name ?? '')}`);
     let mapped: unknown;
     if (v.value === null) {
@@ -1272,8 +1326,8 @@ function encodeNode(
     }
     if (safeIs(mapped, SQL))
       return node('p', renderSql(mapped, depth + 1, seen));
-    if (mapped instanceof Placeholder)
-      return node('p', `enc:${String(mapped.name ?? '')}`);
+    if (safeIs(mapped, Placeholder))
+      return node('p', `enc:${String((mapped as any).name ?? '')}`);
     return node(
       'p',
       `${inlineParamKind(mapped)}:${fr(inlineParamContent(mapped))}`
@@ -1435,17 +1489,21 @@ function safeRender(v: any): string {
   try {
     return renderSql(v);
   } catch (e) {
-    if (e instanceof SqlIdentityError) {
-      renderFailures.push({
-        table: renderCtx.table,
-        surface: renderCtx.surface,
-        reason: e.reason,
-      });
-      // A non-comparable placeholder: it can never equal a real render, so a
-      // broken expression can never silently compare EQUAL to a good one.
-      return `<render-failed:${e.reason}>`;
-    }
-    throw e;
+    // Round 23, §8 / R23.8: catch EVERY error, not only `SqlIdentityError`. A
+    // native exception from literal serialization (a throwing `toString`, a
+    // `Buffer.byteLength` TypeError, …) becomes a NAMED failure with reason
+    // `'error'` instead of an opaque stack trace. The recorded failure is fatal
+    // through the live fail-closed control (R19.7), so a native exception still
+    // fails the suite — but with a named `{ table, surface, reason }`.
+    const reason = e instanceof SqlIdentityError ? e.reason : 'error';
+    renderFailures.push({
+      table: renderCtx.table,
+      surface: renderCtx.surface,
+      reason,
+    });
+    // A non-comparable placeholder: it can never equal a real render, so a
+    // broken expression can never silently compare EQUAL to a good one.
+    return `<render-failed:${reason}>`;
   }
 }
 
@@ -1461,15 +1519,15 @@ function safeIdentity(fn: () => string): string {
   try {
     return fn();
   } catch (e) {
-    if (e instanceof SqlIdentityError) {
-      renderFailures.push({
-        table: renderCtx.table,
-        surface: renderCtx.surface,
-        reason: e.reason,
-      });
-      return `<render-failed:${e.reason}>`;
-    }
-    throw e;
+    // Round 23, §8 / R23.8: catch EVERY error (a `SqlIdentityError` keeps its
+    // reason; any other error is the NAMED reason `'error'`), never rethrow.
+    const reason = e instanceof SqlIdentityError ? e.reason : 'error';
+    renderFailures.push({
+      table: renderCtx.table,
+      surface: renderCtx.surface,
+      reason,
+    });
+    return `<render-failed:${reason}>`;
   }
 }
 
@@ -1794,19 +1852,26 @@ function foreignKeys(config: any): Set<string> {
     // table that HAS a column called `name` (communities, places, speakers,
     // themes) `foreignTable.name` is that COLUMN OBJECT (rendering as the
     // literal `[object Object]`), and for every other table it is `undefined`.
-    // `ref.tableName` does not exist at all. `getTableUniqueName()` is the public
-    // API (next to `getTableName`) and returns `schema.name`, defaulting the
-    // schema to `public` (a SQLite table has no schema) — so the live FK tokens
-    // stay EQUAL across dialects (`public.<name>` on BOTH sides) while an EXPLICIT
-    // schema (`other.files`) differs on one side and is DETECTED (Round 22, §3 /
-    // D24). Without the schema, an FK whose constraint name is EXPLICIT (12 of 49
-    // today) carried no target-table information anywhere in the token, so
-    // pointing the pg side at the wrong table — or at a same-named table in
-    // another schema — was invisible to the gate. The target stays at framed
-    // component index [2] (the controls decode it with `unframeParts(...)[2]`).
-    const toTable = ref.foreignTable
-      ? getTableUniqueName(ref.foreignTable)
-      : '';
+    // Round 23, §11 / R23.11: the target component carries the SCHEMA and the
+    // TABLE NAME as SEPARATE framed parts (`frameParts(schema, tableName)`), so
+    // no `(schema, table)` pair can collide with another — the old
+    // `getTableUniqueName` flattened `(schema, table)` with a dot, so
+    // `("a.b", "c")` and `("a", "b.c")` produced the same `a.b.c` string. The
+    // schema is `target[Table.Symbol.Schema]` (a STRING — the schema name — or
+    // `undefined` for the default schema); when absent it normalises to
+    // `public` on BOTH dialects (SQLite has no schema concept, so its implicit
+    // namespace is the same logical token as PostgreSQL's `public`). The target
+    // stays at framed component index [2]; the controls decode it with
+    // `unframeParts(...)[2]` and then `unframeParts` again for the pair.
+    let toTable = '';
+    if (ref.foreignTable) {
+      const rawSchema = (ref.foreignTable as any)[(Table as any).Symbol.Schema];
+      const schema =
+        typeof rawSchema === 'string' && rawSchema.length > 0
+          ? rawSchema
+          : 'public';
+      toTable = frameParts(schema, getTableName(ref.foreignTable));
+    }
     const onDelete = normalizeAction(fk.onDelete ?? ref.onDelete);
     const onUpdate = normalizeAction(fk.onUpdate ?? ref.onUpdate);
     const name = foreignKeyName(fk, ref);
@@ -2135,32 +2200,50 @@ function rlsEnabled(
 //     22 `sqlExpr>app` + 2 `none>app`).
 //
 // D8. NULL-ORDERING on an ASC index over a NULLABLE column (engine-level).
-//     PostgreSQL's default for ASC is NULLS LAST; SQLite sorts NULLS FIRST for
-//     ASC. The gate's sort-order normalization maps both to `nulls=default` and
-//     therefore does NOT report this (the same concealment as the `uuid`
-//     deferral). Confirmed live instances:
-//     `login_codes.login_codes_community_idx` and
-//     `claim_tokens.claim_tokens_community_idx` (both a nullable `community_id`,
-//     ascending). No application query depends on the order today; a query that
-//     needs a portable order must specify `nulls first/last` explicitly.
+//     The two engines default NULL placement differently:
+//       - PostgreSQL: ASC -> NULLS LAST,  DESC -> NULLS FIRST
+//       - SQLite:     ASC -> NULLS FIRST, DESC -> NULLS LAST
+//     The gate's sort-order normalization maps both pg's materialised
+//     `(asc, last)` and sqlite's absent config to `nulls=default`, so the gate
+//     compares DEFINITIONS and reports NO drift. The difference is OBSERVABLE
+//     only over a NULLABLE indexed column (a NOT NULL column can never be NULL).
+//     This deferral is now EXECUTABLE: `liveNullsOrderingOffenders()` computes
+//     the exact observable set and R23.13 pins it to 32 instances across 26
+//     indexes (a NEW nullable-column index trips the gate loudly). The earlier
+//     prose named `claim_tokens.claim_tokens_community_idx` as a second
+//     instance — that is WRONG: `claim_tokens.community_id` is NOT NULL, so the
+//     ordering difference is NOT observable there. A query that needs a
+//     portable order must specify `nulls first/last` explicitly.
 //
 // D9. INLINED vs BOUND parameter are NOT distinguished in the identity.
 //     Drizzle carries `shouldInlineParams` through the recursion
-//     (`sql.js:104-108`), so the emitted SQL differs (`'a'` vs `$1`). Both
-//     seniors called this NON-BLOCKING: a NON-inlined parameter breaks a
-//     migration LOUDLY (it cannot be inlined into a migration file), never
-//     silently. Recorded as a known limitation.
+//     (`sql.js:104-108`: a nested SQL is flattened with
+//     `inlineParams: inlineParams || chunk.shouldInlineParams`), so a nested
+//     fragment CAN change an actual DDL emission from an inline literal (`'a'`)
+//     to a bound placeholder (`$1`). The gate's flatten-and-merge pre-pass
+//     (`canonicalChunks`) splices a nested SQL's chunks into the parent and
+//     DISCARDS `shouldInlineParams`, so the identity compares the STRUCTURE of a
+//     SQL expression, NOT the emitted SQL, and does NOT distinguish an inlined
+//     literal from a bound placeholder. Both seniors called this NON-BLOCKING: a
+//     NON-inlined parameter breaks a migration LOUDLY (it cannot be inlined into
+//     a migration file), never silently. This is a reason to NARROW the claim
+//     about SQL equivalence (structure, not emission); migration gates remain
+//     necessary. Recorded as a known limitation.
 //
 // D10. `PgInteger <=> SQLiteInteger` is CONDITIONAL on the value fitting int32.
 //     `sessions.revoked_by` admits different engine ranges (a 64-bit value fits
 //     in SQLite but not in a pg `integer`). The width contract is frozen per
 //     column by EXPECTED_TYPE_PAIR_MEMBERSHIP (see D1 / D2).
 //
-// D11. The default-generator identity is a SOURCE-LEVEL fingerprint, not a
-//     behavioural proof. Identical source can close over different values, and
-//     collapsing whitespace can merge distinct string literals. The accepted
-//     clock and UUID generators need BEHAVIOUR checks (product-level, a later
-//     slice).
+// D11. The default-generator identity is a SOURCE-LEVEL fingerprint, but this
+//     gate now ALSO enforces a BEHAVIOURAL contract per approved generator
+//     (Round 23, §1–§2 / R23.1–R23.2): `APP_GENERATOR_BEHAVIOUR` executes each
+//     approved generator (`now`, `uuid-v4-weak`) and the live census
+//     (R23.2) fails if any live generator violates its contract, so an approved
+//     SOURCE that captures a different binding (e.g. an epoch-zero `Date`) is
+//     caught. The REMAINING limit is the *captured-value* limitation for
+//     generators that are NOT approved: an unregistered generator FAILS CLOSED
+//     (D22), so it can never silently inherit an accepted exception.
 //
 // D12. The identity serializer's `sequenceName` / `sequenceOptions` fixture does
 //     NOT establish the real PostgreSQL builder shape (the fixture is a patched
@@ -2678,29 +2761,200 @@ function collectSchemaTables(): Set<unknown> {
 function liveForeignTargetOffenders(
   tables: Iterable<unknown> = collectSchemaTables()
 ): string[] {
-  const exported = new Set<unknown>(tables);
+  // Build the exported-table sets PER DIALECT (Round 23, §12 / R23.12): a pg FK's
+  // target must be in the PG set, a sqlite FK's target in the SQLITE set. A
+  // cross-dialect target (a pg FK pointing at a sqlite table object, or vice
+  // versa) is an offender — the old single UNION could not see that.
+  const pgExported = new Set<unknown>();
+  const sqliteExported = new Set<unknown>();
+  for (const t of tables) {
+    if (safeIs(t, PgTable)) pgExported.add(t);
+    else if (safeIs(t, SQLiteTable)) sqliteExported.add(t);
+  }
   const out: string[] = [];
-  for (const t of exported) {
+  // Walk each dialect's tables with its OWN config reader and its OWN exported
+  // set. A table whose config CANNOT be extracted is recorded as an offender
+  // (fail closed) — never silently skipped (the old `continue`).
+  const walk = (exported: Set<unknown>, readConfig: (t: any) => any): void => {
+    for (const t of exported) {
+      const tableName = getTableName(t as any);
+      let cfg: any;
+      try {
+        cfg = readConfig(t as any);
+      } catch {
+        out.push(`${tableName} -> <config-extraction-failed>`);
+        continue;
+      }
+      for (const fk of cfg.foreignKeys ?? []) {
+        const ref = fk.reference();
+        const target = ref.foreignTable;
+        if (!exported.has(target)) {
+          let targetName = '<unresolved>';
+          try {
+            targetName = getTableUniqueName(target);
+          } catch {
+            // leave the placeholder
+          }
+          out.push(
+            `${tableName} -> ${foreignKeyName(fk, ref)} -> ${targetName}`
+          );
+        }
+      }
+    }
+  };
+  walk(pgExported, pgTableConfig);
+  walk(sqliteExported, sqliteTableConfig);
+  return out.sort();
+}
+
+/**
+ * LIVE APP-GENERATOR BEHAVIOUR CENSUS (Round 23, §2 / R23.2): for every live
+ * table (both dialects) and every column whose `defaultFn` is a function, run
+ * the approved BEHAVIOUR contract for its generator NAME and record every
+ * offender as `<dialect>.<table>.<column> <reason>`. An UNMAPPED generator
+ * (whose `generatorName` raises `SqlIdentityError`) is SKIPPED — it already
+ * fails the suite through the fail-closed control (R19.7); skipping avoids a
+ * double report and keeps the throw from escaping. Only the two APPROVED,
+ * reviewed generators (`now`, `uuid-v4-weak`) are ever executed. Returns ALL
+ * offenders; the live census asserts the list is EMPTY.
+ */
+function liveAppGeneratorBehaviourOffenders(
+  tables: Iterable<unknown> = collectSchemaTables()
+): string[] {
+  const out: string[] = [];
+  const walk = (dialect: string, readConfig: (t: any) => any): void => {
+    for (const t of tables) {
+      let cfg: any;
+      try {
+        cfg = readConfig(t as any);
+      } catch {
+        continue;
+      }
+      const tableName = getTableName(t as any);
+      for (const c of cfg.columns ?? []) {
+        if (typeof c?.defaultFn !== 'function') continue;
+        let name: string;
+        try {
+          name = generatorName(c.defaultFn);
+        } catch (e) {
+          if (e instanceof SqlIdentityError) continue; // unmapped -> skip
+          throw e;
+        }
+        const contract = APP_GENERATOR_BEHAVIOUR[name];
+        if (contract === undefined) continue; // no reviewed contract -> skip
+        const result = contract(c.defaultFn);
+        if (!result.ok)
+          out.push(`${dialect}.${tableName}.${c.name} ${result.reason}`);
+      }
+    }
+  };
+  walk('pg', pgTableConfig);
+  walk('sqlite', sqliteTableConfig);
+  return out.sort();
+}
+
+// ---------------------------------------------------------------------------
+// LIVE NULL-ORDERING CENSUS (Round 23, §13 / R23.13).
+// ---------------------------------------------------------------------------
+//
+// The gate's sort-order NORMALISATION (indexAscTok / indexNullsTok) maps pg's
+// materialised `{order:'asc',nulls:'last'}` and sqlite's absent config both to
+// `default`, so the gate compares DEFINITIONS and reports NO drift (D8). But the
+// two ENGINES default NULL placement differently:
+//   - PostgreSQL: ASC -> NULLS LAST,  DESC -> NULLS FIRST
+//   - SQLite:     ASC -> NULLS FIRST, DESC -> NULLS LAST
+// The difference is OBSERVABLE only over a NULLABLE indexed column (a NOT NULL
+// column can never be NULL). This census makes the D8 deferral auditable: for
+// every pg index (unique or not), for every indexed column, compute pg's
+// effective NULL placement (explicit `indexConfig.nulls`, else the engine
+// default for its order) and sqlite's (the engine default for the same order),
+// and record an offender when they differ AND the pg column is NULLABLE. The
+// result is pinned to an EXACT set (index names + instance count) so a NEW
+// nullable-column index trips the gate loudly.
+const EXPECTED_NULLS_ORDERING_INDEXES: string[] = [
+  'attachments.attachments_file_idx',
+  'attachments.attachments_owner_idx',
+  'audit_entries.idx_audit_entries_actor',
+  'audit_entries.idx_audit_entries_community_created_at',
+  'auth_throttle.auth_throttle_community_idx',
+  'community_archive_custody.community_archive_custody_custodian_idx',
+  'community_map_configs.community_map_configs_static_map_file_idx',
+  'community_sovereignty_requests.community_sovereignty_requests_due_notice_idx',
+  'export_jobs.export_jobs_requested_by_created_idx',
+  'files.files_community_idx',
+  'files.files_storage_key_idx',
+  'files.files_user_idx',
+  'import_manifests.import_manifests_created_by_idx',
+  'import_manifests.import_manifests_status_committed_at_idx',
+  'login_codes.login_codes_community_idx',
+  'places.places_photo_url_idx',
+  'speakers.speakers_bio_audio_url_idx',
+  'speakers.speakers_cultural_role_idx',
+  'stories.stories_audio_url_idx',
+  'stories.stories_image_url_idx',
+  'users.idx_users_community_email',
+  'users.idx_users_reset_password_token',
+  'users.users_community_email_normalized_unique',
+  'users.users_email_normalized_idx',
+  'users.users_null_community_email_normalized_unique',
+  'users.users_username_normalized_unique',
+];
+const EXPECTED_NULLS_ORDERING_INSTANCE_COUNT = 32;
+
+/**
+ * The effective NULL placement for a pg index column: the explicit
+ * `indexConfig.nulls` when set, else pg's engine default for its order
+ * (`asc` -> `last`, `desc` -> `first`). Returns `undefined` for a non-column.
+ */
+function pgEffectiveNulls(col: any): 'first' | 'last' | undefined {
+  if (typeof col?.name !== 'string') return undefined;
+  const cfg = col.indexConfig;
+  const order = cfg?.order === 'desc' ? 'desc' : 'asc';
+  const explicit = cfg?.nulls;
+  if (explicit === 'first' || explicit === 'last') return explicit;
+  return order === 'asc' ? 'last' : 'first';
+}
+
+/** SQLite's engine default NULL placement for the same order. */
+function sqliteEffectiveNulls(col: any): 'first' | 'last' | undefined {
+  if (typeof col?.name !== 'string') return undefined;
+  const order = col?.indexConfig?.order === 'desc' ? 'desc' : 'asc';
+  return order === 'asc' ? 'first' : 'last';
+}
+
+/**
+ * Every observable NULL-ordering difference over the LIVE pg schema, as
+ * `<table>.<index> [<column>]` strings (ALL offenders, sorted). A difference is
+ * observable only when the pg column is NULLABLE. Today this is exactly 32
+ * instances across 26 indexes (see EXPECTED_NULLS_ORDERING_*).
+ */
+function liveNullsOrderingOffenders(
+  tables: Iterable<unknown> = collectSchemaTables()
+): string[] {
+  const out: string[] = [];
+  for (const t of tables) {
+    if (!safeIs(t, PgTable)) continue;
     let cfg: any;
     try {
-      cfg = (t as any).constructor?.name?.includes('Pg')
-        ? pgTableConfig(t as any)
-        : sqliteTableConfig(t as any);
+      cfg = pgTableConfig(t as any);
     } catch {
       continue;
     }
-    const tableName = getTableName(t as any);
-    for (const fk of cfg.foreignKeys ?? []) {
-      const ref = fk.reference();
-      const target = ref.foreignTable;
-      if (!exported.has(target)) {
-        let targetName = '<unresolved>';
-        try {
-          targetName = getTableUniqueName(target);
-        } catch {
-          // leave the placeholder
-        }
-        out.push(`${tableName} -> ${foreignKeyName(fk, ref)} -> ${targetName}`);
+    const tableName = cfg.name;
+    const colByName = new Map<string, any>(
+      (cfg.columns as any[]).map((c: any) => [c.name, c])
+    );
+    for (const idx of cfg.indexes ?? []) {
+      const ic = idx.config;
+      const idxName = indexName(ic.name);
+      for (const col of ic.columns ?? []) {
+        if (typeof col?.name !== 'string') continue;
+        const pgNulls = pgEffectiveNulls(col);
+        const liteNulls = sqliteEffectiveNulls(col);
+        if (pgNulls === undefined || pgNulls === liteNulls) continue;
+        const realCol = colByName.get(col.name);
+        if (realCol?.notNull === true) continue; // NOT NULL -> not observable
+        out.push(`${tableName}.${idxName} [${col.name}]`);
       }
     }
   }
@@ -4184,6 +4438,33 @@ describe('schema dialect parity (#192)', () => {
     expect(observedNumeric.size).toBe(6);
   });
 
+  it('R23.2: the LIVE app-generator behaviour census is EMPTY (every approved generator satisfies its contract)', () => {
+    // Round 23, §2: run the approved BEHAVIOUR contract for every live app
+    // generator (both dialects) and require ZERO offenders. An UNMAPPED generator
+    // is skipped (it already fails R19.7); only `now` / `uuid-v4-weak` run.
+    expect(liveAppGeneratorBehaviourOffenders()).toEqual([]);
+  });
+
+  it('R23.13: the LIVE NULL-ordering census is EXACTLY the pinned 32 instances / 26 indexes (D8 made executable)', () => {
+    // Round 23, §13: the observable NULL-ordering differences (ASC pg NULLS LAST
+    // vs sqlite NULLS FIRST, DESC the reverse) over NULLABLE indexed columns are
+    // pinned to an exact set. A NEW nullable-column index (or a NOT NULL column
+    // becoming nullable) trips this loudly; the wrong D8 pair
+    // (`claim_tokens.community_id` is NOT NULL) is NOT in the set.
+    const offenders = liveNullsOrderingOffenders();
+    const indexNames = [
+      ...new Set(offenders.map((o) => o.split(' [')[0])),
+    ].sort();
+    expect(offenders.length).toBe(EXPECTED_NULLS_ORDERING_INSTANCE_COUNT);
+    expect(indexNames).toEqual(EXPECTED_NULLS_ORDERING_INDEXES);
+    // The D8 pair that is NOT observable (claim_tokens.community_id is NOT NULL).
+    expect(
+      offenders.some((o) =>
+        o.startsWith('claim_tokens.claim_tokens_community_idx')
+      )
+    ).toBe(false);
+  });
+
   it('confirms the SQLite integer-primary-key hasDefault artifact does NOT surface as drift', () => {
     // communityMapConfigs.community_id, communityStewards.community_id,
     // communityArchiveCustody.community_id, installationBootstrap.id all report
@@ -5208,8 +5489,12 @@ describe('schema dialect parity comparator (negative controls)', () => {
       for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
         for (const key of foreignKeys(cfg)) {
           fkCount++;
-          const toTable = unframeParts(key)[2];
-          expect(toTable).not.toBe('');
+          // Round 23, §11: the target component is ITSELF a framed pair
+          // `frameParts(schema, tableName)`, so decode it twice.
+          const toTableParts = unframeParts(unframeParts(key)[2]);
+          const toTable = `${toTableParts[0]}.${toTableParts[1]}`;
+          expect(toTableParts[0]).not.toBe('');
+          expect(toTableParts[1]).not.toBe('');
           expect(toTable).not.toBe('[object Object]');
           expect(toTable).not.toBe('undefined');
           targets.add(toTable);
@@ -5217,9 +5502,9 @@ describe('schema dialect parity comparator (negative controls)', () => {
       }
     }
     expect(fkCount).toBe(98); // 49 per dialect
-    // Round 22, §3: the target component is the SCHEMA-QUALIFIED name
-    // (`getTableUniqueName`), so every live target is `public.<name>` on BOTH
-    // dialects (a SQLite table has no schema -> Drizzle's own `public` default).
+    // Round 23, §11: the target component is the framed `(schema, table)` pair;
+    // every live target is `public.<name>` on BOTH dialects (a SQLite table has
+    // no schema -> the normalised `public`).
     expect([...targets].sort()).toEqual([
       'public.communities',
       'public.export_jobs',
@@ -9364,8 +9649,12 @@ describe('schema dialect parity round-20 param/column/fk/generator mirror (#192)
     expect([...two][0]).toContain('1:a|1:b');
     // The component ORDER is unchanged (target table at framed index [2]); a
     // positional parse now goes through `unframeParts` (Round 21, §2 / D21). The
-    // target is the SCHEMA-QUALIFIED name (Round 22, §3), so `public.<name>`.
-    expect(unframeParts([...one][0])[2]).toBe('public.r20_fk_target');
+    // target is the framed `(schema, table)` pair (Round 23, §11), so decode
+    // twice: `public` + `r20_fk_target`.
+    expect(unframeParts(unframeParts([...one][0])[2])).toEqual([
+      'public',
+      'r20_fk_target',
+    ]);
   });
 
   it('R20.9: the generator fingerprint is the EXACT source text (superseded by R21.1–R21.3)', () => {
@@ -9577,8 +9866,12 @@ describe('schema dialect parity round-21 lossless fingerprint + injective identi
       for (const cfg of [pgTableConfig(pg), sqliteTableConfig(sqlite)]) {
         for (const key of foreignKeys(cfg)) {
           fkCount++;
-          const toTable = unframeParts(key)[2];
-          expect(toTable).not.toBe('');
+          // Round 23, §11: the target component is ITSELF a framed pair
+          // `frameParts(schema, tableName)`, so decode it twice.
+          const toTableParts = unframeParts(unframeParts(key)[2]);
+          const toTable = `${toTableParts[0]}.${toTableParts[1]}`;
+          expect(toTableParts[0]).not.toBe('');
+          expect(toTableParts[1]).not.toBe('');
           expect(toTable).not.toBe('[object Object]');
           expect(toTable).not.toBe('undefined');
           targets.add(toTable);
@@ -9586,9 +9879,9 @@ describe('schema dialect parity round-21 lossless fingerprint + injective identi
       }
     }
     expect(fkCount).toBe(98); // 49 per dialect
-    // Round 22, §3: the target component is the SCHEMA-QUALIFIED name
-    // (`getTableUniqueName`), so every live target is `public.<name>` on BOTH
-    // dialects (a SQLite table has no schema -> Drizzle's own `public` default).
+    // Round 23, §11: the target component is the framed `(schema, table)` pair;
+    // every live target is `public.<name>` on BOTH dialects (a SQLite table has
+    // no schema -> the normalised `public`).
     expect([...targets].sort()).toEqual([
       'public.communities',
       'public.export_jobs',
@@ -9861,18 +10154,32 @@ describe('schema dialect parity round-22 null-default / unmapped-generator / fk-
     expect(publicToken.length).toBe(1);
     // The tokens DIFFER (the target component is `other.files` vs `public.files`).
     expect(otherToken[0]).not.toBe(publicToken[0]);
-    // The target component (framed index [2]) carries the schema-qualified name.
-    expect(unframeParts(otherToken[0])[2]).toBe('other.files');
-    expect(unframeParts(publicToken[0])[2]).toBe('public.files');
+    // The target component (framed index [2]) is the framed `(schema, table)`
+    // pair (Round 23, §11): decode twice.
+    expect(unframeParts(unframeParts(otherToken[0])[2])).toEqual([
+      'other',
+      'files',
+    ]);
+    expect(unframeParts(unframeParts(publicToken[0])[2])).toEqual([
+      'public',
+      'files',
+    ]);
   });
 
   it('R22.6: the live FK target-OBJECT check has TEETH (0 live violations, injected offender detected)', () => {
     // BLOCKER 3: every live FK's referenced OBJECT must be an exported table.
     // (a) LIVE: 0 violations today.
     expect(liveForeignTargetOffenders()).toEqual([]);
-    // (b) TEETH: inject a registry whose ONLY table points at a same-named
-    // UNEXPORTED table — the check must FAIL LOUDLY (name the offender).
-    const unexportedFiles = pgTable('files', {
+    // (b) TEETH (Round 23, §12 / R23.12 item 5): the exported set contains BOTH
+    // the source table AND a DISTINCT exported `public.files`, while the
+    // offending FK points at an UNEXPORTED `other.files` (a same-named table in
+    // another schema). The per-dialect, brand-checked census must still catch it
+    // (the target is not in the PG exported set).
+    const other = pgSchema('other');
+    const unexportedOtherFiles = other.table('files', {
+      id: pgInteger('id').primaryKey(),
+    });
+    const exportedPublicFiles = pgTable('files', {
       id: pgInteger('id').primaryKey(),
     });
     const src = pgTable(
@@ -9882,15 +10189,17 @@ describe('schema dialect parity round-22 null-default / unmapped-generator / fk-
         pgForeignKey({
           name: 'r22_teeth_fk',
           columns: [t.fileId],
-          foreignColumns: [unexportedFiles.id],
+          foreignColumns: [unexportedOtherFiles.id],
         }),
       ]
     );
-    const offenders = liveForeignTargetOffenders(new Set([src]));
+    const offenders = liveForeignTargetOffenders(
+      new Set([src, exportedPublicFiles])
+    );
     expect(offenders.length).toBe(1);
     expect(offenders[0]).toContain('r22_teeth_src');
     expect(offenders[0]).toContain('r22_teeth_fk');
-    expect(offenders[0]).toContain('public.files');
+    expect(offenders[0]).toContain('other.files');
     // And the real live registry is clean (restored / unchanged).
     expect(liveForeignTargetOffenders()).toEqual([]);
   });
@@ -9947,5 +10256,218 @@ describe('schema dialect parity round-22 null-default / unmapped-generator / fk-
     const viewCol: any = v.columns.id ?? Object.values(v.columns)[0];
     expect(typeof getTableName(viewCol.table)).toBe('string');
     expect(() => encodeNode(viewCol, 0, new Set())).not.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 23: approved-generator BEHAVIOUR contract + the folded non-blocking
+// findings (R23.3–R23.5, R23.7, R23.9, R23.11 collision). The live censuses
+// (R23.2 behaviour, R23.13 null-ordering) live in the main describe block.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-23 generator-behaviour + hardening (#192)', () => {
+  it('R23.3: an APPROVED `now` SOURCE that captures an epoch-zero `Date` is caught by the behaviour contract', () => {
+    // The exact static counterexample sol gave: the printed source is the
+    // approved `now` source, but the captured `Date` binding returns epoch zero.
+    const epochDefault = Function(
+      'Date',
+      'return () => /* @__PURE__ */ new Date()'
+    )(
+      class extends Date {
+        constructor() {
+          super(0);
+        }
+      }
+    );
+    // The SOURCE is APPROVED (byte-identical to the map key) — verified at
+    // runtime, not assumed.
+    const src = Function.prototype.toString.call(epochDefault);
+    expect(src).toBe('() => /* @__PURE__ */ new Date()');
+    expect(generatorName(epochDefault)).toBe('now');
+    // The BEHAVIOUR contract REJECTS it (epoch zero is not current).
+    expect(APP_GENERATOR_BEHAVIOUR.now(epochDefault).ok).toBe(false);
+    expect(APP_GENERATOR_BEHAVIOUR.now(epochDefault).reason).toBe(
+      'not-current'
+    );
+  });
+
+  it('R23.4: an APPROVED `uuid-v4-weak` SOURCE with a frozen `Math` is caught as `constant`', () => {
+    // Take the source text FROM THE MAP so it is identical by construction.
+    const uuidSource = Object.keys(APP_DEFAULT_GENERATOR_NAMES).find(
+      (k) => APP_DEFAULT_GENERATOR_NAMES[k] === 'uuid-v4-weak'
+    )!;
+    const constantUuid = Function(
+      'Math',
+      `return ${uuidSource}`
+    )({
+      random: () => 0,
+    });
+    // The SOURCE is APPROVED.
+    expect(generatorName(constantUuid)).toBe('uuid-v4-weak');
+    // Frozen Math.random() -> a valid v4 SHAPE but CONSTANT -> `constant`.
+    const result = APP_GENERATOR_BEHAVIOUR['uuid-v4-weak'](constantUuid);
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('constant');
+    // Report the exact string it produced (a valid v4 shape, all zeros).
+    const produced = constantUuid() as string;
+    expect(produced).toBe('00000000-0000-4000-8000-000000000000');
+    expect(UUID_V4_RE.test(produced)).toBe(true);
+  });
+
+  it('R23.5: the LIVE generators SATISFY their behaviour contracts (the contract is satisfiable)', () => {
+    // The live `now` generator returns a Date within tolerance...
+    const nowFn = () => new Date();
+    expect(APP_GENERATOR_BEHAVIOUR.now(nowFn)).toEqual({
+      ok: true,
+      reason: '',
+    });
+    // ...and the live `uuid-v4-weak` generator returns two DIFFERENT v4 strings.
+    const uuidSource = Object.keys(APP_DEFAULT_GENERATOR_NAMES).find(
+      (k) => APP_DEFAULT_GENERATOR_NAMES[k] === 'uuid-v4-weak'
+    )!;
+    const liveUuid = Function('Math', `return ${uuidSource}`)(Math);
+    expect(APP_GENERATOR_BEHAVIOUR['uuid-v4-weak'](liveUuid)).toEqual({
+      ok: true,
+      reason: '',
+    });
+  });
+
+  it('R23.7: a `default: null` + `$defaultFn` column is STILL flagged as a dual default (prose and behaviour agree)', () => {
+    // The corrected prose says a NULL database default is skipped by SQLite and
+    // the app generator runs, so the two engines COINCIDE at runtime — but the
+    // DDL surface still differs, so the conservative rejection is UNCHANGED.
+    const lite = sqliteTable('r23_dual_null', {
+      a: sqliteText('a')
+        .$defaultFn((() => new Date()) as any)
+        .default(null as any),
+    });
+    const col = sqliteTableConfig(lite).columns[0] as any;
+    // The db facet is `literal:null` (≠ none) and the app facet is `app:now`.
+    expect(defaultFacets(col)).toEqual({
+      db: 'literal:null',
+      app: 'app:now',
+    });
+    // Still a dual default -> the rejection is unchanged.
+    expect(isDualDefault(defaultFacets(col))).toBe(true);
+    const pg = pgTable('r23_dual_null', { a: pgText('a') });
+    const dual = comparePair(
+      'r23_dual_null',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    ).filter((d) => d.key.endsWith('.dualDefault'));
+    expect(dual.length).toBe(1);
+    expect(dual[0].line).toBe(
+      '[SCHEMA DRIFT] r23_dual_null.a.dualDefault: pg=<missing> sqlite=present'
+    );
+  });
+
+  it('R23.9: `generatedIdentity` keeps the storage MODE and `generatedIdentityConfig` keeps the SEQUENCE options', () => {
+    // Two generated columns differing ONLY in `mode` ('stored' vs 'virtual')
+    // must have DIFFERENT `generatedIdentity` values.
+    const stored = generatedIdentity({
+      generated: { as: sql`1`, type: 'always', mode: 'stored' },
+    });
+    const virtual = generatedIdentity({
+      generated: { as: sql`1`, type: 'always', mode: 'virtual' },
+    });
+    expect(stored).not.toBe(virtual);
+    expect(stored).toContain('mode:stored');
+    expect(virtual).toContain('mode:virtual');
+    // Two identity configs differing ONLY in `sequenceOptions` must have
+    // DIFFERENT `generatedIdentityConfig` values.
+    const seqA = generatedIdentityConfig({
+      generatedIdentity: { type: 'always', sequenceOptions: { startWith: 1 } },
+    });
+    const seqB = generatedIdentityConfig({
+      generatedIdentity: { type: 'always', sequenceOptions: { startWith: 5 } },
+    });
+    expect(seqA).not.toBe(seqB);
+  });
+
+  it('R23.8: a NATIVE (non-`SqlIdentityError`) exception through `safeRender` becomes a NAMED `error` failure (never rethrown)', () => {
+    // A `StringChunk` whose element `toString()` throws a plain `Error` makes
+    // `renderSql` throw a NATIVE error (not a `SqlIdentityError`). `safeRender`
+    // must record a NAMED `{ table, surface, reason: 'error' }` failure and
+    // return the non-comparable marker — never rethrow.
+    const bad = new StringChunk([
+      {
+        toString() {
+          throw new Error('native boom');
+        },
+      },
+    ] as any);
+    renderFailures.length = 0;
+    renderCtx = { table: 'r23_native', surface: 'check' };
+    let out = '';
+    expect(() => {
+      out = safeRender(sql`${bad}`);
+    }).not.toThrow();
+    expect(out.startsWith('q:')).toBe(false);
+    expect(out).toBe('<render-failed:error>');
+    expect(
+      renderFailures.some(
+        (f) =>
+          f.table === 'r23_native' &&
+          f.surface === 'check' &&
+          f.reason === 'error'
+      )
+    ).toBe(true);
+    renderFailures.length = 0;
+    // And `safeIdentity` behaves the same for a native throw.
+    renderCtx = { table: 'r23_native', surface: 'default:a' };
+    let idOut = '';
+    expect(() => {
+      idOut = safeIdentity(() => {
+        throw new Error('native boom');
+      });
+    }).not.toThrow();
+    expect(idOut).toBe('<render-failed:error>');
+    expect(
+      renderFailures.some(
+        (f) =>
+          f.table === 'r23_native' &&
+          f.surface === 'default:a' &&
+          f.reason === 'error'
+      )
+    ).toBe(true);
+    renderFailures.length = 0;
+  });
+
+  it('R23.11: an FK targeting `other.files` produces a DIFFERENT token from one targeting `public.files` (framed pair, no dot-flatten collision)', () => {
+    // The framed `(schema, table)` pair means `("a.b","c")` and `("a","b.c")`
+    // can never collide. A concrete check: `other.files` differs from
+    // `public.files`, and a schema literally named `a.b` with table `c` differs
+    // from schema `a` with table `b.c`.
+    const mk = (schemaName: string, tableName: string, srcName: string) => {
+      // `pgSchema('public')` is rejected by Drizzle; the default schema is
+      // expressed with a plain `pgTable`.
+      const target =
+        schemaName === 'public'
+          ? pgTable(tableName, { id: pgInteger('id').primaryKey() })
+          : pgSchema(schemaName).table(tableName, {
+              id: pgInteger('id').primaryKey(),
+            });
+      const src = pgTable(
+        srcName,
+        { id: pgInteger('id').primaryKey(), fileId: pgInteger('file_id') },
+        (t) => [
+          pgForeignKey({
+            name: 'r23_collision_fk',
+            columns: [t.fileId],
+            foreignColumns: [target.id],
+          }),
+        ]
+      );
+      return unframeParts(
+        unframeParts([...foreignKeys(pgTableConfig(src) as any)][0])[2]
+      );
+    };
+    expect(mk('other', 'files', 'r23_src_a')).toEqual(['other', 'files']);
+    expect(mk('public', 'files', 'r23_src_b')).toEqual(['public', 'files']);
+    // The dot-flatten collision: ("a.b","c") vs ("a","b.c").
+    const dotPair = mk('a.b', 'c', 'r23_src_c');
+    const nestedPair = mk('a', 'b.c', 'r23_src_d');
+    expect(dotPair).toEqual(['a.b', 'c']);
+    expect(nestedPair).toEqual(['a', 'b.c']);
+    expect(dotPair).not.toEqual(nestedPair);
   });
 });

@@ -456,7 +456,15 @@ const APP_GENERATOR_BEHAVIOUR: Record<string, BehaviourContract> = {
   now: (fn) => {
     const value = fn();
     if (!(value instanceof Date)) return { ok: false, reason: 'not-a-date' };
-    if (Math.abs(Date.now() - value.getTime()) > 60_000)
+    // Round 24, §1 / R24.1: an INVALID `Date` (`new Date(NaN)`) IS an
+    // `instanceof Date`, but its `getTime()` is `NaN` and `NaN > 60_000` is
+    // FALSE — so the freshness check alone would accept it. Require a FINITE
+    // timestamp BEFORE the freshness check. The reason is the DISTINCT
+    // `not-finite` (the value IS a Date, it is just an invalid one — a
+    // different defect from `not-a-date`).
+    const t = value.getTime();
+    if (!Number.isFinite(t)) return { ok: false, reason: 'not-finite' };
+    if (Math.abs(Date.now() - t) > 60_000)
       return { ok: false, reason: 'not-current' };
     return { ok: true, reason: '' };
   },
@@ -622,7 +630,16 @@ function appDefaultIdentity(column: any): string {
 
 /** The structured default identity: both facets, computed independently. */
 function defaultFacets(column: any): DefaultFacets {
-  return { db: dbDefaultIdentity(column), app: appDefaultIdentity(column) };
+  return {
+    // Round 24, §3 / R24.6: the db facet is routed through `safeIdentity` exactly
+    // as the app facet is, so a NATIVE exception in `canonicalLiteral()` on a
+    // database default becomes a NAMED `{ table, surface, reason }` failure
+    // (fatal through R19.7) instead of escaping the comparator. `dbDefaultIdentity`
+    // stays the RAW computation so its direct controls keep their throwing
+    // behaviour; the happy-path identity text is UNCHANGED.
+    db: safeIdentity(() => dbDefaultIdentity(column)),
+    app: appDefaultIdentity(column),
+  };
 }
 
 /**
@@ -2241,9 +2258,15 @@ function rlsEnabled(
 //     approved generator (`now`, `uuid-v4-weak`) and the live census
 //     (R23.2) fails if any live generator violates its contract, so an approved
 //     SOURCE that captures a different binding (e.g. an epoch-zero `Date`) is
-//     caught. The REMAINING limit is the *captured-value* limitation for
-//     generators that are NOT approved: an unregistered generator FAILS CLOSED
-//     (D22), so it can never silently inherit an accepted exception.
+//     caught. Round 24 (§2 / R24.3–R24.4) applies the contract to BOTH the
+//     insert hook (`$defaultFn`) and the update hook (`$onUpdateFn`), reports
+//     the failing hook BY NAME, and FAILS when an approved name has NO contract
+//     (`no-contract`). Round 24 (§1 / R24.1) also requires the clock contract to
+//     produce a FINITE timestamp: an Invalid Date (`new Date(NaN)`) is rejected
+//     with the distinct reason `not-finite`. The REMAINING limit is the
+//     *captured-value* limitation for generators that are NOT approved: an
+//     unregistered generator FAILS CLOSED (D22), so it can never silently inherit
+//     an accepted exception.
 //
 // D12. The identity serializer's `sequenceName` / `sequenceOptions` fixture does
 //     NOT establish the real PostgreSQL builder shape (the fixture is a patched
@@ -2808,20 +2831,33 @@ function liveForeignTargetOffenders(
 }
 
 /**
- * LIVE APP-GENERATOR BEHAVIOUR CENSUS (Round 23, §2 / R23.2): for every live
- * table (both dialects) and every column whose `defaultFn` is a function, run
- * the approved BEHAVIOUR contract for its generator NAME and record every
- * offender as `<dialect>.<table>.<column> <reason>`. An UNMAPPED generator
- * (whose `generatorName` raises `SqlIdentityError`) is SKIPPED — it already
- * fails the suite through the fail-closed control (R19.7); skipping avoids a
- * double report and keeps the throw from escaping. Only the two APPROVED,
- * reviewed generators (`now`, `uuid-v4-weak`) are ever executed. Returns ALL
- * offenders; the live census asserts the list is EMPTY.
+ * LIVE APP-GENERATOR BEHAVIOUR CENSUS (Round 23, §2 / R23.2; extended Round 24,
+ * §2 / R24.3–R24.4): for every live table (both dialects) and every column that
+ * carries an insert-time generator (`defaultFn`) OR an update-time generator
+ * (`onUpdateFn`), run the approved BEHAVIOUR contract for its generator NAME and
+ * record every offender as `<dialect>.<table>.<column>.<hook> <reason>` — the
+ * hook is `defaultFn` or `onUpdateFn`, so the failing hook is reported BY NAME.
+ * An UNMAPPED generator (whose `generatorName` raises `SqlIdentityError`) is
+ * SKIPPED — it already fails the suite through the fail-closed control (R19.7);
+ * skipping avoids a double report and keeps the throw from escaping. An APPROVED
+ * name with NO behaviour contract is an OFFENDER (`no-contract`, R24.4) — a
+ * source-map entry without a reviewed contract must fail, not be skipped. Only
+ * the two APPROVED, reviewed generators (`now`, `uuid-v4-weak`) are ever
+ * executed. Returns ALL offenders; the live census asserts the list is EMPTY.
  */
 function liveAppGeneratorBehaviourOffenders(
   tables: Iterable<unknown> = collectSchemaTables()
 ): string[] {
   const out: string[] = [];
+  // The two generator-bearing hooks, each with its OWN property name so the
+  // offender string distinguishes the insert hook from the update hook.
+  const HOOKS: ReadonlyArray<{
+    prop: 'defaultFn' | 'onUpdateFn';
+    label: string;
+  }> = [
+    { prop: 'defaultFn', label: 'defaultFn' },
+    { prop: 'onUpdateFn', label: 'onUpdateFn' },
+  ];
   const walk = (dialect: string, readConfig: (t: any) => any): void => {
     for (const t of tables) {
       let cfg: any;
@@ -2832,19 +2868,30 @@ function liveAppGeneratorBehaviourOffenders(
       }
       const tableName = getTableName(t as any);
       for (const c of cfg.columns ?? []) {
-        if (typeof c?.defaultFn !== 'function') continue;
-        let name: string;
-        try {
-          name = generatorName(c.defaultFn);
-        } catch (e) {
-          if (e instanceof SqlIdentityError) continue; // unmapped -> skip
-          throw e;
+        for (const { prop, label } of HOOKS) {
+          const fn = c?.[prop];
+          if (typeof fn !== 'function') continue;
+          let name: string;
+          try {
+            name = generatorName(fn);
+          } catch (e) {
+            if (e instanceof SqlIdentityError) continue; // unmapped -> skip
+            throw e;
+          }
+          const contract = APP_GENERATOR_BEHAVIOUR[name];
+          // Round 24, §2 / R24.4: an approved name with NO reviewed contract is
+          // an OFFENDER, not a silent skip — adding a name to the source map
+          // without a behaviour contract must fail.
+          if (contract === undefined) {
+            out.push(`${dialect}.${tableName}.${c.name}.${label} no-contract`);
+            continue;
+          }
+          const result = contract(fn);
+          if (!result.ok)
+            out.push(
+              `${dialect}.${tableName}.${c.name}.${label} ${result.reason}`
+            );
         }
-        const contract = APP_GENERATOR_BEHAVIOUR[name];
-        if (contract === undefined) continue; // no reviewed contract -> skip
-        const result = contract(c.defaultFn);
-        if (!result.ok)
-          out.push(`${dialect}.${tableName}.${c.name} ${result.reason}`);
       }
     }
   };
@@ -10290,6 +10337,34 @@ describe('schema dialect parity round-23 generator-behaviour + hardening (#192)'
     );
   });
 
+  it('R24.2: an APPROVED `now` SOURCE that captures an INVALID `Date` (NaN) is caught as `not-finite` (R24.1 finiteness guard)', () => {
+    // Round 24, §1 / R24.1–R24.2: the SAME exact-source factory as R23.3, but the
+    // captured `Date` subclass returns an INVALID date (`super(NaN)`). The source
+    // is byte-identical to the approved `now` key, so the SOURCE pin still passes
+    // and the identity is `app:now` — but the BEHAVIOUR contract must reject it
+    // with the DISTINCT `not-finite` reason (an Invalid Date is a Date, just an
+    // invalid one — a different defect from `not-a-date`).
+    const invalidDateDefault = Function(
+      'Date',
+      'return () => /* @__PURE__ */ new Date()'
+    )(
+      class extends Date {
+        constructor() {
+          super(NaN);
+        }
+      }
+    );
+    // The SOURCE is APPROVED (byte-identical to the map key) — verified at
+    // runtime, not assumed.
+    const src = Function.prototype.toString.call(invalidDateDefault);
+    expect(src).toBe('() => /* @__PURE__ */ new Date()');
+    expect(generatorName(invalidDateDefault)).toBe('now');
+    // The BEHAVIOUR contract REJECTS it — `not-finite`, NOT `not-current`.
+    const result = APP_GENERATOR_BEHAVIOUR.now(invalidDateDefault);
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('not-finite');
+  });
+
   it('R23.4: an APPROVED `uuid-v4-weak` SOURCE with a frozen `Math` is caught as `constant`', () => {
     // Take the source text FROM THE MAP so it is identical by construction.
     const uuidSource = Object.keys(APP_DEFAULT_GENERATOR_NAMES).find(
@@ -10469,5 +10544,82 @@ describe('schema dialect parity round-23 generator-behaviour + hardening (#192)'
     expect(dotPair).toEqual(['a.b', 'c']);
     expect(nestedPair).toEqual(['a', 'b.c']);
     expect(dotPair).not.toEqual(nestedPair);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 24: close the non-finite-clock (R24.1–R24.2, above) and update-hook
+// (R24.3–R24.5) blind spots, plus the R24.6 comparator fold-in. The live
+// behaviour census (R23.2) now visits BOTH `$defaultFn` and `$onUpdateFn`.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-24 clock-finiteness + update-hook census (#192)', () => {
+  it('R24.4 (static control): every APPROVED generator name has a BEHAVIOUR contract', () => {
+    // Round 24, §2 / R24.4: adding a name to `APP_DEFAULT_GENERATOR_NAMES` (the
+    // approved SOURCE map) WITHOUT a matching entry in `APP_GENERATOR_BEHAVIOUR`
+    // must fail immediately — otherwise the live census would report a
+    // `no-contract` offender only if such a generator happened to appear live.
+    // This static control makes the omission a LOUD failure at the map level.
+    // `APP_DEFAULT_GENERATOR_NAMES` is keyed by SOURCE and valued by NAME, so we
+    // iterate its VALUES (the approved names) — those are the contract keys.
+    for (const name of new Set(Object.values(APP_DEFAULT_GENERATOR_NAMES))) {
+      expect(
+        APP_GENERATOR_BEHAVIOUR[name],
+        `approved generator "${name}" has no behaviour contract`
+      ).toBeDefined();
+    }
+    // And the two maps are keyed by the SAME approved names (no orphan contract).
+    expect(Object.keys(APP_GENERATOR_BEHAVIOUR).sort()).toEqual(
+      [...new Set(Object.values(APP_DEFAULT_GENERATOR_NAMES))].sort()
+    );
+  });
+
+  it('R24.5: an APPROVED `now` UPDATE hook that captures an epoch-zero `Date` is reported BY NAME while the real-`Date` hook is not', () => {
+    // Round 24, §2 / R24.5 (sol's counterexample): attach approved-source `now`
+    // update hooks to a pg column and a sqlite column, leaving insert defaults
+    // intact. One hook closes over the REAL `Date`, the other over R23.3's
+    // epoch-zero `Date`. Both update identities are `app:now` (the identity
+    // cannot tell them apart — that is the point), but the BEHAVIOUR census must
+    // report the epoch-zero hook BY NAME and NOT the good one.
+    const realDateNow = Function(
+      'Date',
+      'return () => /* @__PURE__ */ new Date()'
+    )(Date);
+    const epochDateNow = Function(
+      'Date',
+      'return () => /* @__PURE__ */ new Date()'
+    )(
+      class extends Date {
+        constructor() {
+          super(0);
+        }
+      }
+    );
+    // Both sources are APPROVED and byte-identical to the map key.
+    expect(Function.prototype.toString.call(realDateNow)).toBe(
+      '() => /* @__PURE__ */ new Date()'
+    );
+    expect(Function.prototype.toString.call(epochDateNow)).toBe(
+      '() => /* @__PURE__ */ new Date()'
+    );
+    // A pg column with the REAL `Date` update hook, a sqlite column with the
+    // epoch-zero update hook. Insert defaults are left intact (none), so the
+    // insert facet is unaffected.
+    const pgT = pgTable('r24_update', {
+      a: pgText('a').$onUpdateFn(realDateNow as any),
+    });
+    const liteT = sqliteTable('r24_update', {
+      a: sqliteText('a').$onUpdateFn(epochDateNow as any),
+    });
+    const pgCol = pgTableConfig(pgT).columns[0] as any;
+    const liteCol = sqliteTableConfig(liteT).columns[0] as any;
+    // Both update identities are `app:now` — the identity CANNOT tell them apart.
+    expect(onUpdateIdentity(pgCol)).toBe('app:now');
+    expect(onUpdateIdentity(liteCol)).toBe('app:now');
+    // Run the census over the SYNTHETIC table set (both dialects).
+    const offenders = liveAppGeneratorBehaviourOffenders([pgT, liteT]);
+    // The epoch-zero sqlite hook is reported BY NAME (`not-current`); the real
+    // pg hook is NOT reported.
+    expect(offenders).toEqual(['sqlite.r24_update.a.onUpdateFn not-current']);
+    expect(offenders.some((o) => o.startsWith('pg.'))).toBe(false);
   });
 });

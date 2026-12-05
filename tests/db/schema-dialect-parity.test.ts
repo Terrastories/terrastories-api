@@ -122,6 +122,26 @@
  *     with a NAMED error (§4), and the wrapper's `shouldOmitSQLParens()` runs
  *     BEFORE `getSQL()` (§5, Drizzle's order).
  *
+ * ROUND 22 (the twenty-second round) closes three reviewer blockers plus the
+ * hardening / opus findings, without moving any live pin:
+ *   - AN EXPLICIT `null` DATABASE DEFAULT IS A LITERAL, NOT AN ABSENCE (§1):
+ *     `defaultShape`/`dbDefaultIdentity` return `literal` / `literal:null` for
+ *     `column.default === null` (only `undefined` is `none`), so an explicit
+ *     JSONB `null` default is distinguishable from an omitted one (R22.1).
+ *   - AN UNREGISTERED APP GENERATOR FAILS CLOSED (§2): `generatorName` raises
+ *     `SqlIdentityError('unmappable')` (the `app:unmapped:` identity is gone),
+ *     the app facet is routed through `safeIdentity` (a NAMED failure, R19.7
+ *     fatal), and the fingerprint uses `Function.prototype.toString.call(fn)`
+ *     so an own `toString` cannot forge it (R22.2–R22.4, D22).
+ *   - THE FK TARGET SCHEMA IS COMPARED (§3): the FK identity uses
+ *     `getTableUniqueName` (`public.<name>` on both live dialects, `other.files`
+ *     detected), and a live target-OBJECT check proves the referenced object is
+ *     the exported table (R22.5–R22.6, D24).
+ *   - HARDENING: `inlineParamContent` fails closed on a non-string `toString()`
+ *     (R22.7); `unframeParts` rejects a dangling separator (R22.8); the depth
+ *     budget is raised 8 -> 32 (R22.12); a column-chunk table name must be a
+ *     string (R22.11); two engine-level differences are recorded as D26/D27.
+ *
  * Read-only with respect to the product: this file changes no schema, no
  * migration, no runtime code.
  */
@@ -175,6 +195,7 @@ import {
 } from 'drizzle-orm/sqlite-core';
 import {
   getTableName,
+  getTableUniqueName,
   is,
   sql,
   Table,
@@ -274,13 +295,23 @@ function makeDrift(
 // shapes so that a constant default on one side and a timestamp default on the
 // other can never both bucket to the same coarse kind:
 //   - `app`     when the column carries a JS `$defaultFn` (Drizzle `defaultFn`).
-//   - `none`    when `column.default` is `undefined` / `null` (no default).
+//   - `none`    when `column.default` is `undefined` (no default declared).
 //   - `sqlExpr` when `column.default` is a SQL expression object — an object
 //               with an array `queryChunks` (`.defaultNow()` /
 //               `.defaultRandom()` / `.default(sql\`...\`)`).
 //   - `literal` otherwise: a raw boolean / number / string / array / plain
 //               object (`.default(true)` / `.default(0)` / `.default('active')`
-//               / `.default([])`).
+//               / `.default([])`), AND an EXPLICIT `null` (`.default(null)`).
+//
+// AN EXPLICIT `null` IS A LITERAL DEFAULT, NOT AN ABSENCE (Round 22, §1): Drizzle
+// stores `.default(null)` as `null` with `hasDefault === true` (it is NOT
+// `undefined`), and Drizzle Kit tests for `undefined` when it decides whether to
+// emit a default, so `null` is serialised as a REAL default (`'null'::jsonb` on
+// PostgreSQL). An omitted value can then store JSON null on PostgreSQL and SQL
+// NULL on SQLite, with different `IS NULL` results — so `null` MUST classify as
+// `literal` (identity `literal:null`), DISTINCT from absence (`none`) and from a
+// string default `'null'` (`literal:string:null`). No live column has
+// `default === null`, so this moves no live pin.
 //
 // Beware: on SQLite, `integer('x').primaryKey()` ALWAYS reports
 // `hasDefault === true` (it is a rowid alias) — `drizzle-orm/sqlite-core/
@@ -293,7 +324,11 @@ type DefaultShape = 'none' | 'literal' | 'sqlExpr' | 'app';
 function defaultShape(column: any): DefaultShape {
   if (typeof column.defaultFn === 'function') return 'app';
   const def = column.default;
-  if (def === undefined || def === null) return 'none';
+  // `undefined` = no default declared; an EXPLICIT `null` is a LITERAL default
+  // (Round 22, §1), never an absence. `null` is handled BEFORE the object check
+  // below because `typeof null === 'object'` and `null.queryChunks` would throw.
+  if (def === undefined) return 'none';
+  if (def === null) return 'literal';
   if (typeof def === 'object' && Array.isArray((def as any).queryChunks)) {
     return 'sqlExpr';
   }
@@ -358,19 +393,24 @@ function literalDefault(column: any): string | undefined {
 // `DefaultGenerator` is a TOTAL (never throws), type-distinct identity:
 //   - `none`                 -> 'none'
 //   - `literal`              -> `literal:<canonicalLiteral>` (reuses the
-//                               type-distinct, bigint-safe serializer above)
+//                               type-distinct, bigint-safe serializer above; an
+//                               EXPLICIT `null` default is `literal:null`)
 //   - `sqlExpr`              -> `sqlExpr:<renderSql>` (the STRUCTURAL renderer)
-//   - `app`                  -> `app:<name>` from the named-generator map, or
-//                               `app:unmapped:<source>` when the source is not
-//                               mapped (so it can never inherit an exception).
+//   - `app`                  -> `app:<name>` from the named-generator map. An
+//                               UNMAPPED generator FAILS CLOSED (Round 22, §2):
+//                               `generatorName` raises `SqlIdentityError`
+//                               ('unmappable') rather than inventing an
+//                               `app:unmapped:<source>` identity.
 type DefaultGenerator =
   'none' | `literal:${string}` | `sqlExpr:${string}` | `app:${string}`;
 
 // The `$defaultFn` generators in the live schema, keyed by the generator's
-// EXACT runtime source (`fn.toString()`, verbatim — Round 21, §1) and mapped to
-// a stable, human-meaningful name. The name is what the pin records; the source
-// is what the map is keyed by. A generator whose source is NOT in this map is
-// `unmapped` and therefore cannot silently inherit an accepted exception. Keys
+// EXACT runtime source (`Function.prototype.toString.call(fn)`, verbatim —
+// Round 21 §1 / Round 22 §2) and mapped to a stable, human-meaningful name. The
+// name is what the pin records; the source is what the map is keyed by. This map
+// is a REVIEWED CONTRACT (Round 22, §2 / D22): a generator whose source is NOT
+// in this map FAILS CLOSED (`generatorName` raises `SqlIdentityError`), so an
+// unregistered generator can never silently inherit an accepted exception. Keys
 // are the TRANSFORMER's re-print of the function (NOT the file's original text)
 // and are pasted verbatim from the runtime under vitest (the stable CI runner —
 // D19): a transformer change makes the generator UNMAPPED and the 24-entry pin
@@ -389,16 +429,20 @@ const APP_DEFAULT_GENERATOR_NAMES: Record<string, string> = {
 
 /**
  * The EXACT runtime source of a generator function (`$defaultFn` or
- * `$onUpdateFn`) — `fn.toString()` VERBATIM (Round 21, §1). No whitespace
- * collapsing, no reformatting, no quote/regex scanning: the source is the
- * fingerprint, so two generators that BEHAVE differently (a regex literal with
- * significant whitespace, a nested template literal, an unmapped source) can
- * never compare EQUAL. The source is the TRANSFORMER's re-print of the function
- * (D19), not the file's original text.
+ * `$onUpdateFn`) — `Function.prototype.toString.call(fn)` VERBATIM (Round 21,
+ * §1; Round 22, §2). No whitespace collapsing, no reformatting, no quote/regex
+ * scanning: the source is the fingerprint, so two generators that BEHAVE
+ * differently (a regex literal with significant whitespace, a nested template
+ * literal, an unmapped source) can never compare EQUAL. The source is the
+ * TRANSFORMER's re-print of the function (D19), not the file's original text.
+ *
+ * `Function.prototype.toString.call(fn)` (NOT `fn.toString()`) is used so an
+ * OWN `toString` property on the function object cannot replace the fingerprint
+ * (Round 22, §2 / C30): the fingerprint is always the REAL source.
  *
  * FAILS CLOSED (`SqlIdentityError('unmappable')`) when:
  *   - `fn` is not a function;
- *   - `fn.toString()` THROWS;
+ *   - `toString` THROWS;
  *   - the source contains `[native code]` (a bound / native function). Every
  *     bound function prints the SAME text, so two DIFFERENT bound generators
  *     would otherwise compare EQUAL and their behaviour would be invisible
@@ -408,7 +452,7 @@ function generatorSource(fn: (...args: any[]) => any): string {
   if (typeof fn !== 'function') throw new SqlIdentityError('unmappable');
   let src: string;
   try {
-    src = fn.toString();
+    src = Function.prototype.toString.call(fn);
   } catch {
     throw new SqlIdentityError('unmappable');
   }
@@ -416,10 +460,20 @@ function generatorSource(fn: (...args: any[]) => any): string {
   return src;
 }
 
-/** The stable NAME for a generator, or `unmapped:<EXACT source>` when unknown. */
+/**
+ * The stable NAME for a generator. An app generator is only comparable if its
+ * EXACT source is EXPLICITLY registered in `APP_DEFAULT_GENERATOR_NAMES` (a
+ * REVIEWED CONTRACT — Round 22, §2 / D22). An UNREGISTERED generator FAILS
+ * CLOSED: this raises `SqlIdentityError('unmappable')` instead of inventing an
+ * `app:unmapped:<source>` identity (which two different unknown generators
+ * could share, and which a factory closing over different captured values would
+ * silently equate). The review is the control.
+ */
 function generatorName(fn: (...args: any[]) => any): string {
   const src = generatorSource(fn);
-  return APP_DEFAULT_GENERATOR_NAMES[src] ?? `unmapped:${src}`;
+  const name = APP_DEFAULT_GENERATOR_NAMES[src];
+  if (name === undefined) throw new SqlIdentityError('unmappable');
+  return name;
 }
 
 /** The EXACT runtime source of a column's `$defaultFn` generator. */
@@ -427,7 +481,7 @@ function appGeneratorSource(column: any): string {
   return generatorSource(column.defaultFn);
 }
 
-/** The stable NAME for an `app` generator, or `unmapped:<source>` when unknown. */
+/** The stable NAME for an `app` generator; an unmapped generator FAILS CLOSED. */
 function appGeneratorName(column: any): string {
   return generatorName(column.defaultFn);
 }
@@ -474,7 +528,10 @@ interface DefaultFacets {
 
 /**
  * The DATABASE-default facet (`column.default`), TOTAL and type-distinct:
- *   - `none`                     when `column.default` is `undefined` / `null`.
+ *   - `none`                     when `column.default` is `undefined` (no default
+ *                                declared).
+ *   - `literal:null`             for an EXPLICIT `null` (`.default(null)`) — a
+ *                                LITERAL default, NOT an absence (Round 22, §1).
  *   - `literal:<canonicalLiteral>` for a plain value (reuses the type-distinct,
  *     bigint-safe serializer above).
  *   - `sqlExpr:<renderSql>`      for a SQL expression (an object with
@@ -482,7 +539,12 @@ interface DefaultFacets {
  */
 function dbDefaultIdentity(column: any): string {
   const def = column.default;
-  if (def === undefined || def === null) return 'none';
+  if (def === undefined) return 'none';
+  // An EXPLICIT `null` is a LITERAL default (`literal:null`), DISTINCT from
+  // absence (`none`) and from a string default `'null'` (`literal:string:null`).
+  // Handled BEFORE the object check because `typeof null === 'object'` and
+  // `null.queryChunks` would throw.
+  if (def === null) return `literal:${canonicalLiteral(def)}`;
   if (typeof def === 'object' && Array.isArray((def as any).queryChunks)) {
     return `sqlExpr:${safeRender(def)}`;
   }
@@ -492,11 +554,18 @@ function dbDefaultIdentity(column: any): string {
 /**
  * The APPLICATION-generator facet (`column.defaultFn`), TOTAL:
  *   - `none`        when `column.defaultFn` is not a function.
- *   - `app:<name>`  from the EXISTING named-generator map (or `app:unmapped:…`).
+ *   - `app:<name>`  from the EXISTING named-generator map.
+ *
+ * Routed through `safeIdentity` (Round 22, §2 / R22.10): an UNMAPPED generator
+ * raises `SqlIdentityError('unmappable')`, which becomes a NAMED failure
+ * `{ table, surface, reason: 'unmappable' }` and a non-comparable
+ * `<render-failed:unmappable>` marker — never a crash and never a comparable
+ * `app:unmapped:…` value. The live fail-closed control (R19.7) treats any such
+ * live failure as FATAL.
  */
 function appDefaultIdentity(column: any): string {
   if (typeof column.defaultFn !== 'function') return 'none';
-  return `app:${appGeneratorName(column)}`;
+  return safeIdentity(() => `app:${appGeneratorName(column)}`);
 }
 
 /** The structured default identity: both facets, computed independently. */
@@ -504,7 +573,15 @@ function defaultFacets(column: any): DefaultFacets {
   return { db: dbDefaultIdentity(column), app: appDefaultIdentity(column) };
 }
 
-/** True when a column declares BOTH a database default AND an app generator. */
+/**
+ * True when a column declares BOTH a database default AND an app generator.
+ *
+ * A column with BOTH `default: null` AND a `$defaultFn` now has
+ * `db = 'literal:null'` (≠ `none`) → it is FLAGGED as a dual default (Round 22,
+ * §1). That is CORRECT: SQLite evaluates `col.default` first and writes NULL;
+ * PostgreSQL evaluates `defaultFn` first and writes the generated value — a real
+ * divergence. No live column is affected (0 live dual defaults today).
+ */
 function isDualDefault(facets: DefaultFacets): boolean {
   return facets.db !== 'none' && facets.app !== 'none';
 }
@@ -542,9 +619,11 @@ function isDualDefault(facets: DefaultFacets): boolean {
 // `sequenceOptions` — all semantic.
 //
 // `$onUpdateFn` is compared by the generator's NAMED identity (the SAME
-// `APP_DEFAULT_GENERATOR_NAMES` map the `$defaultFn` pin uses), so a generator
-// that is not in the map renders `app:unmapped:<source>` and can never silently
-// inherit an accepted exception.
+// `APP_DEFAULT_GENERATOR_NAMES` map the `$defaultFn` pin uses). An app generator
+// is only comparable if its EXACT source is EXPLICITLY registered; an
+// unregistered generator FAILS CLOSED (`generatorName` raises
+// `SqlIdentityError('unmappable')`, Round 22 §2 / D22) — it can never silently
+// inherit an accepted exception, and the comparator records a NAMED failure.
 //
 // LIVE SCHEMA: a runtime probe over all 65 tables (both dialects) finds 0
 // columns with `generated`, 0 with `onUpdateFn`, 0 with `generatedIdentity` —
@@ -679,7 +758,7 @@ function isAutoIncrement(column: any): boolean {
 // CYCLE + DEPTH GUARD (Round 19, §3): the renderer threads a `depth` AND a
 // `seen` set (the chunks on the CURRENT render path) through
 // `renderSql` → `canonicalChunks` → `encodeNode` → `renderSql`. Exceeding
-// `MAX_RENDER_DEPTH` (8) at ANY recursive entry raises
+// `MAX_RENDER_DEPTH` (32) at ANY recursive entry raises
 // `SqlIdentityError('depth-exceeded')`; a chunk already on the current path
 // raises `SqlIdentityError('cycle')`. So a self-referential wrapper produces a
 // clean typed failure (never a RangeError / 32 KB depth-only identity —
@@ -887,8 +966,16 @@ function canonicalChunks(
   );
 }
 
-/** The maximum recursion depth the renderer allows before it fails closed (Round 18). */
-const MAX_RENDER_DEPTH = 8;
+/**
+ * The maximum recursion depth the renderer allows before it fails closed (Round
+ * 18; raised to 32 in Round 22, §4). Drizzle's `and()`/`or()` add about two
+ * levels of SQL nesting each (the outer SQL plus the `sql.join` SQL), so a
+ * legitimate predicate with four alternating boolean levels could exceed the old
+ * budget of 8 and fail as a FALSE POSITIVE. 32 keeps a hard bound (it still
+ * stops an unbounded recursion) while leaving ample headroom; the `seen` set
+ * already catches CYCLES, so the budget only guards genuine depth.
+ */
+const MAX_RENDER_DEPTH = 32;
 
 /**
  * The typed FAIL-CLOSED error the identity renderer raises (Round 19, §3). The
@@ -929,8 +1016,9 @@ function frameParts(...parts: string[]): string {
  * component is `<byteLength>:<payload>`; the length is read by BYTE
  * (`Buffer.byteLength`) so a multi-byte payload is sliced correctly. Throws a
  * plain `Error` on a MALFORMED string (a missing `:`, a non-numeric length, a
- * truncated payload, or a missing `|` separator) — a positional parse of an
- * identity is a bug, so a decode failure must be loud.
+ * truncated payload, a missing `|` separator, or a DANGLING trailing `|` with no
+ * frame after it — Round 22, §R22.8) — a positional parse of an identity is a
+ * bug, so a decode failure must be loud.
  */
 function unframeParts(s: string): string[] {
   const out: string[] = [];
@@ -958,6 +1046,11 @@ function unframeParts(s: string): string[] {
     if (i < s.length) {
       if (s[i] !== '|') throw new Error('unframeParts: missing "|" separator');
       i++;
+      // A trailing separator with NO frame after it is malformed (Round 22,
+      // §R22.8): `1:a|` must throw, not silently decode to ['a'].
+      if (i === s.length) {
+        throw new Error('unframeParts: dangling "|" separator');
+      }
     }
   }
   return out;
@@ -1030,6 +1123,14 @@ function renderSql(
  * `JSON.stringify` / `toString()` may THROW (a circular structure, a
  * null-prototype object) -> caught and re-raised as `SqlIdentityError`; a raw
  * exception never escapes and never becomes a comparable marker.
+ *
+ * ROUND 22, §R22.7 — `toString()` MUST RETURN A STRING. A custom `toString()`
+ * that returns a NON-STRING (e.g. `123`) is a FAIL-CLOSED `SqlIdentityError`
+ * ('unmappable'), NOT a value that reaches `Buffer.byteLength` as an
+ * unclassified `TypeError`. An object with a `toJSON` and NO callable
+ * `toString` also fails closed (Drizzle throws on that input too). This mirrors
+ * the Round-21 validation of the `JSON.stringify` branch (a non-string result
+ * fails closed).
  */
 function inlineParamContent(value: unknown): string {
   if (value === null) return 'null';
@@ -1037,10 +1138,18 @@ function inlineParamContent(value: unknown): string {
   if (t === 'number' || t === 'boolean') return String(value);
   if (t === 'string') return value as string;
   if (t === 'object') {
-    let asString: string;
+    let asString: unknown;
     try {
-      asString = (value as { toString(): string }).toString();
+      asString = (value as { toString(): unknown }).toString();
     } catch {
+      // A missing / non-callable `toString` (e.g. an object with only `toJSON`)
+      // throws here — Drizzle throws on that input too, so fail closed.
+      throw new SqlIdentityError('unmappable');
+    }
+    // Round 22, §R22.7: `toString()` must yield a STRING. A non-string result
+    // would otherwise flow into `fr()` / `Buffer.byteLength` as a raw TypeError,
+    // bypassing the gate's named-failure path.
+    if (typeof asString !== 'string') {
       throw new SqlIdentityError('unmappable');
     }
     if (asString === '[object Object]') {
@@ -1114,11 +1223,18 @@ function encodeNode(
   //    deliberately NOT in the identity (D17). A `getTableName` throw FAILS
   //    CLOSED. This is STRICTER than Drizzle in an index context (D15).
   if (isColumnChunk(v)) {
-    let tableName: string;
+    let tableName: unknown;
     try {
       tableName = getTableName(v.table);
     } catch {
       throw new SqlIdentityError('threw');
+    }
+    // Round 22, §R22.11: `getTableName` must yield a STRING. If it returns
+    // `undefined` (e.g. a column from a view / aliased selection) `fr(undefined)`
+    // would throw a raw `TypeError`, bypassing the named-failure path — fail
+    // closed with the named error instead.
+    if (typeof tableName !== 'string') {
+      throw new SqlIdentityError('unmappable');
     }
     return node('c', `${fr(tableName)}${fr(String(v.name))}`);
   }
@@ -1673,17 +1789,24 @@ function foreignKeys(config: any): Set<string> {
     const toCols = (ref.foreignColumns ?? []).map((c: any) =>
       typeof c === 'string' ? c : c?.name
     );
-    // The TARGET TABLE must be the real SQL table name. `ref.foreignTable.name`
+    // The TARGET TABLE must be the schema-qualified SQL name. `ref.foreignTable.name`
     // is NOT it: Drizzle assigns the columns onto the table object, so for a
     // table that HAS a column called `name` (communities, places, speakers,
     // themes) `foreignTable.name` is that COLUMN OBJECT (rendering as the
     // literal `[object Object]`), and for every other table it is `undefined`.
-    // `ref.tableName` does not exist at all. `getTableName()` is the public API
-    // and returns the SQL name for both dialects. Without this, an FK whose
-    // constraint name is EXPLICIT (12 of 49 today) carried no target-table
-    // information anywhere in the token, so pointing the pg side at the wrong
-    // table was invisible to the gate.
-    const toTable = ref.foreignTable ? getTableName(ref.foreignTable) : '';
+    // `ref.tableName` does not exist at all. `getTableUniqueName()` is the public
+    // API (next to `getTableName`) and returns `schema.name`, defaulting the
+    // schema to `public` (a SQLite table has no schema) — so the live FK tokens
+    // stay EQUAL across dialects (`public.<name>` on BOTH sides) while an EXPLICIT
+    // schema (`other.files`) differs on one side and is DETECTED (Round 22, §3 /
+    // D24). Without the schema, an FK whose constraint name is EXPLICIT (12 of 49
+    // today) carried no target-table information anywhere in the token, so
+    // pointing the pg side at the wrong table — or at a same-named table in
+    // another schema — was invisible to the gate. The target stays at framed
+    // component index [2] (the controls decode it with `unframeParts(...)[2]`).
+    const toTable = ref.foreignTable
+      ? getTableUniqueName(ref.foreignTable)
+      : '';
     const onDelete = normalizeAction(fk.onDelete ?? ref.onDelete);
     const onUpdate = normalizeAction(fk.onUpdate ?? ref.onUpdate);
     const name = foreignKeyName(fk, ref);
@@ -1990,13 +2113,14 @@ function rlsEnabled(
 //     STRICTER than Drizzle in an index context) and D17 (the SCHEMA is not in
 //     the identity).
 //
-// D7. FK TARGETS OMIT THE SCHEMA QUALIFICATION (self-policing).
-//     The FK target identity uses the table's SQL NAME without its schema. All
-//     live tables are in the default schema (`public`), so the omission is
-//     currently harmless — but a future schema-qualified FK would compare EQUAL.
-//     This deferral is SELF-POLICING: R17.11 asserts 0 live tables declare a
-//     non-default schema, so the day someone adds one the suite FAILS and D7
-//     must be revisited. That is the fail-closed form of a deferral.
+// D7. FK TARGETS OMIT THE SCHEMA QUALIFICATION (RESOLVED Round 22, §3 — see D24).
+//     Historically the FK target identity used the table's SQL NAME without its
+//     schema. Round 22 (§3 / D24) fixed that: the FK identity now uses
+//     `getTableUniqueName` (`schema.name`, defaulting to `public`), so an EXPLICIT
+//     schema (`other.files`) is DETECTED (R22.5) and the referenced OBJECT is
+//     checked against the exported set (R22.6). All live tables are in the default
+//     schema (`public`), so the live tokens stay equal (`public.<name>` on both
+//     sides). R17.11 still asserts 0 live tables declare a non-default schema.
 //
 // D4. DEFAULT-SHAPE exceptions — the exact breakdown of the 24 columns whose pg
 //     and sqlite default SHAPES differ (all justified by exact-key
@@ -2057,9 +2181,11 @@ function rlsEnabled(
 //     generators with the SAME source but different captured values are
 //     indistinguishable (the captured-value limitation is unchanged). The live
 //     schema's two mapped generators — `new Date()` and the Math.random UUID —
-//     are pure, and an unmapped generator fails loudly as
-//     `app:unmapped:<EXACT source>`, so this cannot silently hide a change
-//     today. A behavioural proof is a product-level concern (see D11).
+//     are pure. Since Round 22 (§2 / D22) an UNREGISTERED generator FAILS
+//     CLOSED (`generatorName` raises `SqlIdentityError('unmappable')`) instead
+//     of yielding an `app:unmapped:<source>` identity, so it can never silently
+//     hide a change today. A behavioural proof is a product-level concern
+//     (see D11).
 //
 // D15. The column identity ALWAYS carries the owning table's SQL name, which is
 //     STRICTER than Drizzle in an INDEX context: Drizzle emits an UNQUALIFIED
@@ -2115,6 +2241,52 @@ function rlsEnabled(
 //     `|` or `,` can never collide with a neighbour. A POSITIONAL parse of an
 //     identity is a BUG: use `unframeParts` (which decodes by BYTE length and
 //     throws on a malformed string).
+//
+// D22. AN APP GENERATOR MUST BE EXPLICITLY REGISTERED (Round 22, §2). An
+//     unregistered generator now FAILS CLOSED (`generatorName` raises
+//     `SqlIdentityError('unmappable')`; the comparator records a NAMED failure),
+//     the loud direction. A REGISTERED generator is a human-reviewed contract:
+//     if someone registers a FACTORY (`() => value`), two instances with
+//     different captured values still compare equal, and the gate cannot prove
+//     behavioural equivalence. The review is the control.
+//
+// D23. THE GENERATOR FINGERPRINT IS TRANSFORMER-DEPENDENT — CROSS-REFERENCE D19
+//     (do not duplicate). `Function.prototype.toString.call(fn)` returns the
+//     TRANSFORMER's re-print of the function, not the file's original text; the
+//     map keys are pinned to the vitest rendering and a transformer change makes
+//     the generator UNMAPPED -> the 24-entry pin FAILS LOUDLY (D19).
+//
+// D24. THE FK TARGET SCHEMA IS COMPARED, BUT THE TARGET'S SCHEMA-QUALIFIED NAME
+//     IS NORMALISED (Round 22, §3). The FK identity uses `getTableUniqueName`
+//     (`schema.name`, defaulting the schema to `public`), so a table with no
+//     explicit schema is `public.<name>` on BOTH dialects (Drizzle's own default
+//     — a SQLite table has no schema) and the two sides stay equal; an EXPLICIT
+//     schema (`other.files`) differs on one side and is DETECTED (R22.5). The
+//     live target-OBJECT check (R22.6) additionally proves the referenced object
+//     is the exported table, not an unexported same-named one.
+//
+// D25. THE COLUMN's OWNING SCHEMA IS STILL NOT IN THE COLUMN IDENTITY —
+//     CROSS-REFERENCE D15 / D17. The FK target's schema IS now compared (D24),
+//     but a column whose OWNER table lives in another schema is still invisible
+//     to the column identity (D17). The live census's object-identity checks
+//     (R22.6) are what catch that today; the omission is self-policing (R17.11
+//     asserts 0 live tables declare a non-default schema).
+//
+// D26. SQLITE IS NON-STRICT, SO TYPED COLUMNS ACCEPT OTHER STORAGE CLASSES
+//     (Round 22, §R22.13; engine-level). A SQLite `INTEGER`/`TEXT`/… column is
+//     not STRICT, so it accepts other storage classes (e.g. `SQLiteBoolean`
+//     accepts `2`, `integer` accepts text); PostgreSQL rejects both. This is the
+//     same kind of engine-level difference as the UUID deferral (D8/D17): the
+//     gate compares DEFINITIONS, not value acceptance, so it is recorded here
+//     rather than fixed in this slice.
+//
+// D27. POSTGRESQL `jsonb` REORDERS AND DEDUPLICATES OBJECT KEYS; SQLITE
+//     `text({ mode: 'json' })` KEEPS THEM AS WRITTEN (Round 22, §R22.13;
+//     engine-level). This affects the 9 `PgJsonb <=> SQLiteTextJson` columns
+//     whenever an object is read back and re-serialised (e.g. in exports or
+//     hashes): PostgreSQL may emit keys in a different order (and drop
+//     duplicates) while SQLite preserves the written order. Recorded as a
+//     deferral, not fixed in this slice; do not change any matcher or pin.
 
 // ---------------------------------------------------------------------------
 // The comparator
@@ -2490,6 +2662,49 @@ function collectSchemaTables(): Set<unknown> {
     }
   }
   return out;
+}
+
+/**
+ * FK TARGET-OBJECT IDENTITY (Round 22, §3 / R22.6): every live FK's referenced
+ * object (`reference().foreignTable`) must be the SAME OBJECT (`===`) as a table
+ * the schema registry exports (`collectSchemaTables()`). An FK that points at an
+ * UNEXPORTED or same-named-but-different object (e.g. an inline
+ * `pgTable('files', …)`) is a §8 hazard the token comparison alone cannot see:
+ * the schema-qualified target name would match while the referenced OBJECT is a
+ * different table. Returns ALL offenders (not just the first) as
+ * `<table> -> <fkName> -> <targetUniqueName>` strings; the live census fails the
+ * suite if the list is non-empty. Today there are 0 violations — this is a guard.
+ */
+function liveForeignTargetOffenders(
+  tables: Iterable<unknown> = collectSchemaTables()
+): string[] {
+  const exported = new Set<unknown>(tables);
+  const out: string[] = [];
+  for (const t of exported) {
+    let cfg: any;
+    try {
+      cfg = (t as any).constructor?.name?.includes('Pg')
+        ? pgTableConfig(t as any)
+        : sqliteTableConfig(t as any);
+    } catch {
+      continue;
+    }
+    const tableName = getTableName(t as any);
+    for (const fk of cfg.foreignKeys ?? []) {
+      const ref = fk.reference();
+      const target = ref.foreignTable;
+      if (!exported.has(target)) {
+        let targetName = '<unresolved>';
+        try {
+          targetName = getTableUniqueName(target);
+        } catch {
+          // leave the placeholder
+        }
+        out.push(`${tableName} -> ${foreignKeyName(fk, ref)} -> ${targetName}`);
+      }
+    }
+  }
+  return out.sort();
 }
 
 // ---------------------------------------------------------------------------
@@ -3541,7 +3756,7 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
   {
     id: 'timestamp.default.sql-vs-app',
     reason:
-      'Dialect-appropriate default mechanism: pg .defaultNow() (SQL now()) vs sqlite $defaultFn(() => new Date()). Both produce "now", but NOT the same instant: pg now() is the TRANSACTION start time (identical for every row of a transaction), while the sqlite generator is the JS WALL CLOCK at insert time. The difference is invisible for a single-row insert and is accepted for now. Rule fires only while a real drift of this shape exists (one-directional, shrink-only).',
+      'Dialect-appropriate default mechanism: pg .defaultNow() (SQL now()) vs sqlite $defaultFn(() => new Date()). Both produce "now", but NOT the same instant: pg now() is the TRANSACTION start time (identical for every row of a transaction), while the sqlite generator is the JS WALL CLOCK at insert time. The difference is NOT invisible even for a single-row insert: the insert can occur AFTER the PostgreSQL transaction started, so pg now() is the earlier transaction-start instant while the sqlite generator is the later wall-clock instant. The difference is accepted for now. Rule fires only while a real drift of this shape exists (one-directional, shrink-only).',
     issue: '#192',
     keys: TIMESTAMP_DEFAULT_KEYS,
     match: timestampDefaultRule,
@@ -4527,12 +4742,14 @@ describe('schema dialect parity comparator (negative controls)', () => {
       pgTableConfig(pg),
       sqliteTableConfig(lite)
     );
-    // Compared by CONTENT now: pg carries an (unmapped) generator, sqlite `none`.
+    // Compared by CONTENT now: pg carries an (unmapped) generator that FAILS
+    // CLOSED to a NAMED `<render-failed:unmappable>` marker (Round 22, §2), so
+    // it is never a comparable `app:unmapped:` value; sqlite is `none`.
     expect(
       drifts.some(
         (d) =>
           d.key === 'neg.a.onUpdateFn' &&
-          /pg=app:unmapped:\(\) => "x" sqlite=none/.test(d.line)
+          /pg=<render-failed:unmappable> sqlite=none/.test(d.line)
       )
     ).toBe(true);
   });
@@ -5000,14 +5217,17 @@ describe('schema dialect parity comparator (negative controls)', () => {
       }
     }
     expect(fkCount).toBe(98); // 49 per dialect
+    // Round 22, §3: the target component is the SCHEMA-QUALIFIED name
+    // (`getTableUniqueName`), so every live target is `public.<name>` on BOTH
+    // dialects (a SQLite table has no schema -> Drizzle's own `public` default).
     expect([...targets].sort()).toEqual([
-      'communities',
-      'export_jobs',
-      'files',
-      'places',
-      'speakers',
-      'stories',
-      'users',
+      'public.communities',
+      'public.export_jobs',
+      'public.files',
+      'public.places',
+      'public.speakers',
+      'public.stories',
+      'public.users',
     ]);
   });
 
@@ -5147,15 +5367,20 @@ describe('schema dialect parity comparator (negative controls)', () => {
         expect(typeof c.uniqueName).toBe('string');
         folded++;
       }
-      // DELIBERATE TRIPWIRE (E4): the comparator compares the unique RULE (its
-      // `name|cols|where|nnd` identity), NOT the FORM (column-level `.unique()`
-      // vs table `unique()`/`uniqueIndex()`). This extra pin catches an
-      // accidental ONE-SIDED form divergence early: Drizzle's snapshot
-      // representation differs between a column `.unique()` and a table-level
-      // unique()/uniqueIndex(), so if one side ever switched form for a rule the
-      // other kept, this count would diverge before the rule-identity compare
-      // could mask it. Cheap to delete when an equivalent refactor actually
-      // happens.
+      // DELIBERATE TRIPWIRE (E4; Round 22, §R22.14) — INTENTIONAL, NOT A BUG.
+      // The comparator compares the unique RULE (its `name|cols|where|nnd`
+      // identity), NOT the FORM (column-level `.unique()` vs table
+      // `unique()`/`uniqueIndex()`). This extra pin is STRICTER than SPEC-V2 §8:
+      // it catches an accidental ONE-SIDED form divergence early. Drizzle's
+      // snapshot representation differs between a column `.unique()` and a
+      // table-level unique()/uniqueIndex(), so if one side ever switched form for
+      // a rule the other kept, this count would diverge before the rule-identity
+      // compare could mask it. That is the SAFE, loud direction (it fails loudly
+      // on an equivalent refactor instead of silently accepting a form change).
+      // THIS PIN IS AN INTENTIONAL TRIPWIRE: when a form refactor is GENUINELY
+      // EQUIVALENT (both dialects still express the SAME unique rule, only the
+      // Drizzle form changed), REMOVE this `expect(pgColU.length).toBe(liteColU.length)`
+      // line — do not weaken the rule-identity compare to absorb it.
       expect(pgColU.length).toBe(liteColU.length);
       void base;
     }
@@ -6006,11 +6231,13 @@ describe('schema dialect parity comparator (negative controls)', () => {
       pgTableConfig(pg),
       sqliteTableConfig(lite)
     );
+    // Round 22, §2: an unmapped generator FAILS CLOSED to a NAMED
+    // `<render-failed:unmappable>` marker (never a comparable `app:unmapped:`).
     expect(
       drifts.some(
         (d) =>
           d.key === 'neg.a.onUpdateFn' &&
-          /pg=app:unmapped:\(\) => "x" sqlite=none/.test(d.line)
+          /pg=<render-failed:unmappable> sqlite=none/.test(d.line)
       )
     ).toBe(true);
 
@@ -6027,7 +6254,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
       drifts2.some(
         (d) =>
           d.key === 'neg.a.onUpdateFn' &&
-          /pg=none sqlite=app:unmapped:\(\) => "x"/.test(d.line)
+          /pg=none sqlite=<render-failed:unmappable>/.test(d.line)
       )
     ).toBe(true);
   });
@@ -6479,8 +6706,10 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
 
   it('A.5: a changed app generator is rejected, and a pure reformat is NOT', () => {
     // Control 5 — `() => new Date()` -> app:now; `() => new Date(0)` source is
-    // NOT in the map -> app:unmapped:…; a whitespace-only reformat of the SAME
-    // generator maps to the SAME name (the pin survives a pure reformat).
+    // NOT in the map -> the generator FAILS CLOSED (Round 22, §2): computing its
+    // identity raises `SqlIdentityError('unmappable')` rather than yielding a
+    // comparable `app:unmapped:…`. A pure reformat of the SAME generator maps to
+    // the SAME name (the pin survives a pure reformat).
     const mk = (fn: any) => pgTable('a_app', { a: pgText('a').$defaultFn(fn) });
     const nowCol = pgTableConfig(mk(() => new Date())).columns[0] as any;
     const zeroCol = pgTableConfig(mk(() => new Date(0))).columns[0] as any;
@@ -6488,8 +6717,8 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     const reformatCol = pgTableConfig(mk(() => new Date())).columns[0] as any;
     expect(defaultShape(nowCol)).toBe('app');
     expect(defaultGenerator(nowCol)).toBe('app:now');
-    expect(defaultGenerator(zeroCol)).toMatch(/^app:unmapped:/);
-    expect(defaultGenerator(zeroCol)).not.toBe('app:now');
+    // Unmapped -> FAIL CLOSED (never a comparable `app:unmapped:` identity).
+    expect(() => defaultGenerator(zeroCol)).toThrow(SqlIdentityError);
     // Whitespace-collapsed source of the reformat equals the canonical source.
     expect(appGeneratorSource(reformatCol)).toBe(appGeneratorSource(nowCol));
     expect(defaultGenerator(reformatCol)).toBe('app:now');
@@ -6584,9 +6813,21 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     ).filter((d) => d.key.endsWith('.defaultFn'));
     expect(fnHit.length).toBe(1);
     expect(fnHit[0].key).toBe('a_diff_app.a.defaultFn');
+    // Round 22, §2: the unmapped sqlite generator FAILS CLOSED to a NAMED
+    // `<render-failed:unmappable>` marker (never a comparable `app:unmapped:`).
     expect(fnHit[0].line).toMatch(
-      /^\[SCHEMA DRIFT\] a_diff_app\.a\.defaultFn: pg=db=none;app=app:now sqlite=db=none;app=app:unmapped:/
+      /^\[SCHEMA DRIFT\] a_diff_app\.a\.defaultFn: pg=db=none;app=app:now sqlite=db=none;app=<render-failed:unmappable>$/
     );
+    // The synthetic unmapped generator is a NAMED failure, not a silent value.
+    expect(
+      renderFailures.some(
+        (f) =>
+          f.table === 'a_diff_app' &&
+          f.surface === 'default:a' &&
+          f.reason === 'unmappable'
+      )
+    ).toBe(true);
+    renderFailures.length = 0;
   });
 
   it('A.8: real-schema control — live users.created_at and files.id identities', () => {
@@ -8109,22 +8350,36 @@ describe('schema dialect parity automatic-value content (#192 round 14)', () => 
     expect(drifts.length).toBe(0);
   });
 
-  it('R14.10: $onUpdateFn with DIFFERENT bodies -> drift (two named identities)', () => {
-    // Control 10 — different generator sources produce two `unmapped:` names.
+  it('R14.10: $onUpdateFn with DIFFERENT unmapped bodies -> both FAIL CLOSED (two NAMED failures, no comparable identity)', () => {
+    // Round 22, §2: an unregistered generator FAILS CLOSED. Two DIFFERENT
+    // unmapped generators therefore both raise `SqlIdentityError('unmappable')`
+    // and become the SAME non-comparable `<render-failed:unmappable>` marker —
+    // they never yield a comparable `app:unmapped:` identity that could silently
+    // compare EQUAL (the defect sol found). The failure is NAMED (2 records).
     const pg = pgTable('r14_upd', {
       a: pgText('a').$onUpdateFn((() => 1) as any),
     });
     const lite = sqliteTable('r14_upd', {
       a: sqliteText('a').$onUpdateFn((() => 2) as any),
     });
+    renderFailures.length = 0;
     const drifts = comparePair(
       'r14',
       pgTableConfig(pg),
       sqliteTableConfig(lite)
     ).filter((d) => d.key === 'r14.a.onUpdateFn');
-    expect(drifts.length).toBe(1);
-    expect(drifts[0].line).toContain('pg=app:unmapped:() => 1');
-    expect(drifts[0].line).toContain('sqlite=app:unmapped:() => 2');
+    // Both sides fail closed to the SAME marker -> no comparable drift.
+    expect(drifts.length).toBe(0);
+    // Two NAMED failures (one per side), reason `unmappable`.
+    expect(
+      renderFailures.filter(
+        (f) =>
+          f.table === 'r14' &&
+          f.surface === 'a.onUpdateFn' &&
+          f.reason === 'unmappable'
+      ).length
+    ).toBe(2);
+    renderFailures.length = 0;
   });
 
   it('R14.11: $onUpdateFn with the SAME body on both sides -> NO drift', () => {
@@ -8150,13 +8405,17 @@ describe('schema dialect parity automatic-value content (#192 round 14)', () => 
       a: pgText('a').$onUpdateFn((() => 1) as any),
     });
     const lite = sqliteTable('r14_upd_one', { a: sqliteText('a') });
+    renderFailures.length = 0;
     const drifts = comparePair(
       'r14',
       pgTableConfig(pg),
       sqliteTableConfig(lite)
     ).filter((d) => d.key === 'r14.a.onUpdateFn');
     expect(drifts.length).toBe(1);
-    expect(drifts[0].line).toMatch(/pg=app:unmapped:.* sqlite=none/);
+    // Round 22, §2: the unmapped pg generator FAILS CLOSED to a NAMED
+    // `<render-failed:unmappable>` marker (never `app:unmapped:`); sqlite `none`.
+    expect(drifts[0].line).toMatch(/pg=<render-failed:unmappable> sqlite=none/);
+    renderFailures.length = 0;
   });
 
   it('R14.13: the drift VALUES are the identities, not present/<missing>', () => {
@@ -8732,27 +8991,32 @@ describe('schema dialect parity round-19 dispatch-mirror + fail-closed (#192)', 
     renderFailures.length = 0;
   });
 
-  it('R19.5: an OVER-BUDGET (nine-layer) wrapper chain FAILS CLOSED with reason `depth-exceeded`; no shared marker compares EQUAL', () => {
+  it('R19.5: an OVER-BUDGET wrapper chain FAILS CLOSED with reason `depth-exceeded`; no shared marker compares EQUAL', () => {
     // §3: the depth budget is CHECKED at every recursive step, so a GENUINE
-    // nine-layer chain raises `SqlIdentityError('depth-exceeded')` — NOT `cycle`.
+    // over-budget chain raises `SqlIdentityError('depth-exceeded')` — NOT `cycle`.
     // Each iteration captures the PREVIOUS wrapper in a separate constant, so the
-    // chain really nests nine levels and never points back at itself (the old
+    // chain really nests and never points back at itself (the old
     // `w = { getSQL: () => sql`x(${w})` }` closed over the reassigned variable and
     // built a self-referential cycle, so the depth guard was never exercised).
     // Two DIFFERENT over-budget expressions therefore have NO comparable identity
     // (the old shared `<depth-exceeded>` marker that made them compare EQUAL is
     // gone).
-    const chain = (label: string): any => {
-      let w: any = { getSQL: () => sql`${label}` };
-      for (let i = 0; i < 9; i++) {
+    //
+    // Round 22, §4: the budget is now `MAX_RENDER_DEPTH` (32), so a fixed
+    // "nine-layer" chain no longer exceeds it. The chain length is DERIVED from
+    // the constant (`MAX_RENDER_DEPTH + 2`) and the REAL failing threshold is
+    // MEASURED below (Drizzle's `and()`/`or()` add ~2 levels per wrapper, so the
+    // minimum failing length is well under `MAX_RENDER_DEPTH + 2`). The control
+    // asserts the derived length fails with `depth-exceeded` (not `cycle`) and
+    // that a two-level chain still renders (the guard is not over-eager).
+    const chain = (levels: number): any => {
+      let w: any = { getSQL: () => sql`leaf` };
+      for (let i = 0; i < levels; i++) {
         const prev = w;
         w = { getSQL: () => sql`x(${prev})` };
       }
       return w;
     };
-    // Assert the error REASON is `depth-exceeded`, not merely that *some*
-    // SqlIdentityError was raised (the old assertions accepted any reason, so the
-    // control still passed if the depth guard were deleted).
     const reasonOf = (fn: () => void): string => {
       try {
         fn();
@@ -8762,16 +9026,40 @@ describe('schema dialect parity round-19 dispatch-mirror + fail-closed (#192)', 
       }
       throw new Error('expected a SqlIdentityError');
     };
-    expect(reasonOf(() => renderSql(chain('a')))).toBe('depth-exceeded');
-    expect(reasonOf(() => renderSql(chain('b')))).toBe('depth-exceeded');
+    // MEASURE the minimum chain length that fails with `depth-exceeded`.
+    const reasonOrRendered = (fn: () => void): string => {
+      try {
+        fn();
+        return '<rendered>';
+      } catch (e) {
+        if (e instanceof SqlIdentityError) return e.reason;
+        throw e;
+      }
+    };
+    let measuredMin = -1;
+    for (let n = 1; n <= MAX_RENDER_DEPTH + 4; n++) {
+      if (reasonOrRendered(() => renderSql(chain(n))) === 'depth-exceeded') {
+        measuredMin = n;
+        break;
+      }
+    }
+    expect(measuredMin).toBeGreaterThan(2); // a two-level chain still renders
+    expect(measuredMin).toBeLessThanOrEqual(MAX_RENDER_DEPTH + 2);
+    // The DERIVED over-budget length fails with the NAMED reason `depth-exceeded`.
+    const over = MAX_RENDER_DEPTH + 2;
+    expect(reasonOf(() => renderSql(chain(over)))).toBe('depth-exceeded');
     // A broken render is NOT a comparable identity: it can never equal a good one.
     renderFailures.length = 0;
     renderCtx = { table: 'r19_over', surface: 'check' };
-    const broken = safeRender(chain('a'));
+    const broken = safeRender(chain(over));
     const good = safeRender(sql`select 1`);
     expect(broken.startsWith('q:')).toBe(false);
     expect(broken).not.toBe(good);
     renderFailures.length = 0;
+    // Report the measured threshold (also stated in the Round-22 report).
+    console.log(
+      `[R19.5] measured minimum failing chain length = ${measuredMin} (MAX_RENDER_DEPTH=${MAX_RENDER_DEPTH})`
+    );
   });
 
   it('R19.6: a LEGITIMATE two-level wrapper chain still renders the inner wrapper SQL (guard does not fire)', () => {
@@ -9075,8 +9363,9 @@ describe('schema dialect parity round-20 param/column/fk/generator mirror (#192)
     expect([...one][0]).toContain('3:a,b');
     expect([...two][0]).toContain('1:a|1:b');
     // The component ORDER is unchanged (target table at framed index [2]); a
-    // positional parse now goes through `unframeParts` (Round 21, §2 / D21).
-    expect(unframeParts([...one][0])[2]).toBe('r20_fk_target');
+    // positional parse now goes through `unframeParts` (Round 21, §2 / D21). The
+    // target is the SCHEMA-QUALIFIED name (Round 22, §3), so `public.<name>`.
+    expect(unframeParts([...one][0])[2]).toBe('public.r20_fk_target');
   });
 
   it('R20.9: the generator fingerprint is the EXACT source text (superseded by R21.1–R21.3)', () => {
@@ -9139,7 +9428,11 @@ describe('schema dialect parity round-21 lossless fingerprint + injective identi
     const a = () => /a  b/.source;
     const b = () => /a b/.source;
     expect(generatorSource(a)).not.toBe(generatorSource(b));
-    expect(generatorName(a)).not.toBe(generatorName(b));
+    // Round 22, §2: both are UNMAPPED, so `generatorName` FAILS CLOSED for each
+    // (never a comparable `app:unmapped:` identity). The exact sources still
+    // differ (the line above), which is the losslessness guarantee.
+    expect(() => generatorName(a)).toThrow(SqlIdentityError);
+    expect(() => generatorName(b)).toThrow(SqlIdentityError);
   });
 
   it('R21.2: a generator whose NESTED TEMPLATE literal carries significant whitespace produces DIFFERENT identities', () => {
@@ -9150,12 +9443,30 @@ describe('schema dialect parity round-21 lossless fingerprint + injective identi
     expect(generatorSource(a)).not.toBe(generatorSource(b));
   });
 
-  it('R21.3: an unmapped generator identity is its EXACT source (two different unmapped generators differ)', () => {
+  it('R21.3: an UNMAPPED generator FAILS CLOSED (never an `app:unmapped:` identity)', () => {
+    // Round 22, §2: an unregistered generator is not comparable. `generatorName`
+    // raises `SqlIdentityError('unmappable')` rather than inventing an
+    // `app:unmapped:<source>` identity (which two different unknown generators
+    // could share). The exact sources still differ (losslessness is unchanged).
     const a = () => /a  b/.source;
     const b = () => /a b/.source;
-    // Both are unmapped, so their identities are `unmapped:<EXACT source>`.
-    expect(generatorName(a)).not.toBe(generatorName(b));
-    expect(generatorName(a)).toContain('unmapped:');
+    expect(generatorSource(a)).not.toBe(generatorSource(b));
+    let reasonA = '';
+    let reasonB = '';
+    try {
+      generatorName(a);
+    } catch (e) {
+      if (e instanceof SqlIdentityError) reasonA = e.reason;
+      else throw e;
+    }
+    try {
+      generatorName(b);
+    } catch (e) {
+      if (e instanceof SqlIdentityError) reasonB = e.reason;
+      else throw e;
+    }
+    expect(reasonA).toBe('unmappable');
+    expect(reasonB).toBe('unmappable');
   });
 
   it('R21.4: a native / bound generator FAILS CLOSED with SqlIdentityError', () => {
@@ -9275,14 +9586,17 @@ describe('schema dialect parity round-21 lossless fingerprint + injective identi
       }
     }
     expect(fkCount).toBe(98); // 49 per dialect
+    // Round 22, §3: the target component is the SCHEMA-QUALIFIED name
+    // (`getTableUniqueName`), so every live target is `public.<name>` on BOTH
+    // dialects (a SQLite table has no schema -> Drizzle's own `public` default).
     expect([...targets].sort()).toEqual([
-      'communities',
-      'export_jobs',
-      'files',
-      'places',
-      'speakers',
-      'stories',
-      'users',
+      'public.communities',
+      'public.export_jobs',
+      'public.files',
+      'public.places',
+      'public.speakers',
+      'public.stories',
+      'public.users',
     ]);
   });
 
@@ -9300,11 +9614,15 @@ describe('schema dialect parity round-21 lossless fingerprint + injective identi
     }
   });
 
-  it('R21.13: the DEPTH GUARD is what fires — nine levels fail with `depth-exceeded` while two levels still render', () => {
-    // Proves the depth guard (not a cycle) is the mechanism: a genuine nine-level
+  it('R21.13: the DEPTH GUARD is what fires — an over-budget chain fails with `depth-exceeded` while two levels still render', () => {
+    // Proves the depth guard (not a cycle) is the mechanism: a genuine over-budget
     // wrapper chain (each level captures the previous wrapper) fails with the
     // NAMED reason `depth-exceeded`, while a two-level chain renders normally
     // (R19.6 covers the two-level render; both are kept).
+    //
+    // Round 22, §4: the budget is `MAX_RENDER_DEPTH` (32), so the chain length is
+    // DERIVED (`MAX_RENDER_DEPTH + 2`) and the real failing threshold is measured
+    // (R19.5 reports it). A fixed "nine levels" no longer exceeds the budget.
     const chain = (levels: number): any => {
       let w: any = { getSQL: () => sql`leaf` };
       for (let i = 0; i < levels; i++) {
@@ -9322,7 +9640,8 @@ describe('schema dialect parity round-21 lossless fingerprint + injective identi
       }
       throw new Error('expected a SqlIdentityError');
     };
-    expect(reasonOf(() => renderSql(chain(9)))).toBe('depth-exceeded');
+    const over = MAX_RENDER_DEPTH + 2;
+    expect(reasonOf(() => renderSql(chain(over)))).toBe('depth-exceeded');
     // Two levels is well within budget and renders (does not throw).
     const rendered = renderSql(chain(2));
     expect(rendered.startsWith('q:w:')).toBe(true);
@@ -9380,5 +9699,253 @@ describe('schema dialect parity round-21 lossless fingerprint + injective identi
     expect(() => unframeParts('x:abc')).toThrow(); // non-numeric length
     expect(() => unframeParts('9:abc')).toThrow(); // truncated payload (9 promised, 3 delivered)
     expect(() => unframeParts('3:abc3:def')).toThrow(); // missing "|" separator
+    // Round 22, §R22.8: a DANGLING trailing separator (no frame after it) is
+    // malformed too — `1:a|` must throw, not silently decode to ['a'].
+    expect(() => unframeParts('1:a|')).toThrow(); // dangling "|" separator
+    // A well-formed single frame still round-trips (the guard is not over-eager).
+    expect(unframeParts('1:a')).toEqual(['a']);
+    expect(unframeParts('1:a|1:b')).toEqual(['a', 'b']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R22 (Round 22): close sol's three blockers + the hardening/opus findings.
+//   R22.1  an EXPLICIT `null` database default is DISTINGUISHED from absence.
+//   R22.2  an UNMAPPED app generator FAILS CLOSED (never `app:unmapped:`).
+//   R22.3  same-source / different-capture generators do NOT compare EQUAL.
+//   R22.4  an OWN `toString` property cannot replace the fingerprint.
+//   R22.5  an FK targeting a SAME-NAMED table in ANOTHER schema is DETECTED.
+//   R22.6  the live FK target-OBJECT check has TEETH (0 live violations).
+//   R22.7  `inlineParamContent` FAILS CLOSED on a non-string `toString()`.
+//   R22.11 the column-chunk table name is checked to be a STRING (open question
+//          answered: a view column's `getTableName` returns the view's name, a
+//          string, so the named failure path does not fire for view columns).
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-22 null-default / unmapped-generator / fk-schema (#192)', () => {
+  it('R22.1: an EXPLICIT `null` database default is DISTINGUISHED from its ABSENCE', () => {
+    // BLOCKER 1: Drizzle stores `.default(null)` as `null` (hasDefault true), and
+    // Drizzle Kit serialises it as a REAL default (`'null'::jsonb`). It must NOT
+    // classify as an absence. The pg column has an EXPLICIT `.default(null)`; the
+    // sqlite column has NO default -> a `.default` DRIFT.
+    const pg = pgTable('r22_null', { a: pgText('a').default(null as any) });
+    const lite = sqliteTable('r22_null', { a: sqliteText('a') });
+    const pgCol = pgTableConfig(pg).columns[0] as any;
+    const liteCol = sqliteTableConfig(lite).columns[0] as any;
+    // Direct, unambiguous assertion: the two db-default identities DIFFER.
+    expect(defaultShape(pgCol)).toBe('literal');
+    expect(defaultShape(liteCol)).toBe('none');
+    expect(defaultShape(pgCol)).not.toBe(defaultShape(liteCol));
+    expect(dbDefaultIdentity(pgCol)).toBe('literal:null');
+    expect(dbDefaultIdentity(liteCol)).toBe('none');
+    expect(dbDefaultIdentity(pgCol)).not.toBe(dbDefaultIdentity(liteCol));
+    // And through the comparator: a `.default` shape drift, pg literal vs sqlite none.
+    const drifts = comparePair(
+      'r22',
+      pgTableConfig(pg),
+      sqliteTableConfig(lite)
+    );
+    const hit = drifts.filter((d) => d.key === 'r22.a.default');
+    expect(hit.length).toBe(1);
+    expect(hit[0].line).toBe(
+      '[SCHEMA DRIFT] r22.a.default: pg=literal sqlite=none'
+    );
+    // An explicit null is NOT an absence, and a string 'null' is distinct again.
+    expect(dbDefaultIdentity({ default: null })).not.toBe('none');
+    expect(dbDefaultIdentity({ default: 'null' })).toBe('literal:string:null');
+    expect(dbDefaultIdentity({ default: null })).not.toBe(
+      dbDefaultIdentity({ default: 'null' })
+    );
+  });
+
+  it('R22.2: an UNMAPPED app generator FAILS CLOSED (never a comparable `app:unmapped:` identity)', () => {
+    // BLOCKER 2: an app generator is only comparable if its EXACT source is
+    // EXPLICITLY registered. An unregistered generator must FAIL (named), not
+    // yield a comparable `app:unmapped:…` string.
+    const makeUpdate = (value: number) => () => value;
+    const col = { default: undefined, defaultFn: makeUpdate(1) };
+    // The direct computation FAILS CLOSED with a NAMED error.
+    let reason = '';
+    try {
+      defaultGenerator(col);
+    } catch (e) {
+      expect(e).toBeInstanceOf(SqlIdentityError);
+      reason = (e as SqlIdentityError).reason;
+    }
+    expect(reason).toBe('unmappable');
+    // The FACET computation yields a NAMED failure marker, never `app:unmapped:`.
+    renderCtx = { table: 'r22', surface: 'default:a' };
+    renderFailures.length = 0;
+    const facets = defaultFacets(col);
+    expect(JSON.stringify(facets)).not.toContain('app:unmapped:');
+    expect(facets.app).toContain('render-failed');
+    expect(facets.app).toContain('unmappable');
+    // A NAMED failure was recorded (table + surface + reason).
+    expect(
+      renderFailures.some(
+        (f) =>
+          f.table === 'r22' &&
+          f.surface === 'default:a' &&
+          f.reason === 'unmappable'
+      )
+    ).toBe(true);
+    renderFailures.length = 0;
+  });
+
+  it('R22.3: two generators with the SAME source but DIFFERENT captured values do NOT compare EQUAL', () => {
+    // BLOCKER 2: `makeUpdate(1)` and `makeUpdate(2)` print the SAME source but
+    // write DIFFERENT values. They must NOT both be plain COMPARABLE identities
+    // that are equal — an unregistered generator FAILS CLOSED, so neither is a
+    // comparable value.
+    const makeUpdate = (value: number) => () => value;
+    const a = defaultFacets({ default: undefined, defaultFn: makeUpdate(1) });
+    const b = defaultFacets({ default: undefined, defaultFn: makeUpdate(2) });
+    const comparable = (f: { app: string }): boolean =>
+      !/fail|unmappable|unsupported|render-failed|error/i.test(f.app);
+    // They are NOT both comparable-and-equal.
+    expect(comparable(a) && comparable(b) && a.app === b.app).toBe(false);
+    // Both failed closed with the SAME named marker (not a comparable value).
+    expect(a.app).toContain('unmappable');
+    expect(b.app).toContain('unmappable');
+    renderFailures.length = 0;
+  });
+
+  it('R22.4: an OWN `toString` property must NOT change the generator fingerprint', () => {
+    // BLOCKER 2: `Function.prototype.toString.call(fn)` reads the REAL source,
+    // ignoring an own `toString` property that would otherwise forge it.
+    const real = () => 1;
+    const forged: any = () => 1;
+    forged.toString = () => '() => forged';
+    // The fingerprint is the REAL source, identical to a plain clone.
+    expect(generatorSource(forged)).toBe(generatorSource(real));
+    // The forged text must NEVER appear as the fingerprint.
+    expect(generatorSource(forged)).not.toBe('() => forged');
+    expect(generatorSource(forged)).not.toContain('forged');
+  });
+
+  it('R22.5: an FK targeting a SAME-NAMED table in ANOTHER schema is DETECTED', () => {
+    // BLOCKER 3: the FK identity carries the target's SCHEMA-QUALIFIED name, so a
+    // same-named table in another schema produces a DIFFERENT token. Both sides
+    // use the SAME explicit constraint name, so ONLY the target differs.
+    const other = pgSchema('other');
+    const otherFiles = other.table('files', {
+      id: pgInteger('id').primaryKey(),
+    });
+    const publicFiles = pgTable('files', {
+      id: pgInteger('id').primaryKey(),
+    });
+    const srcOther = pgTable(
+      'r22_fk_src_other',
+      { id: pgInteger('id').primaryKey(), fileId: pgInteger('file_id') },
+      (t) => [
+        pgForeignKey({
+          name: 'r22_same_name_fk',
+          columns: [t.fileId],
+          foreignColumns: [otherFiles.id],
+        }),
+      ]
+    );
+    const srcPublic = pgTable(
+      'r22_fk_src_public',
+      { id: pgInteger('id').primaryKey(), fileId: pgInteger('file_id') },
+      (t) => [
+        pgForeignKey({
+          name: 'r22_same_name_fk',
+          columns: [t.fileId],
+          foreignColumns: [publicFiles.id],
+        }),
+      ]
+    );
+    const otherToken = [...foreignKeys(pgTableConfig(srcOther) as any)];
+    const publicToken = [...foreignKeys(pgTableConfig(srcPublic) as any)];
+    expect(otherToken.length).toBe(1);
+    expect(publicToken.length).toBe(1);
+    // The tokens DIFFER (the target component is `other.files` vs `public.files`).
+    expect(otherToken[0]).not.toBe(publicToken[0]);
+    // The target component (framed index [2]) carries the schema-qualified name.
+    expect(unframeParts(otherToken[0])[2]).toBe('other.files');
+    expect(unframeParts(publicToken[0])[2]).toBe('public.files');
+  });
+
+  it('R22.6: the live FK target-OBJECT check has TEETH (0 live violations, injected offender detected)', () => {
+    // BLOCKER 3: every live FK's referenced OBJECT must be an exported table.
+    // (a) LIVE: 0 violations today.
+    expect(liveForeignTargetOffenders()).toEqual([]);
+    // (b) TEETH: inject a registry whose ONLY table points at a same-named
+    // UNEXPORTED table — the check must FAIL LOUDLY (name the offender).
+    const unexportedFiles = pgTable('files', {
+      id: pgInteger('id').primaryKey(),
+    });
+    const src = pgTable(
+      'r22_teeth_src',
+      { id: pgInteger('id').primaryKey(), fileId: pgInteger('file_id') },
+      (t) => [
+        pgForeignKey({
+          name: 'r22_teeth_fk',
+          columns: [t.fileId],
+          foreignColumns: [unexportedFiles.id],
+        }),
+      ]
+    );
+    const offenders = liveForeignTargetOffenders(new Set([src]));
+    expect(offenders.length).toBe(1);
+    expect(offenders[0]).toContain('r22_teeth_src');
+    expect(offenders[0]).toContain('r22_teeth_fk');
+    expect(offenders[0]).toContain('public.files');
+    // And the real live registry is clean (restored / unchanged).
+    expect(liveForeignTargetOffenders()).toEqual([]);
+  });
+
+  it('R22.7: `inlineParamContent` FAILS CLOSED on a NON-STRING `toString()` (and a missing callable `toString`)', () => {
+    // HARDENING: a `toString()` that returns a NON-STRING must fail closed with a
+    // NAMED `SqlIdentityError('unmappable')`, never reach `Buffer.byteLength` as a
+    // raw TypeError.
+    let reasonA = '';
+    try {
+      inlineParamContent({ toString: () => 123 });
+    } catch (e) {
+      expect(e).toBeInstanceOf(SqlIdentityError);
+      reasonA = (e as SqlIdentityError).reason;
+    }
+    expect(reasonA).toBe('unmappable');
+    // An object with a `toJSON` and NO callable `toString` also fails closed
+    // (Drizzle throws on that input too).
+    let reasonB = '';
+    try {
+      inlineParamContent({ toString: undefined, toJSON: () => 'x' });
+    } catch (e) {
+      expect(e).toBeInstanceOf(SqlIdentityError);
+      reasonB = (e as SqlIdentityError).reason;
+    }
+    expect(reasonB).toBe('unmappable');
+    // A normal object whose `toString()` returns a string still works.
+    expect(inlineParamContent({ toString: () => 'hello' })).toBe('hello');
+  });
+
+  it('R22.11: a column chunk whose table name is NOT a string FAILS CLOSED (named); a view column is a string', () => {
+    // opus N3 open question — ANSWERED at runtime: a column taken from a
+    // pgView / sqliteView selection has `.table` = the VIEW, and
+    // `getTableName(view)` returns the view's SQL NAME (a STRING), so the named
+    // failure path does NOT fire for view columns. The `typeof === 'string'`
+    // guard is a DEFENSIVE fail-closed for any exotic column whose `.table`
+    // lacks a TableName symbol (it would otherwise reach `fr(undefined)`).
+    const realCol: any = pgTableConfig(
+      pgTable('r22_col', { a: pgInteger('a') })
+    ).columns[0];
+    // Override the owning table with a prototype-less object that has no
+    // TableName symbol -> getTableName returns undefined -> the named failure.
+    realCol.table = Object.create(null);
+    let reason = '';
+    try {
+      encodeNode(realCol, 0, new Set());
+    } catch (e) {
+      if (e instanceof SqlIdentityError) reason = e.reason;
+      else throw e;
+    }
+    expect(reason).toBe('unmappable');
+    // A real view column renders (its table name is a string).
+    const v: any = pgView('r22_v', { id: pgInteger('id') });
+    const viewCol: any = v.columns.id ?? Object.values(v.columns)[0];
+    expect(typeof getTableName(viewCol.table)).toBe('string');
+    expect(() => encodeNode(viewCol, 0, new Set())).not.toThrow();
   });
 });

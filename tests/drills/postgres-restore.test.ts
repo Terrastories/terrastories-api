@@ -1977,7 +1977,9 @@ describe.skipIf(Boolean(reason))(
       );
       // The four id sequences are locked right after the tables (one DO
       // block each, setting the cache the sequence already has), and before
-      // the first read of a table.
+      // the first read of a table. Resolving a sequence reads the catalogs
+      // (pg_class, pg_namespace, pg_sequences): those are not the replay's
+      // reads.
       const lockAt = lockedTables.length + 3;
       const sequenceLocks = statements.flatMap((statement, index) =>
         statement.startsWith('DO $$') &&
@@ -1990,7 +1992,8 @@ describe.skipIf(Boolean(reason))(
         (statement, index) =>
           index > lockAt &&
           statement.startsWith('SELECT') &&
-          statement.includes(' FROM ')
+          statement.includes(' FROM ') &&
+          !/FROM pg_(class|namespace|sequences?)\b/.test(statement)
       );
       expect(firstRead).toBeGreaterThan(lockAt);
       for (const at of sequenceLocks) {

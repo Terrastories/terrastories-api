@@ -27,6 +27,8 @@ import {
   applyPostRestorePostgres,
   COMMUNITY_AUTHORITY_COLUMNS,
   openFrozenClient,
+  printable,
+  RECONCILED_TABLES,
   replayAccountChangesPostgres,
 } from '../../scripts/ops/post-restore.js';
 import { createPostgresClient } from '../../src/db/index.js';
@@ -486,6 +488,13 @@ describe.skipIf(Boolean(reason))(
     let superAdmin = 0; // the null-community super admin the deprovision writer requires
     let claimable = 0; // an empty, unclaimed community
     let seededToken = 0; // the claim token the dataset seeds
+    // Communities of the backup for the tombstone slug cases: at backup time
+    // FIRST holds the tombstone slug SECOND receives once deprovisioned, and
+    // KEEPER the one TOMBSTONED receives.
+    let second = 0; // slug 'drill-second'
+    let first = 0; // slug 'deprovisioned-<second>'
+    let tombstoned = 0; // slug 'drill-tombstoned'
+    let keeper = 0; // slug 'deprovisioned-<tombstoned>'
     /** The databases to drop when the suite is done, and the clients still open. */
     const created: string[] = [];
     let open: postgres.Sql[] = [];
@@ -545,6 +554,17 @@ describe.skipIf(Boolean(reason))(
           [utcText(t0)]
         );
         claimable = community[0]!.id;
+        const drillCommunity = async (slug: string) =>
+          (
+            await tx.unsafe<{ id: number }[]>(
+              "INSERT INTO communities (name, slug, locale, public_stories, is_active, created_at, updated_at) VALUES ($1, $2, 'en', false, true, $3::timestamp, $3::timestamp) RETURNING id",
+              [slug, slug, utcText(t0)]
+            )
+          )[0]!.id;
+        second = await drillCommunity('drill-second');
+        first = await drillCommunity(`deprovisioned-${second}`);
+        tombstoned = await drillCommunity('drill-tombstoned');
+        keeper = await drillCommunity(`deprovisioned-${tombstoned}`);
         const token = await tx.unsafe<{ id: number }[]>(
           'SELECT id FROM claim_tokens'
         );
@@ -691,15 +711,85 @@ describe.skipIf(Boolean(reason))(
       return late;
     }
 
-    /** Runs the replay and returns the message it refused with. */
-    async function refusalOf(run: () => Promise<unknown>): Promise<string> {
+    /**
+     * Runs the replay and returns the message it refused with: as the tool
+     * wrote it or, given `print`, as the command line would print it (a
+     * database error becomes one sentence).
+     */
+    async function refusalOf(
+      run: () => Promise<unknown>,
+      print: (error: unknown) => string = (error) =>
+        error instanceof Error ? error.message : String(error)
+    ): Promise<string> {
       return run().then(
         () => {
           throw new Error('expected the replay to be refused');
         },
-        (error: Error) => error.message
+        (error: unknown) => print(error)
       );
     }
+
+    /**
+     * The operator's step for an account the backup has no row for: re-create
+     * it in the restored database from the frozen one, with its id. Every
+     * column travels as text and is cast back to its own type, so no integer
+     * or instant is rounded on the way.
+     */
+    async function copyUser(
+      from: postgres.Sql,
+      to: postgres.Sql,
+      id: number
+    ): Promise<void> {
+      const columns = await from.unsafe<
+        {
+          column_name: string;
+          data_type: string;
+        }[]
+      >(
+        "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' ORDER BY ordinal_position"
+      );
+      const names = columns.map((c) => `"${c.column_name}"`);
+      const [row] = await from.unsafe(
+        `SELECT ${names.map((c) => `${c}::text`).join(', ')} FROM users WHERE id = $1`,
+        [id]
+      );
+      await to.unsafe(
+        `INSERT INTO users (${names.join(', ')}) VALUES (${columns
+          .map((c, i) => `$${i + 1}::${c.data_type}`)
+          .join(', ')})`,
+        columns.map((c) => row![c.column_name])
+      );
+    }
+
+    /**
+     * The marks deprovisionCommunityAtomically (admin.repository.ts) leaves
+     * on a community of the frozen database: deactivated and stamped, renamed
+     * to its tombstone slug, with the system entry recorded at that instant.
+     */
+    async function deprovisionInFrozen(
+      frozen: postgres.Sql,
+      id: number
+    ): Promise<void> {
+      const atMs = Date.now();
+      await frozen.unsafe(
+        'UPDATE communities SET is_active = false, deprovisioned_at = $1, slug = $2 WHERE id = $3',
+        [atMs, `deprovisioned-${id}`, id]
+      );
+      await addAudit(frozen, {
+        actorId: superAdmin,
+        action: 'system.community.deprovision',
+        resourceType: 'system',
+        resourceIds: [id],
+        createdAtMs: atMs,
+      });
+    }
+
+    /** (id, slug) of the given communities, in id order. */
+    const slugsOf = (client: postgres.Sql, ...communityIds: number[]) =>
+      client.unsafe<{ id: number; slug: string }[]>(
+        'SELECT id, slug FROM communities WHERE id = ANY($1::int[]) ORDER BY id',
+        [communityIds]
+      );
 
     it('replays audited and unaudited account changes, swaps identifiers, and reports accounts created or deleted after the backup', async () => {
       const { frozen, restored, frozenDb } = await restorePair('accounts', {
@@ -1310,6 +1400,474 @@ describe.skipIf(Boolean(reason))(
       expect(message).not.toContain('drill-another-token-hash');
       expect(await snapshot(restored)).toEqual(before);
       expect(await sequences(restored)).toEqual(sequencesBefore);
+    }, 120_000);
+
+    it('refuses a frozen claim entry whose restored id is another entry, changing nothing', async () => {
+      const { frozen, restored } = await restorePair('audit_id_taken', {
+        purge: true,
+      });
+      // After the backup the community is claimed; its entry is the next id.
+      const now = Date.now();
+      await frozen.unsafe(
+        'UPDATE claim_tokens SET consumed_at = $1, consumed_by = $2 WHERE id = $3',
+        [now, ids.adminAlpha, seededToken]
+      );
+      const claim = await addAudit(frozen, {
+        communityId: ids.alpha,
+        actorId: ids.adminAlpha,
+        action: 'claim_token.consume',
+        resourceType: 'claim_token',
+        resourceIds: [seededToken, ids.adminAlpha],
+      });
+      // Not something a replay writes: the restored database holds another
+      // entry on that id already, as after an earlier restore rolled the
+      // sequence back and something wrote there. Only the override replays
+      // past the lineage check that entry fails.
+      await restored.unsafe(
+        "INSERT INTO audit_entries (id, community_id, action, resource_type, resource_ids, outcome) VALUES ($1, $2, 'user.update', 'user', '[]', 'failure')",
+        [claim, ids.alpha]
+      );
+      const before = await snapshot(restored);
+      const sequencesBefore = await sequences(restored);
+      const message = await refusalOf(() =>
+        replayAccountChangesPostgres(frozen, restored, marker, {
+          allowUnrelatedLineage: true,
+        })
+      );
+      expect(message).toBe(
+        `post-restore: audit entry ${claim} of the restored database is another entry, not the frozen claim entry with that id; no account rows were changed.`
+      );
+      expect(await snapshot(restored)).toEqual(before);
+      expect(await sequences(restored)).toEqual(sequencesBefore);
+    }, 120_000);
+
+    it('rolls both sequences back with the rows when the sequence step fails after the first one', async () => {
+      const { frozen, restored } = await restorePair('seq_fail', {
+        purge: true,
+      });
+      // After the backup: the viewer is disabled, the seeded token is
+      // consumed, a claim entry is written past the marker and a second token
+      // is issued and consumed. So the audit_entries step really restarts,
+      // and the claim_tokens step has a copied id above the sequence.
+      await frozen.unsafe('UPDATE users SET is_active = false WHERE id = $1', [
+        ids.viewerAlpha,
+      ]);
+      const now = Date.now();
+      await frozen.unsafe(
+        'UPDATE claim_tokens SET consumed_at = $1, consumed_by = $2 WHERE id = $3',
+        [now, ids.adminAlpha, seededToken]
+      );
+      await addAudit(frozen, {
+        communityId: ids.alpha,
+        actorId: ids.adminAlpha,
+        action: 'claim_token.consume',
+        resourceType: 'claim_token',
+        resourceIds: [seededToken, ids.adminAlpha],
+      });
+      const issued = await frozen.unsafe<{ id: number }[]>(
+        "INSERT INTO claim_tokens (community_id, token_hash, issued_by, created_at, expires_at, consumed_at, consumed_by) VALUES ($1, 'drill-second-claim-hash', $2, $3, $4, $5, $6) RETURNING id",
+        [
+          ids.beta,
+          ids.adminBeta,
+          now - 1000,
+          now + 3_600_000,
+          now,
+          ids.adminBeta,
+        ]
+      );
+      const secondToken = issued[0]!.id;
+      expect(await sequences(restored)).toEqual({
+        audit_entries: {
+          name: expect.any(String),
+          lastValue: BigInt(marker),
+          isCalled: true,
+        },
+        claim_tokens: {
+          name: expect.any(String),
+          lastValue: BigInt(seededToken),
+          isCalled: true,
+        },
+      });
+      // The restored claim_tokens sequence cannot pass its current value: a
+      // restart above MAXVALUE fails (22023), and PostgreSQL 13 lets MAXVALUE
+      // come down to the current last value, equal is allowed, no lower.
+      const { name } = await sequenceState(restored, 'claim_tokens');
+      await restored.unsafe(`ALTER SEQUENCE ${name} MAXVALUE ${seededToken}`);
+      const before = await snapshot(restored);
+      const sequencesBefore = await sequences(restored);
+      const message = await refusalOf(
+        () => replayAccountChangesPostgres(frozen, restored, marker),
+        printable
+      );
+      // The audit_entries sequence was restarted before the failure; its
+      // restart went with the rows.
+      expect(message).toBe('post-restore: a database error occurred (22023).');
+      expect(await snapshot(restored)).toEqual(before);
+      expect(await sequences(restored)).toEqual(sequencesBefore);
+    }, 120_000);
+
+    it('leaves the sequences and the rows as they were when the commit itself fails', async () => {
+      const { frozen, restored } = await restorePair('seq_commit', {
+        purge: true,
+      });
+      await frozen.unsafe('UPDATE users SET is_active = false WHERE id = $1', [
+        ids.viewerAlpha,
+      ]);
+      const now = Date.now();
+      await frozen.unsafe(
+        'UPDATE claim_tokens SET consumed_at = $1, consumed_by = $2 WHERE id = $3',
+        [now, ids.adminAlpha, seededToken]
+      );
+      await addAudit(frozen, {
+        communityId: ids.alpha,
+        actorId: ids.adminAlpha,
+        action: 'claim_token.consume',
+        resourceType: 'claim_token',
+        resourceIds: [seededToken, ids.adminAlpha],
+      });
+      // A deferred constraint trigger on the restored database: the copied
+      // claim entry is accepted, and the COMMIT that would keep it raises.
+      await restored.unsafe(
+        "CREATE FUNCTION drill_refuse_commit() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''drill: the commit is refused''; END'"
+      );
+      await restored.unsafe(
+        'CREATE CONSTRAINT TRIGGER drill_commit_refused AFTER INSERT ON audit_entries DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drill_refuse_commit()'
+      );
+      try {
+        const before = await snapshot(restored);
+        const sequencesBefore = await sequences(restored);
+        const message = await refusalOf(
+          () => replayAccountChangesPostgres(frozen, restored, marker),
+          printable
+        );
+        expect(message).toBe(
+          'post-restore: a database error occurred (P0001).'
+        );
+        expect(await snapshot(restored)).toEqual(before);
+        expect(await sequences(restored)).toEqual(sequencesBefore);
+      } finally {
+        await restored.unsafe(
+          'DROP TRIGGER IF EXISTS drill_commit_refused ON audit_entries'
+        );
+        await restored.unsafe('DROP FUNCTION IF EXISTS drill_refuse_commit()');
+      }
+    }, 120_000);
+
+    it('copies a claim made after the backup by an account created after the backup without its actor, and puts the actor back on a rerun', async () => {
+      const { frozen, restored } = await restorePair('late_claim', {
+        purge: true,
+      });
+      // After the backup, in the frozen database: an account is created, and
+      // it claims the community the backup holds unclaimed.
+      const late = await addUser(frozen, {
+        email: 'late-claimant@claimme.drill.test',
+        communityId: claimable,
+        role: 'admin',
+      });
+      await addAudit(frozen, {
+        communityId: claimable,
+        actorId: late,
+        action: 'user.create',
+        resourceType: 'user',
+        resourceIds: [late],
+      });
+      const now = Date.now();
+      const issued = await frozen.unsafe<{ id: number }[]>(
+        "INSERT INTO claim_tokens (community_id, token_hash, issued_by, created_at, expires_at, consumed_at, consumed_by) VALUES ($1, 'drill-late-claim-hash', $2, $3, $4, $5, $6) RETURNING id",
+        [claimable, ids.adminAlpha, now - 1000, now + 3_600_000, now, late]
+      );
+      const token = issued[0]!.id;
+      const claim = await addAudit(frozen, {
+        communityId: claimable,
+        actorId: late,
+        action: 'claim_token.consume',
+        resourceType: 'claim_token',
+        resourceIds: [token, late],
+      });
+
+      // The evidence is copied, without the reference to the missing account.
+      const result = await replayAccountChangesPostgres(
+        frozen,
+        restored,
+        marker
+      );
+      expect(result.lineage).toBe('verified');
+      expect(result.missing).toEqual([late]);
+      expect(result.reconciled.claim_tokens).toEqual({
+        copied: 1,
+        skipped: 0,
+        actorsNulled: 1,
+      });
+      expect(result.reconciled.claim_audit).toEqual({
+        copied: 1,
+        skipped: 0,
+        actorsNulled: 1,
+      });
+      const tokenRow = (client: postgres.Sql) =>
+        client.unsafe(
+          'SELECT consumed_at, consumed_by FROM claim_tokens WHERE id = $1',
+          [token]
+        );
+      const actorOf = (client: postgres.Sql) =>
+        client.unsafe('SELECT actor_id FROM audit_entries WHERE id = $1', [
+          claim,
+        ]);
+      expect(await tokenRow(restored)).toEqual([
+        { consumed_at: BigInt(now), consumed_by: null },
+      ]);
+      expect(await actorOf(restored)).toEqual([{ actor_id: null }]);
+
+      // The operator re-creates the account from the frozen database with its
+      // id, and reruns: the references are put back.
+      await copyUser(frozen, restored, late);
+      const again = await replayAccountChangesPostgres(
+        frozen,
+        restored,
+        marker
+      );
+      expect(again.lineage).toBe('verified');
+      expect(again.missing).toEqual([]);
+      expect(again.reconciled.claim_audit).toEqual({
+        copied: 1,
+        skipped: 0,
+        actorsNulled: 0,
+      });
+      expect(await actorOf(restored)).toEqual([{ actor_id: late }]);
+      expect(await tokenRow(restored)).toEqual([
+        { consumed_at: BigInt(now), consumed_by: late },
+      ]);
+    }, 120_000);
+
+    it('stages a tombstone slug in two passes when a restored community still holds it', async () => {
+      const { frozen, restored } = await restorePair('slug_chain', {
+        purge: true,
+      });
+      // After the backup FIRST is deprovisioned, then SECOND: the writer
+      // takes the first free tombstone slug, the one FIRST held until then.
+      await deprovisionInFrozen(frozen, first);
+      await deprovisionInFrozen(frozen, second);
+      expect(await slugsOf(frozen, second, first)).toEqual([
+        { id: second, slug: `deprovisioned-${second}` },
+        { id: first, slug: `deprovisioned-${first}` },
+      ]);
+      // Hazard: the restored copy still holds SECOND's tombstone slug, on
+      // FIRST.
+      expect(await slugsOf(restored, second, first)).toEqual([
+        { id: second, slug: 'drill-second' },
+        { id: first, slug: `deprovisioned-${second}` },
+      ]);
+
+      const result = await replayAccountChangesPostgres(
+        frozen,
+        restored,
+        marker
+      );
+      expect(result.lineage).toBe('verified');
+      expect(
+        [...result.communitiesUpdated].sort((a, b) => Number(a) - Number(b))
+      ).toEqual([second, first]);
+      expect(await slugsOf(restored, second, first)).toEqual(
+        await slugsOf(frozen, second, first)
+      );
+      // No temporary slug is left behind, and a rerun changes nothing.
+      expect(
+        await restored.unsafe(
+          "SELECT count(*)::int AS n FROM communities WHERE slug LIKE 'restore-slug %'"
+        )
+      ).toEqual([{ n: 0 }]);
+      const before = await snapshot(restored);
+      const rerun = await replayAccountChangesPostgres(
+        frozen,
+        restored,
+        marker
+      );
+      expect(rerun.lineage).toBe('verified');
+      expect(rerun.communitiesUpdated).toEqual([]);
+      expect(await snapshot(restored)).toEqual(before);
+    }, 120_000);
+
+    it('refuses a tombstone slug that a restored community keeps, changing nothing', async () => {
+      const { frozen, restored } = await restorePair('slug_held', {
+        purge: true,
+      });
+      // Nothing the application writes: the frozen database moved the holder
+      // to another slug, so only the override replays past the lineage check.
+      await frozen.unsafe('UPDATE communities SET slug = $1 WHERE id = $2', [
+        'moved',
+        keeper,
+      ]);
+      await deprovisionInFrozen(frozen, tombstoned);
+      const before = await snapshot(restored);
+      const sequencesBefore = await sequences(restored);
+      const message = await refusalOf(() =>
+        replayAccountChangesPostgres(frozen, restored, marker, {
+          allowUnrelatedLineage: true,
+        })
+      );
+      // The refusal names the tombstone slug it verified, and nothing else
+      // of what the databases hold.
+      expect(message).toMatch(
+        /tombstone slug deprovisioned-[0-9]+ of community [0-9]+ is held by community [0-9]+ in the restored database; no rows were changed/
+      );
+      expect(message).not.toContain('moved');
+      expect(message).not.toContain('drill-');
+      expect(await snapshot(restored)).toEqual(before);
+      expect(await sequences(restored)).toEqual(sequencesBefore);
+    }, 120_000);
+
+    it('reads the frozen database in one REPEATABLE READ READ ONLY transaction and locks the restored tables first', async () => {
+      const { frozen, restored, frozenDb } = await restorePair('tx_scope', {
+        purge: true,
+      });
+      // A replay that changes accounts.
+      await afterTheBackup({ frozen, frozenDb });
+      /** postgres.js's transaction, and its `begin`, as this case wraps them. */
+      type Tx = postgres.TransactionSql<{ bigint: bigint }>;
+      type Callback = (tx: Tx) => Promise<unknown>;
+      type Begin = {
+        (cb: Callback): Promise<unknown>;
+        (options: string, cb: Callback): Promise<unknown>;
+      };
+      type Unsafe = (
+        ...args: Parameters<Tx['unsafe']>
+      ) => ReturnType<Tx['unsafe']>;
+      /** What one client was asked to begin, and what its transaction sent. */
+      interface Begun {
+        times: number;
+        options: string[];
+        statements: string[];
+      }
+      const begun: Record<'frozen' | 'restored', Begun> = {
+        frozen: { times: 0, options: [], statements: [] },
+        restored: { times: 0, options: [], statements: [] },
+      };
+      // `begin` is an own property of a client, and `unsafe` of the
+      // transaction object it hands its callback: both are replaced for the
+      // duration of the replay, and put back afterwards.
+      const originals = [
+        Object.assign({}, { begin: frozen.begin }),
+        Object.assign({}, { begin: restored.begin }),
+      ];
+      const record = (client: ExactClient, side: 'frozen' | 'restored') => {
+        const seen = begun[side];
+        const saved: Begin = client.begin;
+        const wrapped: Begin = (...args: [Callback] | [string, Callback]) => {
+          const [options, second] = args;
+          const callback = typeof options === 'string' ? second : options;
+          if (!callback)
+            throw new Error('postgres.js began without a callback');
+          seen.times += 1;
+          if (typeof options === 'string') seen.options.push(options);
+          const run = async (tx: Tx) => {
+            const send: Unsafe = tx.unsafe;
+            const recording: Unsafe = (...sent) => {
+              seen.statements.push(sent[0]);
+              return send(...sent);
+            };
+            Object.assign(tx, { unsafe: recording });
+            return callback(tx);
+          };
+          return typeof options === 'string' ? saved(options, run) : saved(run);
+        };
+        Object.assign(client, { begin: wrapped });
+      };
+      record(frozen, 'frozen');
+      record(restored, 'restored');
+      try {
+        const result = await replayAccountChangesPostgres(
+          frozen,
+          restored,
+          marker
+        );
+        expect(result.lineage).toBe('verified');
+        expect(result.replayed.length).toBeGreaterThan(0);
+      } finally {
+        Object.assign(frozen, originals[0]);
+        Object.assign(restored, originals[1]);
+      }
+      // The frozen database is read in one transaction, at that isolation,
+      // and with nothing but reads.
+      expect(begun.frozen.times).toBe(1);
+      expect(begun.frozen.options).toEqual([
+        'ISOLATION LEVEL REPEATABLE READ READ ONLY',
+      ]);
+      expect(begun.frozen.statements.length).toBeGreaterThan(0);
+      for (const statement of begun.frozen.statements)
+        expect(statement.startsWith('SELECT')).toBe(true);
+      // The restored transaction locks first: every table the replay reads a
+      // decision from or writes, before the first of those reads.
+      expect(begun.restored.times).toBe(1);
+      expect(begun.restored.options).toEqual([]);
+      const [lockTimeout, lockTables] = begun.restored.statements;
+      expect(lockTimeout).toBe("SET LOCAL lock_timeout = '10s'");
+      expect(lockTables).toBe(
+        `LOCK TABLE ${[
+          'users',
+          'communities',
+          'audit_entries',
+          'claim_tokens',
+          'sessions',
+          'login_codes',
+          'export_tokens',
+          ...RECONCILED_TABLES.map((spec) => spec.name),
+        ]
+          .map((table) => `"${table}"`)
+          .join(', ')} IN SHARE ROW EXCLUSIVE MODE`
+      );
+      const firstSelect = begun.restored.statements.findIndex((statement) =>
+        statement.startsWith('SELECT')
+      );
+      expect(firstSelect).toBeGreaterThan(1);
+    }, 120_000);
+
+    it('refuses the same database for frozen and restored, changing nothing', async () => {
+      const { restored, restoredUrl } = await restorePair('same_database', {
+        purge: true,
+      });
+      const before = await snapshot(restored);
+      const sequencesBefore = await sequences(restored);
+      // One client for both: one connection, so one database.
+      const same = await refusalOf(() =>
+        replayAccountChangesPostgres(restored, restored, marker)
+      );
+      expect(same).toContain(
+        'the restored and the frozen database are one connection, so one database; nothing was changed.'
+      );
+      // Another connection to the restored database, as the frozen client: an
+      // advisory lock the one holds, the other cannot take.
+      const alias = exactClient(restoredUrl);
+      open.push(alias);
+      const other = await refusalOf(() =>
+        replayAccountChangesPostgres(alias, restored, marker)
+      );
+      expect(other).toContain(
+        'DATABASE_URL and POST_RESTORE_FROZEN_DATABASE_URL are the same database, so the purge would write to the frozen database; nothing was changed.'
+      );
+      expect(await snapshot(restored)).toEqual(before);
+      expect(await sequences(restored)).toEqual(sequencesBefore);
+    }, 120_000);
+
+    it('prints neither an unsafe resource id nor a slug it did not verify', async () => {
+      const { frozen, restored } = await restorePair('unsafe_resource_id', {
+        purge: true,
+      });
+      // Not something the application can write: a resource id no double
+      // holds exactly, so the account it names cannot be read exactly.
+      const entry = await addAudit(frozen, {
+        communityId: ids.alpha,
+        actorId: ids.adminAlpha,
+        action: 'user.update',
+        resourceType: 'user',
+        resourceIds: [2 ** 53],
+      });
+      const before = await snapshot(restored);
+      const message = await refusalOf(() =>
+        replayAccountChangesPostgres(frozen, restored, marker)
+      );
+      expect(message).toContain(`audit entry ${entry} (user.update)`);
+      expect(message).toContain('not a safe integer');
+      expect(message).not.toContain('9007199254740992');
+      expect(await snapshot(restored)).toEqual(before);
     }, 120_000);
 
     it('opens the frozen database read only', async () => {

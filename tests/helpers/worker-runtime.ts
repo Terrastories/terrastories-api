@@ -25,7 +25,9 @@ export type MiniflareD1Database = Awaited<
  * ESM script for workerd. Fails when any output still imports anything at
  * runtime: the script must execute with no Node modules and no network.
  */
-export async function bundleWorkerModule(contents: string): Promise<string> {
+export async function bundleWorkerModuleInputs(
+  contents: string
+): Promise<{ script: string; inputs: string[] }> {
   const bundle = await build({
     stdin: {
       contents,
@@ -46,7 +48,15 @@ export async function bundleWorkerModule(contents: string): Promise<string> {
           .map((dependency) => dependency.path)
           .join(', ')}`
       );
-  return bundle.outputFiles![0].text;
+  return {
+    script: bundle.outputFiles![0].text,
+    inputs: Object.keys(bundle.metafile!.inputs),
+  };
+}
+
+/** Bundle a worker gateway; see {@link bundleWorkerModuleInputs}. */
+export async function bundleWorkerModule(contents: string): Promise<string> {
+  return (await bundleWorkerModuleInputs(contents)).script;
 }
 
 /**

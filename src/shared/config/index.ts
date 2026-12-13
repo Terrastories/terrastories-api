@@ -21,7 +21,6 @@
  * ```
  */
 
-import * as dotenv from 'dotenv';
 import { ZodError, ZodIssue } from 'zod';
 import { EnvironmentSchemas, EnvironmentSchema } from './schema.js';
 import type { AppConfig, Environment } from './types.js';
@@ -46,6 +45,27 @@ function detectEnvironment(): Environment {
 }
 
 /**
+ * Returns a Node `require` function, or null outside Node.
+ *
+ * dotenv is loaded this way (at call time, with no import statement) so a
+ * static import cannot pull the Node-only dotenv package (fs/path/os) into
+ * the Cloudflare Workers bundle built from src/worker.ts.
+ */
+function getNodeRequire(): NodeJS.Require | null {
+  if (
+    typeof process === 'undefined' ||
+    typeof process.getBuiltinModule !== 'function'
+  ) {
+    return null;
+  }
+  const moduleBuiltin = process.getBuiltinModule('module');
+  if (!moduleBuiltin || typeof moduleBuiltin.createRequire !== 'function') {
+    return null;
+  }
+  return moduleBuiltin.createRequire(import.meta.url);
+}
+
+/**
  * Loads environment variables from .env files
  *
  * Follows a three-tier precedence strategy:
@@ -63,6 +83,13 @@ function loadEnvironmentFile(
   if (skipEnvFiles) {
     return; // Skip loading .env files (useful for testing)
   }
+
+  // Outside Node (workerd) there is no dotenv and process.env is untouched.
+  const nodeRequire = getNodeRequire();
+  if (!nodeRequire) {
+    return;
+  }
+  const dotenv = nodeRequire('dotenv') as typeof import('dotenv');
 
   // Explicit process.env values must win over dotenv files so CI/runtime
   // configuration cannot be silently replaced by local development defaults.

@@ -51,7 +51,9 @@
     "migrate:rails:capture": "tsx scripts/migrate-rails.ts",
     "migrate:rails:transform": "tsx scripts/migrate-rails-transform.ts",
     "migrate:rails:load": "tsx scripts/migrate-rails-load.ts",
-    "test:migration": "vitest run tests/migration --reporter=dot --maxWorkers=1"
+    "test:migration": "vitest run tests/migration --reporter=dot --maxWorkers=1",
+    "perf:load:sqlite": "tsx scripts/perf/load.ts",
+    "scope": "node scripts/scope/scope-guard.mjs"
   },
   "dependencies": {
     "@fastify/cookie": "^11.0.2",
@@ -74,7 +76,7 @@
     "file-type": "^21.0.0",
     "hast-util-from-html": "2.1.0",
     "hast-util-sanitize": "5.0.2",
-    "hast-util-to-html": "9.0.6",
+    "hast-util-to-html": "9.0.7",
     "hono": "^4.13.18",
     "mime-types": "^3.0.1",
     "pg": "^8.23.1",
@@ -84,7 +86,7 @@
     "zod": "^4.0.17"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261127.1",
+    "@cloudflare/workers-types": "^5.20261207.1",
     "@eslint/js": "^9.34.0",
     "@types/argon2": "^0.15.4",
     "@types/bcrypt": "^6.0.0",
@@ -93,21 +95,21 @@
     "@types/mime-types": "^3.0.1",
     "@types/node": "^24.3.0",
     "@types/uuid": "^10.0.0",
-    "@typescript-eslint/eslint-plugin": "^8.74.0",
-    "@typescript-eslint/parser": "^8.74.0",
+    "@typescript-eslint/eslint-plugin": "^8.75.0",
+    "@typescript-eslint/parser": "^8.75.0",
     "@vitest/coverage-v8": "^4.1.11",
     "bcrypt": "^6.0.0",
     "drizzle-kit": "^0.31.11",
     "eslint": "^9.34.0",
     "form-auto-content": "^3.2.1",
-    "form-data": "^4.0.4",
+    "form-data": "^4.0.7",
     "husky": "^9.1.7",
     "lint-staged": "^16.1.5",
     "miniflare": "4.20260730.0",
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.2",
     "tsx": "^4.23.15",
     "typescript": "^5.9.2",
-    "typescript-eslint": "^8.74.0",
+    "typescript-eslint": "^8.75.0",
     "vite": "^6.4.3",
     "vitest": "^4.1.11"
   },
@@ -136,20 +138,21 @@
   "engineStrict": false,
   "overrides": {
     "js-yaml": "^4.3.2",
+    "cross-spawn": "7.1.2",
     "@fastify/static": {
-      "glob": "14.0.3"
+      "glob": "14.0.7"
     },
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "11.0.3"
+      "minimatch": "11.0.10"
     },
     "eslint": {
-      "minimatch": "11.0.3"
+      "minimatch": "11.0.10"
     },
     "@eslint/config-array": {
-      "minimatch": "11.0.3"
+      "minimatch": "11.0.10"
     },
     "@eslint/eslintrc": {
-      "minimatch": "11.0.3"
+      "minimatch": "11.0.10"
     },
     "miniflare": {
       "undici": "^7.30.1",

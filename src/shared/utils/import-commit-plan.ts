@@ -132,6 +132,16 @@ const D1_SAMPLE_TS_MS = 9_999_999_999_999;
 
 /** Staged file inserts run 1 row per preview batch statement (21 params <= 100). */
 export const PREVIEW_FILES_INSERT_CHUNK = 1;
+/**
+ * #326: every preview file-row statement also carries the guard that each
+ * file its rows name by UUID is still an active, unrestricted file of the
+ * community when the batch runs. The id list is bound as one JSON value
+ * whose size grows with the CSV, so the planner counts it beside the SQL
+ * skeleton: the community id, the `is_active` value and the expected count
+ * are its other three bound values.
+ */
+const NAMED_FILE_GUARD_SQL_BYTES = 320;
+const NAMED_FILE_GUARD_BOUND_PARAMS = 4;
 /** Max file IDs per activation UPDATE statement (80 + 10 = 90 <= 100). */
 export const COMMIT_FILE_ACTIVATE_CHUNK = 80;
 /** Max places per multi-row INSERT statement (9 * 10 = 90 <= 100). */
@@ -358,13 +368,34 @@ export function planImportCommit(input: {
   const previewStatements: PlannedStatementMetric[] = [];
   const commitStatements: PlannedStatementMetric[] = [];
 
+  // #326: the named-file guard each preview file-row statement carries (see
+  // NAMED_FILE_GUARD_SQL_BYTES). Each named file is listed once.
+  const namedFileIds = new Set(
+    input.normalizedData.rows.flatMap((row) =>
+      row.attachments
+        .filter((attachment) => !attachment.stagedByManifest)
+        .map((attachment) => attachment.fileId)
+    )
+  );
+  const namedFileGuard = {
+    boundParams: namedFileIds.size > 0 ? NAMED_FILE_GUARD_BOUND_PARAMS : 0,
+    statementBytes:
+      namedFileIds.size > 0
+        ? NAMED_FILE_GUARD_SQL_BYTES +
+          serializedParamBytes(JSON.stringify([...namedFileIds]))
+        : 0,
+  };
+
   // 1. Preview writes: source CSV File row, staged media File rows,
   // ImportManifest row, and import.preview AuditEntry row.
   previewStatements.push({
     label: 'preview.source_file',
-    boundParams: FILE_INSERT_PARAMS_PER_ROW + 2,
+    boundParams: FILE_INSERT_PARAMS_PER_ROW + 2 + namedFileGuard.boundParams,
     statementBytes:
-      FILE_INSERT_SQL_BYTES + input.sourceFilePayloadBytes + 1_024,
+      FILE_INSERT_SQL_BYTES +
+      input.sourceFilePayloadBytes +
+      1_024 +
+      namedFileGuard.statementBytes,
     estimatedRowsWritten: D1_ROW_WRITE_COSTS.filesInsert,
   });
 
@@ -376,8 +407,14 @@ export function planImportCommit(input: {
     const chunk = input.stagedFileIds.slice(i, i + PREVIEW_FILES_INSERT_CHUNK);
     previewStatements.push({
       label: 'preview.staged_files',
-      boundParams: chunk.length * FILE_INSERT_PARAMS_PER_ROW + 2,
-      statementBytes: FILE_INSERT_SQL_BYTES + chunk.length * 1_536,
+      boundParams:
+        chunk.length * FILE_INSERT_PARAMS_PER_ROW +
+        2 +
+        namedFileGuard.boundParams,
+      statementBytes:
+        FILE_INSERT_SQL_BYTES +
+        chunk.length * 1_536 +
+        namedFileGuard.statementBytes,
       estimatedRowsWritten: chunk.length * D1_ROW_WRITE_COSTS.filesInsert,
     });
   }

@@ -76,6 +76,10 @@ export interface FileByteCleanup {
  * by the unreferenced-file deletes here and by import-preview adoption
  * (`ImportsRepository`), so a file held by an open preview is never swept and
  * never claimed by a second preview.
+ *
+ * This is the declared hold only (`staged_file_ids`). The scheduled reclaim
+ * adds `notNamedByOpenImportPreviewRows` for the references a preview keeps
+ * outside that list.
  */
 export function notStagedInPreviewedImportManifest(
   connection: Database | DrizzleD1Database,
@@ -103,6 +107,68 @@ export function notStagedInPreviewedImportManifest(
         WHERE je.value = ${tables.files.id}
       )
   )`;
+}
+
+/**
+ * "`files` row is not named by the rows of a `previewed` import manifest" —
+ * the second way an open preview keeps media. A CSV media cell may name an
+ * existing file by UUID without the preview listing it in `mediaFileIds`; for
+ * an unattached upload the uploader, or a same-community admin, may do so
+ * (`authorizeAttachReuse`). The preview records that reference only in its
+ * normalized rows, as an attachment reference with `stagedByManifest: false`,
+ * and re-verifies the file at commit.
+ *
+ * Such an upload has no relation, so the relation checks do not see it: the
+ * scheduled reclaim (`sweepUnreferencedFiles`) must honour the reference like
+ * a staged-media hold, or it takes the row and its master bytes while the
+ * preview is still open. Every attachment reference of the rows counts,
+ * declared staged media included.
+ *
+ * Both spellings match a `fileId` that is exactly the file's id. PostgreSQL
+ * asks whether the document contains `{"rows":[{"attachments":[{"fileId":
+ * <id>}]}]}`: array containment holds when some row has some attachment
+ * containing that object, and is false for any other shape. SQLite walks the
+ * rows and their attachments.
+ *
+ * Evaluated last among a candidate's conditions: it parses each open
+ * manifest's rows (at most `MAX_OPEN_IMPORT_PREVIEWS_PER_COMMUNITY` per
+ * community), so it must not run for a row a cheaper check already keeps.
+ */
+export function notNamedByOpenImportPreviewRows(
+  connection: Database | DrizzleD1Database,
+  tables: ReturnType<typeof tablesFor>
+): SQL {
+  if (dialectOf(connection) === 'postgresql') {
+    return sql`NOT EXISTS (
+      SELECT 1 FROM import_manifests im
+      WHERE im.community_id = ${tables.files.communityId}
+        AND im.status = 'previewed'
+        AND im.committed_at IS NULL
+        AND im.normalized_rows @> jsonb_build_object(
+          'rows',
+          jsonb_build_array(
+            jsonb_build_object(
+              'attachments',
+              jsonb_build_array(
+                jsonb_build_object('fileId', CAST(${tables.files.id} AS text))
+              )
+            )
+          )
+        )
+    )`;
+  }
+  return sql`NOT EXISTS (
+    SELECT 1 FROM import_manifests im
+    WHERE im.community_id = ${tables.files.communityId}
+      AND im.status = 'previewed'
+      AND im.committed_at IS NULL
+      AND EXISTS (
+        SELECT 1
+        FROM json_each(im.normalized_rows, '$.rows') preview_row,
+             json_each(preview_row.value, '$.attachments') attachment
+        WHERE json_extract(attachment.value, '$.fileId') = ${tables.files.id}
+      )
+    )`;
 }
 
 function parseJsonColumnValue<T>(raw: unknown): T {
@@ -320,8 +386,21 @@ const FILE_ID_CHUNK = 80;
  * that statement cannot go stale again. D1 and SQLite serialize writers, so
  * callers skip this there.
  *
- * Returns the subset of `fileIds` that exist and are now locked; ids whose row
- * is already gone are dropped because no delete can match them.
+ * Lock order: the rows are locked in ascending id order, statement by
+ * statement in that same order, and each statement says so with `ORDER BY`,
+ * so the database grants the locks in that order too. Every import write
+ * that locks `files` rows keeps it, so two of them that share files
+ * serialize instead of each waiting for a lock the other holds. A preview
+ * must pass every row it will judge in one call — the uploads it declares
+ * and the files its rows name by UUID alike (#326). Taken in two phases,
+ * declared then named, a preview that declared `B` and named `A` held `B`
+ * and waited for `A` while the commit of an open preview naming `A < B`
+ * held `A` and waited for `B`. `ImportsRepository.commitManifest` locks with
+ * a statement of its own and keeps this order.
+ *
+ * Returns the subset of `fileIds` that exist and are now locked, in the order
+ * they were given; ids whose row is already gone are dropped because no
+ * delete can match them.
  */
 export async function lockFileRowsForCleanup(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -332,13 +411,15 @@ export async function lockFileRowsForCleanup(
   const tables = tablesFor(connection);
   const unique = Array.from(new Set(fileIds)).filter(Boolean);
   if (unique.length === 0) return [];
+  const ordered = [...unique].sort();
   const locked = new Set<string>();
-  for (let i = 0; i < unique.length; i += FILE_ID_CHUNK) {
-    const chunk = unique.slice(i, i + FILE_ID_CHUNK);
+  for (let i = 0; i < ordered.length; i += FILE_ID_CHUNK) {
+    const chunk = ordered.slice(i, i + FILE_ID_CHUNK);
     const rows = (await executor
       .select({ id: tables.files.id })
       .from(tables.files)
       .where(inArray(tables.files.id, chunk))
+      .orderBy(asc(tables.files.id))
       .for('update')) as Array<{ id: string }>;
     for (const row of rows) locked.add(row.id);
   }
@@ -496,6 +577,16 @@ export class MediaCleanupCoordinator {
    * references and deletes their bytes. The inline path normally removes the
    * row in the same transaction as the relation delete; this covers a row left
    * unreferenced by a crash or out-of-band mutation.
+   *
+   * Also the scheduled reclaim of never-attached staged uploads (#326):
+   * `runMaintenanceSweeps` calls it with `olderThan` and a bounded `limit`.
+   * It deletes master media bytes and has no hold check of its own, so a
+   * scheduled caller must find `restoreHoldActive()` false first.
+   *
+   * A row with no relation is kept while an open import preview holds it,
+   * whether as declared staged media or by naming it in a media cell. A row
+   * that is removed loses its bytes only when no other `files` row resolves
+   * to the same stored object: neither `storage_key` nor `path` is unique.
    */
   async sweepUnreferencedFiles(
     opts: {
@@ -513,10 +604,15 @@ export class MediaCleanupCoordinator {
     const db = this.connection as any;
     const isD1 = typeof db?.batch === 'function';
 
+    // "No preview holds this row": both spellings of a hold.
+    const noPreviewHold = () => [
+      notStagedInPreviewedImportManifest(this.connection, tables),
+      notNamedByOpenImportPreviewRows(this.connection, tables),
+    ];
+
     const noReferences = (executor: typeof db, fileId: string) =>
       and(
         eq(tables.files.id, fileId),
-        notStagedInPreviewedImportManifest(this.connection, tables),
         notExists(
           executor
             .select({ id: tables.attachments.id })
@@ -542,11 +638,16 @@ export class MediaCleanupCoordinator {
             .select({ id: tables.importManifests.id })
             .from(tables.importManifests)
             .where(eq(tables.importManifests.sourceFileId, tables.files.id))
-        )
+        ),
+        ...noPreviewHold()
       );
 
+    // Order is deliberate. The relation checks are index probes; the window
+    // narrows the scan; the preview holds come last, because each parses every
+    // open manifest's rows for the row's community (see
+    // `notNamedByOpenImportPreviewRows`) and must only run for a row the
+    // cheaper checks have not already kept.
     const conditions = [
-      notStagedInPreviewedImportManifest(this.connection, tables),
       notExists(
         db
           .select({ id: tables.attachments.id })
@@ -581,6 +682,7 @@ export class MediaCleanupCoordinator {
     if (opts.olderThan) {
       conditions.push(lte(tables.files.createdAt, opts.olderThan));
     }
+    conditions.push(...noPreviewHold());
 
     const candidates: Array<{
       id: string;
@@ -596,45 +698,83 @@ export class MediaCleanupCoordinator {
       .where(and(...conditions))
       .limit(opts.limit ?? 50);
 
+    /**
+     * Other `files` rows that still resolve to `storageKey`, under its
+     * canonical `storage_key` or its legacy `path` — the two spellings the
+     * orphan sweeper also counts as a reference. The lookup runs through both
+     * of their indexes.
+     */
+    const rowsResolvingTo = (executor: typeof db, storageKey: string) =>
+      executor
+        .select({ id: tables.files.id })
+        .from(tables.files)
+        .where(
+          or(
+            eq(tables.files.storageKey, storageKey),
+            eq(tables.files.path, storageKey)
+          )
+        )
+        .limit(1);
+
     let deletedCount = 0;
     let failedCount = 0;
 
     for (const candidate of candidates) {
       const storageKey = candidate.storageKey ?? candidate.path;
-      let removedFromDb = false;
+      /**
+       * `null` when the guarded delete matched nothing (a relation or a
+       * preview hold arrived since the candidate query), else whether another
+       * `files` row still resolves to the object. Read in the same unit as
+       * the delete, so it sees the table without the candidate.
+       */
+      let objectShared: boolean | null;
 
       if (isD1) {
-        const rows = await db
-          .delete(tables.files)
-          .where(noReferences(db, candidate.id))
-          .returning({ id: tables.files.id });
-        removedFromDb = Array.isArray(rows) && rows.length > 0;
+        // One batch is one transaction and one D1 query, the query the delete
+        // alone spent.
+        const [removedRows, survivors] = await db.batch([
+          db
+            .delete(tables.files)
+            .where(noReferences(db, candidate.id))
+            .returning({ id: tables.files.id }),
+          rowsResolvingTo(db, storageKey),
+        ]);
+        // An unreadable lookup counts as a shared object: keeping bytes is
+        // always safe, deleting possibly-referenced bytes never is.
+        objectShared =
+          Array.isArray(removedRows) && removedRows.length > 0
+            ? !(Array.isArray(survivors) && survivors.length === 0)
+            : null;
       } else if (dialectOf(this.connection) === 'postgresql') {
-        removedFromDb = await db.transaction(async (tx: typeof db) => {
+        objectShared = await db.transaction(async (tx: typeof db) => {
           const locked = await tx
             .select({ id: tables.files.id })
             .from(tables.files)
             .where(eq(tables.files.id, candidate.id))
             .for('update');
-          if (locked.length === 0) return false;
+          if (locked.length === 0) return null;
           const rows = await tx
             .delete(tables.files)
             .where(noReferences(tx, candidate.id))
             .returning({ id: tables.files.id });
-          return Array.isArray(rows) && rows.length > 0;
+          if (!(Array.isArray(rows) && rows.length > 0)) return null;
+          return (await rowsResolvingTo(tx, storageKey)).length > 0;
         });
       } else {
-        removedFromDb = db.transaction((tx: typeof db) => {
+        objectShared = db.transaction((tx: typeof db) => {
           const rows = tx
             .delete(tables.files)
             .where(noReferences(tx, candidate.id))
             .returning({ id: tables.files.id })
             .all();
-          return rows.length > 0;
+          if (rows.length === 0) return null;
+          return rowsResolvingTo(tx, storageKey).all().length > 0;
         });
       }
 
-      if (!removedFromDb) continue;
+      if (objectShared === null) continue;
+      // The row is gone. Its object stays while another row resolves to it.
+      if (objectShared) continue;
 
       const ok = await this.deleteStorageBestEffort(storageKey, 'file_deleted');
       if (ok) deletedCount++;
@@ -1608,6 +1748,17 @@ export class MediaCleanupCoordinator {
     } catch {
       return true;
     }
+  }
+
+  /**
+   * The same explicit restore hold, for a byte-deleting sweep that does not
+   * check it itself. `sweepUnreferencedFiles` has no hold check of its own,
+   * so its scheduled caller asks this first; every sweep then honors exactly
+   * one hold — the `sweepPaused` flag, the storage marker, and an unreadable
+   * marker counted as set.
+   */
+  async restoreHoldActive(): Promise<boolean> {
+    return this.orphanSweepPaused();
   }
 
   /**

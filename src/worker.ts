@@ -44,7 +44,10 @@ import {
 import { CommunitySovereigntyRepository } from './repositories/community-sovereignty.repository.js';
 import { CommunityExportRepository } from './repositories/community-export.repository.js';
 import { CommunityExportService } from './services/community-export.service.js';
-import { runMaintenanceSweeps } from './services/maintenance-sweeps.js';
+import {
+  runMaintenanceSweeps,
+  workerUnreferencedFileSweepLimit,
+} from './services/maintenance-sweeps.js';
 import {
   createR2DirectUploads,
   r2DirectUploadConfigFrom,
@@ -575,9 +578,12 @@ export function createWorker() {
     /**
      * Hourly cron trigger: run the restart-safe orphan sweeper so bytes whose
      * `files` row is gone (failed storage delete, crash between commit and
-     * delete) are eventually removed, plus the maintenance sweeps that touch
-     * no bytes (audit IP/UA scrub, expired session rows, spent non-blocking
-     * throttle rows). The orphan run is bounded by subrequests —
+     * delete) are eventually removed, plus the maintenance sweeps: three that
+     * touch no bytes (audit IP/UA scrub, expired session rows, spent
+     * non-blocking throttle rows) and the unreferenced-file sweep (#326),
+     * which removes `files` rows nothing references — never-attached staged
+     * uploads older than UNREFERENCED_FILE_RETENTION_MS — with their bytes.
+     * The orphan run is bounded by subrequests —
      * WORKER_SWEEP_SUBREQUEST_BUDGET, sized under the Workers Free 50 — so a
      * full keyspace pass takes several hourly runs, tracked by the cursor.
      * Referenced/fresh objects consume only their share of reference-query
@@ -586,13 +592,17 @@ export function createWorker() {
      * Throughput math: one hourly run scans ~6 list pages (~1,200 keys) with
      * zero orphans — ~28,800 keys/day, i.e. even a 100k-key keyspace cycles
      * in under 4 days, inside the 30-day §6.7 bound; an all-orphan backlog
-     * clears at ~34 deletes/run (~800/day). The maintenance sweeps add a
+     * clears at ~34 deletes/run (~800/day). The three row sweeps add a
      * fixed three statements beyond that budget (one row-capped statement
      * each, MAINTENANCE_SWEEP_ROW_LIMIT rows, three subrequests at most) and
      * are not funded from it; they are not paused by ORPHAN_SWEEP_PAUSED
      * because they delete no bytes — the restore hold covers byte deletion
-     * only. A failure is logged content-free rather than swallowed, and one
-     * failing maintenance job never blocks the others.
+     * only. The unreferenced-file sweep deletes bytes, so that hold pauses
+     * it. It costs one storage read for the hold and one D1 candidate query,
+     * then one D1 delete and one R2 delete per swept file, at most
+     * workerUnreferencedFileSweepLimit(plan) files per run. A failure is
+     * logged content-free rather than swallowed, and one failing maintenance
+     * job never blocks the others.
      */
     scheduled: async (
       _controller: ScheduledController,
@@ -690,16 +700,28 @@ export function createWorker() {
             console.warn('media cleanup: scheduled orphan sweep failed');
           }
           // Maintenance sweeps: audit IP/UA scrub, expired sessions, spent
-          // throttle rows, and expired export artifact cleanup.
+          // throttle rows, expired export artifact cleanup, and the
+          // unreferenced-file sweep.
+          //
+          // Budget of one hourly invocation on the Free plan, which allows 50
+          // D1 queries and 1,000 internal-service subrequests
+          // (docs/WORKERS-PAID-PROFILE.md §2). The orphan run spends up to 40
+          // budgeted operations plus its hold and cursor objects; metadata
+          // uses 3 queries; one export costs at most 6 operations (lookup,
+          // claim, abort, two deletes, finalize — the dedicated minute tick
+          // handles the larger export batch); the unreferenced-file sweep adds
+          // 1 R2 read for the hold, 1 D1 candidate query and 2 operations per
+          // file. On Free its 2 files bring the invocation to at most 49 D1
+          // queries and 58 operations.
           await runMaintenanceSweeps(db, {
             now: scheduledNow,
             storage: r2Storage,
-            // The hourly orphan run spends up to 40 subrequests and metadata
-            // uses 3. One export costs at most 6 (lookup, claim, abort, two
-            // deletes, finalize), keeping the combined invocation below 50.
-            // The dedicated minute tick handles the larger export batch.
             exportSweepLimit: 1,
             sovereigntyNotices: false,
+            unreferencedFileSweepLimit:
+              workerUnreferencedFileSweepLimit(workersPlan),
+            // The same restore hold as the orphan sweep above.
+            sweepPaused: envFlagEnabled(env.ORPHAN_SWEEP_PAUSED),
           });
         })()
       );

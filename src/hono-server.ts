@@ -144,16 +144,25 @@ const orphanSweepTimers = scheduleOrphanSweep(sweepOrphanObjects);
 // Maintenance sweeps on the Workers cron cadence: audit IP/UA scrub past the
 // 90-day retention cutoff, expired session rows, spent non-blocking throttle
 // rows, and expired export artifacts past their 15-minute TTL (never master
-// media bytes). So ORPHAN_SWEEP_PAUSED (the storage-restore hold covering
-// unreferenced master media) deliberately does not pause them. Each job runs
-// in its own try/catch with content-free logging; one failing job never
-// blocks the others. First run after a named delay; unref'd interval.
+// media bytes). None of those is paused by ORPHAN_SWEEP_PAUSED (the
+// storage-restore hold covering master-media byte deletion). The last job,
+// the unreferenced-file sweep (#326), does delete master media bytes — of
+// staged uploads nothing references, once they are older than
+// UNREFERENCED_FILE_RETENTION_MS — so it is skipped while the same restore
+// hold is set, exactly like the orphan sweep above. Each job runs in its own
+// try/catch with content-free logging; one failing job never blocks the
+// others. First run after a named delay; unref'd interval.
 const maintenanceSweepTimers = scheduleMaintenanceSweeps(() => {
   // Each job already catches its own failure; this catch keeps any
   // unexpected throw from becoming an unhandled rejection that ends the
   // process.
   trackSweep(
-    runMaintenanceSweeps(db, { storage, erasureStore }).catch(() => {
+    runMaintenanceSweeps(db, {
+      storage,
+      erasureStore,
+      // The same explicit restore hold as the orphan sweep above.
+      sweepPaused: envFlagEnabled(process.env.ORPHAN_SWEEP_PAUSED),
+    }).catch(() => {
       // eslint-disable-next-line no-console -- operator channel; content-free
       console.warn('maintenance sweeps: run failed');
     })

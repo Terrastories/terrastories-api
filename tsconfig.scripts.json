@@ -8,6 +8,12 @@
     "sourceMap": false,
     "types": ["node"]
   },
-  "include": ["src/**/*", "scripts/openapi/**/*", "tests/openapi/**/*"],
+  "include": [
+    "src/**/*",
+    "scripts/openapi/**/*",
+    "scripts/perf/**/*",
+    "tests/openapi/**/*",
+    "tests/scripts/perf/**/*"
+  ],
   "exclude": ["node_modules", "dist"]
 }

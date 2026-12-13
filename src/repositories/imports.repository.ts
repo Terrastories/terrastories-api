@@ -157,6 +157,18 @@ class StagedMediaUnavailableError extends Error {
 }
 
 /**
+ * Thrown inside the Node transaction when a file the preview's rows name by
+ * UUID is no longer an active, unrestricted file of the community; the throw
+ * is what discards every row the transaction already wrote (#326).
+ */
+class NamedFileUnavailableError extends Error {
+  constructor() {
+    super('Import preview names a file that is no longer available');
+    this.name = 'NamedFileUnavailableError';
+  }
+}
+
+/**
  * Map `INSERT ... RETURNING` rows to their caller-supplied records by a unique
  * natural key rather than positional array order, which SQL engines do not
  * guarantee across multi-row inserts.
@@ -236,6 +248,17 @@ export interface CreatePreviewManifestInput {
    * media staged by the legacy multipart path.
    */
   adoptedMediaFileIds?: string[];
+  /**
+   * Existing files the rows name by UUID in a media cell (#326), recorded
+   * only in `normalizedRows` as `stagedByManifest: false`. A preview keeps
+   * such a file through its manifest alone, so every one of them must still
+   * be an active, unrestricted file of the community when the rows are
+   * persisted: the scheduled reclaim of unreferenced uploads may take an
+   * unattached one between the caller's read and this write. The check is
+   * part of the write itself, and the outcome is `named_file_unavailable`
+   * when it fails.
+   */
+  namedExistingFileIds?: string[];
   mappings: ImportStoredMappings;
   normalizedRows: StoredNormalizedImportData;
   rowCount: number;
@@ -270,7 +293,12 @@ export type CreatePreviewOutcome =
   | { status: 'daily_limit' }
   | { status: 'too_many_open_previews' }
   /** A declared staged upload could not be held (claimed, attached or gone). */
-  | { status: 'staged_media_unavailable' };
+  | { status: 'staged_media_unavailable' }
+  /**
+   * A file the rows name by UUID was removed, claimed or restricted after the
+   * caller resolved it (#326); nothing was persisted.
+   */
+  | { status: 'named_file_unavailable' };
 
 export type DiscardManifestOutcome =
   | {
@@ -595,9 +623,26 @@ export class ImportsRepository {
     };
   }
 
+  /**
+   * An active, unrestricted file of the community: what a CSV media cell may
+   * name by UUID. `findCommunityFilesByIds` resolves a cell with it, and
+   * `createPreviewManifest` asks it again inside the write that keeps the
+   * named files (#326), on every backend.
+   */
+  private namedFileCondition(communityId: number) {
+    const files = this.tables.files;
+    return and(
+      eq(files.communityId, communityId),
+      eq(files.isActive, true),
+      isNull(files.culturalRestrictions)
+    );
+  }
+
   async findCommunityFilesByIds(
     communityId: number,
-    fileIds: ReadonlyArray<string>
+    fileIds: ReadonlyArray<string>,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    executor: any = this.db
   ): Promise<
     Map<
       string,
@@ -621,7 +666,7 @@ export class ImportsRepository {
     >();
     for (let i = 0; i < unique.length; i += D1_FILE_LOOKUP_CHUNK) {
       const chunk = unique.slice(i, i + D1_FILE_LOOKUP_CHUNK);
-      const rows = await this.db
+      const rows = await executor
         .select({
           id: this.tables.files.id,
           mimeType: this.tables.files.mimeType,
@@ -632,9 +677,7 @@ export class ImportsRepository {
         .where(
           and(
             inArray(this.tables.files.id, chunk),
-            eq(this.tables.files.communityId, communityId),
-            eq(this.tables.files.isActive, true),
-            isNull(this.tables.files.culturalRestrictions)
+            this.namedFileCondition(communityId)
           )
         );
       for (const row of rows as Array<{
@@ -890,10 +933,37 @@ export class ImportsRepository {
   }
 
   /**
+   * D1 guard for the files the rows name by UUID (#326): "every one of them
+   * is an active, unrestricted file of the community right now", counted over
+   * the whole id list. Like the adoption guard, it is part of the verdict
+   * that gates the batch's file-row inserts (see `createPreviewManifest`).
+   * The manifest is written only for a source CSV row this batch inserted,
+   * so a preview opens only on named files that were all there when the batch
+   * ran. Nothing is held here: the file stays exactly as it is, and the
+   * manifest's rows are what keep the scheduled reclaim from taking it
+   * afterwards. The id list is bound as one JSON parameter.
+   */
+  private namedExistingFileGuard(
+    communityId: number,
+    namedExistingFileIds: ReadonlyArray<string>
+  ): SQL {
+    const files = this.tables.files;
+    return sql`(
+      SELECT COUNT(*) FROM ${files}
+      WHERE ${files.id} IN (
+        SELECT je.value
+        FROM json_each(${JSON.stringify(namedExistingFileIds)}) je
+      )
+        AND ${this.namedFileCondition(communityId)!}
+    ) = ${namedExistingFileIds.length}`;
+  }
+
+  /**
    * Run the Node preview transaction on this connection's driver and map the
-   * staged-media rollback signal to an outcome (#282). Throwing inside `body`
-   * is what discards every row the transaction already wrote; any other error
-   * still propagates.
+   * staged-media rollback signal to an outcome (#282), and likewise a named
+   * file that is no longer available (#326). Throwing inside `body` is what
+   * discards every row the transaction already wrote; any other error still
+   * propagates.
    */
   private async previewTransaction(
     body: (tx: typeof this.db) => unknown
@@ -907,6 +977,9 @@ export class ImportsRepository {
     } catch (error) {
       if (error instanceof StagedMediaUnavailableError) {
         return { status: 'staged_media_unavailable' };
+      }
+      if (error instanceof NamedFileUnavailableError) {
+        return { status: 'named_file_unavailable' };
       }
       throw error;
     }
@@ -947,6 +1020,10 @@ export class ImportsRepository {
     const adoptedMediaFileIds = Array.from(
       new Set(input.adoptedMediaFileIds ?? [])
     ).sort();
+    // Locked in canonical id order on PostgreSQL, one list in one parameter on D1.
+    const namedExistingFileIds = Array.from(
+      new Set(input.namedExistingFileIds ?? [])
+    ).sort();
     const adoptionGuard = {
       communityId: input.communityId,
       actorId: input.actorId,
@@ -959,11 +1036,14 @@ export class ImportsRepository {
       // commits whatever the statements before it wrote. Nothing here can
       // therefore "roll back". Instead every statement carries the guards it
       // depends on, so that either all of them apply or none does:
-      // - the file rows are inserted only while the caller may still preview
-      //   and every declared upload is still adoptable;
+      // - the file rows are inserted only while the caller may still preview,
+      //   every declared upload is still adoptable and every file the rows
+      //   name by UUID is still an active, unrestricted file of the community
+      //   (#326);
       // - an upload is held under the same caller guards, only by a batch
       //   that inserted its source CSV row (so only while every declared
-      //   upload was adoptable), and only while it passes the adoption guard;
+      //   upload was adoptable and every named file was there), and only
+      //   while it passes the adoption guard;
       // - the manifest, then the audit entry, exist only for that CSV row.
       const callerGuards: SQL[] = [
         eq(this.tables.communities.id, input.communityId),
@@ -995,6 +1075,10 @@ export class ImportsRepository {
         adoptedMediaFileIds.length > 0
           ? this.adoptableStagedMediaGuard(adoptionGuard, adoptedMediaFileIds)
           : undefined;
+      const everyNamedFilePresent =
+        namedExistingFileIds.length > 0
+          ? this.namedExistingFileGuard(input.communityId, namedExistingFileIds)
+          : undefined;
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const statements: any[] = allFiles.map((file) => {
@@ -1021,7 +1105,9 @@ export class ImportsRepository {
               updatedAt: sql`${nowMs}`.as('updated_at'),
             })
             .from(this.tables.communities)
-            .where(and(...callerGuards, everyUploadAdoptable))
+            .where(
+              and(...callerGuards, everyUploadAdoptable, everyNamedFilePresent)
+            )
         );
       });
 
@@ -1188,6 +1274,17 @@ export class ImportsRepository {
             return { status: 'staged_media_unavailable' };
           }
         }
+        if (namedExistingFileIds.length > 0) {
+          // A file the rows name by UUID was removed, claimed or restricted
+          // after the caller's read; the batch's guard let no row be written.
+          const stillNamed = await this.findCommunityFilesByIds(
+            input.communityId,
+            namedExistingFileIds
+          );
+          if (stillNamed.size !== namedExistingFileIds.length) {
+            return { status: 'named_file_unavailable' };
+          }
+        }
         return { status: 'too_many_open_previews' };
       }
       return {
@@ -1263,15 +1360,25 @@ export class ImportsRepository {
           return { status: 'too_many_open_previews' };
         }
 
+        // Lock both groups in one pass before either is judged or written
+        // (#326). An open preview may name two active uploads `A < B`, and a
+        // new preview may declare `B` — the adoption guard reads declared
+        // holds only — and name `A`. The open preview's commit locks `A`
+        // first, so a preview that locked its declared uploads before its
+        // named files held `B` and waited for `A` while the commit held `A`
+        // and waited for `B`: a deadlock. The union, in ascending id order,
+        // is the order the commit locks in as well, so the two serialize.
+        const lockedFileIds = new Set(
+          await lockFileRowsForCleanup(tx, this.connection, [
+            ...adoptedMediaFileIds,
+            ...namedExistingFileIds,
+          ])
+        );
+
         if (adoptedMediaFileIds.length > 0) {
-          // Lock the declared uploads in canonical id order, then deactivate
-          // exactly the rows that still satisfy the whole adoption guard.
-          const locked = await lockFileRowsForCleanup(
-            tx,
-            this.connection,
-            adoptedMediaFileIds
-          );
-          if (locked.length !== adoptedMediaFileIds.length) {
+          // Deactivate exactly the declared rows that are still there and
+          // still satisfy the whole adoption guard.
+          if (adoptedMediaFileIds.some((id) => !lockedFileIds.has(id))) {
             throw new StagedMediaUnavailableError();
           }
           const held = await tx
@@ -1286,6 +1393,29 @@ export class ImportsRepository {
             .returning({ id: this.tables.files.id });
           if (held.length !== adoptedMediaFileIds.length) {
             throw new StagedMediaUnavailableError();
+          }
+        }
+
+        if (namedExistingFileIds.length > 0) {
+          // Judge each file the rows name by UUID again under the lock
+          // (#326). The scheduled reclaim locks a row the same way before its
+          // guarded delete, so the two writes serialize on it: a sweep that
+          // reaches the row first has deleted it by the time the lock is
+          // granted, and this transaction rolls back; one that arrives second
+          // waits until this transaction ends, and its delete, a later
+          // statement, then sees the manifest and keeps the row. The lock is
+          // held until the manifest is committed, so nothing can take a named
+          // file in between.
+          if (namedExistingFileIds.some((id) => !lockedFileIds.has(id))) {
+            throw new NamedFileUnavailableError();
+          }
+          const present = await this.findCommunityFilesByIds(
+            input.communityId,
+            namedExistingFileIds,
+            tx
+          );
+          if (present.size !== namedExistingFileIds.length) {
+            throw new NamedFileUnavailableError();
           }
         }
 
@@ -1423,6 +1553,34 @@ export class ImportsRepository {
           .all();
         if (held.length !== adoptedMediaFileIds.length) {
           throw new StagedMediaUnavailableError();
+        }
+      }
+
+      if (namedExistingFileIds.length > 0) {
+        // SQLite serializes writers: this transaction has the database to
+        // itself. A named file the sweep took is gone here, and a sweep that
+        // follows sees the manifest, so the read inside the transaction is
+        // the whole check.
+        let present = 0;
+        for (
+          let i = 0;
+          i < namedExistingFileIds.length;
+          i += D1_FILE_LOOKUP_CHUNK
+        ) {
+          const chunk = namedExistingFileIds.slice(i, i + D1_FILE_LOOKUP_CHUNK);
+          present += tx
+            .select({ id: this.tables.files.id })
+            .from(this.tables.files)
+            .where(
+              and(
+                inArray(this.tables.files.id, chunk),
+                this.namedFileCondition(input.communityId)
+              )
+            )
+            .all().length;
+        }
+        if (present !== namedExistingFileIds.length) {
+          throw new NamedFileUnavailableError();
         }
       }
 
@@ -3542,7 +3700,11 @@ export class ImportsRepository {
             }
           }
 
-          // Validate & lock all referenced files (staged + existing) sorted
+          // Lock every referenced file, staged and named together, in the
+          // canonical file id order, before either group is validated. It is
+          // the order every other import write locks in (see
+          // `lockFileRowsForCleanup`), so a commit and a preview that share
+          // files serialize instead of deadlocking (#326).
           const allFileIds = Array.from(
             new Set([...stagedMediaIds, ...refs.existingFileIds])
           ).sort();

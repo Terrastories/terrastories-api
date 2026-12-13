@@ -12,7 +12,7 @@ import {
   afterAll,
   vi,
 } from 'vitest';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Sqlite from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { drizzle as drizzleD1 } from 'drizzle-orm/d1';
@@ -2180,6 +2180,182 @@ describe('Slice 12 POST /v2/imports/preview (#123, #197)', () => {
         expect(plan.commitStatements[i]!.boundParams).toBeGreaterThanOrEqual(
           commitActualStmts[i]!.params.length
         );
+      }
+    } finally {
+      d1.sqlite.close();
+    }
+  });
+
+  // #326: a preview whose media cells name existing files by UUID carries a
+  // guard on its file-row statement, that every named file is still an
+  // active, unrestricted file of the community when the batch runs. The
+  // guard's id list grows with the CSV, so the plan has to count it, or a
+  // preview near the statement limit is admitted and fails on real D1.
+  it('counts the named-file guard of a D1 preview file-row statement in the plan', async () => {
+    const recordedStatements: Array<{ sql: string; params: unknown[] }> = [];
+    const d1 = createRealD1Db(undefined, {
+      recordedStatementsOut: recordedStatements,
+    });
+    try {
+      const d1Now = new Date('2026-06-15T12:00:00.000Z');
+      const d1Tables = tablesFor(d1.db);
+      const seed = await argon2Seed(TEST_DERIVED_KEY);
+      const [comm] = await d1.db
+        .insert(d1Tables.communities)
+        .values({
+          name: 'D1 Named File Comm',
+          slug: 'd1-named-file-comm',
+          publicStories: false,
+          isActive: true,
+          createdAt: d1Now,
+          updatedAt: d1Now,
+        })
+        .returning({ id: d1Tables.communities.id });
+      const [editor] = await d1.db
+        .insert(d1Tables.users)
+        .values({
+          email: 'd1-named@example.test',
+          username: 'd1_named',
+          ...deriveUserIdentityColumns({
+            email: 'd1-named@example.test',
+            username: 'd1_named',
+          }),
+          firstName: 'Named',
+          lastName: 'Editor',
+          ...seed,
+          role: 'editor',
+          communityId: comm!.id,
+          isActive: true,
+          createdAt: d1Now,
+          updatedAt: d1Now,
+        })
+        .returning({ id: d1Tables.users.id });
+
+      // 300 distinct uploads, each named by one media cell, and one named by
+      // two: the guard lists each file once.
+      const count = 300;
+      const namedIds: string[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const id = randomUUID();
+        const storageKey = `communities/${comm!.id}/media/${id}`;
+        await d1.db.insert(d1Tables.files).values({
+          id,
+          filename: id,
+          originalName: `${id}.png`,
+          path: storageKey,
+          storageKey,
+          url: `/v2/media/${id}`,
+          mimeType: 'image/png',
+          size: PNG_BYTES.byteLength,
+          byteSize: PNG_BYTES.byteLength,
+          checksum: createHash('sha256').update(PNG_BYTES).digest('hex'),
+          communityId: comm!.id,
+          uploadedBy: editor!.id,
+          isActive: true,
+          createdAt: d1Now,
+          updatedAt: d1Now,
+        });
+        namedIds.push(id);
+      }
+      const d1Mem = createListableMemoryStorage();
+      const d1App = createHonoApp({
+        repository: new HonoFoundationRepository(d1.db),
+        storage: d1Mem.storage,
+        mediaCleanup: new MediaCleanupCoordinator(d1.db, d1Mem.storage),
+        publicOrigin: API_ORIGIN,
+        corsOrigins: [CLIENT_ORIGIN],
+        secureCookies: false,
+        serverSecret: makeServerSecret(),
+        now: () => d1Now,
+      });
+      const loginRes = await d1App.request(`${API_ORIGIN}/v2/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          identifier: 'd1-named@example.test',
+          communitySlug: 'd1-named-file-comm',
+          derivedKey: TEST_DERIVED_KEY,
+        }),
+      });
+      expect(loginRes.status).toBe(200);
+      const d1Cookie = (loginRes.headers.get('set-cookie') ?? '').split(
+        ';'
+      )[0]!;
+
+      recordedStatements.length = 0;
+      const res = await postPreview(d1App, {
+        cookie: d1Cookie,
+        csvFilename: 'named.csv',
+        csvText:
+          'name,photo\n' +
+          namedIds.map((id, i) => `Named Place ${i},${id}\n`).join('') +
+          `Named Twice,${namedIds[0]}\n`,
+        fields: { kind: 'places' },
+      });
+      expect(res.status).toBe(201);
+      const detail = ImportManifestDetailResponseSchema.parse(
+        await res.json()
+      ).data;
+      expect(detail.mediaSummary.existingReferencedCount).toBe(count);
+      expect(detail.mediaSummary.totalAttachmentRefs).toBe(count + 1);
+
+      const [manifestRow] = await d1.db
+        .select()
+        .from(d1Tables.importManifests)
+        .where(eq(d1Tables.importManifests.id, detail.id));
+      const plan = planImportCommit({
+        normalizedData: manifestRow!.normalizedRows as never,
+        stagedFileIds: manifestRow!.stagedFileIds,
+        sourceFileName: manifestRow!.sourceFileName,
+        manifestPayloadBytes: new TextEncoder().encode(
+          JSON.stringify({
+            mappings: manifestRow!.mappings,
+            normalizedRows: manifestRow!.normalizedRows,
+            rowErrors: manifestRow!.rowErrors,
+            stagedFileIds: manifestRow!.stagedFileIds,
+          })
+        ).byteLength,
+        sourceFilePayloadBytes:
+          400 + new TextEncoder().encode('named.csv').byteLength,
+      });
+
+      // The batch is the file row, the manifest and the audit entry, in plan
+      // order, and the file-row statement carries the named-file guard with
+      // exactly one bound id list.
+      expect(recordedStatements).toHaveLength(plan.previewStatements.length);
+      const [fileRow] = recordedStatements;
+      expect(fileRow!.sql).toContain('json_each(?)');
+      const guardJson = fileRow!.params.find(
+        (value) => typeof value === 'string' && value.startsWith('["')
+      ) as string;
+      expect(new Set(JSON.parse(guardJson) as string[]).size).toBe(count);
+
+      const enc = new TextEncoder();
+      for (let i = 0; i < recordedStatements.length; i += 1) {
+        const stmt = recordedStatements[i]!;
+        const actualBytes =
+          enc.encode(stmt.sql).byteLength +
+          stmt.params.reduce<number>(
+            (sum, val) =>
+              sum +
+              2 +
+              (val === null || val === undefined
+                ? 4
+                : typeof val === 'string'
+                  ? enc.encode(val).byteLength
+                  : String(val).length),
+            0
+          );
+        expect(
+          plan.previewStatements[i]!.statementBytes,
+          `statement ${plan.previewStatements[i]!.label}`
+        ).toBeGreaterThanOrEqual(actualBytes);
+        expect(
+          plan.previewStatements[i]!.boundParams,
+          `params ${plan.previewStatements[i]!.label}`
+        ).toBeGreaterThanOrEqual(stmt.params.length);
+        expect(stmt.params.length).toBeLessThanOrEqual(100);
+        expect(actualBytes).toBeLessThanOrEqual(D1_MAX_STATEMENT_BYTES);
       }
     } finally {
       d1.sqlite.close();

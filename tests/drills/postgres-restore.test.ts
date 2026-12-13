@@ -295,13 +295,22 @@ async function snapshot(
   return out;
 }
 
+/** An id sequence's name as PostgreSQL reports it: `schema.name`, plain identifiers. */
+const SEQUENCE_NAME = /^[a-z_][a-z0-9_]*[.][a-z_][a-z0-9_]*$/;
+
 interface SequenceState {
   name: string;
   /** Null when the sequence has issued no id yet. */
   lastValue: bigint | null;
+  /** Whether `last_value` was issued: false after a RESTART, which stands on it. */
+  isCalled: boolean;
 }
 
-/** The id sequence of a table, read as the replay reads it. */
+/**
+ * The id sequence of a table, read from the sequence relation itself: its
+ * exact state. (`pg_sequences.last_value` reads NULL there too, until the
+ * next insert, after a RESTART.)
+ */
 async function sequenceState(
   client: postgres.Sql,
   table: string
@@ -311,11 +320,18 @@ async function sequenceState(
     [table]
   );
   const name = owner!.name ?? '';
-  const [row] = await client.unsafe<{ last_value: bigint | null }[]>(
-    "SELECT last_value FROM pg_sequences WHERE schemaname = split_part($1, '.', 1) AND sequencename = split_part($1, '.', 2)",
-    [name]
-  );
-  return { name, lastValue: row?.last_value ?? null };
+  // The name is a value the server reported: only its plain form is put into
+  // SQL text.
+  if (!SEQUENCE_NAME.test(name)) throw new Error('unexpected sequence name');
+  const [row] = await client.unsafe<
+    { last_value: bigint | number | string | null; is_called: boolean }[]
+  >(`SELECT last_value, is_called FROM ${name}`);
+  const last = row?.last_value ?? null;
+  return {
+    name,
+    lastValue: last === null ? null : BigInt(last),
+    isCalled: row?.is_called ?? false,
+  };
 }
 
 async function sequences(
@@ -1046,12 +1062,18 @@ describe.skipIf(Boolean(reason))(
         resourceType: 'claim_token',
         resourceIds: [secondToken, ids.adminBeta],
       });
-      // pg_restore brings the sequences back with the data.
+      // pg_restore brings the sequences back with the data: each has issued
+      // its last id.
       expect(await sequences(restored)).toEqual({
-        audit_entries: { name: expect.any(String), lastValue: BigInt(marker) },
+        audit_entries: {
+          name: expect.any(String),
+          lastValue: BigInt(marker),
+          isCalled: true,
+        },
         claim_tokens: {
           name: expect.any(String),
           lastValue: BigInt(seededToken),
+          isCalled: true,
         },
       });
 
@@ -1082,16 +1104,19 @@ describe.skipIf(Boolean(reason))(
           "SELECT id, community_id, actor_id, resource_ids::text AS resource_ids, outcome FROM audit_entries WHERE action = 'claim_token.consume' AND outcome = 'success' ORDER BY id"
         );
       expect(await claims(restored)).toEqual(await claims(frozen));
-      // Both sequences stand on the copied ids, so the application's next
-      // plain inserts take ids above them.
+      // Both sequences stand on the id their next plain INSERT takes, one past
+      // the copied ids. A RESTART leaves `is_called` false: the next id is
+      // `last_value` itself.
       expect(await sequences(restored)).toEqual({
         audit_entries: {
           name: expect.any(String),
-          lastValue: BigInt(secondAudit),
+          lastValue: BigInt(secondAudit) + 1n,
+          isCalled: false,
         },
         claim_tokens: {
           name: expect.any(String),
-          lastValue: BigInt(secondToken),
+          lastValue: BigInt(secondToken) + 1n,
+          isCalled: false,
         },
       });
       const nextAudit = await restored.unsafe<{ id: number }[]>(
@@ -1110,12 +1135,14 @@ describe.skipIf(Boolean(reason))(
       const { frozen, restored } = await restorePair('fresh_sequence', {
         purge: true,
       });
-      // A sequence that has issued no id reports no last value.
+      // A sequence the application has issued nothing from since the backup
+      // was taken: it stands on its start value, which no INSERT has taken.
       const { name } = await sequenceState(restored, 'audit_entries');
       await restored.unsafe('SELECT setval($1, $2, false)', [name, 1]);
       expect(await sequenceState(restored, 'audit_entries')).toEqual({
         name,
-        lastValue: null,
+        lastValue: 1n,
+        isCalled: false,
       });
       const now = Date.now();
       await frozen.unsafe(
@@ -1130,9 +1157,12 @@ describe.skipIf(Boolean(reason))(
         resourceIds: [seededToken, ids.adminAlpha],
       });
       await replayAccountChangesPostgres(frozen, restored, marker);
+      // Moved past the copied id, and still standing on the id the next
+      // plain INSERT takes.
       expect(await sequenceState(restored, 'audit_entries')).toEqual({
         name,
-        lastValue: BigInt(claimAudit),
+        lastValue: BigInt(claimAudit) + 1n,
+        isCalled: false,
       });
       const next = await restored.unsafe<{ id: number }[]>(
         "INSERT INTO audit_entries (action, outcome) VALUES ('drill.after.replay', 'success') RETURNING id"

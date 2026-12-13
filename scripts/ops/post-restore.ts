@@ -157,7 +157,7 @@ const json = (value: unknown) =>
   );
 
 /** A row read with `exact`: its integers are BigInts. */
-type Row = Record<string, unknown>;
+export type Row = Record<string, unknown>;
 
 /**
  * Tables that grant authority and are replaced wholesale from the frozen
@@ -287,6 +287,35 @@ function namesOnly(entry: { resource_ids: unknown }, id: bigint): boolean {
   );
 }
 
+/*
+ * Pure decisions, shared by both dialects (issue #325): the exported
+ * functions below take rows and return a decision, with no database, clock
+ * or randomness, and they change no row. Each dialect's reads sit beside the
+ * decision they feed, so the PostgreSQL replay can call the same function
+ * with rows it read its own way. Rows arrive with their integers as BigInt
+ * (a flag as 0n/1n on SQLite and as false/true on PostgreSQL); nothing here
+ * assumes more than that.
+ */
+
+/**
+ * A community's deprovision marks as a database hands them back: `id`,
+ * `is_active` and `deprovisioned_at`.
+ */
+export type DeprovisionMarks = {
+  id: unknown;
+  is_active: unknown;
+  deprovisioned_at: unknown;
+};
+/**
+ * A successful system-level deprovision entry: its `resource_ids` as the JSON
+ * text it was stored as, and `created_atMs`, its `created_at` as epoch
+ * milliseconds.
+ */
+export type DeprovisionEntry = {
+  resource_ids: unknown;
+  created_atMs: unknown;
+};
+
 /**
  * Whether the frozen database holds a restored community deprovisioned since
  * the backup: the one change the application makes to a slug. Deprovisioning
@@ -301,30 +330,28 @@ function namesOnly(entry: { resource_ids: unknown }, id: bigint): boolean {
  * slug is a different community, and an entry that merely names the
  * community, or was recorded at another time, proves nothing.
  * `backupRow` is the restored community, `frozenRow` the frozen one; each
- * carries at least `id`, `slug` and `created_at`.
+ * carries at least `id`, `slug` and `created_at`. `marks` is the frozen
+ * community's marks (undefined when the frozen database has no such row);
+ * `entries` are the frozen successful system-level entries. A pure decision,
+ * shared by both dialects: the caller reads those rows.
  */
-function deprovisionedSinceBackup(
-  frozen: Database.Database,
-  backupRow: Record<string, unknown>,
-  frozenRow: Record<string, unknown>
+export function isDeprovisionedSinceBackup(
+  backupRow: Row,
+  frozenRow: Row,
+  marks: DeprovisionMarks | undefined,
+  entries: DeprovisionEntry[]
 ): boolean {
   // The community itself (id, created_at) must still be the same.
-  const identity = (row: Record<string, unknown>) =>
+  const identity = (row: Row) =>
     canon({ id: row.id, created_at: row.created_at });
   if (identity(frozenRow) !== identity(backupRow)) return false;
   // Integers are read as BigInt and compared as such. As numbers, 2^53 and
   // 2^53 + 1 are one value: an entry recorded at another time would pass for
   // one recorded at deprovisioned_at.
-  const marks = exact(
-    frozen.prepare(
-      'SELECT id, is_active, deprovisioned_at FROM communities WHERE id = ?'
-    )
-  ).get(frozenRow.id) as
-    { id: unknown; is_active: unknown; deprovisioned_at: unknown } | undefined;
   if (
     !marks ||
     typeof marks.id !== 'bigint' ||
-    marks.is_active !== 0n ||
+    !inactive(marks.is_active) ||
     typeof marks.deprovisioned_at !== 'bigint' ||
     typeof frozenRow.slug !== 'string' ||
     !new RegExp(`^deprovisioned-${marks.id}${TOMBSTONE_SLUG_SUFFIX}$`).test(
@@ -334,17 +361,89 @@ function deprovisionedSinceBackup(
     return false;
   const id = marks.id;
   const deprovisionedAt = marks.deprovisioned_at;
-  const entries = exact(
-    frozen.prepare(
-      "SELECT resource_ids, created_at FROM audit_entries WHERE community_id IS NULL AND action = 'system.community.deprovision' AND resource_type = 'system' AND outcome = 'success'"
-    )
-  ).all() as Array<{ resource_ids: unknown; created_at: unknown }>;
   // Only an integer equal to deprovisioned_at matches: NULL, text or a real
   // is never a BigInt.
   return entries.some(
-    (entry) => entry.created_at === deprovisionedAt && namesOnly(entry, id)
+    (entry) => entry.created_atMs === deprovisionedAt && namesOnly(entry, id)
   );
 }
+
+/** `is_active` of a withdrawn row as each dialect reads it: 0n on SQLite, false on PostgreSQL. */
+const inactive = (value: unknown) => value === 0n || value === false;
+
+/** SQLite reads for isDeprovisionedSinceBackup. */
+
+/** A deprovisioned community's marks: its `id`, `is_active` and `deprovisioned_at`. */
+const deprovisionMarks = (frozen: Database.Database, id: bigint) =>
+  exact(
+    frozen.prepare(
+      'SELECT id, is_active, deprovisioned_at FROM communities WHERE id = ?'
+    )
+  ).get(id) as DeprovisionMarks | undefined;
+
+/** The successful system-level deprovision entries of a SQLite database. */
+const deprovisionEntries = (frozen: Database.Database) =>
+  (
+    exact(
+      frozen.prepare(
+        "SELECT resource_ids, created_at FROM audit_entries WHERE community_id IS NULL AND action = 'system.community.deprovision' AND resource_type = 'system' AND outcome = 'success'"
+      )
+    ).all() as Array<{ resource_ids: unknown; created_at: unknown }>
+  ).map((entry) => ({
+    resource_ids: entry.resource_ids,
+    created_atMs: entry.created_at,
+  }));
+
+/** Whether `frozen` holds the restored community `backupRow` deprovisioned since the backup. */
+const deprovisionedSinceBackup = (
+  frozen: Database.Database,
+  backupRow: Record<string, unknown>,
+  frozenRow: Record<string, unknown>
+) =>
+  isDeprovisionedSinceBackup(
+    backupRow,
+    frozenRow,
+    deprovisionMarks(frozen, frozenRow.id as bigint),
+    deprovisionEntries(frozen)
+  );
+
+/**
+ * The rows the lineage check compares, each read from its database before
+ * any decision is taken. `restored` is a row of the restored database,
+ * `frozen` the frozen row with the same id (undefined when there is none).
+ * The tombstone exception (isDeprovisionedSinceBackup) is evaluated for a
+ * community whose frozen row differs and for no other, so `marks` is read
+ * for those communities alone (differingCommunities), and `deprovisions`
+ * only when there is one: the SQLite replay reads them at that point alone.
+ */
+export interface LineageEvidence {
+  /** The restored database's newest audit entry, every column. */
+  newestAudit?: { restored: Row; frozen?: Row };
+  /** The restored newest audit entry that is not a successful claim. */
+  anchor?: { restored: Row; frozen?: Row };
+  /** The restored newest user (id, created_at). */
+  newestUser?: { restored: Row; frozen?: Row };
+  /** Every restored community (id, slug, created_at), its frozen row and that row's deprovision marks. */
+  communities: Array<{
+    restored: Row;
+    frozen?: Row;
+    marks?: DeprovisionMarks;
+  }>;
+  /** The frozen successful system-level deprovision entries, `created_at` as epoch milliseconds. */
+  deprovisions: DeprovisionEntry[];
+}
+
+/** Whether a restored community's (id, slug, created_at) is not the frozen one's. */
+const communityDiffers = (c: { restored: Row; frozen?: Row }) =>
+  !c.frozen || canon(c.frozen) !== canon(c.restored);
+
+/**
+ * The communities the tombstone exception is evaluated for: those with a
+ * frozen row that is not the restored one. A dialect reads their marks, and
+ * the deprovision entries if there is one, and nothing otherwise.
+ */
+const differingCommunities = (communities: LineageEvidence['communities']) =>
+  communities.filter((c) => c.frozen !== undefined && communityDiffers(c));
 
 /**
  * Lineage check (fail closed, before any write): the restored backup must be
@@ -358,7 +457,7 @@ function deprovisionedSinceBackup(
  * newest user (id, created_at) to exist there; and every restored community
  * (id, slug, created_at) to exist there, unless only its slug changed to the
  * tombstone of a deprovision the frozen database audits at its
- * deprovisioned_at (deprovisionedSinceBackup). A restored database with no
+ * deprovisioned_at (isDeprovisionedSinceBackup). A restored database with no
  * audit rows, or none but successful claims, cannot be anchored. On a rerun
  * the newest entry can be the claim entry an earlier replay copied with its
  * actor dropped: that entry is compared without `actor_id`.
@@ -367,20 +466,26 @@ function deprovisionedSinceBackup(
  * --allow-unrelated-lineage, the only refusal for which it is named. A
  * mismatch (a compared entry, user or community is absent or differs): that
  * override does not apply and must never bypass it, so it is not named.
+ * A pure decision, shared by both dialects: it classifies the evidence,
+ * throws nothing, and each dialect builds the two refusals from the result.
  */
-function checkLineage(
-  frozen: Database.Database,
-  restored: Database.Database
-): 'verified' {
+export function classifyLineage(evidence: LineageEvidence): {
+  unanchored: string[];
+  mismatched: string[];
+} {
   // Two kinds of refusal, with opposite guidance. `unanchored`: the restored
   // database holds nothing the check can rest on (the override's only use,
   // after the operator verifies the lineage by hand). `mismatched`: something
   // the check could compare differs, which the override must never bypass.
   const unanchored: string[] = [];
   const mismatched: string[] = [];
-  const newestAudit = exact(
-    restored.prepare('SELECT * FROM audit_entries ORDER BY id DESC LIMIT 1')
-  ).get() as Record<string, unknown> | undefined;
+  // The only permitted mutation of an audit entry is the scheduled scrub of
+  // ip_address/user_agent (scrubExpiredAuditNetworkMetadata in
+  // audit-entry.repository.ts), so compare the immutable columns only.
+  const differs = (pair: { restored: Row; frozen?: Row }, exclude: string[]) =>
+    !pair.frozen ||
+    canon(pair.frozen, exclude) !== canon(pair.restored, exclude);
+  const { newestAudit, anchor } = evidence;
   if (!newestAudit) {
     // Nothing anchors the lineage: users and communities alone can collide
     // across lineages, so refuse unless the operator overrides.
@@ -388,76 +493,118 @@ function checkLineage(
       'restored database has no audit entries, so lineage cannot be anchored'
     );
   } else {
-    // The only permitted mutation of an audit entry is the scheduled scrub of
-    // ip_address/user_agent (scrubExpiredAuditNetworkMetadata in
-    // audit-entry.repository.ts), so compare the immutable columns only.
-    const differs = (row: Record<string, unknown>, exclude: string[]) => {
-      const same = exact(
-        frozen.prepare('SELECT * FROM audit_entries WHERE id = ?')
-      ).get(row.id);
-      return !same || canon(same, exclude) !== canon(row, exclude);
-    };
-    const replayed = isReplayedClaim(newestAudit);
     if (
       differs(
         newestAudit,
-        replayed ? [...AUDIT_SCRUBBED, 'actor_id'] : AUDIT_SCRUBBED
+        isReplayedClaim(newestAudit.restored)
+          ? [...AUDIT_SCRUBBED, 'actor_id']
+          : AUDIT_SCRUBBED
       )
     )
       mismatched.push(
-        `newest restored audit entry ${newestAudit.id} is absent or different in the frozen database`
+        `newest restored audit entry ${newestAudit.restored.id} is absent or different in the frozen database`
       );
     // The lineage rests on the newest entry no replay can write or alter:
     // not a successful claim, whether or not an earlier replay copied it.
-    const anchor = exact(
-      restored.prepare(
-        `SELECT * FROM audit_entries WHERE NOT (${REPLAYABLE_CLAIM_SQL}) ORDER BY id DESC LIMIT 1`
-      )
-    ).get() as Record<string, unknown> | undefined;
     if (!anchor)
       unanchored.push(
         'restored database has no audit entries besides successful claim entries, so lineage cannot be anchored'
       );
     else if (
-      String(anchor.id) !== String(newestAudit.id) &&
+      String(anchor.restored.id) !== String(newestAudit.restored.id) &&
       differs(anchor, AUDIT_SCRUBBED)
     )
       mismatched.push(
-        `restored audit entry ${anchor.id} (the newest one no replay wrote) is absent or different in the frozen database`
+        `restored audit entry ${anchor.restored.id} (the newest one no replay wrote) is absent or different in the frozen database`
       );
   }
+  if (evidence.newestUser && differs(evidence.newestUser, []))
+    mismatched.push(
+      `newest restored user ${evidence.newestUser.restored.id} (id, created_at) differs in the frozen database`
+    );
+  for (const c of evidence.communities) {
+    // A different slug is accepted for one recorded lifecycle change only.
+    if (
+      !c.frozen ||
+      (communityDiffers(c) &&
+        !isDeprovisionedSinceBackup(
+          c.restored,
+          c.frozen,
+          c.marks,
+          evidence.deprovisions
+        ))
+    )
+      mismatched.push(
+        `community ${c.restored.id} (id, slug, created_at) differs in the frozen database`
+      );
+  }
+  return { unanchored, mismatched };
+}
+
+/** SQLite reads for classifyLineage, then its two refusals. */
+function checkLineage(
+  frozen: Database.Database,
+  restored: Database.Database
+): 'verified' {
+  const newestAudit = exact(
+    restored.prepare('SELECT * FROM audit_entries ORDER BY id DESC LIMIT 1')
+  ).get() as Row | undefined;
+  const newestAuditPair = newestAudit && {
+    restored: newestAudit,
+    frozen: exact(
+      frozen.prepare('SELECT * FROM audit_entries WHERE id = ?')
+    ).get(newestAudit.id) as Row | undefined,
+  };
+  // The lineage rests on the newest entry no replay can write or alter:
+  // not a successful claim, whether or not an earlier replay copied it.
+  const anchor = newestAudit
+    ? (exact(
+        restored.prepare(
+          `SELECT * FROM audit_entries WHERE NOT (${REPLAYABLE_CLAIM_SQL}) ORDER BY id DESC LIMIT 1`
+        )
+      ).get() as Row | undefined)
+    : undefined;
+  const anchorPair = anchor && {
+    restored: anchor,
+    frozen: exact(
+      frozen.prepare('SELECT * FROM audit_entries WHERE id = ?')
+    ).get(anchor.id) as Row | undefined,
+  };
   const newestUser = exact(
     restored.prepare(
       'SELECT id, created_at FROM users ORDER BY created_at DESC, id DESC LIMIT 1'
     )
-  ).get() as { id: bigint; created_at: unknown } | undefined;
-  if (newestUser) {
-    const same = exact(
+  ).get() as Row | undefined;
+  const newestUserPair = newestUser && {
+    restored: newestUser,
+    frozen: exact(
       frozen.prepare('SELECT id, created_at FROM users WHERE id = ?')
-    ).get(newestUser.id);
-    if (!same || canon(same) !== canon(newestUser))
-      mismatched.push(
-        `newest restored user ${newestUser.id} (id, created_at) differs in the frozen database`
-      );
-  }
-  const communities = exact(
-    restored.prepare('SELECT id, slug, created_at FROM communities')
-  ).all() as Array<Record<string, unknown>>;
+    ).get(newestUser.id) as Row | undefined,
+  };
   const frozenCommunity = exact(
     frozen.prepare('SELECT id, slug, created_at FROM communities WHERE id = ?')
   );
-  for (const c of communities) {
-    const same = frozenCommunity.get(c.id);
-    // A different slug is accepted for one recorded lifecycle change only.
-    if (
-      !same ||
-      (canon(same) !== canon(c) &&
-        !deprovisionedSinceBackup(frozen, c, same as Record<string, unknown>))
-    )
-      mismatched.push(
-        `community ${c.id} (id, slug, created_at) differs in the frozen database`
-      );
-  }
+  const communities: LineageEvidence['communities'] = (
+    exact(
+      restored.prepare('SELECT id, slug, created_at FROM communities')
+    ).all() as Row[]
+  ).map((c) => ({
+    restored: c,
+    frozen: frozenCommunity.get(c.id) as Row | undefined,
+  }));
+  // A different slug is accepted for one recorded lifecycle change only: the
+  // marks and entries that change is judged by are read when a community
+  // differs, and at no other time.
+  const differing = differingCommunities(communities);
+  for (const c of differing)
+    c.marks = deprovisionMarks(frozen, c.restored.id as bigint);
+  const { unanchored, mismatched } = classifyLineage({
+    newestAudit: newestAuditPair,
+    anchor: anchorPair,
+    newestUser: newestUserPair,
+    communities,
+    deprovisions: differing.length > 0 ? deprovisionEntries(frozen) : [],
+  });
   // A mismatch is never made safe by an unanchored database beside it: the
   // override skips the whole check, so it is named only when nothing did.
   if (mismatched.length > 0)
@@ -472,25 +619,12 @@ function checkLineage(
 }
 
 /**
- * Replay account changes recorded after the backup: for every user named by a
- * successful ACCOUNT_CHANGE_AUDIT_ACTIONS entry newer than `afterAuditId` in
- * the frozen pre-restore database (selected by action only, the user resolved
- * per writer: resource_ids, else actor_id), copy the columns onto the
- * restored row. Users with no restored row (created after the backup) are
- * returned and printed; re-create them from the frozen database by hand, then
- * rerun: the claim-history references that were nulled for them are restored.
- * A rerun also copies the claim evidence skipped for a community that has
- * been re-created since.
+ * The audit id a replay starts after: a non-negative integer that fits 64
+ * bits, a BigInt beyond 2^53. A number past 2^53 may stand for either of two
+ * audit ids, so it is refused rather than replayed from another id. A pure
+ * decision: it reads nothing, so a replay refuses before it reads anything.
  */
-export function replayAccountChanges(
-  frozen: Database.Database,
-  restored: Database.Database,
-  /** Entries with a greater audit id are read; a BigInt carries one past 2^53. */
-  afterAuditId: number | bigint,
-  options: { tempSource?: () => string; allowUnrelatedLineage?: boolean } = {}
-): ReplayResult {
-  // A number past 2^53 may stand for either of two audit ids: refused here,
-  // before anything is read, rather than replayed from another id.
+export function checkAfterAuditId(afterAuditId: number | bigint): void {
   if (
     !(typeof afterAuditId === 'bigint'
       ? afterAuditId >= 0n && afterAuditId < 2n ** 63n
@@ -499,20 +633,32 @@ export function replayAccountChanges(
     throw new Error(
       'post-restore: the audit id to replay after must be a non-negative integer that fits 64 bits, a BigInt beyond 2^53; no account rows were changed.'
     );
-  const lineage = options.allowUnrelatedLineage
-    ? 'skipped'
-    : checkLineage(frozen, restored);
-  const placeholders = ACCOUNT_CHANGE_AUDIT_ACTIONS.map(() => '?').join(',');
-  const entries = exact(
-    frozen.prepare(
-      `SELECT id, action, actor_id, resource_ids FROM audit_entries WHERE id > ? AND outcome = 'success' AND action IN (${placeholders})`
-    )
-  ).all(afterAuditId, ...ACCOUNT_CHANGE_AUDIT_ACTIONS) as Array<{
-    id: bigint;
-    action: string;
-    actor_id: bigint | null;
-    resource_ids: string | null;
-  }>;
+}
+
+/**
+ * A successful account-change audit entry of the frozen database, its
+ * `resource_ids` as the JSON text it was stored as.
+ */
+export interface AccountChangeEntry {
+  id: bigint;
+  action: string;
+  actor_id: bigint | null;
+  resource_ids: string | null;
+}
+
+/**
+ * The accounts a replay touches, a pure decision on rows both dialects read
+ * alike (integers as BigInt): every user a successful
+ * ACCOUNT_CHANGE_AUDIT_ACTIONS entry names, and every user whose account row
+ * differs between the two databases. `ambiguous` names the ids that stand
+ * for different accounts in the two databases; the caller refuses them.
+ * Throws for an entry that names an unsafe resource id.
+ */
+export function selectAccounts(
+  frozenRows: Row[],
+  restoredRows: Row[],
+  entries: AccountChangeEntry[]
+): { userIds: Set<bigint>; ambiguous: bigint[] } {
   const userIds = new Set<bigint>();
   for (const entry of entries) {
     const parsed: unknown = entry.resource_ids
@@ -536,6 +682,163 @@ export function replayAccountChanges(
       ids.push(entry.actor_id);
     for (const id of ids) userIds.add(id);
   }
+  const idOf = (row: Row) => row.id as bigint;
+  const frozenById = new Map(frozenRows.map((r) => [idOf(r), r]));
+  const restoredById = new Map(restoredRows.map((r) => [idOf(r), r]));
+  // Fail closed on a reused id: an earlier restore can roll the sequence back,
+  // so the same id may name different people in the two databases. Match on
+  // id plus the immutable identity (created_at, community_id).
+  const ambiguous = frozenRows
+    .filter((fr) => {
+      const rr = restoredById.get(idOf(fr));
+      return (
+        rr !== undefined &&
+        (!Object.is(fr.created_at, rr.created_at) ||
+          !Object.is(fr.community_id, rr.community_id))
+      );
+    })
+    .map(idOf);
+  for (const fr of frozenRows) {
+    const rr = restoredById.get(idOf(fr));
+    if (!rr)
+      userIds.add(idOf(fr)); // created after the backup: reported missing
+    else if (ACCOUNT_AUTHORITY_COLUMNS.some((c) => !Object.is(fr[c], rr[c])))
+      userIds.add(idOf(fr));
+  }
+  return { userIds, ambiguous };
+}
+
+/** A reference that names a row that is not there. NULL, and a column the table does not have, name none. */
+const danglingReference = (value: unknown, ids: Set<bigint>) =>
+  value !== null && value !== undefined && !ids.has(value as bigint);
+
+/** 'skip' the row, else keep it with these columns set to NULL. */
+export type RowAction = 'skip' | { nullColumns: string[] };
+
+/**
+ * What the authority sweep does with one frozen row of a RECONCILED_TABLES
+ * table: a row naming a user or a community with no restored row (created
+ * after the backup) is skipped; a nullable actor reference to such a user is
+ * set to NULL so the request, custody or bootstrap state survives.
+ */
+export function authorityRowAction(
+  spec: (typeof RECONCILED_TABLES)[number],
+  row: Row,
+  userIds: Set<bigint>,
+  communityIds: Set<bigint>
+): RowAction {
+  if (
+    spec.userColumns.some((c) => danglingReference(row[c], userIds)) ||
+    danglingReference(row.community_id, communityIds)
+  )
+    return 'skip';
+  return {
+    nullColumns: (spec.nullableUserColumns ?? []).filter((c) =>
+      danglingReference(row[c], userIds)
+    ),
+  };
+}
+
+/**
+ * What the claim history replay does with one frozen consumed or superseded
+ * claim token: 'skip' the token of a community with no restored row, else
+ * keep it and set these actor references (issued_by, consumed_by) to NULL,
+ * each naming an account with no restored row.
+ */
+export function claimTokenAction(
+  row: Row,
+  userIds: Set<bigint>,
+  communityIds: Set<bigint>
+): RowAction {
+  if (!communityIds.has(row.community_id as bigint)) return 'skip';
+  return {
+    nullColumns: ['issued_by', 'consumed_by'].filter(
+      (c) => row[c] !== null && !userIds.has(row[c] as bigint)
+    ),
+  };
+}
+
+export type ClaimAuditAction =
+  'keep' | 'restoreActor' | 'skip' | { nullActor: boolean };
+
+/**
+ * What the claim history replay does with one frozen successful claim entry,
+ * given the restored entry with the same id when there is one (`restoredCopy`).
+ * 'keep': the restored database already holds it and nothing is put back.
+ * 'restoreActor': it is the copy an earlier replay made without its actor,
+ * identical otherwise, and the account now has a restored row: the actor is
+ * put back. 'skip': the community has no restored row. Else the entry is
+ * copied, with `nullActor` when the claiming account has no restored row.
+ */
+export function claimAuditAction(
+  frozenRow: Row,
+  restoredCopy: Row | undefined,
+  userIds: Set<bigint>,
+  communityIds: Set<bigint>
+): ClaimAuditAction {
+  if (restoredCopy) {
+    const keep = [...AUDIT_SCRUBBED, 'actor_id'];
+    return restoredCopy.actor_id === null &&
+      canon(restoredCopy, keep) === canon(frozenRow, keep) &&
+      frozenRow.actor_id !== null &&
+      userIds.has(frozenRow.actor_id as bigint)
+      ? 'restoreActor'
+      : 'keep';
+  }
+  if (!communityIds.has(frozenRow.community_id as bigint)) return 'skip';
+  return {
+    nullActor:
+      frozenRow.actor_id !== null && !userIds.has(frozenRow.actor_id as bigint),
+  };
+}
+
+/**
+ * Whether a restored community takes the frozen flags: one differs, or the
+ * community is a tombstone whose slug is copied too.
+ */
+export function communityNeedsUpdate(
+  frozenRow: Row,
+  restoredRow: Row,
+  isTombstone: boolean
+): boolean {
+  return (
+    isTombstone ||
+    COMMUNITY_AUTHORITY_COLUMNS.some(
+      (c) => !Object.is(frozenRow[c], restoredRow[c])
+    )
+  );
+}
+
+/**
+ * Replay account changes recorded after the backup: for every user named by a
+ * successful ACCOUNT_CHANGE_AUDIT_ACTIONS entry newer than `afterAuditId` in
+ * the frozen pre-restore database (selected by action only, the user resolved
+ * per writer: resource_ids, else actor_id), copy the columns onto the
+ * restored row. Users with no restored row (created after the backup) are
+ * returned and printed; re-create them from the frozen database by hand, then
+ * rerun: the claim-history references that were nulled for them are restored.
+ * A rerun also copies the claim evidence skipped for a community that has
+ * been re-created since.
+ */
+export function replayAccountChanges(
+  frozen: Database.Database,
+  restored: Database.Database,
+  /** Entries with a greater audit id are read; a BigInt carries one past 2^53. */
+  afterAuditId: number | bigint,
+  options: { tempSource?: () => string; allowUnrelatedLineage?: boolean } = {}
+): ReplayResult {
+  // A number past 2^53 may stand for either of two audit ids: refused here,
+  // before anything is read, rather than replayed from another id.
+  checkAfterAuditId(afterAuditId);
+  const lineage = options.allowUnrelatedLineage
+    ? 'skipped'
+    : checkLineage(frozen, restored);
+  const placeholders = ACCOUNT_CHANGE_AUDIT_ACTIONS.map(() => '?').join(',');
+  const entries = exact(
+    frozen.prepare(
+      `SELECT id, action, actor_id, resource_ids FROM audit_entries WHERE id > ? AND outcome = 'success' AND action IN (${placeholders})`
+    )
+  ).all(afterAuditId, ...ACCOUNT_CHANGE_AUDIT_ACTIONS) as AccountChangeEntry[];
   // The audit log is only an extra signal: password changes and user updates
   // commit before their audit write, and audit failures are swallowed
   // (hono-auth.service.ts auditAuthEvent, user-management.service.ts audit),
@@ -550,37 +853,21 @@ export function replayAccountChanges(
   const frozenRows = exact(frozen.prepare(selectAll)).all() as Array<Row>;
   const idOf = (row: Row) => row.id as bigint;
   const frozenById = new Map(frozenRows.map((r) => [idOf(r), r]));
-  const restoredById = new Map(
-    (exact(restored.prepare(selectAll)).all() as Array<Row>).map((r) => [
-      idOf(r),
-      r,
-    ])
-  );
+  const restoredRows = exact(restored.prepare(selectAll)).all() as Array<Row>;
+  const restoredById = new Map(restoredRows.map((r) => [idOf(r), r]));
   // Fail closed on a reused id: an earlier restore can roll the sequence back,
   // so the same id may name different people in the two databases. Match on id
   // plus the immutable identity (created_at, community_id) and abort before
   // changing anything.
-  const ambiguous = frozenRows
-    .filter((fr) => {
-      const rr = restoredById.get(idOf(fr));
-      return (
-        rr !== undefined &&
-        (!Object.is(fr.created_at, rr.created_at) ||
-          !Object.is(fr.community_id, rr.community_id))
-      );
-    })
-    .map(idOf);
+  const { userIds, ambiguous } = selectAccounts(
+    frozenRows,
+    restoredRows,
+    entries
+  );
   if (ambiguous.length > 0)
     throw new Error(
       `post-restore: user ids ${ambiguous.join(', ')} name different accounts in the frozen and restored databases (created_at/community_id differ); no account rows were changed. Resolve by hand (a legitimate community move needs the restored row aligned first).`
     );
-  for (const fr of frozenRows) {
-    const rr = restoredById.get(idOf(fr));
-    if (!rr)
-      userIds.add(idOf(fr)); // created after the backup: reported missing
-    else if (ACCOUNT_AUTHORITY_COLUMNS.some((c) => !Object.is(fr[c], rr[c])))
-      userIds.add(idOf(fr));
-  }
   const assign = ACCOUNT_AUTHORITY_COLUMNS.map((c) => `${c} = @${c}`).join(
     ', '
   );
@@ -703,24 +990,17 @@ export function replayAccountChanges(
         `INSERT INTO ${spec.name} (${shared.join(', ')}) VALUES (${shared.map((c) => '@' + c).join(', ')})`
       );
       const tally = { copied: 0, skipped: 0, actorsNulled: 0 };
-      // A reference names a row that is not there. NULL, and a column the
-      // table does not have, name none.
-      const danglingReference = (value: unknown, ids: Set<bigint>) =>
-        value !== null && value !== undefined && !ids.has(value as bigint);
       for (const r of rowsF) {
         // Skip (and count) rows naming a user or a community that has no
         // restored row (created after the backup): inserting them would fail
         // the foreign key and roll back the whole replay.
-        const dangling =
-          spec.userColumns.some((c) => danglingReference(r[c], userIdsNow)) ||
-          danglingReference(r.community_id, communityIdsNow);
-        if (dangling) tally.skipped++;
+        const action = authorityRowAction(spec, r, userIdsNow, communityIdsNow);
+        if (action === 'skip') tally.skipped++;
         else {
-          for (const c of spec.nullableUserColumns ?? [])
-            if (danglingReference(r[c], userIdsNow)) {
-              r[c] = null;
-              tally.actorsNulled++;
-            }
+          for (const c of action.nullColumns) {
+            r[c] = null;
+            tally.actorsNulled++;
+          }
           insert.run(r);
           tally.copied++;
         }
@@ -761,15 +1041,15 @@ export function replayAccountChanges(
           `SELECT ${tokenCols.join(', ')} FROM claim_tokens WHERE consumed_at IS NOT NULL OR superseded_at IS NOT NULL`
         )
       ).all() as Array<Row>) {
-        if (!communityIdsNow.has(r.community_id as bigint)) {
+        const action = claimTokenAction(r, userIdsNow, communityIdsNow);
+        if (action === 'skip') {
           tally.skipped++;
           continue;
         }
-        for (const c of ['issued_by', 'consumed_by'])
-          if (r[c] !== null && !userIdsNow.has(r[c] as bigint)) {
-            r[c] = null;
-            tally.actorsNulled++;
-          }
+        for (const c of action.nullColumns) {
+          r[c] = null;
+          tally.actorsNulled++;
+        }
         upsertToken.run(r);
         tally.copied++;
       }
@@ -791,7 +1071,6 @@ export function replayAccountChanges(
         'UPDATE audit_entries SET actor_id = ? WHERE id = ?'
       );
       const tally = { copied: 0, skipped: 0, actorsNulled: 0 };
-      const keep = [...AUDIT_SCRUBBED, 'actor_id'];
       // Every successful claim entry, not only those past the restored
       // maximum: on a rerun the entries an earlier replay copied, and those it
       // skipped because the community had no restored row yet, sit at or below
@@ -802,29 +1081,27 @@ export function replayAccountChanges(
         )
       ).all() as Array<Row>) {
         const earlier = restoredEntry.get(r.id) as Row | undefined;
-        if (earlier) {
-          // Already in the restored database: a row of the backup, or the copy
-          // an earlier replay made. Only the copy can lack its actor: put it
-          // back once the operator re-creates the account, and only on an
-          // entry otherwise identical to the frozen one.
-          if (
-            earlier.actor_id === null &&
-            canon(earlier, keep) === canon(r, keep) &&
-            r.actor_id !== null &&
-            userIdsNow.has(r.actor_id as bigint)
-          ) {
-            setActor.run(r.actor_id, r.id);
-            tally.copied++;
-          }
+        const action = claimAuditAction(
+          r,
+          earlier,
+          userIdsNow,
+          communityIdsNow
+        );
+        if (action === 'keep') continue;
+        if (action === 'restoreActor') {
+          // The copy an earlier replay made without its actor, identical
+          // otherwise, now that the account has a restored row again.
+          setActor.run(r.actor_id, r.id);
+          tally.copied++;
           continue;
         }
-        if (!communityIdsNow.has(r.community_id as bigint)) {
+        if (action === 'skip') {
           tally.skipped++;
           continue;
         }
         // The claiming account was created after the backup: keep the claim
         // evidence, drop the actor reference.
-        if (r.actor_id !== null && !userIdsNow.has(r.actor_id as bigint)) {
+        if (action.nullActor) {
           r.actor_id = null;
           tally.actorsNulled++;
         }
@@ -900,11 +1177,7 @@ export function replayAccountChanges(
       const rc = restoredCommunities.get(id);
       if (!rc) continue;
       const tombstone = tombstones.get(id);
-      if (
-        tombstone === undefined &&
-        !COMMUNITY_AUTHORITY_COLUMNS.some((c) => !Object.is(fc[c], rc[c]))
-      )
-        continue;
+      if (!communityNeedsUpdate(fc, rc, tombstone !== undefined)) continue;
       setC.run({ ...fc, slug: tombstone ?? rc.slug });
       result.communitiesUpdated.push(reportId(id));
     }

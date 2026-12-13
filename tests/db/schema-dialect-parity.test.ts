@@ -80,6 +80,26 @@
  * type-tagged (R16.10). A `SQL.Aliased` is NOT nested SQL (it has `.sql`, not
  * `.queryChunks`) and keeps its own `a` node.
  *
+ * A DEFAULT IS SQL ONLY WHEN DRIZZLE BRANDS IT SQL (Round 26, §1 / R26.1).
+ * The same rule governs every place that asks "is this value a `SQL`": the
+ * BRAND — `is(value, SQL)` — never "has a `queryChunks` array". Drizzle and
+ * drizzle-kit both decide by the brand (`drizzle-orm/sql/sql.js:104`;
+ * `drizzle-kit/bin.cjs:17022` for a pg default, `:18612` for a sqlite default,
+ * `:16981` / `:18607` for `generated.as`). `is` is
+ * `node_modules/drizzle-orm/entity.js:3-25`: it returns `false` for anything
+ * that is not an object and for `null` (`:4-6`, so an explicit `null` default
+ * stays a literal), answers `instanceof` first (`:7-9`), then walks the
+ * prototype chain comparing the static `[entityKind]` (`:15-24`); a
+ * prototype-less object makes it THROW (`:15`), which `safeIs` below turns
+ * into `false`. A LITERAL that happens to carry `queryChunks: []` —
+ * `Object.assign(new Date(0), { queryChunks: [] })`, which `.default()` accepts
+ * without a cast — is therefore a LITERAL here too. Duck typing called it SQL,
+ * rendered it as the same Date token on both sides and skipped the literal
+ * mirrors: the two DDL texts the tool writes for it (PostgreSQL
+ * `'1970-01-01T00:00:00.000Z'`, SQLite `'"1970-01-01T00:00:00.000Z"'`) were
+ * never compared. The Round 26 sweep of every duck-typed kind decision is
+ * recorded at the `round-26 defaults` controls.
+ *
  * EMPTY TEXT CHUNKS ARE ALL DROPPED (Round 17, §3.1): `canonicalChunks` drops
  * EVERY empty `StringChunk`, not only those after the first. `sql.fromList([col])`
  * and `sql.join([col])` produce ONE chunk (the column) while ``sql`${col}` ``
@@ -200,6 +220,7 @@ import {
   uniqueIndex as sqliteUniqueIndex,
   primaryKey as sqlitePrimaryKey,
   check as sqliteCheck,
+  customType as sqliteCustomType,
   unique as sqliteUnique,
   foreignKey as sqliteForeignKey,
   SQLiteView,
@@ -310,9 +331,13 @@ function makeDrift(
 // other can never both bucket to the same coarse kind:
 //   - `app`     when the column carries a JS `$defaultFn` (Drizzle `defaultFn`).
 //   - `none`    when `column.default` is `undefined` (no default declared).
-//   - `sqlExpr` when `column.default` is a SQL expression object — an object
-//               with an array `queryChunks` (`.defaultNow()` /
-//               `.defaultRandom()` / `.default(sql\`...\`)`).
+//   - `sqlExpr` when `column.default` is a SQL expression — a value Drizzle
+//               BRANDS `SQL` (`is(value, SQL)`; `.defaultNow()` /
+//               `.defaultRandom()` / `.default(sql\`...\`)`). NEVER "an object
+//               with a `queryChunks` array": that duck typing made a literal
+//               that carries the property compare as SQL (Round 26, §1 / R26.1;
+//               see "A DEFAULT IS SQL ONLY WHEN DRIZZLE BRANDS IT SQL" in the
+//               file header).
 //   - `literal` otherwise: a raw boolean / number / string / array / plain
 //               object (`.default(true)` / `.default(0)` / `.default('active')`
 //               / `.default([])`), AND an EXPLICIT `null` (`.default(null)`).
@@ -333,19 +358,24 @@ function makeDrift(
 // Drizzle representation artifact, NOT a logical default, so it classifies as
 // `none`. Never use `hasDefault` here: the rowid artifact has `default ===
 // undefined`, so classifying on `column.default` alone keeps it at `none`.
+// That is the ABSENT-default artifact ONLY. A REAL default on such a column
+// is a different thing and has its own guard: on a rowid alias SQLite ignores
+// the DEFAULT clause when the column is omitted (Round 26, part 2 / R26.2,
+// `sqliteIsRowidAlias`).
 type DefaultShape = 'none' | 'literal' | 'sqlExpr' | 'app';
 
 function defaultShape(column: any): DefaultShape {
   if (typeof column.defaultFn === 'function') return 'app';
   const def = column.default;
   // `undefined` = no default declared; an EXPLICIT `null` is a LITERAL default
-  // (Round 22, §1), never an absence. `null` is handled BEFORE the object check
-  // below because `typeof null === 'object'` and `null.queryChunks` would throw.
+  // (Round 22, §1), never an absence.
   if (def === undefined) return 'none';
   if (def === null) return 'literal';
-  if (typeof def === 'object' && Array.isArray((def as any).queryChunks)) {
-    return 'sqlExpr';
-  }
+  // Round 26, §1 / R26.1: SQL ONLY by Drizzle's BRAND — the tool's own test
+  // (`is(column.default, SQL)`, `drizzle-kit/bin.cjs:17022`, `:18612`). The
+  // duck-typed `Array.isArray(def.queryChunks)` that stood here made a literal
+  // that carries the property a `sqlExpr`, so the literal mirrors never ran.
+  if (safeIs(def, SQL)) return 'sqlExpr';
   return 'literal';
 }
 
@@ -633,20 +663,20 @@ interface DefaultFacets {
  *                                LITERAL default, NOT an absence (Round 22, §1).
  *   - `literal:<canonicalLiteral>` for a plain value (reuses the type-distinct,
  *     bigint-safe serializer above).
- *   - `sqlExpr:<renderSql>`      for a SQL expression (an object with
- *     `queryChunks`).
+ *   - `sqlExpr:<renderSql>`      for a SQL expression (a value Drizzle BRANDS
+ *     `SQL`; never "an object with `queryChunks`" — Round 26, §1 / R26.1).
  */
 function dbDefaultIdentity(column: any): string {
   const def = column.default;
   if (def === undefined) return 'none';
   // An EXPLICIT `null` is a LITERAL default (`literal:null`), DISTINCT from
   // absence (`none`) and from a string default `'null'` (`literal:string:null`).
-  // Handled BEFORE the object check because `typeof null === 'object'` and
-  // `null.queryChunks` would throw.
   if (def === null) return `literal:${canonicalLiteral(def)}`;
-  if (typeof def === 'object' && Array.isArray((def as any).queryChunks)) {
-    return `sqlExpr:${safeRender(def)}`;
-  }
+  // Round 26, §1 / R26.1: the SECOND default-classification site — SQL ONLY by
+  // Drizzle's BRAND, exactly as `defaultShape` decides (drizzle-kit's own test,
+  // `is(column.default, SQL)`, `bin.cjs:17022` / `:18612`). A literal carrying
+  // a `queryChunks` array used to be rendered as a SQL identity here.
+  if (safeIs(def, SQL)) return `sqlExpr:${safeRender(def)}`;
   return `literal:${canonicalLiteral(def)}`;
 }
 
@@ -1053,14 +1083,270 @@ function pgNonIntegerDefaultReason(
  * The same guard for a bare number literal in DDL TEXT (a SQL-template
  * default, read the way R25.12 reads it): the named reason carries the TEXT
  * as written (`non-integer-default:+1.5`). A text that is not one bare
- * finite number literal (`(1.5)`, `1.5::integer`) gives `undefined` — see
- * D30 (q).
+ * finite number literal (`(1.5)`, `1.5::integer`) gives `undefined` here. The
+ * comparator strips the REDUNDANT OUTER parentheses before this runs (Round
+ * 26, part 3 / R26.3: `(1.5)` and `((1.5))` reach this function as `1.5`) and
+ * names a text that is still not bare — D30 (u).
  */
 function pgNonIntegerTextReason(column: any, text: string): string | undefined {
   if (decimalLiteral(text) === undefined) return undefined;
   const value = Number(text);
   if (!Number.isFinite(value) || Number.isInteger(value)) return undefined;
   return pgIsIntegerColumn(column) ? `non-integer-default:${text}` : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// A DEFAULT ON AN SQLITE ROWID ALIAS (Round 26, part 2 / R26.2).
+// ---------------------------------------------------------------------------
+//
+// THE CONDITIONS — read in the SQLite documentation (`lang_createtable.html`,
+// §5 "ROWIDS and the INTEGER PRIMARY KEY"; §3.5 for the third):
+//   - "if a rowid table has a primary key that consists of a single column and
+//     the declared type of that column is "INTEGER" in any mixture of upper and
+//     lower case, then the column becomes an alias for the rowid";
+//   - "A PRIMARY KEY column only becomes an integer primary key if the declared
+//     type name is exactly "INTEGER". Other integer type names like "INT" or
+//     "BIGINT" or "SHORT INTEGER" or "UNSIGNED INTEGER" causes the primary key
+//     column to behave as an ordinary table column with integer affinity and a
+//     unique index, not as an alias for the rowid.";
+//   - "A table that lacks the WITHOUT ROWID clause is called a "rowid
+//     table".", and "Except for WITHOUT ROWID tables, all rows within SQLite
+//     tables have a 64-bit signed integer key that uniquely identifies the row
+//     within its table.";
+//   - "The exception mentioned above is that if the declaration of a column
+//     with declared type "INTEGER" includes an "PRIMARY KEY DESC" clause, it
+//     does not become an alias for the rowid and is not classified as an
+//     integer primary key."
+//
+// AS DRIZZLE WRITES THEM (drizzle-kit 0.31.11):
+//   - the declared type is `column.getSQLType()` verbatim
+//     (`SQLiteCreateTableConvertor`, `bin.cjs:23269`);
+//   - a column-level `.primaryKey()` is ` PRIMARY KEY` (`bin.cjs:23263`); a
+//     table-level primary key of ONE column is written onto that column as
+//     `primaryKey = true` (`generateSqliteSnapshot`, `bin.cjs:18749-18765`) and
+//     prints the same way; two or more columns stay a composite key;
+//   - `INTEGER PRIMARY KEY DESC` cannot be declared: `primaryKey()` takes no
+//     order (`column-builder.js:92-96`, `sqlite-core/primary-keys.js:3-8`);
+//   - `WITHOUT ROWID` cannot be declared either: the clause is in NO `.js` /
+//     `.cjs` / `.mjs` file of the installed drizzle-orm 0.45.4 or drizzle-kit
+//     0.31.11 (grep: 0 files), so every Drizzle SQLite table is a rowid table.
+//     Nothing is left to read at runtime for either exception.
+//
+// WHAT WAS RUN (SQLite 3.54.1 through better-sqlite3 13.2.0; a temporary
+// probe, removed before this commit). The two DDL texts are what the installed
+// tool returns for the declaration `integer('community_id').primaryKey()
+// .default(7)` beside a text column — `pushSQLiteSchema(...).statementsToExecute`
+// for SQLite and `pushSchema(...).statementsToExecute` against an empty
+// introspection for PostgreSQL — each with its exact whitespace:
+//
+//   CREATE TABLE `community_map_configs` (
+//   →`community_id` integer PRIMARY KEY DEFAULT 7 NOT NULL,
+//   →`style_url` text
+//   );
+//
+//   CREATE TABLE "community_map_configs" (
+//   →"community_id" integer PRIMARY KEY DEFAULT 7 NOT NULL,
+//   →"style_url" text
+//   );
+//
+// (`→` is the tool's one TAB of indentation.) On the SQLite table, created
+// with that statement verbatim:
+//   - hand-written `insert into community_map_configs (style_url) values
+//     ('hand')` -> `community_id` = 1, `typeof` INTEGER: the DEFAULT clause is
+//     IGNORED;
+//   - the statement Drizzle's own insert builder sends for an omitted column
+//     — `insert into "community_map_configs" ("community_id", "style_url")
+//     values (?, ?)` with `[7, 'drizzle']` — -> `community_id` = 7. It never
+//     omits the column: `buildInsertQuery` (`sqlite-core/dialect.js:362-377`)
+//     names every insertable column and sends `col.default` explicitly, a `SQL`
+//     default inline and anything else as `sql.param(col.default, col)`
+//     (`:366-367`).
+// Through its builder SQLite writes the declared value (run); the pg builder
+// sends the `default` keyword for an omitted column
+// (`pg-core/dialect.js:386-387`, read), which is that same value by the
+// documentation below. An insert that really omits the column on SQLite does
+// not. Observed the same way (omitted -> a fresh rowid) for every literal
+// kind tried — `1.5`, `'7'`, `false` on a boolean-mode key, a `Date` — and
+// for SQL defaults: `.default(sql\`7\`)` (`DEFAULT 7`), `.default(sql\`(7\`)`,
+// `.defaultNow()`, and a key declared `AUTOINCREMENT`. NOT an alias, so the
+// default is honoured (omitted -> 7): a `text` primary key, a custom column
+// whose declared type is `int`, and a non-primary `integer` column.
+// PostgreSQL was not run; its documentation (`ddl-default.html`): "When a new
+// row is created and no values are specified for some of the columns, those
+// columns will be filled with their respective default values."
+
+/**
+ * True when an SQLITE column is a ROWID ALIAS by the DDL drizzle-kit writes
+ * for it (the three conditions are in the block comment above). May THROW on a
+ * column without `getSQLType()`; the comparator routes its callers through
+ * `safeIdentity`.
+ */
+function sqliteIsRowidAlias(column: any, sqliteConfig: any): boolean {
+  // (1) the declared type is EXACTLY `INTEGER`, any case — not `int`, not
+  //     `bigint`, not a `text` or `real` key.
+  if (String(column.getSQLType()).toLowerCase() !== 'integer') return false;
+  const keys: any[] = sqliteConfig?.primaryKeys ?? [];
+  // (2) NOT a composite key: a primary key of two or more columns is never one
+  //     column's alias, whatever this column's own flag says.
+  if (keys.some((pk) => (pk?.columns ?? []).length > 1)) return false;
+  // (3) a single-column PRIMARY KEY: the column's own flag (`.primaryKey()`),
+  //     or the one table-level key that names it alone — drizzle-kit prints
+  //     both as a column-level `PRIMARY KEY`.
+  return (
+    column.primary === true ||
+    keys.some(
+      (pk) => (pk?.columns ?? []).length === 1 && pk.columns[0] === column
+    )
+  );
+}
+
+/**
+ * `rowid-alias-default:<canonicalLiteral>` when a LITERAL default sits on an
+ * SQLite ROWID ALIAS, else `undefined` (Round 26, part 2 / R26.2). SQLite
+ * ignores that DEFAULT clause whenever the column is omitted, so an INSERT
+ * that omits the column never stores the declared value; PostgreSQL fills the
+ * column with it. A NON-FINITE number is left alone: R25.11 names it, and
+ * names it FIRST — it is also a default on this column. May THROW.
+ */
+function sqliteRowidAliasLiteralReason(
+  column: any,
+  sqliteConfig: any,
+  value: unknown
+): string | undefined {
+  if (typeof value === 'number' && !Number.isFinite(value)) return undefined;
+  return sqliteIsRowidAlias(column, sqliteConfig)
+    ? `rowid-alias-default:${canonicalLiteral(value)}`
+    : undefined;
+}
+
+/**
+ * The same reason for a SQL-TEMPLATE default on a rowid alias
+ * (`rowid-alias-default:<the bare text>`): the clause is ignored just the same
+ * (run: `.default(sql\`7\`)`, `.default(sql\`(7\`)`, `.defaultNow()` — see the
+ * block comment above). It is named AFTER the pg guards of the `defaultExpr`
+ * surface: a text they name is not named again. May THROW.
+ */
+function sqliteRowidAliasSqlReason(
+  column: any,
+  sqliteConfig: any,
+  bareText: string
+): string | undefined {
+  return sqliteIsRowidAlias(column, sqliteConfig)
+    ? `rowid-alias-default:${bareText}`
+    : undefined;
+}
+
+/**
+ * `sqlToStr` for an SQLITE column's SQL-template default: drizzle-kit calls the
+ * identical function for both dialects (`bin.cjs:17023` and `:18613`), so this
+ * IS `pgKitSqlDefaultDdl` — under the dialect's own name, for the rowid-alias
+ * guard. May THROW (`SqlIdentityError('unsupported')` on a parameter, a name
+ * or a string).
+ */
+function sqliteKitSqlDefaultDdl(column: any): string {
+  return pgKitSqlDefaultDdl(column);
+}
+
+// ---------------------------------------------------------------------------
+// A SQL DEFAULT THAT IS NOT A BARE NUMBER LITERAL (Round 26, part 3 / R26.3).
+// ---------------------------------------------------------------------------
+//
+// R25.12 and R25.13 read a number literal behind `.default(sql\`1.23456789\`)`
+// through a matcher for a BARE literal, and `.default(sql\`(1.5)\`)` skipped
+// it: equal structural identities on both sides and no named failure. SQLite
+// 3.54.1 (run) stores `DEFAULT (1.5)` and `DEFAULT ((1.5))` on an INTEGER
+// column as REAL `1.5`, exactly like the bare spelling.
+//
+// WHAT WAS RUN for the rest of the class (SQLite 3.54.1 through
+// better-sqlite3 13.2.0; the DDL is the tool's own text
+// (`pushSQLiteSchema`), applied verbatim; the row is
+// `insert into t (b) values ('x')`; a temporary probe, removed):
+//   - `(CAST(1.5 AS integer))` on INTEGER -> INTEGER `1`: SQLite TRUNCATES in
+//     a CAST;
+//   - `(1 + 0.5)` -> REAL `1.5` on INTEGER and on REAL, `(round(1.5))` ->
+//     INTEGER `2` on INTEGER and REAL `2.0` on REAL, `'1.5'` -> REAL `1.5`,
+//     `null` -> NULL, `( 1.5 )` -> REAL `1.5`, `(2.0)` -> INTEGER `2`;
+//   - `Infinity` with NO parentheses -> TEXT `'Infinity'` (INTEGER and REAL);
+//     `(Infinity)` and `(NaN)` -> REJECTED at DDL time: `default value of
+//     column [a] is not constant` (INTEGER and REAL); `-Infinity`,
+//     `CAST(1.5 AS integer)`, `round(1.5)`, `1 + 0.5` (no parentheses) ->
+//     REJECTED at DDL time (`near "Infinity": syntax error`,
+//     `near "(": syntax error`, `near "+": syntax error`);
+//     `1.5::integer` -> `unrecognized token: ":"`.
+// The tool writes the same text for PostgreSQL — `DEFAULT (CAST(1.5 AS
+// integer))`, `DEFAULT (Infinity)`, `DEFAULT (1 + 0.5)`, … (`pushSchema`,
+// read, not run). PostgreSQL was not run, and no sentence was read about the
+// cast; for the special values `datatype-numeric.html` §8.1.2 says "When
+// writing these values as constants in an SQL command, you must put quotes
+// around them". The gate does not evaluate SQL: on a pg column whose guards
+// protect a NUMBER LITERAL it names every SQL default that is not one.
+
+/**
+ * `non-finite-default:<text>` when the text of a SQL-template default is one
+ * of the three spellings `String(value)` gives a non-finite number — the text
+ * twin of R25.11. Read AFTER the outer parentheses are stripped, so
+ * `.default(sql\`(Infinity)\`)` is named like `.default(sql\`Infinity\`)`:
+ * unquoted, the spelling is not a documented PostgreSQL constant, and SQLite
+ * stores it as TEXT when it accepts the DDL at all (see the block comment).
+ */
+function nonFiniteDefaultTextReason(text: string): string | undefined {
+  return text === 'NaN' || text === 'Infinity' || text === '-Infinity'
+    ? `non-finite-default:${text}`
+    : undefined;
+}
+
+/**
+ * The text with its REDUNDANT OUTER parentheses removed — repeatedly, while
+ * the text starts with `(` and ends with the `)` that MATCHES it
+ * (`(1.5)` -> `1.5`, `((1.5))` -> `1.5`, `( 1.5 )` -> `1.5`). The whitespace
+ * the lexer ignores is trimmed. A text whose first `(` closes before the end
+ * (`(1.5) + (2.5)`) is returned as trimmed and nothing is stripped.
+ *
+ * A plain depth count is enough, and can never invent a literal: the result is
+ * only ever compared against a bare decimal literal or the three non-finite
+ * spellings, and a text that contains a quote or a parenthesis inside is
+ * neither. So a wrong strip can only leave a text that is then named
+ * `non-bare-sql-default` — the loud direction.
+ */
+function stripOuterParens(text: string): string {
+  let inner = text.trim();
+  while (inner.startsWith('(') && inner.endsWith(')')) {
+    let depth = 0;
+    let wraps = false;
+    for (let i = 0; i < inner.length; i += 1) {
+      if (inner[i] === '(') depth += 1;
+      if (inner[i] === ')') {
+        depth -= 1;
+        if (depth === 0) {
+          // The matching `)` of the first `(`: redundant only at the very end.
+          wraps = i === inner.length - 1;
+          break;
+        }
+      }
+    }
+    if (!wraps) break;
+    inner = inner.slice(1, -1).trim();
+  }
+  return inner;
+}
+
+/**
+ * `non-bare-sql-default:<the rendered text>` when `bareText` — the rendered
+ * text with its redundant outer parentheses stripped — is NOT one bare decimal
+ * number literal, else `undefined` (Round 26, part 3 / R26.3). `decimalLiteral`
+ * is the one matcher, so what it accepts as bare is exactly what R25.12 and
+ * R25.13 read: a cast (`CAST(1.5 AS integer)`, `1.5::integer`), a function
+ * call, arithmetic, a quoted string, `null`, a digit-group underscore and a
+ * parenthesized expression that is not one literal are all named. The reason
+ * carries the text AS RENDERED, so two spellings stay two names.
+ */
+function nonBareSqlDefaultReason(
+  bareText: string,
+  text: string
+): string | undefined {
+  return decimalLiteral(bareText) === undefined
+    ? `non-bare-sql-default:${text}`
+    : undefined;
 }
 
 /**
@@ -1186,7 +1472,13 @@ function generatedIdentity(column: any): string {
     // reaches `safeRender`. REJECT the callback form (a validation failure), do
     // NOT execute it. The live schema has 0 generated columns.
     throw new SqlIdentityError('unsupported');
-  } else if (as && typeof as === 'object' && Array.isArray(as.queryChunks)) {
+  } else if (safeIs(as, SQL)) {
+    // Round 26, §1 / R26.1 (sweep): `as` is SQL by Drizzle's BRAND only —
+    // drizzle-kit's own test (`is(generated.as, SQL)`, `bin.cjs:16981` for pg,
+    // `:18607` for sqlite). The duck-typed `Array.isArray(as.queryChunks)` that
+    // stood here reported a FALSE DRIFT: a literal carrying the property beside
+    // the same literal without it was `sqlExpr` on one side and `literal` on
+    // the other, though the tool writes the same text for both.
     asId = `sqlExpr:${safeRender(as)}`;
   } else {
     asId = `literal:${canonicalLiteral(as)}`;
@@ -1606,15 +1898,19 @@ const TABLE_SCHEMA = (Table as any).Symbol.Schema as symbol;
 const TABLE_NAME = (Table as any).Symbol.Name as symbol;
 const TABLE_IS_ALIAS = (Table as any).Symbol.IsAlias as symbol;
 
-/** True for a `Subquery` chunk, detected by its OWN brand (never a ctor name). */
+/**
+ * True for a `Subquery` chunk, by Drizzle's BRAND (`is(v, Subquery)` — Drizzle's
+ * own test, `drizzle-orm/sql/sql.js:160`; the class is branded
+ * `static [entityKind] = "Subquery"`, `drizzle-orm/subquery.js:3`). Round 26,
+ * §1 / R26.1 (sweep): the `v._.brand === 'Subquery'` PROPERTY test that stood
+ * here accepted a plain object that merely carries `_.brand` and rendered it as
+ * a real subquery, while Drizzle binds such an object as a parameter (it is
+ * neither a `Subquery` nor a wrapper, `sql.js:187-190`). `safeIs` is total: it
+ * never touches `._` (a selection Proxy throws on that access) and never lets
+ * the prototype walk throw.
+ */
 function isSubqueryChunk(v: any): boolean {
-  try {
-    return !!v && typeof v === 'object' && v?._?.brand === 'Subquery';
-  } catch {
-    // A selection Proxy (e.g. a built View) THROWS on `._` access; it is not a
-    // Subquery, so the guard is total.
-    return false;
-  }
+  return safeIs(v, Subquery);
 }
 
 /**
@@ -2562,7 +2858,15 @@ function indexColumnToken(
   col: any,
   r: (v: any) => string = safeRender
 ): string {
-  if (typeof col?.name === 'string') {
+  // Round 26, §1 / R26.1 (sweep): an index member is an EXPRESSION when it is
+  // a BRANDED `SQL`, whatever else it carries — drizzle-kit's own rule
+  // (`is(it, SQL)`, `bin.cjs:17164` for pg, `:18683` for sqlite); every other
+  // member is a column, read by NAME. The bare `typeof col.name === 'string'`
+  // test that stood here read a `SQL` carrying a `name` property as a COLUMN
+  // of that name, so an expression index on one side compared EQUAL to a
+  // column index on the other. The name test stays for what is NOT a column
+  // either: it keeps rendering it (which fails closed), as before.
+  if (!safeIs(col, SQL) && typeof col?.name === 'string') {
     return frameParts(
       col.name,
       `asc=${indexAscTok(col)}`,
@@ -2598,7 +2902,9 @@ function uniqueColumnsToken(
 ): string {
   return (columns ?? [])
     .map((c: any) =>
-      typeof c?.name === 'string'
+      // Round 26, §1 / R26.1 (sweep): a BRANDED `SQL` is an expression even
+      // when it carries a `name` — the same rule as `indexColumnToken`.
+      !safeIs(c, SQL) && typeof c?.name === 'string'
         ? frameParts(c.name, `opclass=${opclassTok(c)}`)
         : frameParts('expr', r(c))
     )
@@ -3081,6 +3387,10 @@ function rlsEnabled(
 //     `hasDefault === true` (a Drizzle representation artifact) while `default`
 //     is `undefined`; under the `primaryKey() -> none` rule they classify as
 //     `none` and produce NO drift. This is deliberate, not an oversight.
+//     It covers the ABSENT-default artifact ONLY (`default === undefined`).
+//     An EXPLICIT default on a rowid alias is a different thing and is not
+//     repeated here — cross-reference: D30 (t), Round 26 part 2 / R26.2
+//     (`rowid-alias-default`).
 //
 // D5. SEQUENCE-ALLOCATION difference (pg `serial` vs the SQLite
 //     `INTEGER PRIMARY KEY AUTOINCREMENT`). The live pg schema has 21 export
@@ -3354,6 +3664,24 @@ function rlsEnabled(
 //     vs a JSON array `[1,2]`) is REPORTED under `.defaultDdl`, never hidden —
 //     only pg's no-op `::<type>` cast of the JSON branch is dropped
 //     (`pgKitDefaultDdlComparable`).
+//     RECORDED IN ROUND 26, NOT FIXED (the mirror's text logic was out of that
+//     round's scope): for a NON-FINITE number the mirror and the tool
+//     DISAGREE. Run through the installed tool — `pushSchema`,
+//     `pushSQLiteSchema` and `generateMigration` — `.default(Infinity)` and
+//     `.default(NaN)` are written `DEFAULT null` on BOTH dialects, where the
+//     mirrors say `Infinity` / `NaN`. The step inside the tool that turns the
+//     number into `null` was not traced. A bigint JS default is not written at
+//     all: the tool throws `Do not know how to serialize a BigInt` on both
+//     dialects (`pushSchema`, `pushSQLiteSchema`), where the mirrors write
+//     `2`. The verdict is the same in both cases — R25.11 names the
+//     non-finite VALUE before any text is compared, and a bigint on a rowid
+//     alias is named by R26.2 — but the texts in the `.defaultDdl` drift line
+//     and in the R25.11 / R25.12 controls are the mirror's, not the tool's.
+//     Every OTHER text Round 26 relies on was checked against the tool and is
+//     equal to the mirror's: a `Date` on `users.last_login_at` (both
+//     dialects), the integer key default `7` (both), the SQL-template texts,
+//     a string wrapper, a boolean-mode key, `null`, an array and an object
+//     on an integer key.
 //
 // D29. DUPLICATE NAMES — WHAT IS GUARDED AND WHAT IS NOT (Round 25, §4 / §9 /
 //     §10). GUARDED, per table and per dialect: a duplicate CONSTRAINT name
@@ -3406,18 +3734,20 @@ function rlsEnabled(
 //
 // D30. THE DDL-DEFAULT COMPARISON IS TEXTUAL — WHAT IT REJECTS BY NAME AND WHAT
 //     IT LEAVES (Round 25, §11 / R25.11; Round 25 part 6 / R25.12; Round 25
-//     part 7 / R25.13).
+//     part 7 / R25.13; Round 26 part 2 / R26.2; Round 26 part 3 / R26.3).
 //     `pgKitDefaultDdlComparable` and `sqliteKitDefaultDdl` compare the TEXT
 //     after `DEFAULT`; two EQUAL texts are assumed to mean the same in both
 //     dialects. REJECTED BY NAME — a NAMED failure plus the `.defaultDdl`
 //     drift, on any column type:
 //       - `non-finite-default:<value>[,<value>…]` (R25.11): a NUMBER literal
 //         that is not finite. Both mirrors write it RAW (`DEFAULT NaN`) and it
-//         is type-legal on every number column. SQLite 3.54.1 (run,
-//         better-sqlite3 13.2.0): `NaN` and `Infinity` are accepted on a REAL,
-//         INTEGER, NUMERIC or TEXT column and stored as the TEXT `'NaN'` /
-//         `'Infinity'` — SILENT; `DEFAULT -Infinity` fails at DDL time (`near
-//         "Infinity": syntax error`). PostgreSQL was not run.
+//         is type-legal on every number column. (The TOOL does not write that
+//         text: see the Round 26 note at D28. The value is named here before
+//         any text is compared, so the verdict does not depend on it.) SQLite
+//         3.54.1 (run, better-sqlite3 13.2.0): `NaN` and `Infinity` are
+//         accepted on a REAL, INTEGER, NUMERIC or TEXT column and stored as the
+//         TEXT `'NaN'` / `'Infinity'` — SILENT; `DEFAULT -Infinity` fails at
+//         DDL time (`near "Infinity": syntax error`). PostgreSQL was not run.
 //         `datatype-numeric.html` §8.1.2-8.1.3 says the special values are
 //         written QUOTED (`UPDATE table SET x = '-Infinity'`), so the unquoted
 //         text is not a documented PostgreSQL constant; whether PostgreSQL
@@ -3426,8 +3756,22 @@ function rlsEnabled(
 //       - `default-exceeds-scale:<text>` (R25.12): a NUMBER LITERAL DEFAULT
 //         the pg column's DECLARED SCALE would round — (h) below.
 //       - `non-integer-default:<value>` (R25.13): a FINITE NUMBER LITERAL
-//         that is not an integer on a pg INTEGER column — (c) below. Named
-//         THIRD, after non-finite and scale; a value is never named twice.
+//         that is not an integer on a pg INTEGER column — (c) below.
+//       - `rowid-alias-default:<canonicalLiteral>` (Round 26, part 2 / R26.2):
+//         a REAL default on an SQLite ROWID ALIAS — (t) below.
+//       THE ORDER THAT IS CLAIMED (corrected in Round 26, part 4 / R26.4):
+//         NON-FINITE IS NAMED FIRST — a non-finite number is also "not an
+//         integer", so each later guard refuses a non-finite value itself —
+//         and A VALUE IS NEVER NAMED TWICE (the chain throws one reason).
+//         Between SCALE and NON-INTEGER no order is claimed: the two column
+//         sets are disjoint as `getSQLType()` spells them (asserted). The
+//         rowid-alias reason comes after non-integer: a finite non-integer
+//         literal on a rowid alias keeps `non-integer-default`.
+//       - THE SAME FOUR, FOR A SQL-TEMPLATE DEFAULT (the `.defaultExpr`
+//         surface), on a pg column that declares a scale or is an integer
+//         type — plus `non-bare-sql-default:<the rendered text>` (Round 26,
+//         part 3 / R26.3): (u) below. The text is read with its redundant
+//         outer parentheses stripped.
 //     THE OTHER LITERAL KINDS (every SQLite statement below was RUN; for
 //     PostgreSQL only the documentation read is cited) — (a) is GUARDED since
 //     Round 25 part 6 and (c) since Round 25 part 7; (b) and (d)-(g) keep
@@ -3553,15 +3897,69 @@ function rlsEnabled(
 //         (s) a string, a boolean or a Date on a NUMBER-mode numeric column,
 //             and a number on the string-mode `pgNumeric`: the row does not
 //             compile. No sqlite column takes a bigint default either.
-//       LEFT — not verifiable here:
+//       CLOSED since Round 26, part 3 / R26.3 — see (u):
 //         (q) a SQL default that is NOT a bare number literal on a scaled
 //             OR INTEGER column (`(1.23456789)`, `1.23456789::numeric`,
-//             `0.1 + 0.2`, a digit-group underscore): the gate compares a
-//             SQL-expression default by its STRUCTURAL identity and cannot
-//             evaluate it, while PostgreSQL rounds whatever it stores.
-//             Needs a decision (reject every non-bare SQL default on a
-//             scaled or integer column?). A BARE number literal is guarded
-//             on both: (h) for a scale, (c) for an integer column.
+//             `0.1 + 0.2`, a digit-group underscore). Until then the gate
+//             compared it by its STRUCTURAL identity alone and could not
+//             evaluate it, while PostgreSQL rounds whatever it stores. CLOSED
+//             for a pg column that declares a scale or is an integer type; on
+//             every OTHER column type it stays OPEN (see (u)).
+//       GUARDED since Round 26, part 2 / R26.2 — `rowid-alias-default:
+//       <canonicalLiteral>` (a SQL template: `<bare text>`) plus the
+//       `.defaultDdl` drift (`.defaultExpr` for a SQL template), on the
+//       SQLITE side of the pair:
+//         (t) a REAL default — literal or SQL — on a column that is an SQLite
+//             ROWID ALIAS: declared exactly `INTEGER`, a single-column PRIMARY
+//             KEY, a rowid table. The DDL is accepted, but an INSERT that
+//             omits the column gets a fresh rowid — the DEFAULT clause is
+//             ignored. Run: `` `community_id` integer PRIMARY KEY DEFAULT 7
+//             NOT NULL ``, then `insert into community_map_configs
+//             (style_url) values ('hand')` -> `1`; the same for `1.5`, `'7'`,
+//             `false`, a `Date`, `.default(sql\`7\`)`, `.default(sql\`(7\`)`,
+//             `.defaultNow()` and an `AUTOINCREMENT` key. Through Drizzle's
+//             insert builder the value is sent explicitly, so the builder
+//             never shows it. PostgreSQL fills the column (`ddl-default.html`,
+//             read; not run). NOT this: the ABSENT default of D3
+//             (`default === undefined`) — an omitted insert gets a fresh
+//             rowid there too, which is what a key is for. NOT an alias, so
+//             untouched (each run or read: omitted -> the default): a key
+//             declared `int` or `text`, a non-primary column, a column of a
+//             composite key. `WITHOUT ROWID` and `INTEGER PRIMARY KEY DESC`
+//             cannot be declared by Drizzle (no API, and the clause is in no
+//             installed file).
+//       GUARDED since Round 26, part 3 / R26.3 — `non-bare-sql-default:<the
+//       rendered text>` plus the `.defaultExpr` drift, on the pg side, for a
+//       SQL-TEMPLATE default on a column that declares a scale or is an
+//       integer type:
+//         (u) a text that is NOT one bare number literal once its REDUNDANT
+//             OUTER parentheses are stripped: a cast (`CAST(1.5 AS integer)`,
+//             `1.5::integer`), a function call, arithmetic (`1 + 0.5`), a
+//             quoted string, `null`, a digit-group underscore, a parenthesized
+//             expression that is not one literal (`(1.5) + (2.5)`). The
+//             stripped text is read by the three guards, so `(1.5)`, `((1.5))`
+//             and `( 1.5 )` are named `non-integer-default:1.5` on an integer
+//             column, `(1.23456789)` is `default-exceeds-scale:1.23456789` on
+//             `numeric(10, 6)`, and a non-finite spelling — bare or
+//             parenthesized — is `non-finite-default:<text>`, first. This
+//             closes (q) for the two column families; on every OTHER column
+//             type (text, `double precision`, an unscaled `numeric`) a SQL
+//             default is still compared by the structural renderer only, and
+//             (q) stays OPEN there. SQLite, run: `(CAST(1.5 AS integer))` on
+//             INTEGER -> `1` (truncated); bare `Infinity` -> TEXT
+//             `'Infinity'`; `(Infinity)` and `(NaN)` -> the DDL is REJECTED
+//             (`default value of column [a] is not constant`);
+//             `CAST(1.5 AS integer)`, `round(1.5)`, `1 + 0.5` without
+//             parentheses -> REJECTED (`near "(": syntax error`, `near "+":
+//             syntax error`); `1.5::integer` -> `unrecognized token: ":"`.
+//             drizzle-kit writes the same text for PostgreSQL (read);
+//             PostgreSQL was not run and no sentence was read about the cast.
+//           In the same family, by the buckets above: a bound parameter is
+//           drizzle-kit's own refusal, `unsupported` ((i); on an integer
+//           column too — the gate never reads a text); a bare literal beyond
+//           the column's range is (b) / (j), LOUD on PostgreSQL by
+//           documentation (SQLite, run: `1e999` -> a REAL, whose JSON spelling
+//           is `null`; `9223372036854775808` -> REAL `9223372036854776000`).
 //     A `Date`, an explicit `null` and a pg array never give equal texts off
 //     a jsonb / json pair (Part 1, R25.3); on that pair a `Date` is a JSON
 //     string on both.
@@ -3602,6 +4000,13 @@ function rlsEnabled(
 //       NUM-F                 | yes | no  | GUARDED non-integer-default:<v> (sqlite REAL run; pg rounding not verified) — (c)
 //       NUM-INF               | yes | no  | GUARDED non-finite-default:<v> (sqlite TEXT run; pg not verified)
 //       BIGINT STR BOOL DATE ARR/OBJ NULL | n/a | n/a | NOT TYPE-LEGAL (number data both sides)
+//     The SAME pair with both columns PRIMARY KEY — the sqlite column is an
+//     SQLite ROWID ALIAS (Round 26, part 2 / R26.2; D30 (t))
+//       | integer | integer
+//       an EXPLICIT default of ANY literal kind
+//                             | as above | no — an INSERT that OMITS the column gets a fresh rowid: the DEFAULT clause is IGNORED (sqlite run; pg fills the column, read; through Drizzle's insert builder both write the declared value) | GUARDED rowid-alias-default:<canonicalLiteral>, except a value named first — NUM-F non-integer-default:<v>, NUM-INF non-finite-default:<v>
+//       a SQL default         | as written | no (ignored the same way; run) | GUARDED rowid-alias-default:<bare text> under `defaultExpr`, after the pg guards of D30 (u)
+//       NO real default       | n/a | n/a | SAME — the `hasDefault === true` artifact of D3, untouched
 //     PgJsonb <=> SQLiteTextJson | jsonb | text (json mode)
 //       NUM-I, NUM-F          | no (`'5'` vs `5`) | yes (same JSON number) | ALREADY DRIFTED .defaultDdl (gate run)
 //       NUM-INF               | no (`'null'` vs raw) | no | GUARDED non-finite-default:<v> (gate run, R25.11)
@@ -3638,15 +4043,19 @@ function rlsEnabled(
 //     template is guarded the same way — scale on a scaled column (h),
 //     non-integer on an integer-family column (c), both under
 //     `defaultExpr` (gate run). A bound-parameter SQL default is LOUD in
-//     drizzle-kit on both dialects (i). A NON-bare SQL default stays LEFT
-//     at (q). An explicit `null` cast onto a pair where NULL is not
+//     drizzle-kit on both dialects (i). A NON-bare SQL default is NAMED since
+//     Round 26, part 3 / R26.3 on a scaled or an integer pg column ((u); it
+//     closes (q) there) and stays OPEN on every other column type. A REAL
+//     default on an SQLite rowid alias — literal or SQL — is NAMED since
+//     Round 26, part 2 / R26.2 ((t)). An explicit `null` cast onto a pair
+//     where NULL is not
 //     type-legal gives unequal texts (`null` vs `'null'`) off the jsonb
 //     pair: ALREADY DRIFTED `.defaultDdl` (Part 1). The guard reads the pg
 //     SQL type, so `smallint` / `smallserial` / `bigserial` / bigint-mode
 //     columns are guarded too, though their pairs are already drifted
-//     `.typeSig`. Every GUARDED row above has a regression in Parts 5, 6
-//     or 7; every row silent in both dialects, type-legal and not already
-//     drifted is GUARDED. PostgreSQL was not run.
+//     `.typeSig`. Every GUARDED row above has a regression in Parts 5, 6, 7
+//     or the Round 26 controls; every row silent in both dialects,
+//     type-legal and not already drifted is GUARDED. PostgreSQL was not run.
 
 // ---------------------------------------------------------------------------
 // The comparator
@@ -3971,23 +4380,36 @@ function comparePair(
         // column — a finite non-integer number (`DEFAULT 1.5`) is stored as
         // written on SQLite and, on the documentation read, rounded at
         // scale zero on PostgreSQL (PostgreSQL was not run; see the helper
-        // block). It is named `non-integer-default:<value>` here, THIRD in
-        // the order — non-finite (above), then scale, then non-integer —
-        // and the `??` chain throws at most one reason, so a value is NEVER
-        // named twice. The three cannot coincide anyway (a non-finite
-        // number is excluded by the finite check, and a column declares
-        // either a numeric scale or an integer type, never both), but the
-        // chain states the order rather than relying on it.
+        // block). It is named `non-integer-default:<value>` here.
+        //
+        // Round 26, part 2 / R26.2: then the SQLITE side — a literal default on
+        // a ROWID ALIAS is named `rowid-alias-default:<canonicalLiteral>`
+        // (the helper block), whatever the pg column's type.
+        //
+        // THE ORDER THAT IS CLAIMED (Round 26, part 4 / R26.4 — no more):
+        //   - NON-FINITE IS NAMED FIRST (R25.11, above): a non-finite number
+        //     is also "not an integer", and each guard below refuses a
+        //     non-finite value itself;
+        //   - A VALUE IS NEVER NAMED TWICE: the `??` chain throws at most one
+        //     reason;
+        //   - non-integer BEFORE rowid-alias: a finite non-integer literal on
+        //     a rowid alias keeps `non-integer-default` — it sits on a pg
+        //     integer column, whose rounding the gate documented first;
+        //   - between SCALE and NON-INTEGER the order is IMMATERIAL and is not
+        //     claimed: no column is both a declared-scale `numeric` and an
+        //     integer SQL type. The two column sets are disjoint as
+        //     `getSQLType()` spells them (asserted in the R26.4 control).
         safeIdentity(() => {
           const reason =
             pgDefaultExceedsScaleReason(pg, pgDdl) ??
-            pgNonIntegerDefaultReason(pg, pg.default);
+            pgNonIntegerDefaultReason(pg, pg.default) ??
+            sqliteRowidAliasLiteralReason(lite, sqliteConfig, lite.default);
           if (reason !== undefined) throw new SqlIdentityError(reason);
           return pgDdl;
         });
         renderCtx = { table, surface: `default:${name}` };
-        // A computation that THREW (an Invalid Date's `toISOString()`) — or the
-        // R25.11 / R25.12 / R25.13 guards above — is a NAMED
+        // A computation that THREW (an Invalid Date's `toISOString()`) — or one
+        // of the R25.11 / R25.12 / R25.13 / R26.2 guards above — is a NAMED
         // `{ table, surface: 'defaultDdl:<column>', reason }` failure, never a
         // crash — and its placeholder must not compare EQUAL to another
         // placeholder: a failed computation on EITHER side is a drift too.
@@ -4019,28 +4441,59 @@ function comparePair(
       //
       // Round 25, part 7 / R25.13: the same bare number literal on a pg
       // INTEGER column (`.default(sql`1.5`)` on `pgInteger`) is read the
-      // same way and named `non-integer-default:<text>` under this surface,
-      // third in the same order — scale first, then non-integer (a
-      // non-finite SQL-template text is not a JS number literal of this
-      // branch at all). A column that is neither scaled nor integer-typed
-      // is still not examined.
+      // same way and named `non-integer-default:<text>` under this surface —
+      // in the order the literal branch claims, no more.
+      //
+      // Round 26, part 3 / R26.3 — THE SAME TEXT, PARENTHESIZED, AND EVERY
+      // NON-BARE ONE. The guards read the text with its REDUNDANT OUTER
+      // parentheses stripped (`stripOuterParens`): `.default(sql`(1.5)`)` is
+      // named exactly like `.default(sql`1.5`)`. A non-finite spelling is
+      // named first (`non-finite-default:<text>`, the text twin of R25.11);
+      // the scale and the non-integer guard then read the stripped text in
+      // either order (their column sets are disjoint, as in the literal
+      // branch); a text that is STILL not one bare number literal is named
+      // `non-bare-sql-default:<the rendered text>` — the gate cannot vouch
+      // for a cast, a function call, arithmetic or a quoted string. ONLY the
+      // text of a pg column that declares a scale or is an integer type is
+      // read; on every other column type a SQL default stays compared by the
+      // structural renderer alone.
+      //
+      // Round 26, part 2 / R26.2: then the SQLITE side, read on its own
+      // whatever the pg column's type — a SQL default on a ROWID ALIAS is
+      // named `rowid-alias-default:<bare text>`, and only when no pg guard
+      // named the text (never twice).
       const failuresBefore = renderFailures.length;
       renderCtx = { table, surface: `defaultExpr:${name}` };
       safeIdentity(() => {
         const scale = pgDeclaredNumericScale(pg);
         const integerColumn = pgIsIntegerColumn(pg);
-        if (scale === undefined && !integerColumn) return '';
-        // drizzle-kit's own branch (`bin.cjs:17022-17023`): a BRANDED `SQL`.
-        if (!safeIs(pg.default, SQL)) return '';
-        // The lexer ignores the whitespace around a token.
-        const text = pgKitSqlDefaultDdl(pg).trim();
-        const reason =
-          (scale === undefined
-            ? undefined
-            : defaultExceedsScaleReason(text, scale)) ??
-          pgNonIntegerTextReason(pg, text);
+        const alias = sqliteIsRowidAlias(lite, sqliteConfig);
+        // Neither a guarded pg column nor a rowid alias: not examined.
+        if (scale === undefined && !integerColumn && !alias) return '';
+        let reason: string | undefined;
+        if (scale !== undefined || integerColumn) {
+          // drizzle-kit's own branch (`bin.cjs:17022-17023`): a BRANDED `SQL`.
+          if (!safeIs(pg.default, SQL)) return '';
+          // The lexer ignores the whitespace around a token.
+          const text = pgKitSqlDefaultDdl(pg).trim();
+          const bare = stripOuterParens(text);
+          reason =
+            nonFiniteDefaultTextReason(bare) ??
+            (scale === undefined
+              ? undefined
+              : defaultExceedsScaleReason(bare, scale)) ??
+            pgNonIntegerTextReason(pg, bare) ??
+            nonBareSqlDefaultReason(bare, text);
+        }
+        if (reason === undefined && alias) {
+          reason = sqliteRowidAliasSqlReason(
+            lite,
+            sqliteConfig,
+            stripOuterParens(sqliteKitSqlDefaultDdl(lite).trim())
+          );
+        }
         if (reason !== undefined) throw new SqlIdentityError(reason);
-        return text;
+        return '';
       });
       renderCtx = { table, surface: `default:${name}` };
       const exprFailed = renderFailures.length !== failuresBefore;
@@ -15772,8 +16225,10 @@ describe('schema dialect parity round-25 number literal defaults beyond the pg n
 //           (`smallint` / `integer` / `bigint` / `smallserial` / `serial`
 //           / `bigserial`, read from `getSQLType()`), on the literal
 //           (`defaultDdl`) and bare-SQL-template (`defaultExpr`) surfaces.
-//           Composition order, never named twice: non-finite (R25.11),
-//           then scale (R25.12), then non-integer (here).
+//           Composition (corrected in Round 26, part 4 / R26.4): non-finite
+//           (R25.11) is named FIRST and a value is never named twice; between
+//           scale (R25.12) and non-integer (here) NO order is claimed — the
+//           two column sets are disjoint.
 //
 // PostgreSQL was not run: every PostgreSQL statement below is the
 // documentation read at the helper block, cited as read. Every SQLite
@@ -16081,11 +16536,23 @@ describe('schema dialect parity round-25 non-integer number literal defaults on 
     renderFailures.length = 0;
   });
 
-  it('R25.13: COMPOSITION — a value is named at most once, in the order non-finite, then scale, then non-integer', () => {
-    // (1) Non-finite FIRST: on an integer column a non-finite number is
-    // also "not an integer", but it keeps R25.11's reason alone.
+  it('R25.13: COMPOSITION — non-finite is named FIRST and a value is never named twice; between scale and non-integer NO order is claimed (the column sets are disjoint)', () => {
+    // Round 26, part 4 / R26.4 corrected this control. It claimed "the order
+    // non-finite, then scale, then non-integer", but no column is both a
+    // declared-scale numeric and an integer SQL type, so swapping the last two
+    // guards left every assertion below green. What IS provable is stated and
+    // tested here, and nothing is claimed about scale versus non-integer.
+    // (1) NON-FINITE FIRST: on an integer column a non-finite number is also
+    // "not an integer" (`Number.isInteger(NaN)` is false), and it keeps
+    // R25.11's reason alone — the guard itself refuses a non-finite value.
+    const intBuilder = builtPg(pgInteger('a'));
     for (const value of [NaN, Infinity, -Infinity]) {
       const spelling = String(value);
+      expect(Number.isInteger(value), spelling).toBe(false);
+      expect(
+        pgNonIntegerDefaultReason(intBuilder, value),
+        spelling
+      ).toBeUndefined();
       const { lines } = compare(
         () => pgInteger('a').default(value),
         () => sqliteInteger('a').default(value)
@@ -16097,8 +16564,23 @@ describe('schema dialect parity round-25 non-integer number literal defaults on 
         `[SCHEMA DRIFT] ${T}.a.defaultDdl: pg=${spelling} sqlite=${spelling}`,
       ]);
     }
-    // (2) Then SCALE: a non-integer beyond a declared scale keeps
-    // R25.12's reason alone (a scaled numeric is not an integer type).
+    // (2) The same on a SCALED column: R25.11's reason alone — a non-finite
+    // spelling is not a number literal, so the scale guard reads nothing.
+    for (const value of [NaN, Infinity, -Infinity]) {
+      const spelling = String(value);
+      compare(
+        () =>
+          pgNumeric('a', { precision: 10, scale: 6, mode: 'number' }).default(
+            value
+          ),
+        () => sqliteReal('a').default(value)
+      );
+      expect(printed(), spelling).toEqual([
+        `${T}.defaultDdl:a:non-finite-default:${spelling}`,
+      ]);
+    }
+    // (3) SCALE, on a scaled column: a non-integer beyond the declared scale
+    // keeps R25.12's reason alone.
     compare(
       () =>
         pgNumeric('a', { precision: 10, scale: 6, mode: 'number' }).default(
@@ -16109,19 +16591,56 @@ describe('schema dialect parity round-25 non-integer number literal defaults on 
     expect(printed()).toEqual([
       `${T}.defaultDdl:a:default-exceeds-scale:1.23456789`,
     ]);
-    // (3) Scale 0 (`numeric(10)`): `1.5` is named for the scale, NOT as a
+    // (4) Scale 0 (`numeric(10)`): `1.5` is named for the scale, NOT as a
     // non-integer — one failure, the scale's.
     compare(
       () => pgNumeric('a', { precision: 10, mode: 'number' }).default(1.5),
       () => sqliteReal('a').default(1.5)
     );
     expect(printed()).toEqual([`${T}.defaultDdl:a:default-exceeds-scale:1.5`]);
-    // (4) Then NON-INTEGER: on an integer column, its own reason alone.
+    // (5) NON-INTEGER, on an integer column: its own reason alone.
     compare(
       () => pgInteger('a').default(1.5),
       () => sqliteInteger('a').default(1.5)
     );
     expect(printed()).toEqual([`${T}.defaultDdl:a:non-integer-default:1.5`]);
+    // (6) WHY (3)-(5) PROVE NOTHING ABOUT THE ORDER of the last two: THE
+    // COLUMN SETS ARE DISJOINT, as `getSQLType()` spells them. No SQL type
+    // the scale guard reads is an integer type, and no integer type declares
+    // a scale — so no column can ever reach both guards.
+    const scaledBuilders: any[] = [
+      pgNumeric('a', { precision: 10, scale: 6 }),
+      pgNumeric('a', { precision: 10, scale: 6, mode: 'number' }),
+      pgNumeric('a', { precision: 10, scale: 6, mode: 'bigint' }),
+      pgNumeric('a', { precision: 10 }),
+      pgNumeric('a', { precision: 2, scale: -3 }),
+      pgDecimal('a', { precision: 10, scale: 6 }),
+      pgCustomType<{ data: number }>({ dataType: () => 'decimal(10, 6)' })('a'),
+    ];
+    for (const builder of scaledBuilders) {
+      const col = builtPg(builder);
+      expect(pgDeclaredNumericScale(col), col.getSQLType()).toBeDefined();
+      expect(pgIsIntegerColumn(col), col.getSQLType()).toBe(false);
+    }
+    for (const sqlType of PG_INTEGER_SQL_TYPES) {
+      expect(/^(?:numeric|decimal)\(/.test(sqlType), sqlType).toBe(false);
+    }
+    // And every integer SQL type declares no scale.
+    for (const [builder, sqlType] of [
+      [pgSmallint('a'), 'smallint'],
+      [pgInteger('a'), 'integer'],
+      [pgBigint('a', { mode: 'number' }), 'bigint'],
+      [pgBigint('a', { mode: 'bigint' }), 'bigint'],
+      [pgSerial('a'), 'serial'],
+      [pgSmallSerial('a'), 'smallserial'],
+      [pgBigSerial('a', { mode: 'number' }), 'bigserial'],
+      [pgBigSerial('a', { mode: 'bigint' }), 'bigserial'],
+    ] as const) {
+      const col = builtPg(builder);
+      expect(col.getSQLType(), sqlType).toBe(sqlType);
+      expect(pgIsIntegerColumn(col), sqlType).toBe(true);
+      expect(pgDeclaredNumericScale(col), sqlType).toBeUndefined();
+    }
     renderFailures.length = 0;
   });
 
@@ -16354,5 +16873,1519 @@ describe('schema dialect parity round-25 generator re-map to vite 8 (#192)', () 
     }
     // The helper itself fails closed on an unregistered name.
     expect(() => approvedGeneratorSource('no-such-generator')).toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ROUND 26 — DEFAULTS (#192 slice 1). Three blockers of the Round 25 review,
+// each closed as a CLASS here, plus the composition claim corrected:
+//
+//   R26.1  A default is SQL only when Drizzle BRANDS it SQL (`is(value, SQL)`),
+//          never by "has a `queryChunks` array". sol's counterexample — a
+//          `Date` carrying `queryChunks: []` on the LIVE `users.last_login_at`
+//          pair — is a LITERAL and is rejected under `.defaultDdl`.
+//   R26.2  A REAL default on an SQLite ROWID ALIAS is a NAMED failure: SQLite
+//          ignores the DEFAULT clause when the column is omitted.
+//   R26.3  A SQL default that is not a BARE number literal — once its
+//          redundant outer parentheses are stripped — is a NAMED failure on a
+//          pg column that declares a scale or is an integer type.
+//   R26.4  The composition claim: non-finite first, never twice, and NO order
+//          between scale and non-integer (the R25.13 composition control).
+//
+// PostgreSQL was not run anywhere in this block. The DDL texts and the stored
+// values cited in the helper blocks come from the installed tools
+// (drizzle-kit 0.31.11; SQLite 3.54.1 through better-sqlite3 13.2.0), read in
+// temporary probes that were removed before this commit.
+//
+// THE R26.1 SWEEP — every place in this file that decides what a value is by
+// a PROPERTY instead of the brand, with its direction and its disposition:
+//   SILENT (a wrong answer could HIDE a drift) — FIXED, by the brand:
+//     - `defaultShape` and `dbDefaultIdentity`, the two default sites: a
+//       literal carrying `queryChunks` was compared as SQL and the literal
+//       mirrors never ran (R26.1 below);
+//     - `isSubqueryChunk`: it read `_.brand === 'Subquery'`, so a plain object
+//       carrying it rendered as a real subquery while Drizzle binds such an
+//       object as a parameter (`sql.js:160` against `:187-190`) — now
+//       `safeIs(v, Subquery)`;
+//     - `indexColumnToken` / `uniqueColumnsToken`: they read `.name`, so a
+//       `SQL` carrying a `name` rendered as a COLUMN of that name while
+//       Drizzle and drizzle-kit emit an expression (`pg-core/indexes.js:13`,
+//       `bin.cjs:17164`, `:18683`) — a branded `SQL` is an expression now,
+//       whatever it carries.
+//   LOUD only (a false failure, never a hidden drift) — fixed the same way:
+//     - `generatedIdentity`: the same duck typing for `generated.as`; it
+//       reported a false drift (the sweep control below).
+//   LOUD only — LEFT and named, not reworked:
+//     - `formatSql`, the readable / reporting renderer ("never used for
+//       identity"): it feeds the readable pins only;
+//     - `renderSqlOld` and the test-local walkers of the Round 12 / Round 16
+//       controls: a deliberately lossy historical baseline, not the comparator;
+//     - the RECORDED DEFERRAL: the `instanceof` dispatch of `Name` /
+//       `StringChunk` / `SQL.Aliased` in `encodeNode`.
+//   NOT duck typing — left as is:
+//     - `typeof v.getSQL === 'function'` is Drizzle's OWN `isSQLWrapper`
+//       (`sql.js:11-13`), mirrored on purpose;
+//     - `canonicalChunks`, `renderSql` and the brand checks of `encodeNode`
+//       already use `safeIs`;
+//     - reading `.config`, `.columns` or `.name` off an entry `getTableConfig`
+//       has already typed (an index builder, a foreign key, a primary key, a
+//       column of the raw array) is a data read, not a kind decision;
+//     - REPORTED, not changed: `isAutoIncrement` reads the NOMINAL class name
+//       (`columnType.includes('Serial')`), the gate's type-signature
+//       convention. It is wrong only for a hand-written column class named
+//       `*Serial*` that is not a sequence column.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-26 defaults (#192)', () => {
+  const T = 'r26_defaults';
+  /** R19.7's naming — the string the live fail-closed control prints. */
+  const printed = (): string[] =>
+    renderFailures.map((f) => `${f.table}.${f.surface}:${f.reason}`);
+  /** A builder is not a column: build a real table to read a built column. */
+  const builtPg = (builder: any) =>
+    pgTableConfig(pgTable('r26_types', { a: builder })).columns[0] as any;
+  const builtLite = (builder: any) =>
+    sqliteTableConfig(sqliteTable('r26_types', { a: builder }))
+      .columns[0] as any;
+  /**
+   * The comparator with BOTH table objects, as R25.13 runs it. `pgExtra` /
+   * `liteExtra` add each table's extra config (indexes, checks, keys).
+   */
+  const compare = (
+    pgBuild: () => any,
+    liteBuild: () => any,
+    pgExtra: (t: any) => any = () => [],
+    liteExtra: (t: any) => any = pgExtra
+  ) => {
+    const pg = pgTable(T, { a: pgBuild() }, pgExtra);
+    const lite = sqliteTable(T, { a: liteBuild() }, liteExtra);
+    renderFailures.length = 0;
+    const drifts = comparePair(
+      T,
+      pgTableConfig(pg),
+      sqliteTableConfig(lite),
+      undefined,
+      pg,
+      lite
+    );
+    return {
+      drifts,
+      lines: drifts.map((d) => d.line),
+      pg: pgTableConfig(pg).columns[0] as any,
+      lite: sqliteTableConfig(lite).columns[0] as any,
+      liteConfig: sqliteTableConfig(lite),
+    };
+  };
+  /** No `KNOWN_DIFFERENCES` entry accounts for ANY line of the pair. */
+  const unmatchedByList = (drifts: Drift[]): string[] =>
+    drifts.flatMap((d) =>
+      KNOWN_DIFFERENCES.filter((k) => k.match(d)).map((k) => k.id)
+    );
+
+  // -------------------------------------------------------------------------
+  // R26.1 — the brand.
+  // -------------------------------------------------------------------------
+
+  it('R26.1: `is(value, SQL)` — what the brand answers (`drizzle-orm/entity.js:3-25`), and why every site goes through `safeIs`', () => {
+    // `:4-6` — anything that is not an object, and `null`: `false`.
+    for (const v of [null, undefined, 7, NaN, 'x', true, 10n, Symbol('s')]) {
+      expect(is(v, SQL), String(typeof v)).toBe(false);
+    }
+    // A function is not an object for `is`.
+    expect(is((() => 1) as any, SQL)).toBe(false);
+    // `:7-9` — `instanceof` first; `:15-24` — then the static `[entityKind]`
+    // up the prototype chain.
+    for (const v of [sql`1`, sql.empty(), new SQL([new StringChunk('7')])]) {
+      expect(is(v, SQL)).toBe(true);
+    }
+    // Not branded: literals a `.default()` accepts without a cast — the
+    // carriers of sol's counterexample among them.
+    for (const v of [
+      new Date(0),
+      Object.assign(new Date(0), { queryChunks: [] }),
+      [1],
+      Object.assign([1], { queryChunks: [] }),
+      { queryChunks: [] },
+      { queryChunks: [new StringChunk('1')] },
+      new String('x'),
+      new Number(7),
+      new Boolean(true),
+      { queryChunks: [], getSQL: () => sql`1` },
+    ]) {
+      expect(is(v, SQL)).toBe(false);
+    }
+    // `:15` — `Object.getPrototypeOf(value).constructor` THROWS on a
+    // prototype-less object; `safeIs` answers `false` instead, and `false` for
+    // every non-object.
+    expect(() => is(Object.create(null), SQL)).toThrow(TypeError);
+    expect(safeIs(Object.create(null), SQL)).toBe(false);
+    expect(safeIs(null, SQL)).toBe(false);
+    expect(safeIs(7, SQL)).toBe(false);
+    // The `null` default must stay a literal, and so must a prototype-less one.
+    expect(defaultShape({ default: null })).toBe('literal');
+    expect(dbDefaultIdentity({ default: null })).toBe('literal:null');
+    expect(defaultShape({ default: Object.create(null) })).toBe('literal');
+    expect(dbDefaultIdentity({ default: Object.create(null) })).toBe(
+      'literal:json:{}'
+    );
+  });
+
+  it("R26.1: sol's counterexample on the LIVE `users` pair — a `Date` carrying `queryChunks: []` is a LITERAL on both sides and is REJECTED under `users.last_login_at.defaultDdl`", () => {
+    // No `src/**` edit: the two LIVE `last_login_at` columns of `users` (pg
+    // `timestamp` with precision 3, sqlite `integer` in `timestamp_ms` mode)
+    // are given the EXACT default of the counterexample in place and restored
+    // in `finally` — the in-place technique of R25.2.
+    const pair = realPairs().get('users')!;
+    const pgCol = pgTableConfig(pair.pg).columns.find(
+      (c: any) => c.name === 'last_login_at'
+    ) as any;
+    const liteCol = sqliteTableConfig(pair.sqlite).columns.find(
+      (c: any) => c.name === 'last_login_at'
+    ) as any;
+    expect(pgCol).toBeDefined();
+    expect(liteCol).toBeDefined();
+    const saved = [pgCol.default, liteCol.default];
+    expect(saved).toEqual([undefined, undefined]);
+    // The live run: 41 schema drift lines, nothing failed to render.
+    renderFailures.length = 0;
+    const before = collectRealDrifts().map((d) => d.line);
+    expect(before).toHaveLength(41);
+    expect(renderFailures).toEqual([]);
+    const prefix = 'users.last_login_at';
+    const beforeColumn = before.filter((line) => line.includes(` ${prefix}.`));
+    const forged = (): Date => Object.assign(new Date(0), { queryChunks: [] });
+    try {
+      pgCol.default = forged();
+      liteCol.default = forged();
+      // (1) The property IS there, and the value is still a `Date` …
+      expect(Array.isArray(pgCol.default.queryChunks)).toBe(true);
+      expect(pgCol.default).toBeInstanceOf(Date);
+      expect(Array.isArray(liteCol.default.queryChunks)).toBe(true);
+      expect(liteCol.default).toBeInstanceOf(Date);
+      // (2) … and it is a LITERAL on both sides: the brand says so.
+      expect(safeIs(pgCol.default, SQL)).toBe(false);
+      expect(safeIs(liteCol.default, SQL)).toBe(false);
+      expect(defaultShape(pgCol)).toBe('literal');
+      expect(defaultShape(liteCol)).toBe('literal');
+      const identity = 'literal:json:"1970-01-01T00:00:00.000Z"';
+      expect(dbDefaultIdentity(pgCol)).toBe(identity);
+      expect(dbDefaultIdentity(liteCol)).toBe(identity);
+      expect(defaultGenerator(pgCol)).toBe(identity);
+      // (3) The two DDL texts, through the mirrors (`pgKitDefaultDdl`,
+      //     `sqliteKitDefaultDdl`) — and the SAME two texts the installed
+      //     tool writes for this declaration on each dialect: PostgreSQL
+      //     `DEFAULT '1970-01-01T00:00:00.000Z'`, SQLite
+      //     `DEFAULT '"1970-01-01T00:00:00.000Z"'` (read through `pushSchema`
+      //     and `pushSQLiteSchema`, drizzle-kit 0.31.11).
+      expect(pgKitDefaultDdl(pgCol)).toBe(`'1970-01-01T00:00:00.000Z'`);
+      expect(pgKitDefaultDdlComparable(pgCol)).toBe(
+        `'1970-01-01T00:00:00.000Z'`
+      );
+      expect(sqliteKitDefaultDdl(liteCol)).toBe(`'"1970-01-01T00:00:00.000Z"'`);
+      // (4) THE GATE: no shape drift, no JS-value drift, NO named failure —
+      //     the literal path is clean. The ONE new drift line is
+      //     `.defaultDdl`, carrying the two texts, and it is unmatched by
+      //     KNOWN_DIFFERENCES: the gate's `unmatched: 0` pin FAILS.
+      renderFailures.length = 0;
+      const after = collectRealDrifts();
+      expect(renderFailures).toEqual([]);
+      const hit = after.filter((d) => d.key === `${prefix}.defaultDdl`);
+      expect(hit.map((d) => d.line)).toEqual([
+        `[SCHEMA DRIFT] ${prefix}.defaultDdl: pg='1970-01-01T00:00:00.000Z' sqlite='"1970-01-01T00:00:00.000Z"'`,
+      ]);
+      expect(
+        after.map((d) => d.line).filter((line) => line.includes(` ${prefix}.`))
+      ).toEqual([...beforeColumn, hit[0].line]);
+      expect(
+        KNOWN_DIFFERENCES.filter((k) => k.match(hit[0])).map((k) => k.id)
+      ).toEqual([]);
+      // Every other line is byte-identical.
+      expect(after.map((d) => d.line).filter((l) => l !== hit[0].line)).toEqual(
+        before
+      );
+    } finally {
+      pgCol.default = saved[0];
+      liteCol.default = saved[1];
+      renderFailures.length = 0;
+    }
+    // After the restore the live drift list is byte-identical (41 lines) and
+    // nothing fails.
+    expect(collectRealDrifts().map((d) => d.line)).toEqual(before);
+    expect(renderFailures).toEqual([]);
+  });
+
+  it('R26.1: every literal kind that can carry a property is `literal`, with the SAME canonical token with or without `queryChunks: []`; a real `sql` default is still `sqlExpr`; an object Drizzle does not brand is `literal`', () => {
+    // Each carrier beside the SAME value without the property.
+    const rows: ReadonlyArray<
+      [label: string, plain: () => unknown, forged: () => unknown]
+    > = [
+      [
+        'a string wrapper',
+        () => new String('x'),
+        () => Object.assign(new String('x'), { queryChunks: [] }),
+      ],
+      [
+        'a number wrapper',
+        () => new Number(7),
+        () => Object.assign(new Number(7), { queryChunks: [] }),
+      ],
+      [
+        'a boolean wrapper',
+        () => new Boolean(true),
+        () => Object.assign(new Boolean(true), { queryChunks: [] }),
+      ],
+      [
+        'an array',
+        () => [1, 2],
+        () => Object.assign([1, 2], { queryChunks: [] }),
+      ],
+      [
+        'a Date',
+        () => new Date(0),
+        () => Object.assign(new Date(0), { queryChunks: [] }),
+      ],
+    ];
+    for (const [label, plain, forged] of rows) {
+      const carrier = forged();
+      // The property IS an array — the old duck typing said `sqlExpr`.
+      expect(Array.isArray((carrier as any).queryChunks), label).toBe(true);
+      expect(is(carrier, SQL), label).toBe(false);
+      expect(defaultShape({ default: carrier }), label).toBe('literal');
+      // The SAME token as the plain value, on both sites and in the facets.
+      const token = dbDefaultIdentity({ default: plain() });
+      expect(token.startsWith('literal:'), label).toBe(true);
+      expect(dbDefaultIdentity({ default: carrier }), label).toBe(token);
+      expect(defaultGenerator({ default: carrier }), label).toBe(token);
+      expect(defaultFacets({ default: carrier }), label).toEqual({
+        db: token,
+        app: 'none',
+      });
+    }
+    // A plain object: the property is part of its JSON, so the carrier is its
+    // own token — a literal all the same.
+    const object = { a: 1, queryChunks: [] };
+    expect(defaultShape({ default: object })).toBe('literal');
+    expect(dbDefaultIdentity({ default: object })).toBe(
+      'literal:json:{"a":1,"queryChunks":[]}'
+    );
+    // Objects Drizzle does not brand: literals, whatever they carry.
+    for (const v of [
+      {},
+      { queryChunks: [] },
+      { queryChunks: [new StringChunk('1')] },
+      { queryChunks: [], getSQL: () => sql`length(token_hash)` },
+    ]) {
+      expect(is(v, SQL)).toBe(false);
+      expect(defaultShape({ default: v })).toBe('literal');
+      expect(dbDefaultIdentity({ default: v }).startsWith('literal:')).toBe(
+        true
+      );
+    }
+    // A real `sql` default: still `sqlExpr`, on both sites.
+    for (const v of [sql`now()`, sql`1`, sql.empty(), new SQL([])]) {
+      expect(defaultShape({ default: v })).toBe('sqlExpr');
+      expect(dbDefaultIdentity({ default: v }).startsWith('sqlExpr:')).toBe(
+        true
+      );
+    }
+    expect(dbDefaultIdentity({ default: sql`1` })).toBe('sqlExpr:q:t:1:1');
+    // Through the comparator: a carrier on a text pair is a LITERAL on both
+    // sides, and the two mirrors then write two texts — the REJECTED path.
+    // (The texts are the mirrors' and the tool's, read through `pushSchema`
+    // and `pushSQLiteSchema`: pg interpolates the wrapper, `x`; sqlite
+    // writes its JSON, `'"x"'`.)
+    const carrier = (): any =>
+      Object.assign(new String('x'), { queryChunks: [] }) as any;
+    const { lines, pg, lite } = compare(
+      () => pgText('a').default(carrier()),
+      () => sqliteText('a').default(carrier())
+    );
+    expect(defaultShape(pg)).toBe('literal');
+    expect(defaultShape(lite)).toBe('literal');
+    expect(pgKitDefaultDdl(pg)).toBe('x');
+    expect(sqliteKitDefaultDdl(lite)).toBe(`'"x"'`);
+    expect(lines).toEqual([
+      `[SCHEMA DRIFT] ${T}.a.defaultDdl: pg=x sqlite='"x"'`,
+    ]);
+    expect(renderFailures).toEqual([]);
+    renderFailures.length = 0;
+  });
+
+  it('R26.1 sweep: `generated.as` is SQL by the brand too — a literal carrying `queryChunks` beside the same literal is NO drift (the duck typing reported a false one)', () => {
+    // drizzle-kit's own test is the brand, on both dialects (`is(generated.as,
+    // SQL)`, `bin.cjs:16981` and `:18607`).
+    for (const [label, plain] of [
+      ['a Date', () => new Date(0)],
+      ['an array', () => [1]],
+    ] as const) {
+      const { lines, pg, lite } = compare(
+        () => pgText('a').generatedAlwaysAs(plain() as any),
+        () =>
+          sqliteText('a').generatedAlwaysAs(
+            Object.assign(plain(), { queryChunks: [] }) as any,
+            { mode: 'stored' }
+          )
+      );
+      expect(generatedIdentity(pg), label).toBe(generatedIdentity(lite));
+      expect(generatedIdentity(pg), label).toMatch(/^expr:literal:/);
+      expect(lines, label).toEqual([]);
+      expect(renderFailures, label).toEqual([]);
+    }
+    // A real `sql` is still a SQL expression.
+    const real = compare(
+      () => pgText('a').generatedAlwaysAs(sql`'x'`),
+      () => sqliteText('a').generatedAlwaysAs(sql`'x'`, { mode: 'stored' })
+    );
+    expect(generatedIdentity(real.pg)).toBe(
+      "expr:sqlExpr:q:t:3:'x';type:always;mode:stored"
+    );
+    expect(real.lines).toEqual([]);
+    expect(renderFailures).toEqual([]);
+    renderFailures.length = 0;
+  });
+
+  it('R26.1 sweep: a plain object carrying `_.brand: "Subquery"` is NOT a Subquery — it no longer renders like a real one', () => {
+    const real = new Subquery(sql`select 1`, {}, 's', false, []);
+    const forged = {
+      _: {
+        brand: 'Subquery',
+        sql: sql`select 1`,
+        selectedFields: {},
+        alias: 's',
+        isWith: false,
+        usedTables: [],
+      },
+    };
+    expect(is(forged, Subquery)).toBe(false);
+    expect(isSubqueryChunk(real)).toBe(true);
+    expect(isSubqueryChunk(forged)).toBe(false);
+    expect(forged._.brand).toBe('Subquery');
+    // A real one still renders as its `u` node …
+    expect(renderSql(real).startsWith('q:u:')).toBe(true);
+    // … and the forged one FAILS CLOSED: it is neither a `Subquery` nor a
+    // wrapper — what Drizzle binds as a parameter (`sql.js:187-190`) — so it
+    // can never share the real one's identity.
+    expect(() => renderSql(forged)).toThrow(SqlIdentityError);
+    // Through the comparator: a CHECK holding the forged object on one side
+    // and the real `Subquery` on the other is a NAMED failure plus a drift.
+    // The two used to render EQUAL: no drift, no failure.
+    const pg = pgTable(T, { a: pgText('a') }, (t) => [
+      pgCheck('c', sql`${forged} = 1`),
+    ]);
+    const lite = sqliteTable(T, { a: sqliteText('a') }, (t) => [
+      sqliteCheck('c', sql`${real} = 1`),
+    ]);
+    const compared = comparePair(
+      T,
+      pgTableConfig(pg),
+      sqliteTableConfig(lite),
+      undefined,
+      pg,
+      lite
+    );
+    expect(renderFailures).toEqual([
+      { table: T, surface: 'check', reason: 'unsupported' },
+    ]);
+    expect(printed()).toEqual([`${T}.check:unsupported`]);
+    // Two members that no longer compare equal: the pg one carries the
+    // non-comparable placeholder, the sqlite one the real `u` identity.
+    // (`checkKeys` records the pg failure again while it renders; the
+    // failures the comparator recorded were asserted above.)
+    renderFailures.length = 0;
+    const pgMembers = [...checkKeys(pgTableConfig(pg))];
+    const liteMembers = [...checkKeys(sqliteTableConfig(lite))];
+    expect([...compared].map((d) => d.line).sort()).toEqual(
+      [
+        makeDrift(T, 'check', pgMembers[0], 'present', '<missing>'),
+        makeDrift(T, 'check', liteMembers[0], '<missing>', 'present'),
+      ]
+        .map((d) => d.line)
+        .sort()
+    );
+    expect(pgMembers[0]).toContain('<render-failed:unsupported>');
+    expect(liteMembers[0]).toContain('q:u:');
+    renderFailures.length = 0;
+  });
+
+  it('R26.1 sweep: an index member that is a BRANDED `SQL` is an EXPRESSION even when it carries a `name`', () => {
+    const lite = sqliteTable(T, { a: sqliteText('a') });
+    const named = Object.assign(sql`lower(${lite.a})`, { name: 'a' });
+    expect(is(named, SQL)).toBe(true);
+    expect(named.name).toBe('a');
+    // The token is the expression's, not the column's.
+    const expression = frameParts('expr', safeRender(named));
+    expect(indexColumnToken(named)).toBe(expression);
+    expect(indexColumnToken(named)).not.toBe(indexColumnToken(lite.a));
+    expect(uniqueColumnsToken([named])).toBe(expression);
+    // A plain column and an expression WITHOUT the property are unchanged.
+    expect(indexColumnToken(lite.a)).toBe(
+      frameParts('a', 'asc=default', 'nulls=default', 'opclass=default')
+    );
+    // Through the comparator: an index on the column beside the SAME
+    // expression index — equal with or without the carried `name` …
+    const indexPair = (pgMember: (t: any) => any) => {
+      const pg = pgTable(T, { a: pgText('a') }, (t) => [
+        pgIndex('i').on(pgMember(t)),
+      ]);
+      const sq = sqliteTable(T, { a: sqliteText('a') }, (t) => [
+        sqliteIndex('i').on(sql`lower(${t.a})`),
+      ]);
+      renderFailures.length = 0;
+      return comparePair(
+        T,
+        pgTableConfig(pg),
+        sqliteTableConfig(sq),
+        undefined,
+        pg,
+        sq
+      );
+    };
+    expect(indexPair((t) => sql`lower(${t.a})`)).toEqual([]);
+    expect(renderFailures).toEqual([]);
+    expect(
+      indexPair((t) => Object.assign(sql`lower(${t.a})`, { name: 'a' }))
+    ).toEqual([]);
+    expect(renderFailures).toEqual([]);
+    // … and an expression index whose `SQL` carries `name: 'a'` on one side,
+    // beside a plain COLUMN index on the other, is a DRIFT under `index`. It
+    // used to compare EQUAL: Drizzle and drizzle-kit emit the expression.
+    const pg = pgTable(T, { a: pgText('a') }, (t) => [
+      pgIndex('i').on(Object.assign(sql`lower(${t.a})`, { name: 'a' }) as any),
+    ]);
+    const sqLite = sqliteTable(T, { a: sqliteText('a') }, (t) => [
+      sqliteIndex('i').on(t.a),
+    ]);
+    renderFailures.length = 0;
+    const drifts = comparePair(
+      T,
+      pgTableConfig(pg),
+      sqliteTableConfig(sqLite),
+      undefined,
+      pg,
+      sqLite
+    );
+    const pgSet = nonUniqueIndexes(pgTableConfig(pg));
+    const liteSet = nonUniqueIndexes(sqliteTableConfig(sqLite));
+    expect(pgSet.size).toBe(1);
+    expect(liteSet.size).toBe(1);
+    expect([...pgSet][0]).not.toBe([...liteSet][0]);
+    expect(drifts.map((d) => d.key)).toEqual(
+      [
+        makeDrift(T, 'index', [...pgSet][0], 'present', '<missing>'),
+        makeDrift(T, 'index', [...liteSet][0], '<missing>', 'present'),
+      ]
+        .sort((x, y) => (x.key < y.key ? -1 : 1))
+        .map((d) => d.key)
+    );
+    // The two members: the same expression on both sides when the `SQL` does
+    // not carry the property (above, no drift); here a column on one side and
+    // an expression on the other.
+    expect([...liteSet][0]).toContain(frameParts('a', 'asc=default'));
+    expect(renderFailures).toEqual([]);
+    renderFailures.length = 0;
+  });
+
+  // -------------------------------------------------------------------------
+  // R26.2 — a REAL default on an SQLite rowid alias.
+  // -------------------------------------------------------------------------
+
+  it('R26.2: `sqliteIsRowidAlias` — the three conditions, as the DDL spells them', () => {
+    /** A sqlite column built in a real table, with that table's config. */
+    const build = (builder: any, extra?: (t: any) => any) => {
+      const table = sqliteTable(
+        'r26_alias',
+        { a: builder, b: sqliteText('b') },
+        extra
+      );
+      const config = sqliteTableConfig(table);
+      return { col: config.columns[0] as any, config };
+    };
+    // (1) The declared type is EXACTLY `INTEGER` — the DDL type text
+    //     (`getSQLType()`), whatever the column's class or mode.
+    for (const builder of [
+      sqliteInteger('a'),
+      sqliteInteger('a', { mode: 'boolean' }),
+      sqliteInteger('a', { mode: 'timestamp_ms' }),
+      sqliteCustomType<{ data: number }>({ dataType: () => 'INTEGER' })('a'),
+    ]) {
+      const key = build(builder.primaryKey());
+      expect(key.col.getSQLType().toLowerCase()).toBe('integer');
+      expect(sqliteIsRowidAlias(key.col, key.config)).toBe(true);
+    }
+    //     NOT `int`, `bigint`, `numeric`, `real` or `text`: each is a primary
+    //     key below, none is an alias.
+    for (const builder of [
+      sqliteCustomType<{ data: number }>({ dataType: () => 'int' })('a'),
+      sqliteCustomType<{ data: number }>({ dataType: () => 'bigint' })('a'),
+      sqliteNumeric('a'),
+      sqliteReal('a'),
+      sqliteText('a'),
+    ]) {
+      const key = build(builder.primaryKey());
+      expect(key.col.primary).toBe(true);
+      expect(
+        sqliteIsRowidAlias(key.col, key.config),
+        key.col.getSQLType()
+      ).toBe(false);
+    }
+    // (3) A single-column PRIMARY KEY: the column's own flag …
+    const flagged = build(sqliteInteger('a').primaryKey());
+    expect(flagged.col.primary).toBe(true);
+    expect(sqliteIsRowidAlias(flagged.col, flagged.config)).toBe(true);
+    //     … with `AUTOINCREMENT` (still an alias) …
+    const auto = build(sqliteInteger('a').primaryKey({ autoIncrement: true }));
+    expect(auto.col.autoIncrement).toBe(true);
+    expect(sqliteIsRowidAlias(auto.col, auto.config)).toBe(true);
+    //     … or the ONE table-level key that names it alone — the column's own
+    //     flag is false there; drizzle-kit prints both as `PRIMARY KEY`
+    //     (`bin.cjs:18749-18765`).
+    const tableLevel = build(sqliteInteger('a'), (t) => [
+      sqlitePrimaryKey({ columns: [t.a] }),
+    ]);
+    expect(tableLevel.col.primary).toBe(false);
+    expect(tableLevel.config.primaryKeys).toHaveLength(1);
+    expect(tableLevel.config.primaryKeys[0].columns[0]).toBe(tableLevel.col);
+    expect(sqliteIsRowidAlias(tableLevel.col, tableLevel.config)).toBe(true);
+    // NOT an alias: no primary key at all …
+    const plain = build(sqliteInteger('a'));
+    expect(plain.col.primary).toBe(false);
+    expect(sqliteIsRowidAlias(plain.col, plain.config)).toBe(false);
+    //     … or a composite key, whatever a column's own flag says.
+    const composite = build(sqliteInteger('a').primaryKey(), (t) => [
+      sqlitePrimaryKey({ columns: [t.a, t.b] }),
+    ]);
+    expect(composite.col.primary).toBe(true);
+    expect(sqliteIsRowidAlias(composite.col, composite.config)).toBe(false);
+    // (4) `WITHOUT ROWID` and `INTEGER PRIMARY KEY DESC` are not declarable by
+    //     Drizzle — read, see the helper block: nothing is left to read here.
+  });
+
+  /** One pair whose sqlite column is a rowid alias carrying a REAL default. */
+  interface AliasRow {
+    label: string;
+    pg: () => any;
+    lite: () => any;
+    pgExtra?: (t: any) => any;
+    liteExtra?: (t: any) => any;
+    /** The ONE named failure expected. */
+    reason: string;
+  }
+
+  /**
+   * Run one row of the table: EXACTLY its named failure plus the `.defaultDdl`
+   * drift carrying the two mirror texts — computed, never typed — and nothing
+   * else. Every pair below is an allowed type pair, so the default is the
+   * pair's only difference.
+   */
+  const verifyAlias = (row: AliasRow): void => {
+    const { drifts, lines, pg, lite, liteConfig } = compare(
+      row.pg,
+      row.lite,
+      row.pgExtra,
+      row.liteExtra
+    );
+    const label = row.label;
+    // THE BLIND SPOT — everything the gate looked at is EQUAL: the shape and
+    // the canonical JS value …
+    expect(defaultShape(pg), label).toBe('literal');
+    expect(defaultShape(lite), label).toBe('literal');
+    expect(dbDefaultIdentity(pg), label).toBe(dbDefaultIdentity(lite));
+    // … on a column that IS a rowid alias and carries a REAL default.
+    expect(sqliteIsRowidAlias(lite, liteConfig), label).toBe(true);
+    expect(lite.default, label).not.toBeUndefined();
+    const ddl = makeDrift(
+      T,
+      'a.defaultDdl',
+      '',
+      pgKitDefaultDdlComparable(pg),
+      sqliteKitDefaultDdl(lite)
+    ).line;
+    expect(lines, label).toEqual([ddl]);
+    expect(renderFailures, label).toEqual([
+      { table: T, surface: 'defaultDdl:a', reason: row.reason },
+    ]);
+    expect(printed(), label).toEqual([`${T}.defaultDdl:a:${row.reason}`]);
+    expect(unmatchedByList(drifts), label).toEqual([]);
+    renderFailures.length = 0;
+  };
+
+  // REJECTED — a literal default of each kind on a rowid alias.
+  const aliasRows: ReadonlyArray<AliasRow> = [
+    {
+      label: "the number `7` on an integer primary key (sol's counterexample)",
+      pg: () => pgInteger('a').primaryKey().default(7),
+      lite: () => sqliteInteger('a').primaryKey().default(7),
+      reason: 'rowid-alias-default:number:7',
+    },
+    {
+      // The two texts are the mirrors' (`2` and `2`): the tool itself cannot
+      // write a bigint default at all — it throws `Do not know how to
+      // serialize a BigInt` on both dialects (D28).
+      label: 'the bigint `2n` on an integer primary key (cast)',
+      pg: () =>
+        pgInteger('a')
+          .primaryKey()
+          .default(2n as any),
+      lite: () =>
+        sqliteInteger('a')
+          .primaryKey()
+          .default(2n as any),
+      reason: 'rowid-alias-default:bigint:2',
+    },
+    {
+      label: "the string `'7'` on an integer primary key",
+      pg: () =>
+        pgInteger('a')
+          .primaryKey()
+          .default('7' as any),
+      lite: () =>
+        sqliteInteger('a')
+          .primaryKey()
+          .default('7' as any),
+      reason: 'rowid-alias-default:string:7',
+    },
+    {
+      label: '`false` on a boolean-mode key',
+      pg: () => pgBoolean('a').primaryKey().default(false),
+      lite: () =>
+        sqliteInteger('a', { mode: 'boolean' }).primaryKey().default(false),
+      reason: 'rowid-alias-default:boolean:false',
+    },
+    {
+      label: 'a `Date` on a millisecond-timestamp key',
+      pg: () =>
+        pgTimestamp('a', { precision: 3 }).primaryKey().default(new Date(0)),
+      lite: () =>
+        sqliteInteger('a', { mode: 'timestamp_ms' })
+          .primaryKey()
+          .default(new Date(0)),
+      reason: 'rowid-alias-default:json:"1970-01-01T00:00:00.000Z"',
+    },
+    {
+      label: 'the array `[1]` on an integer primary key (cast)',
+      pg: () =>
+        pgInteger('a')
+          .primaryKey()
+          .default([1] as any),
+      lite: () =>
+        sqliteInteger('a')
+          .primaryKey()
+          .default([1] as any),
+      reason: 'rowid-alias-default:json:[1]',
+    },
+    {
+      label: 'the plain object `{ a: 1 }` on an integer primary key (cast)',
+      pg: () =>
+        pgInteger('a')
+          .primaryKey()
+          .default({ a: 1 } as any),
+      lite: () =>
+        sqliteInteger('a')
+          .primaryKey()
+          .default({ a: 1 } as any),
+      reason: 'rowid-alias-default:json:{"a":1}',
+    },
+    {
+      label: 'an explicit `null` on an integer primary key (cast)',
+      pg: () =>
+        pgInteger('a')
+          .primaryKey()
+          .default(null as any),
+      lite: () =>
+        sqliteInteger('a')
+          .primaryKey()
+          .default(null as any),
+      reason: 'rowid-alias-default:null',
+    },
+    {
+      label: '`7` on an `AUTOINCREMENT` key beside a pg `serial`',
+      pg: () => pgSerial('a').primaryKey().default(7),
+      lite: () =>
+        sqliteInteger('a').primaryKey({ autoIncrement: true }).default(7),
+      reason: 'rowid-alias-default:number:7',
+    },
+    {
+      label: '`7` under a table-level single-column primary key',
+      pg: () => pgInteger('a').default(7),
+      lite: () => sqliteInteger('a').default(7),
+      pgExtra: (t) => [pgPrimaryKey({ columns: [t.a] })],
+      liteExtra: (t) => [sqlitePrimaryKey({ columns: [t.a] })],
+      reason: 'rowid-alias-default:number:7',
+    },
+  ];
+  for (const row of aliasRows) {
+    it(`R26.2: REJECTED — ${row.label}`, () => {
+      verifyAlias(row);
+    });
+  }
+
+  it("R26.2: the tool's own DDL for the first row — `integer PRIMARY KEY DEFAULT 7 NOT NULL` on both dialects is what the two mirrors write", () => {
+    // Read through the installed tool (see the helper block): SQLite
+    // `` `community_id` integer PRIMARY KEY DEFAULT 7 NOT NULL ``, PostgreSQL
+    // `` "community_id" integer PRIMARY KEY DEFAULT 7 NOT NULL `` — the text
+    // after `DEFAULT` is `7` on both.
+    const { pg, lite } = compare(
+      () => pgInteger('community_id').primaryKey().default(7),
+      () => sqliteInteger('community_id').primaryKey().default(7)
+    );
+    expect([pg.getSQLType(), pg.primary, pg.notNull]).toEqual([
+      'integer',
+      true,
+      true,
+    ]);
+    expect([lite.getSQLType(), lite.primary, lite.notNull]).toEqual([
+      'integer',
+      true,
+      true,
+    ]);
+    expect(pgKitDefaultDdl(pg)).toBe('7');
+    expect(sqliteKitDefaultDdl(lite)).toBe('7');
+  });
+
+  it('R26.2: NOT REJECTED — a rowid alias with NO real default (the D3 artifact), and keys that are not rowid aliases', () => {
+    const negatives: ReadonlyArray<{
+      label: string;
+      pg: () => any;
+      lite: () => any;
+      alias: boolean;
+    }> = [
+      {
+        label: 'an integer primary key with NO real default',
+        pg: () => pgInteger('a').primaryKey(),
+        lite: () => sqliteInteger('a').primaryKey(),
+        alias: true,
+      },
+      {
+        label: 'the same key with `AUTOINCREMENT`',
+        pg: () => pgSerial('a').primaryKey(),
+        lite: () => sqliteInteger('a').primaryKey({ autoIncrement: true }),
+        alias: true,
+      },
+      {
+        label: 'a key declared `int` (not `INTEGER`) with `.default(7)`',
+        pg: () => pgInteger('a').primaryKey().default(7),
+        lite: () =>
+          sqliteCustomType<{ data: number }>({ dataType: () => 'int' })('a')
+            .primaryKey()
+            .default(7),
+        alias: false,
+      },
+      {
+        label: "a `text` primary key with `.default('7')`",
+        pg: () => pgText('a').primaryKey().default('7'),
+        lite: () => sqliteText('a').primaryKey().default('7'),
+        alias: false,
+      },
+      {
+        label: 'a json-mode `text` primary key with `.default([1])`',
+        pg: () => pgJsonb('a').primaryKey().default([1]),
+        lite: () => sqliteText('a', { mode: 'json' }).primaryKey().default([1]),
+        alias: false,
+      },
+      {
+        label: 'a `real` primary key with `.default(1.5)`',
+        pg: () => pgDoublePrecision('a').primaryKey().default(1.5),
+        lite: () => sqliteReal('a').primaryKey().default(1.5),
+        alias: false,
+      },
+      {
+        label: 'a NON-primary `integer` column with `.default(7)`',
+        pg: () => pgInteger('a').default(7),
+        lite: () => sqliteInteger('a').default(7),
+        alias: false,
+      },
+    ];
+    for (const row of negatives) {
+      const { drifts, lines, lite, liteConfig } = compare(row.pg, row.lite);
+      expect(sqliteIsRowidAlias(lite, liteConfig), row.label).toBe(row.alias);
+      expect(renderFailures, row.label).toEqual([]);
+      // Nothing on any default surface. What is left is the pair's own type
+      // line (the `int` key is not an allowed pair), and it is unmatched.
+      expect(
+        lines.filter((line) => line.includes('.default')),
+        row.label
+      ).toEqual([]);
+      expect(
+        lines.filter((line) => !line.includes('.typeSig')),
+        row.label
+      ).toEqual([]);
+      expect(unmatchedByList(drifts), row.label).toEqual([]);
+      renderFailures.length = 0;
+    }
+    // A column of a COMPOSITE key is no rowid alias, whatever its own flag
+    // says: the pair reports nothing at all.
+    const pg = pgTable(
+      T,
+      { a: pgInteger('a').default(7), b: pgText('b') },
+      (t) => [pgPrimaryKey({ columns: [t.a, t.b] })]
+    );
+    const lite = sqliteTable(
+      T,
+      { a: sqliteInteger('a').default(7), b: sqliteText('b') },
+      (t) => [sqlitePrimaryKey({ columns: [t.a, t.b] })]
+    );
+    const liteConfig = sqliteTableConfig(lite);
+    const liteCol = liteConfig.columns[0] as any;
+    expect(sqliteIsRowidAlias(liteCol, liteConfig)).toBe(false);
+    renderFailures.length = 0;
+    expect(
+      comparePair(T, pgTableConfig(pg), liteConfig, undefined, pg, lite)
+    ).toEqual([]);
+    expect(renderFailures).toEqual([]);
+    // THE D3 ARTIFACT ITSELF: `hasDefault === true` with `default ===
+    // undefined` is `none`, and gives nothing.
+    const artifact = compare(
+      () => pgInteger('a').primaryKey(),
+      () => sqliteInteger('a').primaryKey()
+    );
+    expect(artifact.lite.hasDefault).toBe(true);
+    expect(artifact.lite.default).toBeUndefined();
+    expect(defaultShape(artifact.lite)).toBe('none');
+    expect(artifact.lines).toEqual([]);
+    expect(renderFailures).toEqual([]);
+    renderFailures.length = 0;
+  });
+
+  it('R26.2: COMPOSITION — on a rowid alias a value an earlier guard names keeps THAT reason; a value is never named twice', () => {
+    const rows: ReadonlyArray<[value: number, reason: string]> = [
+      [7, 'rowid-alias-default:number:7'],
+      [1.5, 'non-integer-default:1.5'],
+      [-1.5, 'non-integer-default:-1.5'],
+      [NaN, 'non-finite-default:NaN'],
+      [Infinity, 'non-finite-default:Infinity'],
+      [-Infinity, 'non-finite-default:-Infinity'],
+    ];
+    for (const [value, reason] of rows) {
+      const { lines } = compare(
+        () => pgInteger('a').primaryKey().default(value),
+        () => sqliteInteger('a').primaryKey().default(value)
+      );
+      // ONE named failure: non-finite first, then non-integer, and only then
+      // the rowid alias.
+      expect(renderFailures, String(value)).toEqual([
+        { table: T, surface: 'defaultDdl:a', reason },
+      ]);
+      expect(lines, String(value)).toEqual([
+        `[SCHEMA DRIFT] ${T}.a.defaultDdl: pg=${value} sqlite=${value}`,
+      ]);
+    }
+    renderFailures.length = 0;
+  });
+
+  it('R26.2: the SQL-template twin — a SQL default on a rowid alias is `rowid-alias-default:<bare text>` under `defaultExpr`, named after the pg guards (never twice)', () => {
+    // The clause is ignored just the same (run; see the helper block).
+    const intKey = () => pgInteger('a').primaryKey();
+    const liteKey = () => sqliteInteger('a').primaryKey();
+    const exprLine = (pg: any, lite: any): string =>
+      `[SCHEMA DRIFT] ${T}.a.defaultExpr: pg=db=${dbDefaultIdentity(pg)};app=none sqlite=db=${dbDefaultIdentity(lite)};app=none`;
+    const rows: ReadonlyArray<[label: string, text: string, reason: string]> = [
+      ['`.default(sql`7`)`', '7', 'rowid-alias-default:7'],
+      [
+        '`.default(sql`(7)`)` — the same constant in parentheses',
+        '(7)',
+        'rowid-alias-default:7',
+      ],
+      ['`.default(sql` 7 `)`', ' 7 ', 'rowid-alias-default:7'],
+      ['`.default(sql`-2`)`', '-2', 'rowid-alias-default:-2'],
+      // NEVER TWICE — a text the pg guards name keeps THEIR reason.
+      [
+        '`.default(sql`(1.5)`)` — non-integer, not rowid-alias',
+        '(1.5)',
+        'non-integer-default:1.5',
+      ],
+      [
+        '`.default(sql`Infinity`)` — non-finite, not rowid-alias',
+        'Infinity',
+        'non-finite-default:Infinity',
+      ],
+      [
+        '`.default(sql`(NaN)`)` — non-finite, in parentheses',
+        '(NaN)',
+        'non-finite-default:NaN',
+      ],
+      [
+        '`.default(sql`CAST(1.5 AS integer)`)` — non-bare, not rowid-alias',
+        'CAST(1.5 AS integer)',
+        'non-bare-sql-default:CAST(1.5 AS integer)',
+      ],
+    ];
+    for (const [label, text, reason] of rows) {
+      const { lines, pg, lite } = compare(
+        () => intKey().default(sql.raw(text)),
+        () => liteKey().default(sql.raw(text))
+      );
+      expect(defaultShape(pg), label).toBe('sqlExpr');
+      expect(defaultShape(lite), label).toBe('sqlExpr');
+      expect(renderFailures, label).toEqual([
+        { table: T, surface: 'defaultExpr:a', reason },
+      ]);
+      expect(lines, label).toEqual([exprLine(pg, lite)]);
+    }
+    // The pg column need not be one the pg guards protect: on a
+    // millisecond-timestamp key `.defaultNow()` on both sides, only the
+    // alias is named — with the SQLITE text, its parentheses stripped.
+    const now = compare(
+      () => pgTimestamp('a', { precision: 3 }).primaryKey().defaultNow(),
+      () =>
+        sqliteInteger('a', { mode: 'timestamp_ms' }).primaryKey().defaultNow()
+    );
+    expect(renderFailures).toEqual([
+      {
+        table: T,
+        surface: 'defaultExpr:a',
+        reason:
+          "rowid-alias-default:cast((julianday('now') - 2440587.5)*86400000 as integer)",
+      },
+    ]);
+    expect(now.lines).toEqual([exprLine(now.pg, now.lite)]);
+    renderFailures.length = 0;
+  });
+
+  it("R26.2: LIVE — the 19 sqlite rowid aliases carry no real default (41 drift lines, 0 named failures); sol's `.default(7)` on the live `community_map_configs` pair is fatal through R19.7", () => {
+    // (1) WHICH live sqlite columns are rowid aliases: the four keys of D3
+    // (no autoIncrement) and the fifteen `id` keys of D5 — and no other.
+    const plain: string[] = [];
+    const autoIncrement: string[] = [];
+    const withDefault: string[] = [];
+    for (const [base, { sqlite }] of realPairs()) {
+      const config = sqliteTableConfig(sqlite);
+      for (const c of config.columns as any[]) {
+        if (!sqliteIsRowidAlias(c, config)) continue;
+        (c.autoIncrement === true ? autoIncrement : plain).push(
+          `${base}.${c.name}`
+        );
+        if (c.default !== undefined) withDefault.push(`${base}.${c.name}`);
+      }
+    }
+    expect(plain.sort()).toEqual([
+      'communityArchiveCustody.community_id',
+      'communityMapConfigs.community_id',
+      'communityStewards.community_id',
+      'installationBootstrap.id',
+    ]);
+    expect(autoIncrement.sort()).toEqual([
+      'attachments.id',
+      'auditEntries.id',
+      'claimTokens.id',
+      'communities.id',
+      'exportTokens.id',
+      'externalMediaLinks.id',
+      'importManifests.id',
+      'loginCodes.id',
+      'places.id',
+      'speakers.id',
+      'stories.id',
+      'storyPlaces.id',
+      'storySpeakers.id',
+      'themes.id',
+      'users.id',
+    ]);
+    expect(withDefault).toEqual([]);
+    // (2) The live run: 41 schema drift lines, nothing failed to render.
+    renderFailures.length = 0;
+    const before = collectRealDrifts().map((d) => d.line);
+    expect(before).toHaveLength(41);
+    expect(renderFailures).toEqual([]);
+    // (3) No `src/**` edit: the two LIVE `community_id` declarations of
+    // `community_map_configs` (pg `integer` primary key, sqlite `integer`
+    // primary key) are given `.default(7)` in place and restored in `finally`.
+    const pair = realPairs().get('communityMapConfigs')!;
+    const pgCol = pgTableConfig(pair.pg).columns.find(
+      (c: any) => c.name === 'community_id'
+    ) as any;
+    const liteCol = sqliteTableConfig(pair.sqlite).columns.find(
+      (c: any) => c.name === 'community_id'
+    ) as any;
+    expect(pgCol).toBeDefined();
+    expect(liteCol).toBeDefined();
+    expect([pgCol.getSQLType(), liteCol.getSQLType()]).toEqual([
+      'integer',
+      'integer',
+    ]);
+    expect(sqliteIsRowidAlias(liteCol, sqliteTableConfig(pair.sqlite))).toBe(
+      true
+    );
+    const saved = [pgCol.default, liteCol.default];
+    expect(saved).toEqual([undefined, undefined]);
+    // The artifact of D3: the key already reports `hasDefault === true`.
+    expect(liteCol.hasDefault).toBe(true);
+    const key = 'communityMapConfigs.community_id.defaultDdl';
+    try {
+      pgCol.default = 7;
+      liteCol.default = 7;
+      renderFailures.length = 0;
+      const after = collectRealDrifts();
+      // NAMED, under the exact string R19.7 fails with.
+      expect(renderFailures).toEqual([
+        {
+          table: 'communityMapConfigs',
+          surface: 'defaultDdl:community_id',
+          reason: 'rowid-alias-default:number:7',
+        },
+      ]);
+      expect(printed()).toEqual([
+        'communityMapConfigs.defaultDdl:community_id:rowid-alias-default:number:7',
+      ]);
+      // The ONE new drift line — EQUAL texts — that the `unmatched: 0` pin
+      // fails with; every other line is byte-identical.
+      const hit = after.filter((d) => d.key === key);
+      expect(hit.map((d) => d.line)).toEqual([
+        '[SCHEMA DRIFT] communityMapConfigs.community_id.defaultDdl: pg=7 sqlite=7',
+      ]);
+      expect(
+        KNOWN_DIFFERENCES.filter((k) => k.match(hit[0])).map((k) => k.id)
+      ).toEqual([]);
+      expect(after.map((d) => d.line).filter((l) => l !== hit[0].line)).toEqual(
+        before
+      );
+    } finally {
+      pgCol.default = saved[0];
+      liteCol.default = saved[1];
+      renderFailures.length = 0;
+    }
+    // After the restore the live drift list is byte-identical (41 lines) and
+    // nothing fails.
+    expect(collectRealDrifts().map((d) => d.line)).toEqual(before);
+    expect(renderFailures).toEqual([]);
+  });
+
+  // -------------------------------------------------------------------------
+  // R26.3 — a SQL default that is not a bare number literal.
+  // -------------------------------------------------------------------------
+
+  it('R26.3: `stripOuterParens` removes REDUNDANT OUTER parentheses — balanced, repeated — and nothing else; the two reasons read the stripped text', () => {
+    const rows: ReadonlyArray<[text: string, bare: string]> = [
+      // Redundant outer parentheses, once …
+      ['(1.5)', '1.5'],
+      ['(Infinity)', 'Infinity'],
+      ['( CAST(1.5 AS integer) )', 'CAST(1.5 AS integer)'],
+      // … repeatedly …
+      ['((1.5))', '1.5'],
+      ['(((7)))', '7'],
+      // … with the whitespace the lexer ignores.
+      ['( 1.5 )', '1.5'],
+      [' (1.5) ', '1.5'],
+      ['( ( 1.5 ) )', '1.5'],
+      ['1.5', '1.5'],
+      [' 1.5 ', '1.5'],
+      // NOT redundant: the first `(` does not close at the very end.
+      ['(1.5) + (2.5)', '(1.5) + (2.5)'],
+      ['(1) * (2)', '(1) * (2)'],
+      ['(1.5))', '(1.5))'],
+      ['((1.5)', '((1.5)'],
+      ['(()', '(()'],
+      // Degenerate and quoted: left alone, or stripped to what is still not a literal.
+      ['(', '('],
+      [')', ')'],
+      ['()', ''],
+      ["('(1.5)')", "'(1.5)'"],
+    ];
+    for (const [text, bare] of rows) {
+      expect(stripOuterParens(text), JSON.stringify(text)).toBe(bare);
+    }
+    // The non-finite reason: the three spellings `String(value)` gives, and
+    // nothing else.
+    const spellings: ReadonlyArray<[text: string, reason: string | undefined]> =
+      [
+        ['NaN', 'non-finite-default:NaN'],
+        ['Infinity', 'non-finite-default:Infinity'],
+        ['-Infinity', 'non-finite-default:-Infinity'],
+        ['+Infinity', undefined],
+        ['nan', undefined],
+        ['inf', undefined],
+        ['1e999', undefined],
+        ['1.5', undefined],
+        ['', undefined],
+      ];
+    for (const [text, reason] of spellings) {
+      expect(nonFiniteDefaultTextReason(text), text).toBe(reason);
+    }
+    // The non-bare reason: exactly what the ONE matcher does not accept as a
+    // bare number literal, carrying the text AS RENDERED.
+    const bare: ReadonlyArray<
+      [bare: string, text: string, reason: string | undefined]
+    > = [
+      ['1.5', '1.5', undefined],
+      ['2e3', '( 2e3 )', undefined],
+      ['+1.5', '(+1.5)', undefined],
+      [
+        'CAST(1.5 AS integer)',
+        '(CAST(1.5 AS integer))',
+        'non-bare-sql-default:(CAST(1.5 AS integer))',
+      ],
+      ["'1.5'", "'1.5'", "non-bare-sql-default:'1.5'"],
+      ['', '()', 'non-bare-sql-default:()'],
+      ['1_000', '1_000', 'non-bare-sql-default:1_000'],
+      ['null', 'null', 'non-bare-sql-default:null'],
+    ];
+    for (const [bareText, text, reason] of bare) {
+      expect(nonBareSqlDefaultReason(bareText, text), text).toBe(reason);
+    }
+  });
+
+  /** One pair carrying the SAME SQL-template default on both sides. */
+  interface SqlRow {
+    label: string;
+    /** The template's text (a template of text only — `sql.raw(text)`). */
+    text: string;
+    pg: () => any;
+    lite: () => any;
+    /** The ONE named failure expected (`null` for none). */
+    reason: string | null;
+    /** The pair's own drift lines apart from the `.defaultExpr` one. */
+    own: string[];
+  }
+
+  /** Run one row: EXACTLY its named failure, plus the `.defaultExpr` drift that carries it. */
+  const verifySql = (row: SqlRow): void => {
+    const { drifts, lines, pg, lite } = compare(
+      () => row.pg().default(sql.raw(row.text)),
+      () => row.lite().default(sql.raw(row.text))
+    );
+    const label = `${row.label} [${row.text}]`;
+    // THE BLIND SPOT — the two STRUCTURED identities …
+    expect(defaultShape(pg), label).toBe('sqlExpr');
+    expect(defaultShape(lite), label).toBe('sqlExpr');
+    expect(dbDefaultIdentity(pg), label).toBe(dbDefaultIdentity(lite));
+    // … and the text drizzle-kit writes for each side are EQUAL.
+    expect(pgKitSqlDefaultDdl(pg).trim(), label).toBe(row.text.trim());
+    expect(sqliteKitSqlDefaultDdl(lite).trim(), label).toBe(row.text.trim());
+    const expr = `[SCHEMA DRIFT] ${T}.a.defaultExpr: pg=db=${dbDefaultIdentity(pg)};app=none sqlite=db=${dbDefaultIdentity(lite)};app=none`;
+    expect([...lines].sort(), label).toEqual(
+      [...row.own, ...(row.reason === null ? [] : [expr])].sort()
+    );
+    expect(renderFailures, label).toEqual(
+      row.reason === null
+        ? []
+        : [{ table: T, surface: 'defaultExpr:a', reason: row.reason }]
+    );
+    expect(printed(), label).toEqual(
+      row.reason === null ? [] : [`${T}.defaultExpr:a:${row.reason}`]
+    );
+    expect(unmatchedByList(drifts), label).toEqual([]);
+    renderFailures.length = 0;
+  };
+
+  const pgInt = () => pgInteger('a');
+  const liteInt = () => sqliteInteger('a');
+  const pgScaled = () =>
+    pgNumeric('a', { precision: 10, scale: 6, mode: 'number' });
+  const liteReal = () => sqliteReal('a');
+  /** The pair's own `.typeSig` line: no numeric pair is allowed outside `themes`. */
+  const SCALED_OWN = [
+    `[SCHEMA DRIFT] ${T}.a.typeSig: pg=PgNumericNumber:numeric(10,6) sqlite=SQLiteReal`,
+  ];
+  const NB = 'non-bare-sql-default:';
+
+  // REJECTED — a SQL-template default on a pg INTEGER column (left) or a
+  // scaled `numeric(10, 6)` (right).
+  const sqlRejected: SqlRow[] = [
+    // sol's counterexample and its spellings.
+    {
+      label: '`.default(sql`(1.5)`)` on pg integer',
+      text: '(1.5)',
+      pg: pgInt,
+      lite: liteInt,
+      reason: 'non-integer-default:1.5',
+      own: [],
+    },
+    {
+      label: '`.default(sql`((1.5))`)` — twice',
+      text: '((1.5))',
+      pg: pgInt,
+      lite: liteInt,
+      reason: 'non-integer-default:1.5',
+      own: [],
+    },
+    {
+      label: '`.default(sql`( 1.5 )`)` — the whitespace the lexer ignores',
+      text: '( 1.5 )',
+      pg: pgInt,
+      lite: liteInt,
+      reason: 'non-integer-default:1.5',
+      own: [],
+    },
+    {
+      label: '`.default(sql`(+1.5)`)` — a leading sign is a unary operator',
+      text: '(+1.5)',
+      pg: pgInt,
+      lite: liteInt,
+      reason: 'non-integer-default:+1.5',
+      own: [],
+    },
+    {
+      label: '`.default(sql`(1.5) `)` — trailing whitespace',
+      text: '(1.5) ',
+      pg: pgInt,
+      lite: liteInt,
+      reason: 'non-integer-default:1.5',
+      own: [],
+    },
+    {
+      label: '`.default(sql`(1.23456789)`)` on pg numeric(10, 6)',
+      text: '(1.23456789)',
+      pg: pgScaled,
+      lite: liteReal,
+      reason: 'default-exceeds-scale:1.23456789',
+      own: SCALED_OWN,
+    },
+    {
+      label: '`.default(sql`((1.23456789))`)` on pg numeric(10, 6)',
+      text: '((1.23456789))',
+      pg: pgScaled,
+      lite: liteReal,
+      reason: 'default-exceeds-scale:1.23456789',
+      own: SCALED_OWN,
+    },
+    {
+      label: '`.default(sql`(1e-7)`)` on pg numeric(10, 6)',
+      text: '(1e-7)',
+      pg: pgScaled,
+      lite: liteReal,
+      reason: 'default-exceeds-scale:1e-7',
+      own: SCALED_OWN,
+    },
+    // A NON-FINITE spelling — bare or parenthesized — keeps R25.11's reason.
+    {
+      label: '`.default(sql`Infinity`)` on pg integer',
+      text: 'Infinity',
+      pg: pgInt,
+      lite: liteInt,
+      reason: 'non-finite-default:Infinity',
+      own: [],
+    },
+    {
+      label: '`.default(sql`(Infinity)`)` on pg integer',
+      text: '(Infinity)',
+      pg: pgInt,
+      lite: liteInt,
+      reason: 'non-finite-default:Infinity',
+      own: [],
+    },
+    {
+      label: '`.default(sql`((NaN))`)` on pg integer',
+      text: '((NaN))',
+      pg: pgInt,
+      lite: liteInt,
+      reason: 'non-finite-default:NaN',
+      own: [],
+    },
+    {
+      label: '`.default(sql`(-Infinity)`)` on pg integer',
+      text: '(-Infinity)',
+      pg: pgInt,
+      lite: liteInt,
+      reason: 'non-finite-default:-Infinity',
+      own: [],
+    },
+    {
+      label: '`.default(sql`(Infinity)`)` on pg numeric(10, 6)',
+      text: '(Infinity)',
+      pg: pgScaled,
+      lite: liteReal,
+      reason: 'non-finite-default:Infinity',
+      own: SCALED_OWN,
+    },
+  ];
+  // NOT A BARE NUMBER LITERAL — a cast, a function call, arithmetic, a quoted
+  // string, `null`, a digit-group underscore, a parenthesized expression that
+  // is not one literal.
+  const nonBareTexts: ReadonlyArray<string> = [
+    'CAST(1.5 AS integer)',
+    '(CAST(1.5 AS integer))',
+    '1.5::integer',
+    '1 + 0.5',
+    '(1 + 0.5)',
+    'round(1.5)',
+    '(round(1.5))',
+    "'1.5'",
+    'null',
+    '(1.5) + (2.5)',
+    '1_000',
+    'nan',
+    '+Infinity',
+    '1.5e',
+  ];
+  for (const text of nonBareTexts) {
+    for (const [side, pg, lite, own] of [
+      ['pg integer', pgInt, liteInt, []],
+      ['pg numeric(10, 6)', pgScaled, liteReal, SCALED_OWN],
+    ] as const) {
+      sqlRejected.push({
+        label: `a NON-BARE SQL default on ${side}`,
+        text,
+        pg,
+        lite,
+        reason: `${NB}${text}`,
+        own: [...own],
+      });
+    }
+  }
+  for (const row of sqlRejected) {
+    it(`R26.3: REJECTED — ${row.label}`, () => {
+      verifySql(row);
+    });
+  }
+
+  // UNTOUCHED — a bare number literal that the guards have no reason to name.
+  const sqlUntouched: ReadonlyArray<SqlRow> = [
+    ['(2)', '(2.0)', '((2e3))', '( 2 )', '(+2)', '(-2)'].map((text) => ({
+      label: 'a parenthesized INTEGER-VALUED literal on pg integer',
+      text,
+      pg: pgInt,
+      lite: liteInt,
+      reason: null,
+      own: [],
+    })),
+    ['(1.5)', '(1.234567)', '(1.5000000)'].map((text) => ({
+      label: 'a parenthesized literal WITHIN the scale on pg numeric(10, 6)',
+      text,
+      pg: pgScaled,
+      lite: liteReal,
+      reason: null,
+      own: SCALED_OWN,
+    })),
+  ].flat();
+  for (const row of sqlUntouched) {
+    it(`R26.3: UNTOUCHED — ${row.label}`, () => {
+      verifySql(row);
+    });
+  }
+
+  it('R26.3: a BOUND PARAMETER on a pg integer column has no text to read — drizzle-kit refuses it, and the gate NAMES the refusal `unsupported` (as it already did on a scaled column, R25.12)', () => {
+    // There is NO rendered text to carry, so this is not `non-bare-sql-default`
+    // (D30 (i)).
+    const { lines, pg, lite } = compare(
+      () => pgInteger('a').default(sql`${1.5}`),
+      () => sqliteInteger('a').default(sql`${1.5}`)
+    );
+    expect(renderFailures).toEqual([
+      { table: T, surface: 'defaultExpr:a', reason: 'unsupported' },
+    ]);
+    expect(lines).toEqual([
+      `[SCHEMA DRIFT] ${T}.a.defaultExpr: pg=db=${dbDefaultIdentity(pg)};app=none sqlite=db=${dbDefaultIdentity(lite)};app=none`,
+    ]);
+    expect(dbDefaultIdentity(pg)).toBe('sqlExpr:q:n:3:1.5');
+    renderFailures.length = 0;
+  });
+
+  it('R26.3: the SAME expressions on a TEXT column (and on `double precision`) give nothing from this guard — there is no number literal to protect', () => {
+    const texts = [
+      '(1.5)',
+      '((1.5))',
+      'Infinity',
+      '(Infinity)',
+      'CAST(1.5 AS integer)',
+      '1 + 0.5',
+      '(round(1.5))',
+      "'1.5'",
+      'null',
+    ];
+    for (const [label, pg, lite] of [
+      ['pg text', () => pgText('a'), () => sqliteText('a')],
+      [
+        'pg double precision',
+        () => pgDoublePrecision('a'),
+        () => sqliteReal('a'),
+      ],
+    ] as const) {
+      for (const text of texts) {
+        const { lines } = compare(
+          () => pg().default(sql.raw(text)),
+          () => lite().default(sql.raw(text))
+        );
+        expect(renderFailures, `${label} [${text}]`).toEqual([]);
+        expect(lines, `${label} [${text}]`).toEqual([]);
+      }
+    }
+    // A bound parameter on a text column is not examined either: the SQL
+    // default stays compared by the structural renderer alone (unchanged).
+    const bound = compare(
+      () => pgText('a').default(sql`${'x'}`),
+      () => sqliteText('a').default(sql`${'x'}`)
+    );
+    expect(renderFailures).toEqual([]);
+    expect(bound.lines).toEqual([]);
+    renderFailures.length = 0;
+  });
+
+  it("R26.3: LIVE — no live pg integer-type or scaled column has a SQL default (41 drift lines, 0 named failures); sol's `.default(sql`(1.5)`)` on the live `stories.community_id` pair is fatal through R19.7", () => {
+    // (1) WHICH live pg columns the SQL-template guards protect, and that
+    // none of them carries a SQL default.
+    const guarded: string[] = [];
+    const withSqlDefault: string[] = [];
+    for (const [base, { pg }] of realPairs()) {
+      for (const c of pgTableConfig(pg).columns as any[]) {
+        if (!pgIsIntegerColumn(c) && pgDeclaredNumericScale(c) === undefined)
+          continue;
+        guarded.push(`${base}.${c.name}`);
+        if (safeIs(c.default, SQL)) withSqlDefault.push(`${base}.${c.name}`);
+      }
+    }
+    expect(withSqlDefault).toEqual([]);
+    // The six scaled columns of R25.12 are among them.
+    expect(
+      guarded.filter((key) => THEMES_COORDINATE_COLUMNS.has(`${key}.typeSig`))
+    ).toHaveLength(THEMES_COORDINATE_COLUMNS.size);
+    // (2) The live run: 41 schema drift lines, nothing failed to render.
+    renderFailures.length = 0;
+    const before = collectRealDrifts().map((d) => d.line);
+    expect(before).toHaveLength(41);
+    expect(renderFailures).toEqual([]);
+    // (3) No `src/**` edit: the two LIVE `community_id` columns of `stories`
+    // (pg `integer`, sqlite `integer`, neither a primary key) are given
+    // sol's EXACT default in place and restored in `finally`.
+    const pair = realPairs().get('stories')!;
+    const pgCol = pgTableConfig(pair.pg).columns.find(
+      (c: any) => c.name === 'community_id'
+    ) as any;
+    const liteCol = sqliteTableConfig(pair.sqlite).columns.find(
+      (c: any) => c.name === 'community_id'
+    ) as any;
+    expect([pgCol.getSQLType(), liteCol.getSQLType()]).toEqual([
+      'integer',
+      'integer',
+    ]);
+    expect(sqliteIsRowidAlias(liteCol, sqliteTableConfig(pair.sqlite))).toBe(
+      false
+    );
+    const saved = [pgCol.default, liteCol.default];
+    expect(saved).toEqual([undefined, undefined]);
+    const key = 'stories.community_id.defaultExpr';
+    try {
+      pgCol.default = sql`(1.5)`;
+      liteCol.default = sql`(1.5)`;
+      renderFailures.length = 0;
+      const after = collectRealDrifts();
+      // EXACTLY one named failure — the bare-literal reason, as if the
+      // parentheses were not there — under the string R19.7 fails with.
+      expect(renderFailures).toEqual([
+        {
+          table: 'stories',
+          surface: 'defaultExpr:community_id',
+          reason: 'non-integer-default:1.5',
+        },
+      ]);
+      expect(printed()).toEqual([
+        'stories.defaultExpr:community_id:non-integer-default:1.5',
+      ]);
+      // … plus the `.defaultExpr` drift carrying the two EQUAL identities;
+      // every other line is byte-identical.
+      const hit = after.filter((d) => d.key === key);
+      expect(hit.map((d) => d.line)).toEqual([
+        `[SCHEMA DRIFT] ${key}: pg=db=${dbDefaultIdentity(pgCol)};app=none sqlite=db=${dbDefaultIdentity(liteCol)};app=none`,
+      ]);
+      expect(
+        KNOWN_DIFFERENCES.filter((k) => k.match(hit[0])).map((k) => k.id)
+      ).toEqual([]);
+      expect(after.map((d) => d.line).filter((l) => l !== hit[0].line)).toEqual(
+        before
+      );
+    } finally {
+      pgCol.default = saved[0];
+      liteCol.default = saved[1];
+      renderFailures.length = 0;
+    }
+    expect(collectRealDrifts().map((d) => d.line)).toEqual(before);
+    expect(renderFailures).toEqual([]);
   });
 });

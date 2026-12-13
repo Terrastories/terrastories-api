@@ -236,7 +236,7 @@ jobs:
           done
       - name: Upload restore drill reports
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: restore-drill-reports
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
@@ -272,7 +272,7 @@ jobs:
         # Publish the report for diagnosis even when the gate fails; a
         # missing report fails this upload instead of passing silently.
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: persona-qa-report
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
@@ -343,7 +343,7 @@ jobs:
         # fails; a missing report fails this upload instead of passing
         # silently.
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: persona-qa-report-postgres
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
@@ -385,7 +385,7 @@ jobs:
         # Publish the report for diagnosis even when the gate fails; a
         # missing report fails this upload instead of passing silently.
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: persona-qa-report-workers
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}

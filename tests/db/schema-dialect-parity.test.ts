@@ -178,6 +178,7 @@ import {
   pgSchema,
   PgRole,
   PgTable,
+  PgDialect,
   isPgEnum,
   pgEnum,
 } from 'drizzle-orm/pg-core';
@@ -1706,15 +1707,18 @@ function columnNames(config: any): string[] {
  * name is silently collapsed by every last-write-wins map keyed by SQL name
  * (the comparator's `pgCols`/`sqliteCols`/`jsKeyByName` and the two
  * membership pins), so it must be rejected BEFORE any such map is built.
- * One raw-array check covers the JS-property duplicate too: `getTableConfig`
- * returns `Object.values(table[Table.Symbol.Columns])` on both dialects
- * (`node_modules/drizzle-orm/pg-core/utils.js`, `sqlite-core/utils.js`), and
- * `Symbol.Columns` is `Object.fromEntries` over the declared JS properties
- * (`pg-core/table.js:43`, `sqlite-core/table.js:31`) — every JS-property
- * column appears exactly once in the raw array, and the extra-config
- * builder only adds indexes/checks/FKs/policies over those same columns.
+ * One raw-array check covers the JS-property duplicate too (verified against
+ * the installed drizzle-orm 0.45.4, Round 25 part 2): `getTableConfig` returns
+ * `Object.values(table[Table.Symbol.Columns])` on both dialects
+ * (`pg-core/utils.js:16`, `sqlite-core/utils.js:13`) — the SAME object
+ * `getTableColumns` returns (`drizzle-orm/utils.js:108-110`), so the raw array
+ * has exactly one entry per JS property. `Symbol.Columns` is `Object.fromEntries`
+ * over the declared JS properties, keyed by that property
+ * (`pg-core/table.js:25-33`, assigned at `:43`; `sqlite-core/table.js:21-29`,
+ * assigned at `:31`), and the extra-config builder only appends
+ * indexes/checks/FKs/policies over those same columns — never a column.
  */
-function duplicateColumnNames(columns: any[]): string[] {
+function duplicateColumnNames(columns: any[] | undefined): string[] {
   const seen = new Set<string>();
   const dups = new Set<string>();
   for (const c of columns ?? []) {
@@ -1724,6 +1728,51 @@ function duplicateColumnNames(columns: any[]): string[] {
     else seen.add(n);
   }
   return [...dups].sort();
+}
+
+/**
+ * The PIN-SIDE counterpart of the comparator's NAMED failure (Round 25, §4 /
+ * R25.4 step 4). The membership pins build their OWN last-write-wins
+ * `<sql name> -> column` map over the pg raw array and enumerate the sqlite
+ * array, so a duplicate there would silently keep ONE of the two columns and
+ * the pin could change without a word. THROW an `Error` naming the dialect,
+ * the table and the duplicated columns — never build a collapsed map. A clean
+ * array is a no-op, so every live result is unchanged.
+ */
+function assertUniqueColumnNames(
+  dialect: 'pg' | 'sqlite',
+  table: string,
+  columns: any[] | undefined
+): void {
+  const dups = duplicateColumnNames(columns);
+  if (dups.length > 0) {
+    throw new Error(
+      `duplicate-column-name:${dups.join(',')} (${dialect} table ${table}): a name-keyed column map must never be built from a collapsed array`
+    );
+  }
+}
+
+/**
+ * A `Map` that REFUSES a repeated key (Round 25, §4 / R25.5 sweep). `new
+ * Map(entries)` and a `set()` loop are LAST-WRITE-WINS, so a pin-diff map would
+ * silently keep only the LAST entry for a repeated `<table>.<column>` key — an
+ * earlier DIFFERING entry would vanish and the diff would report nothing.
+ * THROW instead, naming the list and the key. Every live list already has
+ * unique keys (the observed lists come from the guarded membership functions),
+ * so no live result changes.
+ */
+function uniqueKeyMap<V>(
+  what: string,
+  entries: Iterable<[string, V]>
+): Map<string, V> {
+  const out = new Map<string, V>();
+  for (const [key, value] of entries) {
+    if (out.has(key)) {
+      throw new Error(`duplicate ${what} key: ${key}`);
+    }
+    out.set(key, value);
+  }
+  return out;
 }
 
 // `asc` / `nulls` live in the index column's `indexConfig` (pg:
@@ -2606,6 +2655,34 @@ function comparePair(
     drifts.push(makeDrift(table, 'rls', '', String(pgRls), String(liteRls)));
   }
 
+  // DUPLICATE PHYSICAL COLUMN NAMES (Round 25, §4 / R25.4 — sol's blocker 2).
+  // Every map below is keyed by SQL name and is LAST-WRITE-WINS, so two JS
+  // properties declaring the same SQL name (`lastLoginAtShadow:
+  // pgText('last_login_at')` right before `lastLoginAt`) collapse into ONE
+  // entry BEFORE anything is compared, while Drizzle's insert builder still
+  // emits one identifier per insertable JS property
+  // (`pg-core/dialect.js:359-362`) — every insert on that table then names the
+  // column twice. Each dialect is checked on its OWN raw array, and BOTH are
+  // checked before anything is returned, so a both-sided duplicate is reported
+  // once per dialect. ONE raw-array check also covers the JS-property map
+  // below: the raw array IS `Object.values(getTableColumns(table))` (see
+  // `duplicateColumnNames`). The failure is NAMED — R19.7 prints it as
+  // `<table>.columns:duplicate-column-name:<name>[,<name>…]` — and the pair is
+  // REJECTED: no map is ever built from a rejected array.
+  const pgDups = duplicateColumnNames(pgConfig.columns);
+  const liteDups = duplicateColumnNames(sqliteConfig.columns);
+  if (pgDups.length > 0 || liteDups.length > 0) {
+    renderCtx = { table, surface: 'columns' };
+    for (const dups of [pgDups, liteDups]) {
+      if (dups.length === 0) continue;
+      const reason = `duplicate-column-name:${dups.join(',')}`;
+      safeIdentity(() => {
+        throw new SqlIdentityError(reason);
+      });
+    }
+    return drifts;
+  }
+
   const pgCols = new Map<string, any>(
     pgConfig.columns.map((c: any) => [c.name, c])
   );
@@ -3038,24 +3115,43 @@ function liveForeignTargetOffenders(
  * table and a sqlite table that share a SQL name are NOT duplicates of each
  * other (they are the two halves of a pair). Returns one `<dialect>.<name>`
  * entry per duplicated (dialect, name), sorted; the live census asserts [].
+ *
+ * Two refinements made while wiring it (Round 25 part 2):
+ *   - DISTINCT OBJECTS ONLY: the same table object exported twice
+ *     (`export const users = usersPg`) is ONE table, so a source that lists one
+ *     object twice is not a duplicate.
+ *   - The pg SQL name is SCHEMA-QUALIFIED: `pgSchema('audit').table('files')`
+ *     and `public.files` are two names and two `CREATE TABLE`s, not one. The
+ *     key is FRAMED so no `(schema, name)` pair can collide with another (the
+ *     R23.11 rule for `getTableUniqueName`). SQLite has no schemas.
  */
 function liveDuplicateTableNameOffenders(
   tables: Iterable<unknown> = collectSchemaTables()
 ): string[] {
   const seen = new Set<string>();
   const dups = new Set<string>();
-  for (const t of tables) {
+  for (const t of new Set(tables)) {
     const dialect = safeIs(t, PgTable)
       ? 'pg'
       : safeIs(t, SQLiteTable)
         ? 'sqlite'
         : null;
     if (dialect === null) continue;
-    const key = `${dialect}.${getTableName(t as any)}`;
+    const schema =
+      dialect === 'pg'
+        ? String((t as any)[(Table as any).Symbol.Schema] ?? 'public')
+        : '';
+    const key = frameParts(dialect, schema, getTableName(t as any));
     if (seen.has(key)) dups.add(key);
     else seen.add(key);
   }
-  return [...dups].sort();
+  return [...dups].sort().map((key) => {
+    const [dialect, schema, name] = unframeParts(key);
+    // The default pg schema prints as the bare name (the kept format).
+    return schema === '' || schema === 'public'
+      ? `${dialect}.${name}`
+      : `${dialect}.${schema}.${name}`;
+  });
 }
 
 /**
@@ -3216,6 +3312,10 @@ function liveNullsOrderingOffenders(
       continue;
     }
     const tableName = cfg.name;
+    // Round 25, §4 / R25.4: `colByName` is name-keyed and last-write-wins.
+    // Refuse a duplicate physical name rather than read the NULLABILITY of the
+    // wrong column.
+    assertUniqueColumnNames('pg', tableName, cfg.columns);
     const colByName = new Map<string, any>(
       (cfg.columns as any[]).map((c: any) => [c.name, c])
     );
@@ -3858,11 +3958,20 @@ const EXPECTED_TYPE_PAIR_MEMBERSHIP: string[] = [
  * `${pgSig} <=> ${liteSig}|<tableBase>.<sqlColumnName>`, sorted. Kept as a
  * separate function (not inlined into the assertion) so the controls below can
  * reuse it and so the diff path is exercised independently of the pin.
+ *
+ * Round 25, §4 / R25.4 step 4: `pairs` defaults to today's source (the way
+ * `liveAppGeneratorBehaviourOffenders(tables = …)` does) so a control can inject
+ * a duplicate. A duplicate physical name on EITHER dialect throws BEFORE the
+ * last-write-wins map is built — a pin must never silently shrink.
  */
-function observedTypePairMembership(): string[] {
+function observedTypePairMembership(
+  pairs: Map<string, { pg: any; sqlite: any }> = realPairs()
+): string[] {
   const out: string[] = [];
-  for (const [base, { pg, sqlite }] of realPairs()) {
+  for (const [base, { pg, sqlite }] of pairs) {
     if (!pg || !sqlite) continue;
+    assertUniqueColumnNames('pg', base, pgTableConfig(pg).columns);
+    assertUniqueColumnNames('sqlite', base, sqliteTableConfig(sqlite).columns);
     const pgCols = new Map<string, any>(
       pgTableConfig(pg).columns.map((c: any) => [c.name, c])
     );
@@ -3889,16 +3998,17 @@ function diffTypePairMembership(
   expected: string[],
   observed: string[]
 ): string[] {
-  const expMap = new Map<string, string>();
-  for (const e of expected) {
+  const split = (e: string): [string, string] => {
     const i = e.indexOf('|');
-    expMap.set(e.slice(i + 1), e.slice(0, i));
-  }
-  const obsMap = new Map<string, string>();
-  for (const o of observed) {
-    const i = o.indexOf('|');
-    obsMap.set(o.slice(i + 1), o.slice(0, i));
-  }
+    return [e.slice(i + 1), e.slice(0, i)];
+  };
+  // Round 25, §4 / R25.5: built through `uniqueKeyMap` — a repeated
+  // `<table>.<column>` key must THROW, never keep only its last entry.
+  const expMap = uniqueKeyMap('EXPECTED type-pair pin', expected.map(split));
+  const obsMap = uniqueKeyMap(
+    'observed type-pair membership',
+    observed.map(split)
+  );
   const cols = new Set([...expMap.keys(), ...obsMap.keys()]);
   const out: string[] = [];
   for (const col of [...cols].sort()) {
@@ -4084,8 +4194,14 @@ const EXPECTED_DEFAULT_GENERATORS: {
  * column, `pg`/`sqlite` each `{ db, app }`, sorted by column. Kept as a separate
  * function so the controls can reuse it and the diff path is exercised
  * independently of the pin.
+ *
+ * Round 25, §4 / R25.4 step 4: `pairs` defaults to today's source so a control
+ * can inject a duplicate. A duplicate physical name on EITHER dialect throws
+ * BEFORE the last-write-wins map is built — a pin must never silently shrink.
  */
-function observedDefaultGenerators(): {
+function observedDefaultGenerators(
+  pairs: Map<string, { pg: any; sqlite: any }> = realPairs()
+): {
   col: string;
   pg: { db: string; app: string };
   sqlite: { db: string; app: string };
@@ -4095,8 +4211,10 @@ function observedDefaultGenerators(): {
     pg: { db: string; app: string };
     sqlite: { db: string; app: string };
   }[] = [];
-  for (const [base, { pg, sqlite }] of realPairs()) {
+  for (const [base, { pg, sqlite }] of pairs) {
     if (!pg || !sqlite) continue;
+    assertUniqueColumnNames('pg', base, pgTableConfig(pg).columns);
+    assertUniqueColumnNames('sqlite', base, sqliteTableConfig(sqlite).columns);
     const pgCols = new Map<string, any>(
       pgTableConfig(pg).columns.map((c: any) => [c.name, c])
     );
@@ -4133,8 +4251,16 @@ function diffDefaultGenerators(
 ): string[] {
   const fmt = (e: { pg: DefaultFacets; sqlite: DefaultFacets }): string =>
     `pg.db=${e.pg.db} pg.app=${e.pg.app} sqlite.db=${e.sqlite.db} sqlite.app=${e.sqlite.app}`;
-  const expMap = new Map(expected.map((e) => [e.col, e]));
-  const obsMap = new Map(observed.map((o) => [o.col, o]));
+  // Round 25, §4 / R25.5: built through `uniqueKeyMap` — a repeated column key
+  // must THROW, never keep only its last entry.
+  const expMap = uniqueKeyMap(
+    'EXPECTED default-generator pin',
+    expected.map((e) => [e.col, e] as [string, (typeof expected)[number]])
+  );
+  const obsMap = uniqueKeyMap(
+    'observed default generators',
+    observed.map((o) => [o.col, o] as [string, (typeof observed)[number]])
+  );
   const cols = new Set([...expMap.keys(), ...obsMap.keys()]);
   const out: string[] = [];
   for (const col of [...cols].sort()) {
@@ -4432,6 +4558,14 @@ describe('schema dialect parity (#192)', () => {
     const seen = new Map<string, number>();
     for (const [base, { pg, sqlite }] of realPairs()) {
       if (!pg || !sqlite) continue;
+      // Round 25, §4 / R25.4: this join is name-keyed and last-write-wins; a
+      // duplicate physical name on either side must THROW here, never collapse.
+      assertUniqueColumnNames('pg', base, pgTableConfig(pg).columns);
+      assertUniqueColumnNames(
+        'sqlite',
+        base,
+        sqliteTableConfig(sqlite).columns
+      );
       const pgCols = new Map<string, any>(
         pgTableConfig(pg).columns.map((c: any) => [c.name, c])
       );
@@ -4687,6 +4821,13 @@ describe('schema dialect parity (#192)', () => {
     const observedNumeric = new Set<string>();
     for (const [base, { pg, sqlite }] of realPairs()) {
       if (!pg || !sqlite) continue;
+      // Round 25, §4 / R25.4: same name-keyed join as the inventory above.
+      assertUniqueColumnNames('pg', base, pgTableConfig(pg).columns);
+      assertUniqueColumnNames(
+        'sqlite',
+        base,
+        sqliteTableConfig(sqlite).columns
+      );
       const pgCols = new Map<string, any>(
         pgTableConfig(pg).columns.map((c: any) => [c.name, c])
       );
@@ -7223,6 +7364,15 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     const shapeDiff = new Set<string>();
     for (const [base, { pg, sqlite }] of realPairs()) {
       if (!pg || !sqlite) continue;
+      // Round 25, §4 / R25.4: same name-keyed join. A duplicated SQLITE column
+      // would add its `<table>.<column>` key twice and the Set would collapse
+      // it — exactly the silent shrink this recount exists to exclude.
+      assertUniqueColumnNames('pg', base, pgTableConfig(pg).columns);
+      assertUniqueColumnNames(
+        'sqlite',
+        base,
+        sqliteTableConfig(sqlite).columns
+      );
       const pgCols = new Map<string, any>(
         pgTableConfig(pg).columns.map((c: any) => [c.name, c])
       );
@@ -11334,5 +11484,393 @@ describe('schema dialect parity round-25 equal-literal DDL text (#192)', () => {
     ]);
     expect(renderFailures).toEqual([]);
     renderFailures.length = 0;
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 25 part 2 — duplicate SQL names that vanish before comparison
+// (sol's blocker 2). The CLASS: a DUPLICATE physical name that a
+// last-write-wins structure silently collapses BEFORE the gate compares.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-25 duplicate SQL names (#192)', () => {
+  const liteTextCol = () => sqliteText('last_login_at');
+  /** sol's counterexample, on either dialect: a shadow column declared right
+   * BEFORE the original, both with the SQL name `last_login_at`. */
+  const shadowed = (dialect: 'pg' | 'sqlite', table = 'r25_dup'): any =>
+    dialect === 'pg'
+      ? pgTable(table, {
+          lastLoginAtShadow: pgText('last_login_at'),
+          lastLoginAt: pgText('last_login_at'),
+        })
+      : sqliteTable(table, {
+          lastLoginAtShadow: liteTextCol(),
+          lastLoginAt: liteTextCol(),
+        });
+  const clean = (dialect: 'pg' | 'sqlite', table = 'r25_dup'): any =>
+    dialect === 'pg'
+      ? pgTable(table, { lastLoginAt: pgText('last_login_at') })
+      : sqliteTable(table, { lastLoginAt: liteTextCol() });
+  /** The comparator with BOTH table objects, so the JS-property path runs. */
+  const compare = (pg: any, lite: any, table = 'r25_dup'): Drift[] => {
+    renderFailures.length = 0;
+    return comparePair(
+      table,
+      pgTableConfig(pg),
+      sqliteTableConfig(lite),
+      undefined,
+      pg,
+      lite
+    );
+  };
+  const dupFailure = (table: string, name: string) => ({
+    table,
+    surface: 'columns',
+    reason: `duplicate-column-name:${name}`,
+  });
+
+  it('R25.4 (steps 1 + 3): `duplicateColumnNames` names each repeated SQL name once, and ONE raw-array check covers the JS-property duplicate', () => {
+    // Step 1 — the detector: sorted, distinct, tolerant of a missing array and
+    // of a column without a string name.
+    expect(duplicateColumnNames([])).toEqual([]);
+    expect(duplicateColumnNames(undefined as any)).toEqual([]);
+    expect(
+      duplicateColumnNames([
+        { name: 'b' },
+        { name: 'a' },
+        { name: 'b' },
+        { name: 'b' },
+        { name: 'a' },
+        { name: 7 },
+        {},
+        null,
+      ])
+    ).toEqual(['a', 'b']);
+    // Step 3 — on REAL builders of both dialects (installed drizzle-orm
+    // 0.45.4): the raw `config.columns` array is
+    // `Object.values(getTableColumns(table))`, ONE entry per JS property, so
+    // two JS properties declaring one SQL name are TWO entries with one name.
+    for (const [dialect, readConfig] of [
+      ['pg', pgTableConfig],
+      ['sqlite', sqliteTableConfig],
+    ] as const) {
+      const withExtra =
+        dialect === 'pg'
+          ? pgTable(
+              'r25_raw',
+              {
+                lastLoginAtShadow: pgText('last_login_at'),
+                lastLoginAt: pgText('last_login_at'),
+              },
+              (t) => [pgIndex('r25_raw_idx').on(t.lastLoginAt)]
+            )
+          : sqliteTable(
+              'r25_raw',
+              {
+                lastLoginAtShadow: liteTextCol(),
+                lastLoginAt: liteTextCol(),
+              },
+              (t) => [sqliteIndex('r25_raw_idx').on(t.lastLoginAt)]
+            );
+      const cfg = (readConfig as any)(withExtra);
+      const byJsKey = Object.values(getTableColumns(withExtra));
+      expect(Object.keys(getTableColumns(withExtra)), dialect).toEqual([
+        'lastLoginAtShadow',
+        'lastLoginAt',
+      ]);
+      expect(
+        cfg.columns.map((c: any) => c.name),
+        dialect
+      ).toEqual(['last_login_at', 'last_login_at']);
+      // The SAME column objects, in the same order — so a check on the raw
+      // array is a check on every map built from `getTableColumns`.
+      expect(
+        cfg.columns.map((c: any, i: number) => c === byJsKey[i]),
+        dialect
+      ).toEqual([true, true]);
+      // The extra-config builder appended an index — never a column.
+      expect(cfg.indexes.length, dialect).toBe(1);
+      expect(duplicateColumnNames(cfg.columns), dialect).toEqual([
+        'last_login_at',
+      ]);
+    }
+    // Without an explicit SQL name the builder takes the JS property name, so
+    // two properties can never share a name.
+    expect(
+      duplicateColumnNames(
+        pgTableConfig(pgTable('r25_plain', { a: pgText(), b: pgText() }))
+          .columns
+      )
+    ).toEqual([]);
+  });
+
+  it("R25.5: sol's counterexample — a PostgreSQL-only duplicate is REJECTED with EXACTLY one NAMED failure (both table objects passed)", () => {
+    const pgDup = shadowed('pg');
+    const lite = clean('sqlite');
+    // The harm: Drizzle's insert builder emits one identifier per insertable
+    // JS property (`pg-core/dialect.js:359-362`), so the column is named twice.
+    const dialect = new PgDialect() as any;
+    const insert: string = dialect.sqlToQuery(
+      dialect.buildInsertQuery({
+        table: pgDup,
+        values: [{ lastLoginAtShadow: 'a', lastLoginAt: 'b' }],
+      })
+    ).sql;
+    expect(insert).toBe(
+      'insert into "r25_dup" ("last_login_at", "last_login_at") values ($1, $2)'
+    );
+    // What the last-write-wins structures below the guard WOULD have kept: ONE
+    // SQL-name entry …
+    expect(
+      new Map(pgTableConfig(pgDup).columns.map((c: any) => [c.name, c])).size
+    ).toBe(1);
+    // … and an inverted JS-property map holding only the LATER `lastLoginAt`.
+    const inverted = new Map(
+      Object.entries(getTableColumns(pgDup)).map(
+        ([jsKey, c]: [string, any]) => [c.name, jsKey]
+      )
+    );
+    expect([...inverted]).toEqual([['last_login_at', 'lastLoginAt']]);
+    // The comparator. EXACTLY one failure: nothing for the sqlite side.
+    const drifts = compare(pgDup, lite);
+    expect(renderFailures).toEqual([dupFailure('r25_dup', 'last_login_at')]);
+    // R19.7's naming — the string the live fail-closed control prints.
+    expect(
+      renderFailures.map((f) => `${f.table}.${f.surface}:${f.reason}`)
+    ).toEqual(['r25_dup.columns:duplicate-column-name:last_login_at']);
+    // The pair is REJECTED: no column is compared on a collapsed map.
+    expect(drifts).toEqual([]);
+    renderFailures.length = 0;
+  });
+
+  it('R25.5: the variants — SQLite-only, both sides (two failures), two names (one reason), a clean pair (none)', () => {
+    // SQLite-only: the same NAMED failure, on the sqlite side alone.
+    compare(clean('pg'), shadowed('sqlite'));
+    expect(renderFailures).toEqual([dupFailure('r25_dup', 'last_login_at')]);
+    // Both sides, different names: BOTH arrays are checked before anything is
+    // returned — one failure per dialect, pg first.
+    compare(
+      pgTable('r25_dup', {
+        emailShadow: pgText('email'),
+        email: pgText('email'),
+      }),
+      shadowed('sqlite')
+    );
+    expect(renderFailures).toEqual([
+      dupFailure('r25_dup', 'email'),
+      dupFailure('r25_dup', 'last_login_at'),
+    ]);
+    // Both sides, the SAME name: two failures, never one.
+    compare(shadowed('pg'), shadowed('sqlite'));
+    expect(renderFailures).toEqual([
+      dupFailure('r25_dup', 'last_login_at'),
+      dupFailure('r25_dup', 'last_login_at'),
+    ]);
+    // Two duplicated names on one side: ONE failure, sorted, comma-joined.
+    compare(
+      pgTable('r25_two', {
+        aShadow: pgText('b'),
+        a: pgText('b'),
+        bShadow: pgText('a'),
+        b: pgText('a'),
+      }),
+      clean('sqlite', 'r25_two'),
+      'r25_two'
+    );
+    expect(renderFailures).toEqual([dupFailure('r25_two', 'a,b')]);
+    // A clean pair: no such failure — and here no failure at all.
+    compare(clean('pg'), clean('sqlite'));
+    expect(renderFailures).toEqual([]);
+    renderFailures.length = 0;
+  });
+
+  it("R25.5: sol's counterexample on the LIVE `users` pair is fatal through R19.7", () => {
+    // No `src/**` edit: a shadow column is spliced into the live table's
+    // `Symbol.Columns` right before `lastLoginAt` (as in the counterexample)
+    // and removed again in `finally` — the in-place technique of R25.2.
+    const pair = realPairs().get('users')!;
+    const SYMBOL = (Table as any).Symbol.Columns;
+    const original = (pair.pg as any)[SYMBOL];
+    const before = collectRealDrifts().map((d) => d.line);
+    expect(before.some((line) => line.includes(' users.'))).toBe(true);
+    const shadow = (pgText('last_login_at') as any).build(pair.pg);
+    const withShadow: Record<string, unknown> = {};
+    for (const [jsKey, col] of Object.entries(original)) {
+      if (jsKey === 'lastLoginAt') withShadow.lastLoginAtShadow = shadow;
+      withShadow[jsKey] = col;
+    }
+    try {
+      (pair.pg as any)[SYMBOL] = withShadow;
+      // The raw array now carries the SQL name twice — exactly what a real
+      // `lastLoginAtShadow: pgText('last_login_at')` in `users.ts` produces.
+      expect(duplicateColumnNames(pgTableConfig(pair.pg).columns)).toEqual([
+        'last_login_at',
+      ]);
+      // (1) NAMED, under the exact string R19.7 fails with.
+      renderFailures.length = 0;
+      const drifts = collectRealDrifts();
+      expect(renderFailures).toEqual([
+        {
+          table: 'users',
+          surface: 'columns',
+          reason: 'duplicate-column-name:last_login_at',
+        },
+      ]);
+      expect(
+        renderFailures.map((f) => `${f.table}.${f.surface}:${f.reason}`)
+      ).toEqual(['users.columns:duplicate-column-name:last_login_at']);
+      // (2) `users` is REJECTED: the pair contributes NO drift, so the pinned
+      // drift lines shrink as well (the count pin fails too).
+      expect(
+        drifts.filter((d) => d.key.startsWith('users.')).map((d) => d.key)
+      ).toEqual([]);
+      // (3) Both membership pins REFUSE the collapsed array (step 4).
+      expect(() => observedTypePairMembership()).toThrow(
+        'duplicate-column-name:last_login_at (pg table users)'
+      );
+      expect(() => observedDefaultGenerators()).toThrow(
+        'duplicate-column-name:last_login_at (pg table users)'
+      );
+    } finally {
+      (pair.pg as any)[SYMBOL] = original;
+      renderFailures.length = 0;
+    }
+    // After the restore the live drift list is byte-identical and nothing fails.
+    expect(collectRealDrifts().map((d) => d.line)).toEqual(before);
+    expect(renderFailures).toEqual([]);
+  });
+
+  it('R25.5: both membership helpers THROW for a duplicate on either dialect and do not for a clean pair', () => {
+    type Pairs = Map<string, { pg: any; sqlite: any }>;
+    const source = (pg: any, sqlite: any): Pairs =>
+      new Map([['r25_pin', { pg, sqlite }]]);
+    // Clean: both pins compute normally …
+    expect(
+      observedTypePairMembership(source(clean('pg'), clean('sqlite')))
+    ).toEqual(['PgText <=> SQLiteText|r25_pin.last_login_at']);
+    expect(
+      observedDefaultGenerators(source(clean('pg'), clean('sqlite')))
+    ).toEqual([]);
+    // … as they do on the LIVE source (the default): no pin moved.
+    expect(observedTypePairMembership().length).toBe(302);
+    expect(observedDefaultGenerators().length).toBe(24);
+    const pins: ReadonlyArray<[string, (s: Pairs) => number]> = [
+      [
+        'observedTypePairMembership',
+        (s) => observedTypePairMembership(s).length,
+      ],
+      ['observedDefaultGenerators', (s) => observedDefaultGenerators(s).length],
+    ];
+    for (const [label, run] of pins) {
+      // A pg duplicate (the mapped, last-write-wins side) …
+      expect(() => run(source(shadowed('pg'), clean('sqlite'))), label).toThrow(
+        'duplicate-column-name:last_login_at (pg table r25_pin)'
+      );
+      // … and a sqlite duplicate (the enumerated side).
+      expect(() => run(source(clean('pg'), shadowed('sqlite'))), label).toThrow(
+        'duplicate-column-name:last_login_at (sqlite table r25_pin)'
+      );
+    }
+    // The pin-DIFF maps refuse a repeated key too (the R25.5 sweep). A plain
+    // `new Map` keeps only the LAST entry, so an earlier DIFFERING entry for
+    // the same column would vanish and the diff would report nothing.
+    const member = observedTypePairMembership(
+      source(clean('pg'), clean('sqlite'))
+    )[0];
+    const key = 'r25_pin.last_login_at';
+    expect(() => diffTypePairMembership([member, member], [member])).toThrow(
+      `duplicate EXPECTED type-pair pin key: ${key}`
+    );
+    expect(() => diffTypePairMembership([member], [member, member])).toThrow(
+      `duplicate observed type-pair membership key: ${key}`
+    );
+    const gen = EXPECTED_DEFAULT_GENERATORS[0];
+    expect(() => diffDefaultGenerators([gen, gen], [gen])).toThrow(
+      `duplicate EXPECTED default-generator pin key: ${gen.col}`
+    );
+    expect(() => diffDefaultGenerators([gen], [gen, gen])).toThrow(
+      `duplicate observed default generators key: ${gen.col}`
+    );
+    // Unique keys still diff exactly as before.
+    expect(diffTypePairMembership([member], [member])).toEqual([]);
+    expect(diffDefaultGenerators([gen], [gen])).toEqual([]);
+  });
+
+  it('R25.4 step 5: the LIVE duplicate-table-name and column-name censuses are EMPTY, and the census reports same-dialect same-name tables only', () => {
+    // LIVE — 50 exported `Table` objects: no two of ONE dialect share a SQL
+    // name, and no table of either dialect has a duplicate column name.
+    const all = collectSchemaTables();
+    expect(all.size).toBe(50);
+    expect(liveDuplicateTableNameOffenders()).toEqual([]);
+    const columnOffenders: string[] = [];
+    for (const [dialect, brand, readConfig] of [
+      ['pg', PgTable, pgTableConfig],
+      ['sqlite', SQLiteTable, sqliteTableConfig],
+    ] as const) {
+      for (const t of all) {
+        if (!safeIs(t, brand)) continue;
+        const dups = duplicateColumnNames((readConfig as any)(t).columns);
+        if (dups.length > 0) {
+          columnOffenders.push(
+            `${dialect}.${getTableName(t as any)}:${dups.join(',')}`
+          );
+        }
+      }
+    }
+    expect(columnOffenders).toEqual([]);
+    // The NULL-ordering census builds the same name-keyed `colByName` map: it
+    // refuses a duplicate too, rather than read the wrong column's nullability.
+    expect(() => liveNullsOrderingOffenders(new Set([shadowed('pg')]))).toThrow(
+      'duplicate-column-name:last_login_at (pg table r25_dup)'
+    );
+    // Same dialect, same name: TWO DISTINCT objects are one offender per name.
+    const pgFilesA = pgTable('files', { id: pgInteger('id') });
+    const pgFilesB = pgTable('files', { id: pgInteger('id').primaryKey() });
+    const liteFilesA = sqliteTable('files', { id: sqliteInteger('id') });
+    const liteFilesB = sqliteTable('files', {
+      id: sqliteInteger('id').primaryKey(),
+    });
+    expect(liveDuplicateTableNameOffenders([pgFilesA, pgFilesB])).toEqual([
+      'pg.files',
+    ]);
+    expect(liveDuplicateTableNameOffenders([liteFilesA, liteFilesB])).toEqual([
+      'sqlite.files',
+    ]);
+    expect(
+      liveDuplicateTableNameOffenders([
+        pgFilesA,
+        pgFilesB,
+        liteFilesA,
+        liteFilesB,
+      ])
+    ).toEqual(['pg.files', 'sqlite.files']);
+    // A pg table and a sqlite table that share a SQL name are the two halves
+    // of a pair — NOT duplicates of each other.
+    expect(liveDuplicateTableNameOffenders([pgFilesA, liteFilesA])).toEqual([]);
+    // The SAME object listed twice is ONE table (distinct objects only).
+    expect(
+      liveDuplicateTableNameOffenders([pgFilesA, pgFilesA, liteFilesA])
+    ).toEqual([]);
+    // A pg SQL name is SCHEMA-QUALIFIED: `other.files` is a second name …
+    const otherFiles = pgSchema('other').table('files', {
+      id: pgInteger('id'),
+    });
+    expect(liveDuplicateTableNameOffenders([pgFilesA, otherFiles])).toEqual([]);
+    // … and two of the SAME qualified name are still an offender.
+    expect(
+      liveDuplicateTableNameOffenders([
+        otherFiles,
+        pgSchema('other').table('files', { id: pgInteger('id') }),
+      ])
+    ).toEqual(['pg.other.files']);
+    // The key is FRAMED: schema `a.b` + table `c` is NOT schema `a` + table
+    // `b.c` (the R23.11 rule for `getTableUniqueName`).
+    expect(
+      liveDuplicateTableNameOffenders([
+        pgSchema('a.b').table('c', { id: pgInteger('id') }),
+        pgSchema('a').table('b.c', { id: pgInteger('id') }),
+      ])
+    ).toEqual([]);
+    // The live registry is unchanged.
+    expect(liveDuplicateTableNameOffenders()).toEqual([]);
   });
 });

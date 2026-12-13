@@ -122,7 +122,7 @@ describe('GitHub Actions supply-chain policy', () => {
     expect(readRepo('CONTRIBUTING.md')).toContain('Node.js 22.20+');
     for (const stage of ['development', 'builder', 'production']) {
       expect(readRepo('Dockerfile')).toContain(
-        `FROM node:26.13.1-alpine AS ${stage}`
+        `FROM node:26.14.0-alpine AS ${stage}`
       );
     }
   });

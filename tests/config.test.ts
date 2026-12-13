@@ -179,7 +179,10 @@ describe('Configuration System', () => {
       const previousCwd = process.cwd();
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));
       try {
-        fs.writeFileSync(path.join(tempDir, '.env'), 'PORT=3100\n');
+        fs.writeFileSync(
+          path.join(tempDir, '.env'),
+          'PORT=3100\nHOST=127.0.0.1\n'
+        );
         fs.writeFileSync(
           path.join(tempDir, '.env.development'),
           'PORT=3200\nLOG_LEVEL=warn\n'
@@ -190,6 +193,8 @@ describe('Configuration System', () => {
 
         expect(config.server.port).toBe(3200);
         expect(config.logging.level).toBe('warn');
+        // A value only the base .env sets still reaches the config (tier 3).
+        expect(config.server.host).toBe('127.0.0.1');
       } finally {
         process.chdir(previousCwd);
         fs.rmSync(tempDir, { recursive: true, force: true });

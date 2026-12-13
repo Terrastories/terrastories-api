@@ -2454,6 +2454,81 @@ describe.skipIf(Boolean(reason))(
       expect(await superseded()).toEqual(supersededBefore);
     }, 120_000);
 
+    it('the command line refuses a frozen replication subscriber before it purges, and the credentials survive on both sides', async () => {
+      // Not purged beforehand: nothing of this command may purge either copy.
+      const { frozen, restored, frozenUrl, restoredUrl } = await restorePair(
+        'cli_subscriber',
+        { purge: false }
+      );
+      const credentialCounts = async (client: postgres.Sql) => ({
+        sessions: (
+          await client.unsafe<{ n: number }[]>(
+            'SELECT count(*)::int AS n FROM sessions'
+          )
+        )[0]!.n,
+        loginCodes: (
+          await client.unsafe<{ n: number }[]>(
+            'SELECT count(*)::int AS n FROM login_codes WHERE superseded_at IS NULL'
+          )
+        )[0]!.n,
+        claimTokens: (
+          await client.unsafe<{ n: number }[]>(
+            'SELECT count(*)::int AS n FROM claim_tokens WHERE consumed_at IS NULL AND superseded_at IS NULL'
+          )
+        )[0]!.n,
+      });
+      const frozenBefore = await credentialCounts(frozen);
+      const restoredBefore = await credentialCounts(restored);
+      for (const before of [frozenBefore, restoredBefore]) {
+        expect(before.sessions).toBeGreaterThanOrEqual(1);
+        expect(before.loginCodes).toBeGreaterThanOrEqual(1);
+        expect(before.claimTokens).toBeGreaterThanOrEqual(1);
+      }
+      const password = decodeURIComponent(sourceUrl.password);
+      expect(password).not.toBe('');
+      // pg_subscription is cluster-wide: a subscription in the source
+      // database is seen from the frozen one, as a subscriber's would be.
+      // Created disabled, with no slot, pointing at this same server; the
+      // drill cannot create a standby, but it can create this subscriber.
+      const connection = `host=${sourceUrl.hostname} port=${sourceUrl.port || '5432'} dbname=${sourceName} user=${decodeURIComponent(sourceUrl.username)} password=${password}`;
+      let subscriptionCreated = false;
+      try {
+        await admin.unsafe('CREATE PUBLICATION drill_pub_for_sub');
+        await admin.unsafe(
+          `CREATE SUBSCRIPTION drill_sub_for_pr362 CONNECTION '${connection.replace(/'/g, "''")}' PUBLICATION drill_pub_for_sub WITH (enabled = false, create_slot = false)`
+        );
+        subscriptionCreated = true;
+        const r = commandLine({
+          DATABASE_URL: restoredUrl,
+          POST_RESTORE_FROZEN_DATABASE_URL: frozenUrl,
+        });
+        expect(r.status).toBe(2);
+        expect(r.stderr).toContain('replication subscriber');
+        expect(r.stderr).not.toContain(password);
+        expect(r.stderr).not.toContain('drill_sub_for_pr362');
+        expect(r.stdout).toBe('');
+        // Neither copy was purged: without the check before the command
+        // line's first purge, the restored copy's counts would be the
+        // purge's zeros here, however the replay itself then refused.
+        expect(await credentialCounts(frozen)).toEqual(frozenBefore);
+        expect(await credentialCounts(restored)).toEqual(restoredBefore);
+      } finally {
+        try {
+          if (subscriptionCreated) {
+            await admin.unsafe(
+              'ALTER SUBSCRIPTION drill_sub_for_pr362 SET (slot_name = NONE)'
+            );
+            await admin.unsafe('DROP SUBSCRIPTION drill_sub_for_pr362');
+          }
+        } finally {
+          await admin.unsafe('DROP PUBLICATION IF EXISTS drill_pub_for_sub');
+        }
+      }
+      expect(
+        await admin.unsafe('SELECT count(*)::int AS n FROM pg_subscription')
+      ).toEqual([{ n: 0 }]);
+    }, 120_000);
+
     it('the command line purges, then refuses a replay after it has begun to write, and changes no account row', async () => {
       const { frozen, restored, frozenUrl, restoredUrl } =
         await restorePair('cli_refused');
@@ -2476,6 +2551,20 @@ describe.skipIf(Boolean(reason))(
       const control = await restorePair('cli_control');
       const purgedAt = Date.now();
       await applyPostRestorePostgres(control.restored, purgedAt);
+      expect(
+        (
+          await restored.unsafe<{ n: number }[]>(
+            'SELECT count(*)::int AS n FROM login_codes WHERE superseded_at IS NULL'
+          )
+        )[0]!.n
+      ).toBeGreaterThanOrEqual(1);
+      expect(
+        (
+          await restored.unsafe<{ n: number }[]>(
+            'SELECT count(*)::int AS n FROM claim_tokens WHERE consumed_at IS NULL AND superseded_at IS NULL'
+          )
+        )[0]!.n
+      ).toBeGreaterThanOrEqual(1);
       const before = await snapshot(restored);
       const password = decodeURIComponent(new URL(restoredUrl).password);
       const r = commandLine({
@@ -2491,9 +2580,21 @@ describe.skipIf(Boolean(reason))(
       ).toBe(true);
       expect(r.stderr).not.toContain(password);
       expect(r.stderr).not.toContain('drill-another-token-hash');
-      // The purge was committed before the replay...
+      // The purge was committed before the replay, and the seeded login
+      // code and claim token are superseded in their own right, not only
+      // as the control copy (which had the same purge) has them.
       expect(
         await restored.unsafe('SELECT count(*)::int AS n FROM sessions')
+      ).toEqual([{ n: 0 }]);
+      expect(
+        await restored.unsafe(
+          'SELECT count(*)::int AS n FROM login_codes WHERE superseded_at IS NULL'
+        )
+      ).toEqual([{ n: 0 }]);
+      expect(
+        await restored.unsafe(
+          'SELECT count(*)::int AS n FROM claim_tokens WHERE consumed_at IS NULL AND superseded_at IS NULL'
+        )
       ).toEqual([{ n: 0 }]);
       // ... and no account row, steward row or community flag changed.
       expect(await snapshot(restored)).toEqual(before);

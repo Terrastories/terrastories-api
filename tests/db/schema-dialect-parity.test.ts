@@ -1775,6 +1775,294 @@ function uniqueKeyMap<V>(
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// DUPLICATE CONSTRAINT / INDEX NAMES (Round 25, §9 / R25.9) — the rest of the
+// duplicate-name class `duplicateColumnNames` guards, in the five identity Sets.
+// ---------------------------------------------------------------------------
+//
+// TWO NAMESPACES (PostgreSQL documentation, CREATE TABLE, "Compatibility —
+// Constraint Naming"; read for Round 25 — the engine is not runnable here, so
+// no PostgreSQL error text is claimed anywhere in this block):
+//
+//   "PostgreSQL is laxer: it only requires constraint names to be unique
+//    across the constraints attached to a particular table or domain."
+//   "However, this extra freedom does not exist for index-based constraints
+//    (UNIQUE, PRIMARY KEY, and EXCLUDE constraints), because the associated
+//    index is named the same as the constraint, and index names must be unique
+//    across all relations within the same schema."
+//
+//   C — the CONSTRAINT names of ONE table: unique constraints, the primary
+//       key, foreign keys and CHECKs.
+//   I — the INDEX names of ONE SCHEMA: plain indexes, unique indexes, and the
+//       index a unique constraint or a primary key creates under its own name.
+//
+// An index and a CHECK or FOREIGN KEY constraint may share a name — neither
+// namespace then holds it twice. SQLite 3.54.1 (run for real through
+// better-sqlite3 in Round 25 part 3) SILENTLY ACCEPTS a constraint name used
+// twice and REJECTS a repeated index name (`index i already exists`). The SAME
+// two namespaces are therefore enforced on BOTH dialects: the gate compares ONE
+// logical schema, and its PostgreSQL half cannot be created with a duplicate —
+// whatever SQLite accepts.
+//
+// WHY THE RAW LISTS: the five identity Sets are last-write-wins structures too.
+// Two IDENTICAL entries collapse into ONE `Set` member before anything is
+// compared, and two same-named entries of different kinds live in DIFFERENT
+// Sets (a unique constraint and a plain index named alike are never compared
+// against each other at all). So a duplicate is looked for in the raw
+// `getTableConfig` lists, BEFORE any Set is built.
+//
+// EVERY source the five Sets fold in (installed drizzle-orm 0.45.4;
+// `getTableConfig` is `pg-core/utils.js:15-58` and `sqlite-core/utils.js:12-47`).
+// The SAME kinds exist on BOTH dialects — the column-level `references()` too:
+//
+//   `uniqueKeys`       unique constraint    `config.uniqueConstraints` — the
+//                                            extra-config `UniqueConstraintBuilder`s
+//                                            (pg utils.js:35-36, sqlite :29-30)
+//                      unique index         `config.indexes[*]` with
+//                                            `config.unique === true` (pg :31-32,
+//                                            sqlite :25-26)
+//                      column `.unique()`   `config.columns[*]` with `isUnique`
+//                                            (pg columns/common.js:18-23, sqlite
+//                                            :13-17)
+//   `nonUniqueIndexes` plain index          `config.indexes[*]` with
+//                                            `config.unique !== true`
+//   `foreignKeys`      foreign key          `config.foreignKeys` — the
+//                                            column-level `references()` FKs
+//                                            (`InlineForeignKeys`, pg table.js:30 /
+//                                            sqlite table.js:26, built at pg
+//                                            columns/common.js:33-53 / sqlite
+//                                            :27-43) PLUS the extra-config
+//                                            `ForeignKeyBuilder`s (pg :39-40,
+//                                            sqlite :33-34)
+//   `checkKeys`        CHECK                `config.checks` (pg :33-34, sqlite
+//                                            :27-28)
+//   `primaryKeyKeys`   composite PK         `config.primaryKeys` (pg :37-38,
+//                                            sqlite :31-32); that Set compares
+//                                            the COLUMNS only — the name is not
+//                                            part of its identity
+//
+// WHO IS NAMED. drizzle-orm itself names a unique constraint, a primary key, a
+// foreign key and a column-level `.unique()` at build time (`name ??
+// uniqueKeyName(...)`, `getName()`), so those are never unnamed. An index name
+// is optional on PostgreSQL (`index(name?: string)`, `pg-core/indexes.d.ts:77`)
+// and drizzle-kit then derives `<table>_<columns joined by _>_index`
+// (drizzle-kit 0.31.11 `bin.cjs:16918-16920`, used at `:17160`): an absent OR
+// EMPTY index name is therefore "no name" here, exactly as `indexName()` reads
+// it. A CHECK requires its name by type (`check(name: string, …)`).
+//
+// NOT a member: the column-level `.primaryKey()` flag (`column.primary`,
+// column-builder.js:92-96). It is compared per column (`<name>.primary`) and
+// carries no name in Drizzle — the engine assigns one.
+
+type MemberKind =
+  | 'uniqueConstraint'
+  | 'primaryKey'
+  | 'foreignKey'
+  | 'check'
+  | 'columnUnique'
+  | 'index'
+  | 'uniqueIndex';
+
+/** One named thing a table declares, with the namespace(s) its name lives in. */
+interface TableMember {
+  kind: MemberKind;
+  /** `C` = the constraint names of the table, `I` = the index names of the schema. */
+  namespace: 'C' | 'I' | 'C+I';
+  /** `undefined` when the entry has NO name. */
+  name: string | undefined;
+  /** The raw entry, for the identity of an unnamed one. */
+  entry: any;
+}
+
+/** `fn()`, or `undefined` when it throws — a name that cannot be read is no name. */
+function withoutThrowing(fn: () => string | undefined): string | undefined {
+  try {
+    return fn();
+  } catch {
+    return undefined;
+  }
+}
+
+/** The name of a member, or `undefined` when it has none (see WHO IS NAMED). */
+function memberName(indexKind: boolean, name: unknown): string | undefined {
+  return typeof name === 'string' && (name.length > 0 || !indexKind)
+    ? name
+    : undefined;
+}
+
+/**
+ * EVERY named thing one table config declares, straight from the raw
+ * `getTableConfig` lists the five identity Sets fold in (listed in the block
+ * comment above). Constraints come first, then the indexes.
+ */
+function tableMembers(config: any): TableMember[] {
+  const out: TableMember[] = [];
+  for (const u of config.uniqueConstraints ?? []) {
+    out.push({
+      kind: 'uniqueConstraint',
+      namespace: 'C+I',
+      name: memberName(false, u?.name),
+      entry: u,
+    });
+  }
+  for (const pk of config.primaryKeys ?? []) {
+    out.push({
+      kind: 'primaryKey',
+      namespace: 'C+I',
+      name: memberName(
+        false,
+        withoutThrowing(() => pk?.getName())
+      ),
+      entry: pk,
+    });
+  }
+  for (const fk of config.foreignKeys ?? []) {
+    // The SAME name the FK identity reads (`foreignKeyName`). Its guarded
+    // `<unnamed-fk>` placeholder means "unresolvable", which is not a name.
+    const resolved = withoutThrowing(() => {
+      const name = foreignKeyName(fk, fk.reference());
+      return name === '<unnamed-fk>' ? undefined : name;
+    });
+    out.push({
+      kind: 'foreignKey',
+      namespace: 'C',
+      name: memberName(false, resolved),
+      entry: fk,
+    });
+  }
+  for (const c of config.checks ?? []) {
+    out.push({
+      kind: 'check',
+      namespace: 'C',
+      name: memberName(false, c?.name),
+      entry: c,
+    });
+  }
+  for (const c of config.columns ?? []) {
+    if (c?.isUnique === true) {
+      out.push({
+        kind: 'columnUnique',
+        namespace: 'C+I',
+        name: memberName(false, c.uniqueName),
+        entry: c,
+      });
+    }
+  }
+  for (const i of config.indexes ?? []) {
+    out.push({
+      kind: i?.config?.unique === true ? 'uniqueIndex' : 'index',
+      namespace: 'I',
+      name: memberName(true, i?.config?.name),
+      entry: i,
+    });
+  }
+  return out;
+}
+
+/**
+ * A renderer for the pre-check. It records NOTHING — `safeRender` would push a
+ * NAMED failure into `renderFailures`, a second time for a failure the Set
+ * comparison records itself a moment later — and a chunk it cannot render
+ * yields a token that is UNIQUE PER ENTRY, so two different broken expressions
+ * can never look like one duplicate.
+ */
+function unrecordedRenderer(): (v: any) => string {
+  let broken = 0;
+  return (v: any) => {
+    try {
+      return renderSql(v);
+    } catch {
+      broken += 1;
+      return `<unchecked-render:${broken}>`;
+    }
+  };
+}
+
+/**
+ * The identity ONE unnamed entry contributes to its Set — "the string the Set
+ * computes". The Set function itself is fed the single entry, so the string is
+ * by construction the one the comparison would use. `null` when there is none:
+ * drizzle-orm names every other kind, and an identity that cannot be computed
+ * (an unnamed CHECK: `frameParts` on `undefined`) is never EQUAL to another.
+ */
+function unnamedMemberIdentity(
+  member: TableMember,
+  r: (v: any) => string
+): string | null {
+  const one = (set: Set<string>): string | null =>
+    set.size === 1 ? [...set][0] : null;
+  try {
+    switch (member.kind) {
+      case 'index':
+        return one(nonUniqueIndexes({ indexes: [member.entry] }, r));
+      case 'uniqueIndex':
+        return one(uniqueKeys({ indexes: [member.entry] }, r));
+      case 'check':
+        return one(checkKeys({ checks: [member.entry] }, r));
+      default:
+        return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+interface DuplicateMemberNames {
+  /** Namespace C: every name used more than once among the table's constraints, sorted, distinct. */
+  constraints: string[];
+  /** Namespace I: every name used more than once among the table's index names, sorted, distinct. */
+  indexes: string[];
+  /** The KINDS with two unnamed entries of one identity, sorted. */
+  unnamed: MemberKind[];
+}
+
+/**
+ * The duplicate constraint / index names of ONE table config — Round 25, §9 /
+ * R25.9. Three cases, all read from the RAW lists:
+ *   - a name used more than once in namespace C;
+ *   - a name used more than once in namespace I;
+ *   - two unnamed entries of one kind with the SAME identity, which their Set
+ *     would collapse into one member.
+ * Nothing is recorded here: the comparator names the failures, and a clean
+ * table returns three empty lists without touching `renderFailures`.
+ */
+function duplicateMemberNames(config: any): DuplicateMemberNames {
+  const members = tableMembers(config);
+  const inNamespace = (m: TableMember, namespace: 'C' | 'I'): boolean =>
+    m.namespace === namespace || m.namespace === 'C+I';
+  const repeatedIn = (namespace: 'C' | 'I'): string[] => {
+    const seen = new Set<string>();
+    const dups = new Set<string>();
+    for (const m of members) {
+      if (m.name === undefined || !inNamespace(m, namespace)) continue;
+      if (seen.has(m.name)) dups.add(m.name);
+      else seen.add(m.name);
+    }
+    return [...dups].sort();
+  };
+  // An unnamed entry joins neither namespace: its name is derived by
+  // drizzle-kit later, from the table.
+  const render = unrecordedRenderer();
+  const perIdentity = new Map<MemberKind, Map<string, number>>();
+  for (const m of members) {
+    if (m.name !== undefined) continue;
+    const identity = unnamedMemberIdentity(m, render);
+    if (identity === null) continue;
+    const counts = perIdentity.get(m.kind) ?? new Map<string, number>();
+    counts.set(identity, (counts.get(identity) ?? 0) + 1);
+    perIdentity.set(m.kind, counts);
+  }
+  const unnamed = [...perIdentity]
+    .filter(([, counts]) => [...counts.values()].some((n) => n > 1))
+    .map(([kind]) => kind)
+    .sort();
+  return {
+    constraints: repeatedIn('C'),
+    indexes: repeatedIn('I'),
+    unnamed,
+  };
+}
+
 // `asc` / `nulls` live in the index column's `indexConfig` (pg:
 // `{ order: 'asc', nulls: 'last' }`); sqlite's plain column has no such config.
 // pg defaults to `order: 'asc', nulls: 'last'`; an absent config normalizes to
@@ -2655,6 +2943,59 @@ function comparePair(
     drifts.push(makeDrift(table, 'rls', '', String(pgRls), String(liteRls)));
   }
 
+  // DUPLICATE CONSTRAINT / INDEX NAMES (Round 25, §9 / R25.9) — the same class
+  // as the column guard below, in the five identity Sets. See the block comment
+  // at `duplicateMemberNames` for the two namespaces. Each dialect is checked on
+  // its OWN raw lists, and BOTH dialects and all THREE cases (namespace C,
+  // namespace I, an unnamed pair) are recorded before anything is returned, so
+  // a both-sided duplicate is reported once per dialect. The failures are
+  // NAMED — R19.7 prints them as
+  // `<table>.constraints:duplicate-constraint-name:<name>[,<name>…]`,
+  // `<table>.indexes:duplicate-index-name:<name>[,…]` and
+  // `<table>.<constraints|indexes>:duplicate-unnamed-constraint:<kind>`.
+  // RECORDED here, before the column guard, so a pair that guard rejects below
+  // still reports a duplicate constraint / index name with it. The pair itself
+  // is REJECTED after the column surfaces — see the end of the column loop.
+  const nameDups = [
+    duplicateMemberNames(pgConfig),
+    duplicateMemberNames(sqliteConfig),
+  ];
+  const namesDuplicated = nameDups.some(
+    (d) =>
+      d.constraints.length > 0 || d.indexes.length > 0 || d.unnamed.length > 0
+  );
+  if (namesDuplicated) {
+    const outerCtx = renderCtx;
+    const namedFailure = (surface: string, reason: string): void => {
+      renderCtx = { table, surface };
+      safeIdentity(() => {
+        throw new SqlIdentityError(reason);
+      });
+    };
+    for (const dups of nameDups) {
+      if (dups.constraints.length > 0) {
+        namedFailure(
+          'constraints',
+          `duplicate-constraint-name:${dups.constraints.join(',')}`
+        );
+      }
+      if (dups.indexes.length > 0) {
+        namedFailure(
+          'indexes',
+          `duplicate-index-name:${dups.indexes.join(',')}`
+        );
+      }
+      for (const kind of dups.unnamed) {
+        // The surface is the namespace the entry would have joined.
+        namedFailure(
+          kind === 'check' ? 'constraints' : 'indexes',
+          `duplicate-unnamed-constraint:${kind}`
+        );
+      }
+    }
+    renderCtx = outerCtx;
+  }
+
   // DUPLICATE PHYSICAL COLUMN NAMES (Round 25, §4 / R25.4 — sol's blocker 2).
   // Every map below is keyed by SQL name and is LAST-WRITE-WINS, so two JS
   // properties declaring the same SQL name (`lastLoginAtShadow:
@@ -2922,6 +3263,12 @@ function comparePair(
     }
   }
 
+  // Round 25, §9 / R25.9: a pair with a duplicate constraint / index name is
+  // REJECTED — no identity Set is ever built from a duplicated list. The column
+  // surfaces above are still compared: a duplicate among constraints says
+  // nothing about the columns.
+  if (namesDuplicated) return drifts;
+
   renderCtx = { table, surface: 'unique' };
   compareSet(
     table,
@@ -3152,6 +3499,83 @@ function liveDuplicateTableNameOffenders(
       ? `${dialect}.${name}`
       : `${dialect}.${schema}.${name}`;
   });
+}
+
+/**
+ * LIVE DUPLICATE INDEX-NAME CENSUS (Round 25, §9 / R25.9): namespace I is ONE
+ * SCHEMA, so two DISTINCT exported table objects of the SAME dialect and the
+ * SAME schema that use one index name are an offender even when each table is
+ * clean by itself — "index names must be unique across all relations within
+ * the same schema" (PostgreSQL, CREATE TABLE; see the block comment at
+ * `duplicateMemberNames`). Built like `liveDuplicateTableNameOffenders`:
+ * brand-filtered by dialect (a pg table and a sqlite table that share an index
+ * name are the two halves of a pair, NOT duplicates), DISTINCT objects only,
+ * and a FRAMED `(dialect, schema, name)` key — pg has schemas, SQLite has none.
+ *
+ * Every I member with a name counts: on PostgreSQL a unique constraint, a
+ * composite primary key and a column-level `.unique()` all create an index
+ * under that name, alongside plain and unique indexes. An UNNAMED index
+ * contributes nothing — drizzle-kit's pg loader derives its name from the
+ * table (`<table>_<columns joined by _>_index`, drizzle-kit 0.31.11
+ * `bin.cjs:16918-16920`, used at `:17160`; the sqlite loader of that version
+ * leaves the name unset, `bin.cjs:18680`). A table whose config cannot be
+ * read is an offender too (fail closed, as `liveForeignTargetOffenders` does).
+ *
+ * Returns one `<dialect>.<name> -> <table>[, <table>]` per duplicated name
+ * (the default pg schema prints as the bare name, the tables are sorted), the
+ * whole list sorted; the live census asserts [].
+ */
+function liveDuplicateIndexNameOffenders(
+  tables: Iterable<unknown> = collectSchemaTables()
+): string[] {
+  const out: string[] = [];
+  // FRAMED `(dialect, schema, index name)` -> the DISTINCT table OBJECTS using it.
+  const users = new Map<string, Set<unknown>>();
+  for (const t of new Set(tables)) {
+    const dialect = safeIs(t, PgTable)
+      ? 'pg'
+      : safeIs(t, SQLiteTable)
+        ? 'sqlite'
+        : null;
+    if (dialect === null) continue;
+    let cfg: any;
+    try {
+      // One call per branch: the two readers are generic and cannot be called
+      // as a union.
+      cfg =
+        dialect === 'pg'
+          ? pgTableConfig(t as any)
+          : sqliteTableConfig(t as any);
+    } catch {
+      out.push(
+        `${dialect}.${getTableName(t as any)} -> <config-extraction-failed>`
+      );
+      continue;
+    }
+    const schema =
+      dialect === 'pg'
+        ? String((t as any)[(Table as any).Symbol.Schema] ?? 'public')
+        : '';
+    for (const m of tableMembers(cfg)) {
+      if (m.name === undefined || m.namespace === 'C') continue;
+      const key = frameParts(dialect, schema, m.name);
+      if (!users.has(key)) users.set(key, new Set<unknown>());
+      users.get(key)!.add(t);
+    }
+  }
+  for (const [key, objects] of users) {
+    if (objects.size < 2) continue;
+    const [dialect, schema, name] = unframeParts(key);
+    const owners = [
+      ...new Set([...objects].map((o) => getTableName(o as any))),
+    ].sort();
+    const label =
+      schema === '' || schema === 'public'
+        ? `${dialect}.${name}`
+        : `${dialect}.${schema}.${name}`;
+    out.push(`${label} -> ${owners.join(', ')}`);
+  }
+  return out.sort();
 }
 
 /**
@@ -11872,5 +12296,869 @@ describe('schema dialect parity round-25 duplicate SQL names (#192)', () => {
     ).toEqual([]);
     // The live registry is unchanged.
     expect(liveDuplicateTableNameOffenders()).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 25 part 3 — duplicate CONSTRAINT / INDEX names (#192): the rest of the
+// duplicate-name class of part 2, in the five identity Sets. The two namespaces
+// and every source the Sets fold in are listed at `duplicateMemberNames`.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-25 duplicate constraint and index names (#192)', () => {
+  type Dialect = 'pg' | 'sqlite';
+  type Member =
+    | 'uniqueConstraint'
+    | 'foreignKey'
+    | 'check'
+    | 'primaryKey'
+    | 'index'
+    | 'uniqueIndex';
+  const T = 'r25_names';
+  const target: Record<Dialect, any> = {
+    pg: pgTable(`${T}_tgt`, { id: pgText('id') }),
+    sqlite: sqliteTable(`${T}_tgt`, { id: sqliteText('id') }),
+  };
+  /** The extra-config builders of one dialect. */
+  const builders = (dialect: Dialect): Record<string, any> =>
+    dialect === 'pg'
+      ? {
+          unique: pgUnique,
+          foreignKey: pgForeignKey,
+          check: pgCheck,
+          primaryKey: pgPrimaryKey,
+          index: pgIndex,
+          uniqueIndex: pgUniqueIndex,
+        }
+      : {
+          unique: sqliteUnique,
+          foreignKey: sqliteForeignKey,
+          check: sqliteCheck,
+          primaryKey: sqlitePrimaryKey,
+          index: sqliteIndex,
+          uniqueIndex: sqliteUniqueIndex,
+        };
+  /** One extra-config member of `kind`, named `name`. */
+  const member = (
+    kind: Member,
+    dialect: Dialect,
+    t: any,
+    name: string
+  ): any => {
+    const b = builders(dialect);
+    switch (kind) {
+      case 'uniqueConstraint':
+        return b.unique(name).on(t.a);
+      case 'foreignKey':
+        return b.foreignKey({
+          columns: [t.a],
+          foreignColumns: [target[dialect].id],
+          name,
+        });
+      case 'check':
+        return b.check(name, sql`${t.a} <> ''`);
+      case 'primaryKey':
+        return b.primaryKey({ columns: [t.a, t.b], name });
+      case 'index':
+        return b.index(name).on(t.a);
+      case 'uniqueIndex':
+        return b.uniqueIndex(name).on(t.a);
+    }
+  };
+  /** A clean `T` table of one dialect. */
+  const clean = (dialect: Dialect): any =>
+    dialect === 'pg'
+      ? pgTable(T, { a: pgText('a'), b: pgText('b') })
+      : sqliteTable(T, { a: sqliteText('a'), b: sqliteText('b') });
+  /** A `T` table of one dialect whose extra config is `extra(t)`. */
+  const withExtra = (dialect: Dialect, extra: (t: any) => any[]): any =>
+    dialect === 'pg'
+      ? pgTable(T, { a: pgText('a'), b: pgText('b') }, extra)
+      : sqliteTable(T, { a: sqliteText('a'), b: sqliteText('b') }, extra);
+  /** `kind` declared ONCE, or TWICE as the SAME builder object. */
+  const declared = (
+    kind: Member,
+    dialect: Dialect,
+    times: 1 | 2,
+    name = 'r25_dup'
+  ): any =>
+    withExtra(dialect, (t) => {
+      const once = member(kind, dialect, t, name);
+      return times === 1 ? [once] : [once, once];
+    });
+  /** The identity Set `kind` is folded into — the strings the Set computes. */
+  const identities = (kind: Member, cfg: any): Set<string> =>
+    kind === 'foreignKey'
+      ? foreignKeys(cfg)
+      : kind === 'check'
+        ? checkKeys(cfg)
+        : kind === 'primaryKey'
+          ? primaryKeyKeys(cfg)
+          : kind === 'index'
+            ? nonUniqueIndexes(cfg)
+            : uniqueKeys(cfg);
+  const readConfig = (dialect: Dialect, table: any): any =>
+    dialect === 'pg' ? pgTableConfig(table) : sqliteTableConfig(table);
+  const compare = (pg: any, lite: any): Drift[] => {
+    renderFailures.length = 0;
+    return comparePair(
+      T,
+      pgTableConfig(pg),
+      sqliteTableConfig(lite),
+      undefined,
+      pg,
+      lite
+    );
+  };
+  const failure = (surface: string, reason: string): SqlFailure => ({
+    table: T,
+    surface,
+    reason,
+  });
+  const cDup = (names: string) =>
+    failure('constraints', `duplicate-constraint-name:${names}`);
+  const iDup = (names: string) =>
+    failure('indexes', `duplicate-index-name:${names}`);
+  const unnamedDup = (kind: string, surface: 'constraints' | 'indexes') =>
+    failure(surface, `duplicate-unnamed-constraint:${kind}`);
+  /** R19.7's naming — the string the live fail-closed control prints. */
+  const printed = (): string[] =>
+    renderFailures.map((f) => `${f.table}.${f.surface}:${f.reason}`);
+
+  it('R25.9: for each kind, the same entry twice on the pg side only — EXACTLY the named failures, none for sqlite, and the pair REJECTED', () => {
+    // A unique constraint and a composite primary key are in BOTH namespaces
+    // (PostgreSQL creates an index under the constraint's own name), so a
+    // repeated one is reported twice — once per namespace.
+    const rows: ReadonlyArray<[Member, SqlFailure[]]> = [
+      ['uniqueConstraint', [cDup('r25_dup'), iDup('r25_dup')]],
+      ['foreignKey', [cDup('r25_dup')]],
+      ['check', [cDup('r25_dup')]],
+      ['primaryKey', [cDup('r25_dup'), iDup('r25_dup')]],
+      ['index', [iDup('r25_dup')]],
+      ['uniqueIndex', [iDup('r25_dup')]],
+    ];
+    for (const [kind, expected] of rows) {
+      // The sqlite side declares the SAME entry once: it is clean, so any
+      // failure beyond `expected` would be its.
+      const pgTwice = declared(kind, 'pg', 2);
+      const liteOnce = declared(kind, 'sqlite', 1);
+      const drifts = compare(pgTwice, liteOnce);
+      expect(renderFailures, kind).toEqual(expected);
+      expect(printed(), kind).toEqual(
+        expected.map((f) => `${f.table}.${f.surface}:${f.reason}`)
+      );
+      // REJECTED: no identity Set is built from the duplicated list.
+      expect(drifts, kind).toEqual([]);
+      // The blind spot this closes: the two identical pg entries collapse into
+      // ONE Set member, equal to the sqlite side's single entry — without the
+      // guard the pair compares EQUAL.
+      const pgIds = identities(kind, pgTableConfig(pgTwice));
+      expect(pgIds.size, kind).toBe(1);
+      expect([...pgIds], kind).toEqual([
+        ...identities(kind, sqliteTableConfig(liteOnce)),
+      ]);
+    }
+    renderFailures.length = 0;
+  });
+
+  it('R25.9: the variants — SQLite-only, both sides (two failures), every case of both dialects before anything is returned, two names (one reason), a clean pair (none)', () => {
+    // SQLite-only. SQLite itself silently accepts a repeated constraint name
+    // (3.54.1, run for real) — the gate does not: the PostgreSQL half of the
+    // ONE logical schema cannot be created.
+    compare(clean('pg'), declared('check', 'sqlite', 2, 'dup_check'));
+    expect(renderFailures).toEqual([cDup('dup_check')]);
+    // Both sides, the same entry: TWO failures, never one — pg first.
+    compare(
+      declared('foreignKey', 'pg', 2, 'fk_a'),
+      declared('foreignKey', 'sqlite', 2, 'fk_a')
+    );
+    expect(renderFailures).toEqual([cDup('fk_a'), cDup('fk_a')]);
+    // Both sides, different duplicates: pg is reported in full (namespace C,
+    // then I, then the unnamed case) before sqlite is.
+    compare(
+      withExtra('pg', (t) => [
+        member('index', 'pg', t, 'pg_idx'),
+        member('index', 'pg', t, 'pg_idx'),
+        member('foreignKey', 'pg', t, 'pg_fk'),
+        member('foreignKey', 'pg', t, 'pg_fk'),
+        (pgIndex as any)().on(t.b),
+        (pgIndex as any)().on(t.b),
+      ]),
+      withExtra('sqlite', (t) => [
+        member('check', 'sqlite', t, 'lite_check'),
+        member('check', 'sqlite', t, 'lite_check'),
+        member('uniqueIndex', 'sqlite', t, 'lite_uidx'),
+        member('uniqueIndex', 'sqlite', t, 'lite_uidx'),
+      ])
+    );
+    expect(renderFailures).toEqual([
+      cDup('pg_fk'),
+      iDup('pg_idx'),
+      unnamedDup('index', 'indexes'),
+      cDup('lite_check'),
+      iDup('lite_uidx'),
+    ]);
+    // Two duplicated names in ONE namespace on one side: ONE failure, sorted,
+    // comma-joined.
+    compare(
+      withExtra('pg', (t) => [
+        pgIndex('b_idx').on(t.a),
+        pgIndex('b_idx').on(t.b),
+        pgIndex('a_idx').on(t.a),
+        pgIndex('a_idx').on(t.b),
+      ]),
+      clean('sqlite')
+    );
+    expect(renderFailures).toEqual([iDup('a_idx,b_idx')]);
+    // The same name THREE times is listed once.
+    compare(
+      withExtra('pg', (t) => {
+        const once = member('check', 'pg', t, 'thrice');
+        return [once, once, once];
+      }),
+      clean('sqlite')
+    );
+    expect(renderFailures).toEqual([cDup('thrice')]);
+    // A clean pair: no such failure — and here no failure at all.
+    const drifts = compare(clean('pg'), clean('sqlite'));
+    expect(renderFailures).toEqual([]);
+    expect(drifts).toEqual([]);
+    renderFailures.length = 0;
+  });
+
+  it('R25.9: a pair with BOTH a duplicate column name and a duplicate index name reports both — the column guard does not hide the constraint / index one', () => {
+    // sol's counterexample shape (R25.5) plus a repeated index name. The column
+    // guard rejects the pair and returns first; the index duplicate was already
+    // recorded, so one run names both defects.
+    const drifts = compare(
+      pgTable(T, { aShadow: pgText('a'), a: pgText('a') }, (t) => [
+        pgIndex('dup_idx').on(t.a),
+        pgIndex('dup_idx').on(t.aShadow),
+      ]),
+      clean('sqlite')
+    );
+    expect(renderFailures).toEqual([
+      iDup('dup_idx'),
+      { table: T, surface: 'columns', reason: 'duplicate-column-name:a' },
+    ]);
+    // Rejected by the column guard: no drift at all.
+    expect(drifts).toEqual([]);
+    renderFailures.length = 0;
+  });
+
+  it('R25.9: two DIFFERENT things in ONE namespace with one name are a duplicate, whatever their definitions', () => {
+    // A unique constraint and a plain index named alike (I). The C namespace
+    // holds the name once.
+    compare(
+      withExtra('pg', (t) => [
+        pgUnique('same').on(t.a),
+        pgIndex('same').on(t.b),
+      ]),
+      clean('sqlite')
+    );
+    expect(renderFailures).toEqual([iDup('same')]);
+    // A composite primary key and a plain index named alike (I).
+    compare(
+      withExtra('pg', (t) => [
+        member('primaryKey', 'pg', t, 'same'),
+        member('index', 'pg', t, 'same'),
+      ]),
+      clean('sqlite')
+    );
+    expect(renderFailures).toEqual([iDup('same')]);
+    // A foreign key and a CHECK named alike (C).
+    compare(
+      withExtra('pg', (t) => [
+        member('foreignKey', 'pg', t, 'same'),
+        member('check', 'pg', t, 'same'),
+      ]),
+      clean('sqlite')
+    );
+    expect(renderFailures).toEqual([cDup('same')]);
+    // A composite primary key and a CHECK named alike (C only — a CHECK
+    // creates no index).
+    compare(
+      withExtra('pg', (t) => [
+        member('primaryKey', 'pg', t, 'same'),
+        member('check', 'pg', t, 'same'),
+      ]),
+      clean('sqlite')
+    );
+    expect(renderFailures).toEqual([cDup('same')]);
+    // The first cross-kind duplicate, on the sqlite side.
+    compare(
+      clean('pg'),
+      withExtra('sqlite', (t) => [
+        sqliteUnique('same').on(t.a),
+        sqliteIndex('same').on(t.b),
+      ])
+    );
+    expect(renderFailures).toEqual([iDup('same')]);
+    // Two same-named constraints with DIFFERENT definitions: a name used twice
+    // is a duplicate whatever the definitions, on either dialect.
+    for (const dialect of ['pg', 'sqlite'] as const) {
+      const differ = withExtra(dialect, (t) => [
+        builders(dialect).foreignKey({
+          columns: [t.a],
+          foreignColumns: [target[dialect].id],
+          name: 'fk_same',
+        }),
+        builders(dialect).foreignKey({
+          columns: [t.b],
+          foreignColumns: [target[dialect].id],
+          name: 'fk_same',
+        }),
+      ]);
+      const drifts = compare(
+        dialect === 'pg' ? differ : clean('pg'),
+        dialect === 'sqlite' ? differ : clean('sqlite')
+      );
+      expect(renderFailures, dialect).toEqual([cDup('fk_same')]);
+      expect(drifts, dialect).toEqual([]);
+    }
+    // Different names: not a duplicate, whatever the definitions.
+    compare(
+      withExtra('pg', (t) => [
+        pgForeignKey({
+          columns: [t.a],
+          foreignColumns: [target.pg.id],
+          name: 'fk_a',
+        }),
+        pgForeignKey({
+          columns: [t.b],
+          foreignColumns: [target.pg.id],
+          name: 'fk_b',
+        }),
+      ]),
+      clean('sqlite')
+    );
+    expect(renderFailures).toEqual([]);
+    renderFailures.length = 0;
+  });
+
+  it('R25.9: NOT reported — a plain index and a CHECK that share a name (neither namespace holds it twice); the pair is compared as before', () => {
+    const shared = (dialect: Dialect): any =>
+      withExtra(dialect, (t) => [
+        builders(dialect).index('shared').on(t.a),
+        builders(dialect).check('shared', sql`${t.a} <> ''`),
+      ]);
+    // One-sided: NOT rejected — both entries surface as ordinary presence
+    // drifts, each under its own Set.
+    const drifts = compare(shared('pg'), clean('sqlite'));
+    expect(renderFailures).toEqual([]);
+    expect(
+      drifts
+        .map((d) => {
+          const surface = d.key.split('.')[1];
+          const name = unframeParts(d.key.slice(`${T}.${surface}.`.length))[0];
+          return [
+            surface,
+            name,
+            d.line.endsWith(': pg=present sqlite=<missing>'),
+          ];
+        })
+        .sort()
+    ).toEqual([
+      ['check', 'shared', true],
+      ['index', 'shared', true],
+    ]);
+    // Both sides: equal Sets, no drift, no failure.
+    expect(compare(shared('pg'), shared('sqlite'))).toEqual([]);
+    expect(renderFailures).toEqual([]);
+    // Positive control in the same test, so a disabled guard fails it: the
+    // same CHECK against a FOREIGN KEY of that name IS reported.
+    compare(
+      withExtra('pg', (t) => [
+        member('check', 'pg', t, 'shared'),
+        member('foreignKey', 'pg', t, 'shared'),
+      ]),
+      clean('sqlite')
+    );
+    expect(renderFailures).toEqual([cDup('shared')]);
+    renderFailures.length = 0;
+  });
+
+  it('R25.9: the Set logic is UNCHANGED — two same-named entries whose definitions differ are two identities; identical ones collapse', () => {
+    const single = (dialect: Dialect): any =>
+      withExtra(dialect, (t) => [
+        builders(dialect).foreignKey({
+          columns: [t.a],
+          foreignColumns: [target[dialect].id],
+          name: 'fk_same',
+        }),
+      ]);
+    const differ = (dialect: Dialect): any =>
+      withExtra(dialect, (t) => [
+        builders(dialect).foreignKey({
+          columns: [t.a],
+          foreignColumns: [target[dialect].id],
+          name: 'fk_same',
+        }),
+        builders(dialect).foreignKey({
+          columns: [t.b],
+          foreignColumns: [target[dialect].id],
+          name: 'fk_same',
+        }),
+      ]);
+    const pgIds = foreignKeys(pgTableConfig(differ('pg')));
+    // DIFFERENT definitions: NOT collapsed — two identities under the one name.
+    expect([...pgIds].map((id) => unframeParts(id)[0])).toEqual([
+      'fk_same',
+      'fk_same',
+    ]);
+    // What the comparator does with them, as it does today: against a side
+    // that declares ONE of the two, ONE `fk` drift (pg=present,
+    // sqlite=<missing>) …
+    const liteIds = foreignKeys(sqliteTableConfig(single('sqlite')));
+    expect(liteIds.size).toBe(1);
+    const oneSided: Drift[] = [];
+    compareSet(T, 'fk', pgIds, liteIds, oneSided);
+    expect(oneSided).toHaveLength(1);
+    expect(oneSided[0].line.endsWith(': pg=present sqlite=<missing>')).toBe(
+      true
+    );
+    // … and the same two on both sides: EQUAL Sets, no drift at all.
+    const bothSided: Drift[] = [];
+    compareSet(
+      T,
+      'fk',
+      pgIds,
+      foreignKeys(sqliteTableConfig(differ('sqlite'))),
+      bothSided
+    );
+    expect(bothSided).toEqual([]);
+    // IDENTICAL entries collapse into ONE identity — the blind spot of R25.9.
+    expect(
+      foreignKeys(pgTableConfig(declared('foreignKey', 'pg', 2, 'fk_same')))
+        .size
+    ).toBe(1);
+    // Through `comparePair` the pair is REJECTED before those Sets are built,
+    // so the one-sided pair now yields the NAMED failure INSTEAD of that
+    // drift — and nothing else.
+    expect(compare(differ('pg'), single('sqlite'))).toEqual([]);
+    expect(renderFailures).toEqual([cDup('fk_same')]);
+    // The COLUMN surfaces are still compared for a rejected pair — only the
+    // identity Sets are skipped.
+    const rejected = compare(
+      pgTable(T, { a: pgText('a').notNull() }, (t) => {
+        const once = pgCheck('dup_check', sql`${t.a} <> ''`);
+        return [once, once];
+      }),
+      sqliteTable(T, { a: sqliteText('a') })
+    );
+    expect(rejected.map((d) => d.line)).toEqual([
+      '[SCHEMA DRIFT] r25_names.a.notNull: pg=true sqlite=false',
+    ]);
+    expect(renderFailures).toEqual([cDup('dup_check')]);
+    renderFailures.length = 0;
+  });
+
+  it('R25.9: an unnamed pair — two identical unnamed indexes on one table are reported; an unnamed entry joins neither namespace', () => {
+    // `index()` with no name is type-legal on PostgreSQL (`index(name?: string)`)
+    // and drizzle-kit derives the name from the table later — so both would be
+    // named alike: one physical index name, twice.
+    const unnamedPair = (
+      dialect: Dialect,
+      unique: boolean,
+      column: 'a' | 'b'
+    ): any =>
+      withExtra(dialect, (t) => {
+        const build = () =>
+          (
+            (unique
+              ? builders(dialect).uniqueIndex
+              : builders(dialect).index) as any
+          )().on(t[column]);
+        return [build(), build()];
+      });
+    // Plain and unique, on either dialect (the sqlite name is required by
+    // type, so that side needs a cast).
+    for (const [dialect, unique, kind] of [
+      ['pg', false, 'index'],
+      ['pg', true, 'uniqueIndex'],
+      ['sqlite', false, 'index'],
+      ['sqlite', true, 'uniqueIndex'],
+    ] as const) {
+      const pair = unnamedPair(dialect, unique, 'a');
+      const cfg = readConfig(dialect, pair);
+      expect(
+        cfg.indexes.map((i: any) => i.config.name),
+        `${dialect}.${kind}`
+      ).toEqual([undefined, undefined]);
+      const drifts = compare(
+        dialect === 'pg' ? pair : clean('pg'),
+        dialect === 'sqlite' ? pair : clean('sqlite')
+      );
+      expect(renderFailures, kind).toEqual([unnamedDup(kind, 'indexes')]);
+      expect(drifts, kind).toEqual([]);
+      // The blind spot: the two collapse into ONE Set member.
+      expect(identities(kind, cfg).size, kind).toBe(1);
+    }
+    // NOT a duplicate: two unnamed indexes over DIFFERENT columns.
+    compare(
+      withExtra('pg', (t) => [
+        (pgIndex as any)().on(t.a),
+        (pgIndex as any)().on(t.b),
+      ]),
+      clean('sqlite')
+    );
+    expect(renderFailures).toEqual([]);
+    // NOT a duplicate: an unnamed entry does not join namespace I, so a NAMED
+    // index cannot collide with it here.
+    compare(
+      withExtra('pg', (t) => [
+        (pgIndex as any)().on(t.a),
+        pgIndex('named_idx').on(t.a),
+      ]),
+      clean('sqlite')
+    );
+    expect(renderFailures).toEqual([]);
+    renderFailures.length = 0;
+  });
+
+  it('R25.9: the unnamed pre-check records NOTHING, and never calls two different broken expressions one duplicate', () => {
+    // Two unnamed indexes over two DIFFERENT unrenderable expressions (the
+    // R19.8 shape: a plain object inside a SQL template).
+    const broken = withExtra('pg', (t) => [
+      (pgIndex as any)().on(sql`lower(${{ nope: true }})`),
+      (pgIndex as any)().on(sql`upper(${{ other: true }})`),
+    ]);
+    // What the Set comparison records ON ITS OWN: one failure per broken
+    // expression, on the `index` surface.
+    renderCtx = { table: T, surface: 'index' };
+    renderFailures.length = 0;
+    nonUniqueIndexes(pgTableConfig(broken));
+    const own = [...renderFailures];
+    expect(own).toEqual([
+      { table: T, surface: 'index', reason: 'unsupported' },
+      { table: T, surface: 'index', reason: 'unsupported' },
+    ]);
+    // The comparator records exactly the same two: the pre-check ADDED none …
+    const drifts = compare(broken, clean('sqlite'));
+    expect(renderFailures).toEqual(own);
+    // … and removed none. The pair is NOT rejected, so its Set is still
+    // compared: ONE drift — the two broken identities collapse on the shared
+    // marker, exactly as without the guard.
+    expect(drifts).toHaveLength(1);
+    expect(drifts[0].key.startsWith(`${T}.index.`)).toBe(true);
+    // Positive control in the same test, so a disabled guard fails it: an
+    // unnamed pair with a renderable identity is reported.
+    compare(
+      withExtra('pg', (t) => [
+        (pgIndex as any)().on(t.a),
+        (pgIndex as any)().on(t.a),
+      ]),
+      clean('sqlite')
+    );
+    expect(renderFailures).toEqual([unnamedDup('index', 'indexes')]);
+    renderFailures.length = 0;
+  });
+
+  it('R25.9: EVERY source the Sets fold in is a member — column-level `.unique()` (C and I), composite primary key (C and I), column-level `references()` (C)', () => {
+    // The column-level `.unique()`: one explicit name on two columns → both
+    // namespaces, on either dialect.
+    const columnUnique = (dialect: Dialect): any =>
+      dialect === 'pg'
+        ? pgTable(T, {
+            a: pgText('a').unique('dup_unique'),
+            b: pgText('b').unique('dup_unique'),
+          })
+        : sqliteTable(T, {
+            a: sqliteText('a').unique('dup_unique'),
+            b: sqliteText('b').unique('dup_unique'),
+          });
+    compare(columnUnique('pg'), clean('sqlite'));
+    expect(renderFailures).toEqual([cDup('dup_unique'), iDup('dup_unique')]);
+    compare(clean('pg'), columnUnique('sqlite'));
+    expect(renderFailures).toEqual([cDup('dup_unique'), iDup('dup_unique')]);
+    // A column-level `.unique()` and a plain index named alike: I only.
+    compare(
+      pgTable(T, { a: pgText('a').unique('same'), b: pgText('b') }, (t) => [
+        pgIndex('same').on(t.b),
+      ]),
+      clean('sqlite')
+    );
+    expect(renderFailures).toEqual([iDup('same')]);
+    // The column-level `references()` FK is folded in under the name
+    // drizzle-orm derives for it — the SAME name the FK identity carries, on
+    // both dialects.
+    const derived = `${T}_a_${T}_tgt_id_fk`;
+    const inline = (dialect: Dialect): any =>
+      dialect === 'pg'
+        ? pgTable(
+            T,
+            {
+              a: pgText('a').references(() => target.pg.id),
+              b: pgText('b'),
+            },
+            (t) => [
+              pgForeignKey({
+                columns: [t.b],
+                foreignColumns: [target.pg.id],
+                name: derived,
+              }),
+            ]
+          )
+        : sqliteTable(
+            T,
+            {
+              a: sqliteText('a').references(() => target.sqlite.id),
+              b: sqliteText('b'),
+            },
+            (t) => [
+              sqliteForeignKey({
+                columns: [t.b],
+                foreignColumns: [target.sqlite.id],
+                name: derived,
+              }),
+            ]
+          );
+    for (const dialect of ['pg', 'sqlite'] as const) {
+      expect(
+        [...foreignKeys(readConfig(dialect, inline(dialect)))].map(
+          (id) => unframeParts(id)[0]
+        ),
+        dialect
+      ).toEqual([derived, derived]);
+      const drifts = compare(
+        dialect === 'pg' ? inline('pg') : clean('pg'),
+        dialect === 'sqlite' ? inline('sqlite') : clean('sqlite')
+      );
+      expect(renderFailures, dialect).toEqual([cDup(derived)]);
+      expect(drifts, dialect).toEqual([]);
+    }
+    // Two inline `references()` on two columns carry two DIFFERENT derived
+    // names: not a duplicate.
+    const twoInline = pgTable(T, {
+      a: pgText('a').references(() => target.pg.id),
+      b: pgText('b').references(() => target.pg.id),
+    });
+    expect(
+      [...foreignKeys(pgTableConfig(twoInline))].map(
+        (id) => unframeParts(id)[0]
+      )
+    ).toEqual([`${T}_a_${T}_tgt_id_fk`, `${T}_b_${T}_tgt_id_fk`]);
+    renderFailures.length = 0;
+  });
+
+  it('R25.9: LIVE — no table of either dialect has a duplicate constraint / index name, and one spliced into the live `themes` pair is fatal through R19.7', () => {
+    // Every exported table, both dialects, all three cases: clean.
+    const offenders: string[] = [];
+    for (const [dialect, brand, read] of [
+      ['pg', PgTable, pgTableConfig],
+      ['sqlite', SQLiteTable, sqliteTableConfig],
+    ] as const) {
+      for (const t of collectSchemaTables()) {
+        if (!safeIs(t, brand)) continue;
+        const dups = duplicateMemberNames((read as any)(t));
+        if (
+          dups.constraints.length + dups.indexes.length + dups.unnamed.length >
+          0
+        ) {
+          offenders.push(
+            `${dialect}.${getTableName(t as any)}:${JSON.stringify(dups)}`
+          );
+        }
+      }
+    }
+    expect(offenders).toEqual([]);
+    // No `src/**` edit: a second index named like a real one is appended to
+    // the live pg table's extra-config builder and removed again in `finally`
+    // — the in-place technique of R25.2 / R25.5. `themes` carries the four
+    // pinned `themes.indexes` lines, so the REJECTION is visible too.
+    const pair = realPairs().get('themes')!;
+    const SYMBOL = (PgTable as any).Symbol.ExtraConfigBuilder;
+    const original = (pair.pg as any)[SYMBOL];
+    expect(
+      pgTableConfig(pair.pg).indexes.map((i: any) => i.config.name)
+    ).toContain('idx_themes_active');
+    // A live extra-config builder answers with an array OR a keyed object
+    // (`getTableConfig` accepts both): unwrap either, then append.
+    const spliced = (t: any): any[] => {
+      const extra = original(t);
+      return [
+        ...(Array.isArray(extra) ? extra : Object.values(extra)),
+        pgIndex('idx_themes_active').on(t.name),
+      ];
+    };
+    const pinned = (lines: string[]): string[] =>
+      lines.filter((line) => line.startsWith('[SCHEMA DRIFT] themes.index.'));
+    const rest = (lines: string[]): string[] =>
+      lines.filter((line) => !line.startsWith('[SCHEMA DRIFT] themes.index.'));
+    const before = collectRealDrifts().map((d) => d.line);
+    expect(pinned(before)).toHaveLength(4);
+    try {
+      (pair.pg as any)[SYMBOL] = spliced;
+      // (1) NAMED, under the exact string R19.7 fails with.
+      renderFailures.length = 0;
+      const after = collectRealDrifts().map((d) => d.line);
+      expect(renderFailures).toEqual([
+        {
+          table: 'themes',
+          surface: 'indexes',
+          reason: 'duplicate-index-name:idx_themes_active',
+        },
+      ]);
+      expect(printed()).toEqual([
+        'themes.indexes:duplicate-index-name:idx_themes_active',
+      ]);
+      // (2) REJECTED: `themes` contributes no identity-Set drift, so its four
+      // pinned index lines shrink (the count pin fails too) …
+      expect(pinned(after)).toEqual([]);
+      // … while every other drift line is byte-identical.
+      expect(rest(after)).toEqual(rest(before));
+    } finally {
+      (pair.pg as any)[SYMBOL] = original;
+      renderFailures.length = 0;
+    }
+    // After the restore the live drift list is byte-identical and nothing fails.
+    expect(collectRealDrifts().map((d) => d.line)).toEqual(before);
+    expect(renderFailures).toEqual([]);
+  });
+
+  it('R25.9: the cross-table index-name census — LIVE is [], and it reports same-dialect same-schema tables only', () => {
+    // LIVE — 50 exported `Table` objects: no index name is used by two of ONE
+    // dialect.
+    expect(collectSchemaTables().size).toBe(50);
+    expect(liveDuplicateIndexNameOffenders()).toEqual([]);
+    const a = pgTable('r25_census_a', { a: pgText('a') }, (t) => [
+      pgIndex('shared_idx').on(t.a),
+    ]);
+    const b = pgTable('r25_census_b', { a: pgText('a') }, (t) => [
+      pgIndex('shared_idx').on(t.a),
+    ]);
+    // Same dialect, same schema: ONE offender, naming both tables.
+    expect(liveDuplicateIndexNameOffenders([a, b])).toEqual([
+      'pg.shared_idx -> r25_census_a, r25_census_b',
+    ]);
+    // The same index name on a pg table and on a sqlite table: the two halves
+    // of a pair — NOT duplicates of each other.
+    const lite = sqliteTable('r25_census_c', { a: sqliteText('a') }, (t) => [
+      sqliteIndex('shared_idx').on(t.a),
+    ]);
+    expect(liveDuplicateIndexNameOffenders([a, lite])).toEqual([]);
+    expect(liveDuplicateIndexNameOffenders([a, b, lite])).toEqual([
+      'pg.shared_idx -> r25_census_a, r25_census_b',
+    ]);
+    // Two sqlite tables (SQLite has no schemas): one offender.
+    const lite2 = sqliteTable('r25_census_d', { a: sqliteText('a') }, (t) => [
+      sqliteIndex('shared_idx').on(t.a),
+    ]);
+    expect(liveDuplicateIndexNameOffenders([lite, lite2])).toEqual([
+      'sqlite.shared_idx -> r25_census_c, r25_census_d',
+    ]);
+    // Two pg tables in DIFFERENT schemas with the same index name: none.
+    const other = pgSchema('other').table(
+      'r25_census_a',
+      { a: pgText('a') },
+      (t) => [pgIndex('shared_idx').on(t.a)]
+    );
+    expect(liveDuplicateIndexNameOffenders([a, other])).toEqual([]);
+    // The SAME other schema, twice: an offender, printed with its schema.
+    const other2 = pgSchema('other').table(
+      'r25_census_b',
+      { a: pgText('a') },
+      (t) => [pgIndex('shared_idx').on(t.a)]
+    );
+    expect(liveDuplicateIndexNameOffenders([other, other2])).toEqual([
+      'pg.other.shared_idx -> r25_census_a, r25_census_b',
+    ]);
+    // The SAME table object listed twice is ONE table (distinct objects only).
+    expect(liveDuplicateIndexNameOffenders([a, a, lite])).toEqual([]);
+    // An UNNAMED index contributes nothing: drizzle-kit derives its name from
+    // the table.
+    const unnamedIndex = (name: string): any =>
+      pgTable(name, { a: pgText('a') }, (t) => [(pgIndex as any)().on(t.a)]);
+    expect(
+      liveDuplicateIndexNameOffenders([
+        unnamedIndex('r25_census_u1'),
+        unnamedIndex('r25_census_u2'),
+      ])
+    ).toEqual([]);
+    // Every I member counts — across KINDS, and only across tables. On
+    // PostgreSQL a unique constraint, a unique index, a composite primary key
+    // and a column-level `.unique()` all create an index under their own name.
+    const plain = pgTable('r25_kind_plain', { a: pgText('a') }, (t) => [
+      pgIndex('one_name').on(t.a),
+    ]);
+    const kinds: ReadonlyArray<[string, any, string]> = [
+      [
+        'unique constraint',
+        pgTable('r25_kind_uc', { a: pgText('a') }, (t) => [
+          pgUnique('one_name').on(t.a),
+        ]),
+        'pg.one_name -> r25_kind_plain, r25_kind_uc',
+      ],
+      [
+        'unique index',
+        pgTable('r25_kind_uidx', { a: pgText('a') }, (t) => [
+          pgUniqueIndex('one_name').on(t.a),
+        ]),
+        'pg.one_name -> r25_kind_plain, r25_kind_uidx',
+      ],
+      [
+        'composite primary key',
+        pgTable('r25_kind_pk', { a: pgText('a'), b: pgText('b') }, (t) => [
+          pgPrimaryKey({ columns: [t.a, t.b], name: 'one_name' }),
+        ]),
+        'pg.one_name -> r25_kind_pk, r25_kind_plain',
+      ],
+      [
+        'column-level .unique()',
+        pgTable('r25_kind_colu', { a: pgText('a').unique('one_name') }),
+        'pg.one_name -> r25_kind_colu, r25_kind_plain',
+      ],
+    ];
+    for (const [label, t, expected] of kinds) {
+      expect(liveDuplicateIndexNameOffenders([plain, t]), label).toEqual([
+        expected,
+      ]);
+    }
+    // A CHECK is NOT an index: a table whose CHECK shares the index name is no
+    // offender.
+    const check = pgTable('r25_kind_check', { a: pgText('a') }, (t) => [
+      pgCheck('one_name', sql`${t.a} <> ''`),
+    ]);
+    expect(liveDuplicateIndexNameOffenders([plain, check])).toEqual([]);
+    // A table whose config cannot be read is an offender (fail closed).
+    const broken = pgTable('r25_census_broken', { a: pgText('a') }, () => {
+      throw new Error('boom');
+    });
+    expect(liveDuplicateIndexNameOffenders([a, broken])).toEqual([
+      'pg.r25_census_broken -> <config-extraction-failed>',
+    ]);
+    // LIVE, in place: the same new index name appended to TWO live pg tables
+    // is one offender — the string the live assertion at the top prints.
+    const first = realPairs().get('themes')!;
+    const second = realPairs().get('auditEntries')!;
+    const SYMBOL = (PgTable as any).Symbol.ExtraConfigBuilder;
+    const originals = [first.pg, second.pg].map((t) => (t as any)[SYMBOL]);
+    // Each live builder answers with an array OR a keyed object: unwrap either,
+    // then append the same index name to BOTH tables (over each table's first
+    // extra-config column, so no column name is assumed).
+    const spliced =
+      (original: any) =>
+      (c: any): any[] => {
+        const extra = original(c);
+        return [
+          ...(Array.isArray(extra) ? extra : Object.values(extra)),
+          pgIndex('r25_live_shared_idx').on(Object.values(c)[0] as any),
+        ];
+      };
+    try {
+      for (const [t, original] of [
+        [first.pg, originals[0]],
+        [second.pg, originals[1]],
+      ] as const) {
+        (t as any)[SYMBOL] = spliced(original);
+      }
+      expect(liveDuplicateIndexNameOffenders()).toEqual([
+        'pg.r25_live_shared_idx -> audit_entries, themes',
+      ]);
+    } finally {
+      (first.pg as any)[SYMBOL] = originals[0];
+      (second.pg as any)[SYMBOL] = originals[1];
+    }
+    // The live registry is unchanged.
+    expect(liveDuplicateIndexNameOffenders()).toEqual([]);
   });
 });

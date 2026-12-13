@@ -157,12 +157,14 @@ import {
   boolean as pgBoolean,
   index as pgIndex,
   check as pgCheck,
+  customType as pgCustomType,
   unique as pgUnique,
   uniqueIndex as pgUniqueIndex,
   primaryKey as pgPrimaryKey,
   date as pgDate,
   timestamp as pgTimestamp,
   doublePrecision as pgDoublePrecision,
+  real as pgReal,
   jsonb as pgJsonb,
   numeric as pgNumeric,
   decimal as pgDecimal,
@@ -188,6 +190,7 @@ import {
   sqliteTable,
   text as sqliteText,
   integer as sqliteInteger,
+  numeric as sqliteNumeric,
   real as sqliteReal,
   index as sqliteIndex,
   uniqueIndex as sqliteUniqueIndex,
@@ -215,6 +218,7 @@ import {
   View,
   Subquery,
 } from 'drizzle-orm';
+import { CasingCache } from 'drizzle-orm/casing';
 import { readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as schema from '../../src/db/schema/index.js';
@@ -762,6 +766,171 @@ function nonFiniteDefaultSpellings(values: readonly unknown[]): string[] {
         .map((v) => String(v))
     ),
   ].sort();
+}
+
+// ---------------------------------------------------------------------------
+// A NUMBER LITERAL DEFAULT vs THE PG COLUMN's DECLARED SCALE (Round 25, part
+// 6 / R25.12; deferral D30).
+// ---------------------------------------------------------------------------
+//
+// Part 1 compares the DDL TEXT of two equal literal defaults and Part 5 rejects
+// the non-finite numbers by name; both still take two EQUAL texts to mean the
+// same stored value. They do not when the pg column DECLARES A SCALE. The text
+// `DEFAULT 1.23456789` is one `numeric` constant for PostgreSQL
+// (`sql-syntax-lexical.html` §4.1.2.6: "Constants that contain decimal points
+// and/or exponents are always initially presumed to be type `numeric`") that
+// is then coerced to the column's type, and "If the scale of a value to be
+// stored is greater than the declared scale of the column, the system will
+// round the value to the specified number of fractional digits"
+// (`datatype-numeric.html` §8.1.2, PostgreSQL 19.0 documentation) — `1.234568`
+// for `numeric(9, 6)`. SQLite keeps the number as written (3.54.1, run through
+// better-sqlite3 13.2.0: `1.23456789`, `1e-7` and `1.5e-7` on a REAL column are
+// stored as REAL). So the comparator fails CLOSED on the POSTGRESQL side — the
+// side that rounds — whenever the default's DDL TEXT is a number literal with a
+// digit below the declared scale, whatever wrote that text (a JS number, a
+// bigint or a SQL template). PostgreSQL was not run.
+//
+// The digits are counted on the TEXT, never on a reformatted number: drizzle-kit
+// writes the JS value raw (`${value}`, `bin.cjs:17041`) and PostgreSQL reads
+// those characters, so `0.30000000000000004` has 17 fractional digits and is
+// reported.
+
+/**
+ * A bare decimal number literal as PostgreSQL's lexer reads it (the four forms
+ * of `sql-syntax-lexical.html` §4.1.2.6; a leading sign is kept — PostgreSQL
+ * applies it as a unary operator), split into its DIGITS and the position of
+ * the decimal point among them. `undefined` for any text that is not one
+ * number literal (a quoted string, `NaN`, `(1.5)`, `1.5::numeric`, …).
+ */
+interface DecimalLiteral {
+  /** Every digit of the literal, integer part then fraction, without the point. */
+  digits: string;
+  /** How many of `digits` lie LEFT of the decimal point (negative below 1). */
+  point: number;
+}
+
+function decimalLiteral(text: string): DecimalLiteral | undefined {
+  const m = /^([+-]?)([0-9]*)(?:[.]([0-9]*))?(?:[eE]([+-]?[0-9]+))?$/.exec(
+    text
+  );
+  if (!m) return undefined;
+  const whole = m[2];
+  const fraction = m[3] ?? '';
+  // "At least one digit must be before or after the decimal point" (same section).
+  if (whole === '' && fraction === '') return undefined;
+  const exponent = m[4] === undefined ? 0 : Number(m[4]);
+  return { digits: whole + fraction, point: whole.length + exponent };
+}
+
+/**
+ * The number of FRACTIONAL DIGITS of a number literal's TEXT — the scale of the
+ * value PostgreSQL parses: `1.23456789` -> 8, `1e-7` -> 7, `1.5e-7` -> 8,
+ * `5` -> 0, `1e+21` -> 0 (a positive exponent leaves no fractional digit),
+ * `0.30000000000000004` -> 17. `undefined` when the text is not one number
+ * literal.
+ */
+function fractionalDigits(text: string): number | undefined {
+  const literal = decimalLiteral(text);
+  return literal === undefined
+    ? undefined
+    : Math.max(0, literal.digits.length - literal.point);
+}
+
+/**
+ * `default-exceeds-scale:<text>` when PostgreSQL would ROUND the number
+ * literal `text` to `scale` fractional digits — when a NON-ZERO digit lies
+ * below the declared scale — else `undefined` (Round 25, part 6 / R25.12).
+ *
+ * The `i`-th digit has the place `10^(point - 1 - i)`, so the digits from index
+ * `point + scale` on are the ones the scale drops. For a NON-NEGATIVE scale
+ * that is exactly "more fractional digits than the scale": a JS number never
+ * prints a trailing fractional zero, so a digit below the scale is non-zero
+ * precisely when `fractionalDigits(text) > scale`. A NEGATIVE scale
+ * (PostgreSQL 15+) rounds LEFT of the decimal point — "a column declared as
+ * NUMERIC(2, -3) will round values to the nearest thousand" (same page) — so
+ * `1500` is reported and `2000`, which it rounds to itself, is not. Neither is
+ * `1.5000000` on scale 6 (it rounds to the same value).
+ */
+function defaultExceedsScaleReason(
+  text: string,
+  scale: number
+): string | undefined {
+  const literal = decimalLiteral(text);
+  if (literal === undefined) return undefined;
+  const below = literal.digits.slice(Math.max(0, literal.point + scale));
+  return /[1-9]/.test(below) ? `default-exceeds-scale:${text}` : undefined;
+}
+
+/**
+ * The scale a pg column's SQL type DECLARES — read from the DDL
+ * (`column.getSQLType()`), which is what PostgreSQL parses. The installed
+ * drizzle-orm 0.45.4 exposes precision and scale as public FIELDS of its three
+ * numeric columns and prints them in `getSQLType()`
+ * (`node_modules/drizzle-orm/pg-core/columns/numeric.js`):
+ *   - `PgNumericNumber`: `precision;` / `scale;` (56-57), set from the config
+ *     in the constructor (60-61) — the same in `PgNumeric` (18-23) and
+ *     `PgNumericBigInt` (94-100);
+ *   - `getSQLType()` (68-76): `numeric(${this.precision}, ${this.scale})` when
+ *     BOTH are given, plain `numeric` when the PRECISION is not (71-72), else
+ *     `numeric(${this.precision})` — likewise at 29-37 and 104-112;
+ *     `decimal` is `numeric` (`numeric.js:119`).
+ * So:
+ *   - `numeric(p, s)` / `decimal(p, s)` -> `s`;
+ *   - `numeric(p)` -> 0: "NUMERIC(precision) selects a scale of 0." (same page);
+ *   - a bare `numeric` -> `undefined`: an UNCONSTRAINED numeric "will not
+ *     coerce input values to any particular scale" (same page). drizzle prints
+ *     it when only a scale is configured (`numeric.js:71-72`), so the `.scale`
+ *     FIELD must not be read — the DDL carries no scale;
+ *   - any other SQL type -> `undefined`.
+ * May THROW on a column without `getSQLType()`; the comparator routes it
+ * through `safeIdentity`.
+ */
+function pgDeclaredNumericScale(column: any): number | undefined {
+  const m = /^(?:numeric|decimal)\(\s*[0-9]+\s*(?:,\s*(-?[0-9]+)\s*)?\)$/.exec(
+    String(column.getSQLType()).toLowerCase()
+  );
+  if (!m) return undefined;
+  return m[1] === undefined ? 0 : Number(m[1]);
+}
+
+/**
+ * The text drizzle-kit 0.31.11 writes for a column's SQL-TEMPLATE default on
+ * PostgreSQL: `sqlToStr(column.default, casing)` (`bin.cjs:17022-17023`), i.e.
+ * `sql.toQuery({ escapeName, escapeParam, escapeString, casing }).sql`
+ * (`bin.cjs:15930-15943`). The three escape callbacks are drizzle-kit's own
+ * REFUSALS — "we don't support params for `sql` default values" — so a default
+ * that carries a name, a bound parameter or a string has NO text the tool can
+ * write; they are raised here as `SqlIdentityError('unsupported')` so the
+ * comparator NAMES the refusal. `casing` is the `undefined` drizzle-kit passes
+ * for this repository (`drizzle.config.ts` declares none). May THROW.
+ */
+function pgKitSqlDefaultDdl(column: any): string {
+  const refuse = (): string => {
+    throw new SqlIdentityError('unsupported');
+  };
+  return column.default.toQuery({
+    escapeName: refuse,
+    escapeParam: refuse,
+    escapeString: refuse,
+    casing: new CasingCache(undefined),
+  }).sql;
+}
+
+/**
+ * The NAMED reason (`default-exceeds-scale:<text>`) for a POSTGRESQL column
+ * whose default's DDL TEXT is a number literal its declared scale would round,
+ * else `undefined`. Only the TEXT is read: any other literal is untouched
+ * because its text is not a number literal (a string is written quoted), and a
+ * non-finite number keeps its own R25.11 reason. May THROW (`getSQLType()`).
+ */
+function pgDefaultExceedsScaleReason(
+  column: any,
+  text: string
+): string | undefined {
+  const scale = pgDeclaredNumericScale(column);
+  return scale === undefined
+    ? undefined
+    : defaultExceedsScaleReason(text, scale);
 }
 
 /**
@@ -3098,29 +3267,35 @@ function rlsEnabled(
 //     column `Foo` beside a sqlite column `foo` is two `presence` drifts.
 //
 // D30. THE DDL-DEFAULT COMPARISON IS TEXTUAL — WHAT IT REJECTS BY NAME AND WHAT
-//     IT LEAVES (Round 25, §11 / R25.11). `pgKitDefaultDdlComparable` and
-//     `sqliteKitDefaultDdl` compare the TEXT after `DEFAULT`; two EQUAL texts
-//     are assumed to mean the same in both dialects. REJECTED BY NAME — a NAMED
-//     failure `non-finite-default:<value>[,<value>…]` plus the `.defaultDdl`
-//     drift, on any column type: a NUMBER literal that is not finite. Both
-//     mirrors write it RAW (`DEFAULT NaN`) and it is type-legal on every
-//     number column. SQLite 3.54.1 (run, better-sqlite3 13.2.0): `NaN` and
-//     `Infinity` are accepted on a REAL, INTEGER, NUMERIC or TEXT column and
-//     stored as the TEXT `'NaN'` / `'Infinity'` — SILENT; `DEFAULT -Infinity`
-//     fails at DDL time (`near "Infinity": syntax error`). PostgreSQL was not
-//     run. `datatype-numeric.html` §8.1.2-8.1.3 says the special values are
-//     written QUOTED (`UPDATE table SET x = '-Infinity'`), so the unquoted text
-//     is not a documented PostgreSQL constant; whether PostgreSQL rejects the
-//     DDL or reads a NaN was not verified — the gate fails closed on either.
-//     LEFT (every SQLite statement below was RUN; for PostgreSQL only the
-//     documentation read is cited):
-//       (a) SILENT on both, NOT GUARDED — a finite number with more fractional
-//           digits than the pg column's declared scale: the same page says a
-//           `numeric(p,s)` column "will round the value to the specified
-//           number of fractional digits", and SQLite keeps it (`1.5` and
-//           `1e-7` on a REAL column are stored as REAL). Type-legal on the six
-//           allowlisted `numeric(10,6)` <=> `real` pairs. It needs a second
-//           named reason, which this part does not add.
+//     IT LEAVES (Round 25, §11 / R25.11; Round 25 part 6 / R25.12).
+//     `pgKitDefaultDdlComparable` and `sqliteKitDefaultDdl` compare the TEXT
+//     after `DEFAULT`; two EQUAL texts are assumed to mean the same in both
+//     dialects. REJECTED BY NAME — a NAMED failure plus the `.defaultDdl`
+//     drift, on any column type:
+//       - `non-finite-default:<value>[,<value>…]` (R25.11): a NUMBER literal
+//         that is not finite. Both mirrors write it RAW (`DEFAULT NaN`) and it
+//         is type-legal on every number column. SQLite 3.54.1 (run,
+//         better-sqlite3 13.2.0): `NaN` and `Infinity` are accepted on a REAL,
+//         INTEGER, NUMERIC or TEXT column and stored as the TEXT `'NaN'` /
+//         `'Infinity'` — SILENT; `DEFAULT -Infinity` fails at DDL time (`near
+//         "Infinity": syntax error`). PostgreSQL was not run.
+//         `datatype-numeric.html` §8.1.2-8.1.3 says the special values are
+//         written QUOTED (`UPDATE table SET x = '-Infinity'`), so the unquoted
+//         text is not a documented PostgreSQL constant; whether PostgreSQL
+//         rejects the DDL or reads a NaN was not verified — the gate fails
+//         closed on either.
+//       - `default-exceeds-scale:<text>` (R25.12): a NUMBER LITERAL DEFAULT
+//         the pg column's DECLARED SCALE would round — (h) below.
+//     THE OTHER LITERAL KINDS (every SQLite statement below was RUN; for
+//     PostgreSQL only the documentation read is cited) — (a) is GUARDED since
+//     Round 25 part 6, (b)-(g) are LEFT as Round 25 part 5 recorded them:
+//       (a) GUARDED since Round 25 part 6 / R25.12 (`default-exceeds-scale:
+//           <text>`, (h) below); until then SILENT on both — a finite number
+//           with more fractional digits than the pg column's declared scale:
+//           the same page says a `numeric(p,s)` column "will round the value
+//           to the specified number of fractional digits", and SQLite keeps it
+//           (`1.5` and `1e-7` on a REAL column are stored as REAL). Type-legal
+//           on the six `numeric(10,6)` <=> `real` pairs.
 //       (b) LOUD on PostgreSQL by documentation, SILENT on SQLite — a finite
 //           integer out of the pg column's range. The same page: `integer` is
 //           -2147483648 to +2147483647 and `bigint` is -9223372036854775808
@@ -3138,15 +3313,17 @@ function rlsEnabled(
 //           takes the column's own data type, and a boolean is legal only on
 //           `pgBoolean` / `integer({ mode: 'boolean' })`. SQLite run, for the
 //           record: `true` is INTEGER `1`, TEXT `'1'` or REAL `1.0`.
-//       (e) LOUD on PostgreSQL by documentation — a STRING on a numeric
-//           column: `sql-syntax-lexical.html` §4.1.2.7, a string assigned to
-//           a column "is automatically coerced" through the type's input
-//           routine. Type-legal on `pgNumeric` and `sqliteNumeric` (both are
-//           string columns by default), but no `numeric` pair is in
-//           `ALLOWED_TYPE_SIGNATURE_PAIRS` except
-//           `PgNumericNumber:numeric(10,6) <=> SQLiteReal`, so the gate
-//           already reports an unmatched `.typeSig` drift. SQLite run: `'5'`
-//           -> INTEGER `5`, `'abc'` -> TEXT `'abc'`, `'NaN'` -> TEXT `'NaN'`.
+//       (e) LOUD on PostgreSQL by documentation — a string that is NOT a
+//           number on a numeric column: `sql-syntax-lexical.html` §4.1.2.7, a
+//           string assigned to a column "is automatically coerced" through the
+//           type's input routine. Type-legal on `pgNumeric` and `sqliteNumeric`
+//           (both are string columns by default), but NO numeric pair is in
+//           `ALLOWED_TYPE_SIGNATURE_PAIRS` (`PgNumericNumber:numeric(10,6) <=>
+//           SQLiteReal` lives as the exact-key `themes.coordinates.typeSig`
+//           entry; corrected in Round 25 part 6), so the gate already reports
+//           an unmatched `.typeSig` drift. A string that IS a number is (k)
+//           below. SQLite run: `'5'` -> INTEGER `5`, `'abc'` -> TEXT `'abc'`,
+//           `'NaN'` -> TEXT `'NaN'`.
 //       (f) LOUD on both — a string containing the character with code zero:
 //           "The character with the code zero cannot be in a string constant"
 //           (`sql-syntax-lexical.html` §4.1.2.2), and SQLite fails at DDL
@@ -3156,6 +3333,76 @@ function rlsEnabled(
 //       (g) LOUD on SQLite — a JSON literal containing a single quote: no
 //           mirror escapes it, so the text `DEFAULT '["it's"]'` is not SQL
 //           (SQLite run: `near "s": syntax error`; PostgreSQL not verified).
+//     THE R25.12 SWEEP (Round 25 part 6) — every number-literal neighbour of
+//     (a), ONE bucket each. PostgreSQL was not run: the rounding and the error
+//     are the documentation's sentences (`datatype-numeric.html` §8.1.2,
+//     PostgreSQL 19.0 documentation); every SQLite statement named was RUN.
+//       GUARDED — `default-exceeds-scale:<text>` plus the `.defaultDdl` drift
+//       (the `.defaultExpr` drift for a SQL template), on the PostgreSQL side
+//       only, the side that rounds:
+//         (h) a NUMBER LITERAL whose DDL TEXT has a NON-ZERO digit below the
+//             pg column's DECLARED scale. The scale is read from the SQL TYPE
+//             (`pgDeclaredNumericScale`): `numeric(p, s)` / `decimal(p, s)`;
+//             `numeric(p)` — "NUMERIC(precision) selects a scale of 0."; a
+//             NEGATIVE scale (PostgreSQL 15+) — "will be rounded to the left
+//             of the decimal point" (`1500` and the bigint `2n` are reported
+//             on `numeric(5, -3)`; `2000`, which rounds to itself, is not).
+//             The digits are those of the TEXT: `1.23456789` 8, `1e-7` 7,
+//             `1.5e-7` 8, `5` 0, `0.30000000000000004` 17 — reported, not
+//             cleaned up. The SAME
+//             literal written as a SQL template (`.default(sql`1.23456789`)`;
+//             the text is drizzle-kit's `sqlToStr`, `bin.cjs:15930-15943`) is
+//             guarded the same way. Type-legal on the six `themes` coordinate
+//             pairs, the only numeric pairs the gate accepts.
+//       LOUD — elsewhere, so R25.12 does not repeat it:
+//         (i) a SQL default with a bound parameter (`.default(sql`${1.5}`)`):
+//             drizzle-kit itself refuses to serialise it for BOTH dialects
+//             (`bin.cjs:15930-15943`: a parameter reaches `escapeParam`,
+//             which `sqlToStr` replaces by a throw — the call was run). On a
+//             scaled pg column the gate names the refusal `unsupported`.
+//         (j) a value whose integer part overflows the precision: "Then, if
+//             the number of digits to the left of the decimal point exceeds
+//             the declared precision minus the declared scale, an error is
+//             raised." (same page; read; when it is raised was not verified).
+//             SQLite: `1000` on NUMERIC -> INTEGER `1000`.
+//       ALREADY DRIFTED — the gate fails on another key, so R25.12 does not
+//       name it:
+//         (k) a numeric STRING default on a numeric column — type-legal on
+//             `pgNumeric` / `sqliteNumeric`; both mirrors write `'1.23456789'`
+//             (their string branch). PostgreSQL rounds it like (h) (read: a
+//             string assigned to a column "is automatically coerced",
+//             `sql-syntax-lexical.html` §4.1.2.7), SQLite keeps it (`NUMERIC
+//             DEFAULT '1.23456789'` -> REAL `1.23456789`). No `PgNumeric` pair
+//             is in `ALLOWED_TYPE_SIGNATURE_PAIRS` or matched by a
+//             `KNOWN_DIFFERENCES` value: an UNMATCHED `.typeSig` drift. If
+//             that pair is ever allowed, this member becomes SILENT.
+//         (l) a literal HIDDEN under an app generator: `.dualDefault` (Part
+//             1, R25.3).
+//         (m) pg `real` <=> sqlite `real`: `PgReal <=> SQLiteReal` is not an
+//             allowed pair (`.typeSig`, run). Whether the two columns store
+//             the same value was not verified.
+//         (r) a number inside a pg ARRAY default (`numeric(10,6)[]`): the two
+//             texts differ (`'{1.23456789}'` vs `'[1.23456789]'`), so Part 1
+//             already reports the `.defaultDdl` drift (run).
+//       OUT OF THIS CLASS — no scale to exceed:
+//         (n) a bare `numeric`: "A column of this kind will not coerce input
+//             values to any particular scale" (same page). drizzle prints it
+//             when only a scale is configured (`numeric.js:71-72`).
+//         (o) `double precision`, `integer`, `bigint`: no declared scale.
+//             SQLite: `0.30000000000000004` on REAL is stored as that number.
+//         (p) a bigint literal (`2n`): no fractional digit, so it never
+//             exceeds a NON-NEGATIVE scale.
+//       NOT TYPE-LEGAL — `.default()` takes the column's data type:
+//         (s) a string, a boolean or a Date on a NUMBER-mode numeric column,
+//             and a number on the string-mode `pgNumeric`: the row does not
+//             compile. No sqlite column takes a bigint default either.
+//       LEFT — not verifiable here:
+//         (q) a SQL default that is NOT a bare number literal on a scaled
+//             column (`(1.23456789)`, `1.23456789::numeric`, `0.1 + 0.2`, a
+//             digit-group underscore): the gate compares a SQL-expression
+//             default by its STRUCTURAL identity and cannot evaluate it, while
+//             PostgreSQL rounds whatever it stores. Needs a decision (reject
+//             every SQL default on a scaled column?).
 //     A `Date`, an explicit `null` and a pg array never give equal texts off
 //     a jsonb / json pair (Part 1, R25.3); on that pair a `Date` is a JSON
 //     string on both.
@@ -3465,9 +3712,27 @@ function comparePair(
             );
           });
         }
+        // Round 25, part 6 / R25.12: EQUAL texts still mean two stored values
+        // when the pg column DECLARES A SCALE — PostgreSQL rounds `1.23456789`
+        // to `1.234568` for `numeric(9, 6)`, SQLite keeps it — so the pg text
+        // just computed is read as PostgreSQL reads it, and a number literal
+        // with a digit below the declared scale is a NAMED failure
+        // `default-exceeds-scale:<text>` under the SAME surface; the
+        // `ddlFailed` rule below then pushes the `.defaultDdl` drift. The text
+        // read IS the mirror's raw `${value}` spelling: only the JSON branch
+        // ever has a cast stripped, and a `json` / `jsonb` column declares no
+        // scale. Only a NUMBER text is ever a number literal (a string is
+        // written quoted) and a non-finite number was named above, so no value
+        // is reported twice; a failed mirror text (`<render-failed:…>`) is not
+        // a number literal either. See D30.
+        safeIdentity(() => {
+          const reason = pgDefaultExceedsScaleReason(pg, pgDdl);
+          if (reason !== undefined) throw new SqlIdentityError(reason);
+          return pgDdl;
+        });
         renderCtx = { table, surface: `default:${name}` };
         // A computation that THREW (an Invalid Date's `toISOString()`) — or the
-        // R25.11 guard above — is a NAMED
+        // R25.11 / R25.12 guards above — is a NAMED
         // `{ table, surface: 'defaultDdl:<column>', reason }` failure, never a
         // crash — and its placeholder must not compare EQUAL to another
         // placeholder: a failed computation on EITHER side is a drift too.
@@ -3485,7 +3750,37 @@ function comparePair(
       // `.defaultExpr`, distinct from `.default` (shape) and `.defaultValue`
       // (literal). Today NO column has `sqlExpr` on both sides, so this emits
       // 0 live drift lines.
-      if (pgFacets.db !== liteFacets.db || pgFacets.app !== liteFacets.app) {
+      //
+      // Round 25, part 6 / R25.12: the number literal of the `literal` branch
+      // can also be written as a SQL TEMPLATE — `.default(sql`1.23456789`)` —
+      // and then no mirror runs: the two STRUCTURED identities are equal and
+      // the DDL says `DEFAULT 1.23456789` on both sides. So the text
+      // drizzle-kit writes for the pg default (`pgKitSqlDefaultDdl`) is read
+      // the same way, under the `defaultExpr:<column>` surface, and — like a
+      // failed computation in the `literal` branch — a recorded failure pushes
+      // the `.defaultExpr` drift even when the two identities are EQUAL. Only a
+      // pg column that DECLARES A SCALE is examined: every other SQL default is
+      // compared exactly as before. See D30.
+      const failuresBefore = renderFailures.length;
+      renderCtx = { table, surface: `defaultExpr:${name}` };
+      safeIdentity(() => {
+        const scale = pgDeclaredNumericScale(pg);
+        if (scale === undefined) return '';
+        // drizzle-kit's own branch (`bin.cjs:17022-17023`): a BRANDED `SQL`.
+        if (!safeIs(pg.default, SQL)) return '';
+        // The lexer ignores the whitespace around a token.
+        const text = pgKitSqlDefaultDdl(pg).trim();
+        const reason = defaultExceedsScaleReason(text, scale);
+        if (reason !== undefined) throw new SqlIdentityError(reason);
+        return text;
+      });
+      renderCtx = { table, surface: `default:${name}` };
+      const exprFailed = renderFailures.length !== failuresBefore;
+      if (
+        exprFailed ||
+        pgFacets.db !== liteFacets.db ||
+        pgFacets.app !== liteFacets.app
+      ) {
         drifts.push(
           makeDrift(
             table,
@@ -14308,6 +14603,814 @@ describe('schema dialect parity round-25 equal DDL texts with different meanings
       expect(hit.map((d) => d.line)).toEqual([
         '[SCHEMA DRIFT] themes.center_lat.defaultDdl: pg=NaN sqlite=NaN',
       ]);
+      expect(after.map((d) => d.line).filter((l) => l !== hit[0].line)).toEqual(
+        before
+      );
+    } finally {
+      pgCol.default = saved[0];
+      liteCol.default = saved[1];
+      renderFailures.length = 0;
+    }
+    // After the restore the live drift list is byte-identical (41 lines) and
+    // nothing fails.
+    expect(collectRealDrifts().map((d) => d.line)).toEqual(before);
+    expect(renderFailures).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 25 part 6 — a number literal default with more fractional digits than
+// the pg column's scale (R25.12). Part 5's sweep left it as the ONE member
+// that was silent, type-legal and unguarded: the two DDL texts are equal
+// (`DEFAULT 1.23456789`), PostgreSQL rounds the value to the column's
+// declared scale and SQLite keeps it. The class is closed on the DDL TEXT: a
+// default whose pg text is a number literal with a digit below the declared
+// scale is named, whatever wrote that text — a JS number (`defaultDdl`) or a
+// SQL template (`defaultExpr`).
+//
+//   R25.12  `fractionalDigits` counts the digits of the TEXT PostgreSQL
+//           parses; `pgDeclaredNumericScale` reads the scale from the pg
+//           column's SQL type. REJECTED / UNTOUCHED rows, one test each, on
+//           the comparator. LIVE: which pg columns declare a scale, and a
+//           default spliced into the live pair. Then the sweep's other
+//           buckets.
+//
+// PostgreSQL was not run: the rounding is the documentation's sentence
+// (`datatype-numeric.html` §8.1.2). See D30.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-25 number literal defaults beyond the pg numeric scale (#192)', () => {
+  const T = 'r25_scale';
+  /** R19.7's naming — the string the live fail-closed control prints. */
+  const printed = (): string[] =>
+    renderFailures.map((f) => `${f.table}.${f.surface}:${f.reason}`);
+  /** A pg `numeric(…)` column in NUMBER mode: `.default()` takes a number. */
+  const number = (config: { precision?: number; scale?: number }) =>
+    pgNumeric('a', { ...config, mode: 'number' });
+  /** A custom pg column whose SQL type is spelled `decimal(p, s)`. */
+  const customDecimal = () =>
+    pgCustomType<{ data: number }>({ dataType: () => 'decimal(10, 6)' })('a');
+  /** A builder is not a column: build a real table to read a built column. */
+  const built = (builder: any) =>
+    pgTableConfig(pgTable('r25_scale_types', { a: builder })).columns[0] as any;
+  /** The `.typeSig` value of a pg `numeric(10, 6)` / sqlite `real` pair. */
+  const LIVE_TYPESIG = 'pg=PgNumericNumber:numeric(10,6) sqlite=SQLiteReal';
+
+  /** The comparator with BOTH table objects, as R25.11 runs it. */
+  const compare = (pgBuild: () => any, liteBuild: () => any) => {
+    const pg = pgTable(T, { a: pgBuild() });
+    const lite = sqliteTable(T, { a: liteBuild() });
+    renderFailures.length = 0;
+    const drifts = comparePair(
+      T,
+      pgTableConfig(pg),
+      sqliteTableConfig(lite),
+      undefined,
+      pg,
+      lite
+    );
+    return {
+      drifts,
+      lines: drifts.map((d) => d.line),
+      pg: pgTableConfig(pg).columns[0] as any,
+      lite: sqliteTableConfig(lite).columns[0] as any,
+    };
+  };
+
+  /**
+   * One pair whose two sides carry the SAME default. The pg side — the side
+   * that rounds — is type-checked: no cast.
+   */
+  interface Row {
+    label: string;
+    pg: () => any;
+    lite: () => any;
+    /** The text after `DEFAULT` on both sides. */
+    text: string;
+    /** `defaultDdl` for a literal default, `defaultExpr` for a SQL template. */
+    key: 'defaultDdl' | 'defaultExpr';
+    /**
+     * The pair's own `.typeSig` value (`pg=… sqlite=…`), or `null` for an
+     * allowed pair. NO numeric pair is allowed outside the six `themes`
+     * columns, so a numeric pair built here reports its type on its own — a
+     * second, INDEPENDENT drift that is not R25.12's.
+     */
+    typeSig: string | null;
+  }
+
+  /**
+   * The pair with its default: everything the gate says about it. `reason` is
+   * the ONE named failure expected (`null` for none).
+   */
+  const verify = (row: Row, reason: string | null): void => {
+    const label = row.label;
+    const { drifts, lines, pg, lite } = compare(row.pg, row.lite);
+    // THE BLIND SPOT — everything the comparison looks at is EQUAL: the
+    // shape and the canonical JS value …
+    const shape = row.key === 'defaultDdl' ? 'literal' : 'sqlExpr';
+    expect(defaultShape(pg), label).toBe(shape);
+    expect(defaultShape(lite), label).toBe(shape);
+    expect(dbDefaultIdentity(pg), label).toBe(dbDefaultIdentity(lite));
+    if (shape === 'literal') {
+      // … and the SAME text: the pg text the comparator reads is the mirror's
+      // raw `${value}` spelling (no cast is ever stripped off a scaled column).
+      expect(pgKitDefaultDdl(pg), label).toBe(row.text);
+      expect(pgKitDefaultDdlComparable(pg), label).toBe(row.text);
+      expect(sqliteKitDefaultDdl(lite), label).toBe(row.text);
+    } else {
+      // … and the same SQL text: what drizzle-kit writes for the template.
+      expect(pgKitSqlDefaultDdl(pg).trim(), label).toBe(row.text);
+    }
+    // Everything the pair reports besides the default is its OWN `.typeSig`
+    // line, and the default adds AT MOST the one rejection line.
+    const own =
+      row.typeSig === null
+        ? []
+        : [`[SCHEMA DRIFT] ${T}.a.typeSig: ${row.typeSig}`];
+    const rejection =
+      reason === null
+        ? null
+        : row.key === 'defaultDdl'
+          ? `[SCHEMA DRIFT] ${T}.a.defaultDdl: pg=${row.text} sqlite=${row.text}`
+          : `[SCHEMA DRIFT] ${T}.a.defaultExpr: pg=db=${dbDefaultIdentity(pg)};app=none sqlite=db=${dbDefaultIdentity(lite)};app=none`;
+    expect([...lines].sort(), label).toEqual(
+      rejection === null ? own : [...own, rejection].sort()
+    );
+    // EXACTLY the named failure, under the string R19.7 fails with.
+    expect(renderFailures, label).toEqual(
+      reason === null ? [] : [{ table: T, surface: `${row.key}:a`, reason }]
+    );
+    expect(printed(), label).toEqual(
+      reason === null ? [] : [`${T}.${row.key}:a:${reason}`]
+    );
+    // UNMATCHED — the file's own matching logic: no KNOWN_DIFFERENCES entry
+    // accounts for ANY line of the pair, the `.typeSig` line included (no
+    // numeric pair is accepted for a column outside `themes`), so the gate's
+    // `unmatched: 0` pin FAILS.
+    expect(
+      drifts.flatMap((d) =>
+        KNOWN_DIFFERENCES.filter((k) => k.match(d)).map((k) => k.id)
+      ),
+      label
+    ).toEqual([]);
+    renderFailures.length = 0;
+  };
+
+  it('R25.12: `fractionalDigits` counts the FRACTIONAL DIGITS OF THE TEXT PostgreSQL parses — never of a reformatted number', () => {
+    // The four spellings.
+    expect(fractionalDigits('1.23456789')).toBe(8);
+    expect(fractionalDigits('1e-7')).toBe(7);
+    expect(fractionalDigits('1.5e-7')).toBe(8);
+    expect(fractionalDigits('5')).toBe(0);
+    // Binary noise is NOT cleaned up: the text has 17 fractional digits.
+    expect(String(0.1 + 0.2)).toBe('0.30000000000000004');
+    expect(fractionalDigits(String(0.1 + 0.2))).toBe(17);
+    // Every other spelling a JS number prints.
+    const spellings: ReadonlyArray<
+      [value: number, text: string, digits: number]
+    > = [
+      [-1.23456789, '-1.23456789', 8],
+      [1.5, '1.5', 1],
+      [0.000001, '0.000001', 6],
+      [0.0000015, '0.0000015', 7],
+      [1e21, '1e+21', 0],
+      [1.5e21, '1.5e+21', 0],
+      [100, '100', 0],
+      [-0, '0', 0],
+      [12345.6, '12345.6', 1],
+      [1.2345678901234567, '1.2345678901234567', 16],
+    ];
+    for (const [value, text, digits] of spellings) {
+      expect(String(value), `String(${value})`).toBe(text);
+      expect(fractionalDigits(text), text).toBe(digits);
+    }
+    // The literal forms of `sql-syntax-lexical.html` §4.1.2.6 (a SQL template
+    // can spell them; a leading sign is a unary operator).
+    const forms: ReadonlyArray<[text: string, digits: number]> = [
+      ['42', 0],
+      ['3.5', 1],
+      ['4.', 0],
+      ['.001', 3],
+      ['.5', 1],
+      ['5e2', 0],
+      ['1.925e-3', 6],
+      ['+1.5', 1],
+      ['-1.5e-7', 8],
+    ];
+    for (const [text, digits] of forms) {
+      expect(fractionalDigits(text), text).toBe(digits);
+    }
+    // Not ONE number literal.
+    for (const text of [
+      '',
+      ' ',
+      'NaN',
+      'Infinity',
+      '-Infinity',
+      "'1.5'",
+      '(1.5)',
+      '1.5::numeric',
+      '1 5',
+      '1_000',
+      '0x10',
+      '.',
+      '+',
+      '1.5e',
+      'true',
+      'null',
+      '<render-failed:error>',
+    ]) {
+      expect(fractionalDigits(text), JSON.stringify(text)).toBeUndefined();
+    }
+  });
+
+  it('R25.12: `defaultExceedsScaleReason` names a number literal with a NON-ZERO digit below the scale — for a non-negative scale exactly "more fractional digits than the scale"', () => {
+    const cases: ReadonlyArray<
+      [text: string, scale: number, reason: string | undefined]
+    > = [
+      ['1.23456789', 6, 'default-exceeds-scale:1.23456789'],
+      ['1.234567', 6, undefined],
+      ['1e-7', 6, 'default-exceeds-scale:1e-7'],
+      ['1.5e-7', 6, 'default-exceeds-scale:1.5e-7'],
+      ['5', 6, undefined],
+      ['0.30000000000000004', 6, 'default-exceeds-scale:0.30000000000000004'],
+      ['-1.23456789', 6, 'default-exceeds-scale:-1.23456789'],
+      // `numeric(p)` selects a scale of 0.
+      ['1.5', 0, 'default-exceeds-scale:1.5'],
+      ['2', 0, undefined],
+      // A negative scale rounds left of the decimal point.
+      ['1500', -3, 'default-exceeds-scale:1500'],
+      ['1.5e+3', -3, 'default-exceeds-scale:1.5e+3'],
+      ['0.5', -3, 'default-exceeds-scale:0.5'],
+      ['2000', -3, undefined],
+      ['2e+3', -3, undefined],
+      ['0', -3, undefined],
+      // Rounded to itself.
+      ['1.5000000', 6, undefined],
+      ['1e+21', 6, undefined],
+      // Not a number literal.
+      ["'1.5'", 6, undefined],
+      ['NaN', 6, undefined],
+      ['(1.5)', 0, undefined],
+    ];
+    for (const [text, scale, reason] of cases) {
+      expect(
+        defaultExceedsScaleReason(text, scale),
+        `${text} on scale ${scale}`
+      ).toBe(reason);
+    }
+    // The equivalence the comparator relies on: for a NON-NEGATIVE scale and
+    // the text of a JS number (it never prints a trailing fractional zero),
+    // "a non-zero digit below the scale" IS "more fractional digits than the
+    // scale".
+    const values = [
+      0, 5, 100, 1.5, 1.234567, 1.23456789, 1e-7, 1.5e-7, 1e21, 0.000001,
+      0.0000015, 0.30000000000000004, 1.2345678901234567, -1.23456789, 1.925e-3,
+    ];
+    for (const value of values) {
+      const text = String(value);
+      const digits = fractionalDigits(text)!;
+      for (let scale = 0; scale <= 18; scale += 1) {
+        expect(
+          defaultExceedsScaleReason(text, scale) !== undefined,
+          `${text} on scale ${scale}`
+        ).toBe(digits > scale);
+      }
+    }
+  });
+
+  it('R25.12: drizzle-orm 0.45.4 exposes precision and scale on the column and prints them in `getSQLType()`; `pgDeclaredNumericScale` reads the SQL TYPE', () => {
+    // The three numeric columns, all three modes: the FIELDS are public and
+    // the DDL typmod is printed from them (`pg-core/columns/numeric.js`).
+    const modes = [
+      ['string', 'PgNumeric'],
+      ['number', 'PgNumericNumber'],
+      ['bigint', 'PgNumericBigInt'],
+    ] as const;
+    for (const [mode, columnType] of modes) {
+      const col = built(pgNumeric('a', { precision: 10, scale: 6, mode }));
+      expect(
+        [col.columnType, col.precision, col.scale, col.getSQLType()],
+        columnType
+      ).toEqual([columnType, 10, 6, 'numeric(10, 6)']);
+      expect(pgDeclaredNumericScale(col), columnType).toBe(6);
+    }
+    // `decimal` is `numeric` (`numeric.js:119`).
+    const viaDecimal = built(
+      pgDecimal('a', { precision: 10, scale: 6, mode: 'number' })
+    );
+    expect([viaDecimal.columnType, viaDecimal.getSQLType()]).toEqual([
+      'PgNumericNumber',
+      'numeric(10, 6)',
+    ]);
+    expect(pgDeclaredNumericScale(viaDecimal)).toBe(6);
+    // `numeric(p)` — "NUMERIC(precision) selects a scale of 0."
+    const precisionOnly = built(number({ precision: 10 }));
+    expect([
+      precisionOnly.precision,
+      precisionOnly.scale,
+      precisionOnly.getSQLType(),
+    ]).toEqual([10, undefined, 'numeric(10)']);
+    expect(pgDeclaredNumericScale(precisionOnly)).toBe(0);
+    // A scale with NO precision: the FIELD says 6, the DDL says none — and
+    // the DDL is what PostgreSQL parses (`numeric.js:71-72`).
+    const scaleOnly = built(number({ scale: 6 }));
+    expect([
+      scaleOnly.precision,
+      scaleOnly.scale,
+      scaleOnly.getSQLType(),
+    ]).toEqual([undefined, 6, 'numeric']);
+    expect(pgDeclaredNumericScale(scaleOnly)).toBeUndefined();
+    // Neither: an unconstrained `numeric`.
+    const bare = built(number({}));
+    expect(bare.getSQLType()).toBe('numeric');
+    expect(pgDeclaredNumericScale(bare)).toBeUndefined();
+    // A negative scale is printed as configured.
+    const negative = built(number({ precision: 2, scale: -3 }));
+    expect(negative.getSQLType()).toBe('numeric(2, -3)');
+    expect(pgDeclaredNumericScale(negative)).toBe(-3);
+    // A custom column has no precision / scale FIELDS — only its SQL type.
+    const custom = built(customDecimal());
+    expect([
+      custom.columnType,
+      custom.precision,
+      custom.scale,
+      custom.getSQLType(),
+    ]).toEqual(['PgCustomColumn', undefined, undefined, 'decimal(10, 6)']);
+    expect(pgDeclaredNumericScale(custom)).toBe(6);
+    // No declared scale: nothing to read, on every other number-carrying type.
+    for (const builder of [
+      pgDoublePrecision('a'),
+      pgReal('a'),
+      pgInteger('a'),
+      pgBigint('a', { mode: 'number' }),
+      pgText('a'),
+      pgBoolean('a'),
+      pgJsonb('a'),
+      pgDate('a'),
+      pgTimestamp('a', { precision: 3 }),
+    ]) {
+      const col = built(builder);
+      expect(col.getSQLType(), col.getSQLType()).not.toBe('');
+      expect(pgDeclaredNumericScale(col), col.getSQLType()).toBeUndefined();
+    }
+  });
+
+  // REJECTED — a number literal with a digit below the declared scale. Each
+  // row is EXACTLY one named failure plus the drift that carries it.
+  const exceeds: Row[] = [
+    {
+      label: '`1.23456789` on pg numeric(9, 6) — 8 fractional digits',
+      pg: () => number({ precision: 9, scale: 6 }).default(1.23456789),
+      lite: () => sqliteReal('a').default(1.23456789),
+      text: '1.23456789',
+      key: 'defaultDdl',
+      typeSig: 'pg=PgNumericNumber:numeric(9,6) sqlite=SQLiteReal',
+    },
+    {
+      label: '`1.23456789` on pg numeric(10, 6) — the live `themes` typmod',
+      pg: () => number({ precision: 10, scale: 6 }).default(1.23456789),
+      lite: () => sqliteReal('a').default(1.23456789),
+      text: '1.23456789',
+      key: 'defaultDdl',
+      typeSig: LIVE_TYPESIG,
+    },
+    {
+      label: '`1e-7` on pg numeric(10, 6) — 7 fractional digits, exponent form',
+      pg: () => number({ precision: 10, scale: 6 }).default(1e-7),
+      lite: () => sqliteReal('a').default(1e-7),
+      text: '1e-7',
+      key: 'defaultDdl',
+      typeSig: LIVE_TYPESIG,
+    },
+    {
+      label: '`1.5e-7` on pg numeric(10, 6) — 8 fractional digits',
+      pg: () => number({ precision: 10, scale: 6 }).default(1.5e-7),
+      lite: () => sqliteReal('a').default(1.5e-7),
+      text: '1.5e-7',
+      key: 'defaultDdl',
+      typeSig: LIVE_TYPESIG,
+    },
+    {
+      label:
+        '`0.30000000000000004` on pg numeric(10, 6) — 17 fractional digits of binary noise, not cleaned up',
+      pg: () =>
+        number({ precision: 10, scale: 6 }).default(0.30000000000000004),
+      lite: () => sqliteReal('a').default(0.30000000000000004),
+      text: '0.30000000000000004',
+      key: 'defaultDdl',
+      typeSig: LIVE_TYPESIG,
+    },
+    {
+      label: '`-1.23456789` on pg numeric(10, 6) — a leading sign',
+      pg: () => number({ precision: 10, scale: 6 }).default(-1.23456789),
+      lite: () => sqliteReal('a').default(-1.23456789),
+      text: '-1.23456789',
+      key: 'defaultDdl',
+      typeSig: LIVE_TYPESIG,
+    },
+    {
+      label:
+        '`0.0000015` on pg numeric(10, 6) — 7 fractional digits, no exponent',
+      pg: () => number({ precision: 10, scale: 6 }).default(0.0000015),
+      lite: () => sqliteReal('a').default(0.0000015),
+      text: '0.0000015',
+      key: 'defaultDdl',
+      typeSig: LIVE_TYPESIG,
+    },
+    {
+      label:
+        '`1.5` on pg numeric(10) — "NUMERIC(precision) selects a scale of 0."',
+      pg: () => number({ precision: 10 }).default(1.5),
+      lite: () => sqliteReal('a').default(1.5),
+      text: '1.5',
+      key: 'defaultDdl',
+      typeSig: 'pg=PgNumericNumber:numeric(10,undefined) sqlite=SQLiteReal',
+    },
+    {
+      label:
+        '`1500` on pg numeric(2, -3) — a negative scale rounds to the nearest thousand',
+      pg: () => number({ precision: 2, scale: -3 }).default(1500),
+      lite: () => sqliteReal('a').default(1500),
+      text: '1500',
+      key: 'defaultDdl',
+      typeSig: 'pg=PgNumericNumber:numeric(2,-3) sqlite=SQLiteReal',
+    },
+    {
+      label:
+        '`2n` on pg numeric(5, -3) in bigint mode — no FRACTIONAL digit, but a negative scale rounds an integer too',
+      pg: () =>
+        pgNumeric('a', { precision: 5, scale: -3, mode: 'bigint' }).default(2n),
+      // No sqlite column takes a bigint default TYPE (drizzle-orm 0.45.4), so
+      // the sqlite side alone is cast: it carries the same value at runtime.
+      lite: () => sqliteInteger('a').default(2n as any),
+      text: '2',
+      key: 'defaultDdl',
+      typeSig: 'pg=PgNumericBigInt:numeric(5,-3) sqlite=SQLiteInteger',
+    },
+    {
+      label:
+        '`1.23456789` on a custom pg column spelled `decimal(10, 6)` — the scale is read from the SQL type',
+      pg: () => customDecimal().default(1.23456789),
+      lite: () => sqliteReal('a').default(1.23456789),
+      text: '1.23456789',
+      key: 'defaultDdl',
+      typeSig: 'pg=PgCustomColumn sqlite=SQLiteReal',
+    },
+  ];
+  for (const row of exceeds) {
+    it(`R25.12: REJECTED — ${row.label}`, () => {
+      verify(row, `default-exceeds-scale:${row.text}`);
+    });
+  }
+
+  // UNTOUCHED — at most the declared scale, or no declared scale at all.
+  const untouched: Row[] = [
+    {
+      label: '`1.234567` on pg numeric(9, 6) — exactly the scale',
+      pg: () => number({ precision: 9, scale: 6 }).default(1.234567),
+      lite: () => sqliteReal('a').default(1.234567),
+      text: '1.234567',
+      key: 'defaultDdl',
+      typeSig: 'pg=PgNumericNumber:numeric(9,6) sqlite=SQLiteReal',
+    },
+    {
+      label: '`5` on pg numeric(9, 6) — no fractional digit',
+      pg: () => number({ precision: 9, scale: 6 }).default(5),
+      lite: () => sqliteReal('a').default(5),
+      text: '5',
+      key: 'defaultDdl',
+      typeSig: 'pg=PgNumericNumber:numeric(9,6) sqlite=SQLiteReal',
+    },
+    {
+      label:
+        '`2n` on pg numeric(9, 6) in bigint mode — a bigint has no fractional digit',
+      pg: () =>
+        pgNumeric('a', { precision: 9, scale: 6, mode: 'bigint' }).default(2n),
+      lite: () => sqliteInteger('a').default(2n as any),
+      text: '2',
+      key: 'defaultDdl',
+      typeSig: 'pg=PgNumericBigInt:numeric(9,6) sqlite=SQLiteInteger',
+    },
+    {
+      label:
+        '`1.23456789` on a pg `numeric` with neither precision nor scale — unconstrained',
+      pg: () => number({}).default(1.23456789),
+      lite: () => sqliteReal('a').default(1.23456789),
+      text: '1.23456789',
+      key: 'defaultDdl',
+      typeSig:
+        'pg=PgNumericNumber:numeric(undefined,undefined) sqlite=SQLiteReal',
+    },
+    {
+      label:
+        '`1.5` on a pg numeric configured with a scale and NO precision — drizzle prints a bare `numeric`',
+      pg: () => number({ scale: 6 }).default(1.5),
+      lite: () => sqliteReal('a').default(1.5),
+      text: '1.5',
+      key: 'defaultDdl',
+      typeSig: 'pg=PgNumericNumber:numeric(undefined,6) sqlite=SQLiteReal',
+    },
+    {
+      label:
+        '`1e+21` on pg numeric(10, 6) — a positive exponent leaves no fractional digit',
+      pg: () => number({ precision: 10, scale: 6 }).default(1e21),
+      lite: () => sqliteReal('a').default(1e21),
+      text: '1e+21',
+      key: 'defaultDdl',
+      typeSig: LIVE_TYPESIG,
+    },
+    {
+      label:
+        '`2000` on pg numeric(2, -3) — rounded to the nearest thousand, it is unchanged',
+      pg: () => number({ precision: 2, scale: -3 }).default(2000),
+      lite: () => sqliteReal('a').default(2000),
+      text: '2000',
+      key: 'defaultDdl',
+      typeSig: 'pg=PgNumericNumber:numeric(2,-3) sqlite=SQLiteReal',
+    },
+    {
+      label: '`0.30000000000000004` on pg double precision — no declared scale',
+      pg: () => pgDoublePrecision('a').default(0.30000000000000004),
+      lite: () => sqliteReal('a').default(0.30000000000000004),
+      text: '0.30000000000000004',
+      key: 'defaultDdl',
+      typeSig: null,
+    },
+    {
+      label: '`1.5` on pg integer — no declared scale',
+      pg: () => pgInteger('a').default(1.5),
+      lite: () => sqliteInteger('a').default(1.5),
+      text: '1.5',
+      key: 'defaultDdl',
+      typeSig: null,
+    },
+  ];
+  for (const row of untouched) {
+    it(`R25.12: UNTOUCHED — ${row.label}`, () => {
+      verify(row, null);
+    });
+  }
+
+  // The SAME number literal written as a SQL template: no mirror runs, the
+  // two STRUCTURAL identities are equal, and the DDL still says the literal.
+  const sqlExceeds: Row[] = [
+    {
+      label:
+        '`.default(sql`1.23456789`)` on pg numeric(10, 6) — the same literal written as a SQL template',
+      pg: () => number({ precision: 10, scale: 6 }).default(sql`1.23456789`),
+      lite: () => sqliteReal('a').default(sql`1.23456789`),
+      text: '1.23456789',
+      key: 'defaultExpr',
+      typeSig: LIVE_TYPESIG,
+    },
+    {
+      label:
+        '`.default(sql` 1e-7 `)` — the lexer ignores the whitespace around a token',
+      pg: () => number({ precision: 10, scale: 6 }).default(sql` 1e-7 `),
+      lite: () => sqliteReal('a').default(sql` 1e-7 `),
+      text: '1e-7',
+      key: 'defaultExpr',
+      typeSig: LIVE_TYPESIG,
+    },
+    {
+      label: '`.default(sql`+1.5e-7`)` — a leading plus is a unary operator',
+      pg: () => number({ precision: 10, scale: 6 }).default(sql`+1.5e-7`),
+      lite: () => sqliteReal('a').default(sql`+1.5e-7`),
+      text: '+1.5e-7',
+      key: 'defaultExpr',
+      typeSig: LIVE_TYPESIG,
+    },
+  ];
+  for (const row of sqlExceeds) {
+    it(`R25.12: REJECTED — ${row.label}`, () => {
+      verify(row, `default-exceeds-scale:${row.text}`);
+    });
+  }
+  const sqlUntouched: Row[] = [
+    {
+      label: '`.default(sql`1.5`)` on pg numeric(10, 6) — one fractional digit',
+      pg: () => number({ precision: 10, scale: 6 }).default(sql`1.5`),
+      lite: () => sqliteReal('a').default(sql`1.5`),
+      text: '1.5',
+      key: 'defaultExpr',
+      typeSig: LIVE_TYPESIG,
+    },
+    {
+      label:
+        '`.default(sql`1.5000000`)` — the trailing zeros round to the same value',
+      pg: () => number({ precision: 10, scale: 6 }).default(sql`1.5000000`),
+      lite: () => sqliteReal('a').default(sql`1.5000000`),
+      text: '1.5000000',
+      key: 'defaultExpr',
+      typeSig: LIVE_TYPESIG,
+    },
+  ];
+  for (const row of sqlUntouched) {
+    it(`R25.12: UNTOUCHED — ${row.label}`, () => {
+      verify(row, null);
+    });
+  }
+
+  it('R25.12: a SQL default with a BOUND PARAMETER on a scaled pg column has no text to read — drizzle-kit refuses it, and the gate NAMES the refusal', () => {
+    // drizzle-kit's `sqlToStr` call (`bin.cjs:15930-15943`), reproduced with
+    // RECORDING refusals: a parameter reaches `escapeParam`, which the tool
+    // replaces by a throw — on BOTH dialects; a template of text only reaches
+    // none of the three callbacks.
+    const called: string[] = [];
+    const refuse = (which: string) => (): string => {
+      called.push(which);
+      throw new Error(`refused: ${which}`);
+    };
+    const config = {
+      escapeName: refuse('name'),
+      escapeParam: refuse('param'),
+      escapeString: refuse('string'),
+      casing: new CasingCache(undefined),
+    };
+    expect(() => sql`${1.5}`.toQuery(config)).toThrow('refused: param');
+    expect(called).toEqual(['param']);
+    called.length = 0;
+    expect(sql`1.5`.toQuery(config).sql).toBe('1.5');
+    expect(called).toEqual([]);
+    // So the gate does not guess a text: the refusal is a NAMED failure and
+    // the `.defaultExpr` drift carries the two equal identities.
+    const { lines } = compare(
+      () => number({ precision: 10, scale: 6 }).default(sql`${1.5}`),
+      () => sqliteReal('a').default(sql`${1.5}`)
+    );
+    expect(renderFailures).toEqual([
+      { table: T, surface: 'defaultExpr:a', reason: 'unsupported' },
+    ]);
+    expect(printed()).toEqual([`${T}.defaultExpr:a:unsupported`]);
+    const identity = 'db=sqlExpr:q:n:3:1.5;app=none';
+    expect([...lines].sort()).toEqual(
+      [
+        `[SCHEMA DRIFT] ${T}.a.typeSig: ${LIVE_TYPESIG}`,
+        `[SCHEMA DRIFT] ${T}.a.defaultExpr: pg=${identity} sqlite=${identity}`,
+      ].sort()
+    );
+    renderFailures.length = 0;
+  });
+
+  it('R25.12: composes with R25.11 — a NON-FINITE number on a scaled column keeps ITS reason and is never reported twice', () => {
+    for (const value of [NaN, Infinity, -Infinity]) {
+      const { lines, pg } = compare(
+        () => number({ precision: 10, scale: 6 }).default(value),
+        () => sqliteReal('a').default(value)
+      );
+      const spelling = String(value);
+      // The raw text is the non-finite spelling, which is NOT a number
+      // literal: R25.12 reads nothing in it.
+      expect(pgKitDefaultDdl(pg)).toBe(spelling);
+      expect(printed(), spelling).toEqual([
+        `${T}.defaultDdl:a:non-finite-default:${spelling}`,
+      ]);
+      expect([...lines].sort(), spelling).toEqual(
+        [
+          `[SCHEMA DRIFT] ${T}.a.typeSig: ${LIVE_TYPESIG}`,
+          `[SCHEMA DRIFT] ${T}.a.defaultDdl: pg=${spelling} sqlite=${spelling}`,
+        ].sort()
+      );
+    }
+    renderFailures.length = 0;
+  });
+
+  it('R25.12 sweep — the neighbours that are NOT this guard’s: ALREADY DRIFTED on another key (D30 (k), (m), (r))', () => {
+    // (k) ALREADY DRIFTED (`.typeSig`) — a numeric STRING default on a
+    // numeric column. Type-legal on both (string columns by default — this
+    // compiles) and written QUOTED by both mirrors, so R25.12 reads no
+    // number literal in it; the pair is nonetheless an UNMATCHED drift,
+    // because the gate accepts no `PgNumeric` pair anywhere.
+    const string = compare(
+      () => pgNumeric('a', { precision: 10, scale: 6 }).default('1.23456789'),
+      () => sqliteNumeric('a').default('1.23456789')
+    );
+    expect(pgKitDefaultDdl(string.pg)).toBe(`'1.23456789'`);
+    expect(sqliteKitDefaultDdl(string.lite)).toBe(`'1.23456789'`);
+    expect(string.lines).toEqual([
+      `[SCHEMA DRIFT] ${T}.a.typeSig: pg=PgNumeric:numeric(10,6) sqlite=SQLiteNumeric`,
+    ]);
+    expect(
+      KNOWN_DIFFERENCES.filter((k) =>
+        string.drifts.some((d) => k.match(d))
+      ).map((k) => k.id)
+    ).toEqual([]);
+    expect(
+      ALLOWED_TYPE_SIGNATURE_PAIRS.has(
+        'PgNumeric:numeric(10,6) <=> SQLiteNumeric'
+      )
+    ).toBe(false);
+    // (m) ALREADY DRIFTED (`.typeSig`) — pg `real` <=> sqlite `real`.
+    const single = compare(
+      () => pgReal('a').default(0.1),
+      () => sqliteReal('a').default(0.1)
+    );
+    expect(single.lines).toEqual([
+      `[SCHEMA DRIFT] ${T}.a.typeSig: pg=PgReal sqlite=SQLiteReal`,
+    ]);
+    expect(
+      KNOWN_DIFFERENCES.filter((k) =>
+        single.drifts.some((d) => k.match(d))
+      ).map((k) => k.id)
+    ).toEqual([]);
+    expect(ALLOWED_TYPE_SIGNATURE_PAIRS.has('PgReal <=> SQLiteReal')).toBe(
+      false
+    );
+    // (r) ALREADY DRIFTED (`.defaultDdl`, Part 1) — a number inside a pg
+    // ARRAY default: the two texts are not even equal.
+    const array = compare(
+      () => number({ precision: 10, scale: 6 }).array().default([1.23456789]),
+      () => sqliteText('a', { mode: 'json' }).default([1.23456789])
+    );
+    expect(array.lines).toEqual([
+      `[SCHEMA DRIFT] ${T}.a.typeSig: pg=PgArray sqlite=SQLiteTextJson`,
+      `[SCHEMA DRIFT] ${T}.a.defaultDdl: pg='{1.23456789}' sqlite='[1.23456789]'`,
+    ]);
+    // (j), (o) — no declared scale, so nothing is read: the integer part
+    // overflowing the precision is not a SCALE member, and the integer types
+    // carry no scale (D30 (b), (c) stay where they are).
+    expect(defaultExceedsScaleReason('1000', 6)).toBeUndefined();
+    for (const builder of [
+      pgInteger('a'),
+      pgBigint('a', { mode: 'number' }),
+      pgDoublePrecision('a'),
+    ]) {
+      expect(pgDeclaredNumericScale(built(builder))).toBeUndefined();
+    }
+    renderFailures.length = 0;
+  });
+
+  it('R25.12: LIVE — exactly the six `themes` coordinate columns declare a scale (numeric(10, 6)); 41 drift lines, 0 named failures; `1.23456789` spliced into the live pair is fatal through R19.7', () => {
+    // (1) WHICH live pg columns declare a scale: the six columns of the
+    // `themes.coordinates.typeSig` entry, and no other.
+    const scaled: string[] = [];
+    const defaults: unknown[] = [];
+    for (const [base, { pg }] of realPairs()) {
+      for (const c of pgTableConfig(pg).columns as any[]) {
+        const scale = pgDeclaredNumericScale(c);
+        if (scale === undefined) continue;
+        scaled.push(`${base}.${c.name} ${c.getSQLType()} scale=${scale}`);
+        defaults.push(c.default);
+      }
+    }
+    expect(scaled.sort()).toEqual(
+      [...THEMES_COORDINATE_COLUMNS]
+        .map(
+          (key) => `${key.slice(0, -'.typeSig'.length)} numeric(10, 6) scale=6`
+        )
+        .sort()
+    );
+    // None of them carries a default today.
+    expect(defaults).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    // (2) The live run: 41 schema drift lines, nothing failed to render.
+    renderFailures.length = 0;
+    const before = collectRealDrifts().map((d) => d.line);
+    expect(before).toHaveLength(41);
+    expect(renderFailures).toEqual([]);
+    // (3) No `src/**` edit: the two LIVE `center_lat` columns of `themes` (pg
+    // `numeric(10,6)`, sqlite `real`) are given a `1.23456789` default in
+    // place and restored in `finally` — the in-place technique of R25.2.
+    const pair = realPairs().get('themes')!;
+    const pgCol = pgTableConfig(pair.pg).columns.find(
+      (c: any) => c.name === 'center_lat'
+    ) as any;
+    const liteCol = sqliteTableConfig(pair.sqlite).columns.find(
+      (c: any) => c.name === 'center_lat'
+    ) as any;
+    const saved = [pgCol.default, liteCol.default];
+    try {
+      pgCol.default = 1.23456789;
+      liteCol.default = 1.23456789;
+      renderFailures.length = 0;
+      const after = collectRealDrifts();
+      // NAMED, under the exact string R19.7 fails with.
+      expect(renderFailures).toEqual([
+        {
+          table: 'themes',
+          surface: 'defaultDdl:center_lat',
+          reason: 'default-exceeds-scale:1.23456789',
+        },
+      ]);
+      expect(printed()).toEqual([
+        'themes.defaultDdl:center_lat:default-exceeds-scale:1.23456789',
+      ]);
+      // The ONE new drift line — EQUAL texts — that the `unmatched: 0` pin
+      // fails with; every other line is byte-identical (the column's own
+      // `.typeSig` line still matches its KNOWN_DIFFERENCES entry).
+      const hit = after.filter((d) => d.key === 'themes.center_lat.defaultDdl');
+      expect(hit.map((d) => d.line)).toEqual([
+        '[SCHEMA DRIFT] themes.center_lat.defaultDdl: pg=1.23456789 sqlite=1.23456789',
+      ]);
+      expect(
+        KNOWN_DIFFERENCES.filter((k) => k.match(hit[0])).map((k) => k.id)
+      ).toEqual([]);
       expect(after.map((d) => d.line).filter((l) => l !== hit[0].line)).toEqual(
         before
       );

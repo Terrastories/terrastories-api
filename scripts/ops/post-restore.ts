@@ -1445,13 +1445,21 @@ const readAs = ([name, kind]: Column): string =>
       ? `${quoted(name)}::text AS ${quoted(name)}`
       : quoted(name);
 
-/** The placeholder a column's value is bound as (0-based `index`). */
+/**
+ * The placeholder a column's value is bound as (0-based `index`). A timestamp
+ * and a jsonb value are cast through text: postgres.js takes the type the
+ * server infers for a parameter and applies its own serializer for that type
+ * before sending (a jsonb parameter is JSON.stringify'd again, and a
+ * timestamp parameter makes a Date round trip in the process time zone, which
+ * shifts it on a host that is not on UTC). Bound as text, each goes exactly
+ * as it was read.
+ */
 const bindAs = ([, kind]: Column, index: number): string => {
   const placeholder = `$${index + 1}`;
   return kind === 'timestamp'
-    ? `${placeholder}::timestamp`
+    ? `${placeholder}::text::timestamp`
     : kind === 'json'
-      ? `${placeholder}::jsonb`
+      ? `${placeholder}::text::jsonb`
       : kind === 'boolean'
         ? `${placeholder}::boolean`
         : placeholder;

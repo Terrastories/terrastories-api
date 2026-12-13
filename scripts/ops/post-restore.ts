@@ -12,11 +12,14 @@
  * It does not and cannot restore account changes made after the backup:
  * password verifiers, roles, community membership and is_active revert to
  * backup time. Replay them from the audit log of the frozen pre-restore
- * database (replayAccountChanges).
+ * database (replayAccountChanges on SQLite, replayAccountChangesPostgres on
+ * PostgreSQL: same decisions, same steps, same refusals).
  *
- * CLI (a PostgreSQL URL is never an argument; it is read from DATABASE_URL):
+ * CLI (a PostgreSQL URL is never an argument: the restored database is read
+ * from DATABASE_URL and the frozen one from POST_RESTORE_FROZEN_DATABASE_URL):
  *   npx tsx scripts/ops/post-restore.ts sqlite <restored-file> [--replay-from <frozen-db> --after-audit-id <n>]
- *   DATABASE_URL=postgresql://... npx tsx scripts/ops/post-restore.ts postgres
+ *   DATABASE_URL=postgresql://... npx tsx scripts/ops/post-restore.ts postgres [--replay-from --after-audit-id <n> [--allow-unrelated-lineage]]
+ * On PostgreSQL --replay-from is a bare switch: it takes no value.
  */
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
@@ -102,16 +105,28 @@ export function applyPostRestoreSqlite(
   return result;
 }
 
+/**
+ * The five purge statements on one PostgreSQL connection, inside whatever
+ * transaction the caller holds: `applyPostRestorePostgres` commits them on
+ * their own, and the replay ends its own transaction with them (the replay may
+ * restore credential material: sessions, login codes and claim tokens are
+ * purged again there).
+ */
+async function purgePostgres(
+  client: postgres.Sql,
+  nowMs: number
+): Promise<PostRestoreResult> {
+  const result = {} as PostRestoreResult;
+  for (const [key, sql] of statements(nowMs))
+    result[key] = (await client.unsafe(sql)).count;
+  return result;
+}
+
 export async function applyPostRestorePostgres(
   client: postgres.Sql,
   nowMs: number = Date.now()
 ): Promise<PostRestoreResult> {
-  const result = {} as PostRestoreResult;
-  await client.begin(async (tx) => {
-    for (const [key, sql] of statements(nowMs))
-      result[key] = (await tx.unsafe(sql)).count;
-  });
-  return result;
+  return client.begin((tx) => purgePostgres(tx, nowMs));
 }
 
 /**
@@ -607,6 +622,19 @@ function checkLineage(
   });
   // A mismatch is never made safe by an unanchored database beside it: the
   // override skips the whole check, so it is named only when nothing did.
+  return lineageRefusal(unanchored, mismatched);
+}
+
+/**
+ * The two lineage refusals of classifyLineage's result, thrown by the SQLite
+ * check and by the PostgreSQL one alike, so both dialects refuse in the same
+ * words. A mismatch is never made safe by an unanchored database beside it:
+ * the override skips the whole check, so it is named only when nothing did.
+ */
+function lineageRefusal(
+  unanchored: string[],
+  mismatched: string[]
+): 'verified' {
   if (mismatched.length > 0)
     throw new Error(
       `post-restore: the frozen database is not a descendant of the restored backup (unrelated lineage): ${[...unanchored, ...mismatched].join('; ')}. No account rows were changed. This is a lineage/audit mismatch: it must not be bypassed. The unrelated-lineage override does not apply here and does not resolve it (docs/OPERATIONS-GOVERNANCE.md 6.5). Identify which before going further.`
@@ -864,10 +892,7 @@ export function replayAccountChanges(
     restoredRows,
     entries
   );
-  if (ambiguous.length > 0)
-    throw new Error(
-      `post-restore: user ids ${ambiguous.join(', ')} name different accounts in the frozen and restored databases (created_at/community_id differ); no account rows were changed. Resolve by hand (a legitimate community move needs the restored row aligned first).`
-    );
+  refuseAmbiguous(ambiguous);
   const assign = ACCOUNT_AUTHORITY_COLUMNS.map((c) => `${c} = @${c}`).join(
     ', '
   );
@@ -1206,6 +1231,23 @@ export function replayAccountChanges(
     }
     result.missing = missing.map(reportId);
   })();
+  reportReplay(result);
+  return result;
+}
+
+/** The refusal of selectAccounts' `ambiguous`: an id that names a different account in each database. */
+function refuseAmbiguous(ambiguous: bigint[]): void {
+  if (ambiguous.length > 0)
+    throw new Error(
+      `post-restore: user ids ${ambiguous.join(', ')} name different accounts in the frozen and restored databases (created_at/community_id differ); no account rows were changed. Resolve by hand (a legitimate community move needs the restored row aligned first).`
+    );
+}
+
+/**
+ * What a replay leaves for the operator to do by hand, printed after the
+ * transaction has committed (SQLite and PostgreSQL alike).
+ */
+function reportReplay(result: ReplayResult): void {
   if (result.conflicts.length > 0)
     console.warn(
       `post-restore: accounts created after the backup conflict with restored identifiers: ${json(result.conflicts)}`
@@ -1218,41 +1260,990 @@ export function replayAccountChanges(
     console.warn(
       `post-restore: users with no restored row (created after the backup): ${result.missing.join(', ')}`
     );
+}
+
+/*
+ * PostgreSQL (issue #325). The replay below takes the same decisions as the
+ * SQLite one, from the pure functions above, with rows it reads its own way so
+ * that each equals the SQLite `exact` row: every integer that is an id, a
+ * count or an epoch is a BigInt, a `timestamp without time zone` is text and a
+ * flag is a boolean. A value is always bound as a parameter, never
+ * interpolated; a table or column name comes only from the lists below.
+ */
+
+/**
+ * A postgres.js client opened with the BigInt type
+ * (`types: { bigint: postgres.BigInt }`): an int8 column arrives as a BigInt
+ * and a BigInt binds as int8. Both clients of the replay are opened this way.
+ */
+export type ExactPostgres = postgres.Sql<{ bigint: bigint }>;
+
+/** A value as it is bound: text, a number, a flag, a BigInt or NULL. */
+type PgParam = postgres.ParameterOrJSON<bigint>;
+
+const TIMESTAMP_TEXT =
+  /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d{3})$/;
+
+/**
+ * A `timestamp without time zone` read as text, as the epoch milliseconds it
+ * stands for. The columns hold UTC wall-clock (postgresSessionSettings,
+ * src/db/index.ts), `to_char` hands back that clock, and the fields are
+ * combined as UTC with integer arithmetic only. Never a Date: postgres.js
+ * reads the text in the process time zone, one Date is never `Object.is`
+ * another, and binding one writes it back as UTC, which shifts the value on a
+ * host that is not on UTC. Refuses anything that is not
+ * `YYYY-MM-DD HH24:MI:SS.MS`.
+ */
+export function timestampTextToEpochMs(text: unknown): bigint {
+  const match = typeof text === 'string' ? TIMESTAMP_TEXT.exec(text) : null;
+  if (!match)
+    throw new Error(
+      'post-restore: a timestamp column did not come back as UTC text (YYYY-MM-DD HH24:MI:SS.MS); no account rows were changed.'
+    );
+  const [year, month, day, hour, minute, second, ms] = match
+    .slice(1)
+    .map(Number);
+  return (
+    BigInt(Date.UTC(year, month - 1, day, hour, minute, second)) + BigInt(ms)
+  );
+}
+
+/**
+ * How a column is read so that its value equals the SQLite `exact` row's, and
+ * how it is bound back. `id`: an int4 id or reference, a number postgres.js
+ * hands back, read as a BigInt. `bigint`: an int8 epoch or count, read as a
+ * BigInt whatever parser the client carries. `timestamp` and `json` are read
+ * as text and cast back; a flag is a boolean.
+ */
+type ColumnKind = 'id' | 'bigint' | 'plain' | 'timestamp' | 'json' | 'boolean';
+type Column = readonly [name: string, kind: ColumnKind];
+
+/** The only account columns that are not text: a flag and a community reference. */
+const ACCOUNT_KINDS: Record<
+  (typeof ACCOUNT_AUTHORITY_COLUMNS)[number],
+  ColumnKind
+> = {
+  is_active: 'boolean',
+  role: 'plain',
+  community_id: 'id',
+  password_hash: 'plain',
+  password_algorithm: 'plain',
+  password_salt: 'plain',
+  password_params: 'plain',
+  password_verifier: 'plain',
+  email: 'plain',
+  email_normalized: 'plain',
+  username: 'plain',
+  username_normalized: 'plain',
+  display_name: 'plain',
+  first_name: 'plain',
+  last_name: 'plain',
+};
+const COMMUNITY_KINDS: Record<
+  (typeof COMMUNITY_AUTHORITY_COLUMNS)[number],
+  ColumnKind
+> = {
+  is_active: 'boolean',
+  deprovisioned_at: 'bigint',
+  public_stories: 'boolean',
+  beta: 'boolean',
+};
+
+/*
+ * Fixed column lists. A restored backup is migrated forward before this step
+ * runs (docs/OPERATIONS-GOVERNANCE.md 6.5), so both databases carry them.
+ */
+const ACCOUNT_COLUMNS: readonly Column[] = ACCOUNT_AUTHORITY_COLUMNS.map(
+  (name): Column => [name, ACCOUNT_KINDS[name]]
+);
+const USER_COLUMNS: readonly Column[] = [
+  ['id', 'id'],
+  ['created_at', 'timestamp'],
+  ...ACCOUNT_COLUMNS,
+];
+const USER_CREATED_COLUMNS: readonly Column[] = [
+  ['id', 'id'],
+  ['created_at', 'timestamp'],
+];
+const COMMUNITY_SET_COLUMNS: readonly Column[] = [
+  ...COMMUNITY_AUTHORITY_COLUMNS.map((name): Column => [
+    name,
+    COMMUNITY_KINDS[name],
+  ]),
+  ['slug', 'plain'],
+];
+const COMMUNITY_COLUMNS: readonly Column[] = [
+  ['id', 'id'],
+  ['slug', 'plain'],
+  ['created_at', 'timestamp'],
+  ...COMMUNITY_AUTHORITY_COLUMNS.map((name): Column => [
+    name,
+    COMMUNITY_KINDS[name],
+  ]),
+];
+/** (id, slug, created_at): what the lineage check compares for a community. */
+const COMMUNITY_IDENTITY_COLUMNS = COMMUNITY_COLUMNS.slice(0, 3);
+const COMMUNITY_MARK_COLUMNS: readonly Column[] = [
+  ['id', 'id'],
+  ['is_active', 'boolean'],
+  ['deprovisioned_at', 'bigint'],
+];
+const AUDIT_COLUMNS: readonly Column[] = [
+  ['id', 'id'],
+  ['community_id', 'id'],
+  ['actor_id', 'id'],
+  ['action', 'plain'],
+  ['resource_type', 'plain'],
+  ['resource_ids', 'json'],
+  ['outcome', 'plain'],
+  ['ip_address', 'plain'],
+  ['user_agent', 'plain'],
+  ['created_at', 'timestamp'],
+];
+const ACCOUNT_ENTRY_COLUMNS: readonly Column[] = AUDIT_COLUMNS.filter(
+  ([name]) => ['id', 'action', 'actor_id', 'resource_ids'].includes(name)
+);
+const DEPROVISION_COLUMNS: readonly Column[] = [
+  ['resource_ids', 'json'],
+  ['created_at', 'timestamp'],
+];
+const CLAIM_TOKEN_COLUMNS: readonly Column[] = [
+  ['id', 'id'],
+  ['community_id', 'id'],
+  ['token_hash', 'plain'],
+  ['issued_by', 'id'],
+  ['created_at', 'bigint'],
+  ['expires_at', 'bigint'],
+  ['consumed_at', 'bigint'],
+  ['consumed_by', 'id'],
+  ['superseded_at', 'bigint'],
+];
+const CLAIM_TOKEN_GUARD_COLUMNS: readonly Column[] = [
+  ['community_id', 'id'],
+  ['token_hash', 'plain'],
+];
+const ID_COLUMNS: readonly Column[] = [['id', 'id']];
+
+/** The identifier columns a temporary value stands in for. */
+const IDENTIFIER_COLUMNS = [
+  'username',
+  'username_normalized',
+  'email',
+  'email_normalized',
+] as const;
+
+/** The tables whose serial ids the replay inserts with an explicit id. */
+const SEQUENCED_TABLES = ['audit_entries', 'claim_tokens'] as const;
+
+const quoted = (name: string) => `"${name}"`;
+
+/** The select item that reads a column as its kind says. */
+const readAs = ([name, kind]: Column): string =>
+  kind === 'timestamp'
+    ? `to_char(${quoted(name)}, 'YYYY-MM-DD HH24:MI:SS.MS') AS ${quoted(name)}`
+    : kind === 'json'
+      ? `${quoted(name)}::text AS ${quoted(name)}`
+      : quoted(name);
+
+/** The placeholder a column's value is bound as (0-based `index`). */
+const bindAs = ([, kind]: Column, index: number): string => {
+  const placeholder = `$${index + 1}`;
+  return kind === 'timestamp'
+    ? `${placeholder}::timestamp`
+    : kind === 'json'
+      ? `${placeholder}::jsonb`
+      : kind === 'boolean'
+        ? `${placeholder}::boolean`
+        : placeholder;
+};
+
+/**
+ * An integer column as the BigInt every lookup, comparison and binding uses.
+ * An int4 id arrives as a number; an int8 arrives as a BigInt when the client
+ * carries the BigInt type and as text otherwise. Anything else refuses.
+ */
+const big = (value: unknown): bigint | null => {
+  if (value === null) return null;
+  try {
+    if (
+      typeof value === 'bigint' ||
+      typeof value === 'number' ||
+      typeof value === 'string'
+    )
+      return BigInt(value);
+  } catch {
+    // Not an integer's text: refused below like any other value.
+  }
+  throw new Error(
+    'post-restore: an integer column did not come back as an integer; no account rows were changed.'
+  );
+};
+
+/** A value to bind: never `undefined`, which postgres.js refuses with a driver error. */
+const bindable = (value: unknown): PgParam => {
+  if (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean' ||
+    typeof value === 'bigint'
+  )
+    return value;
+  throw new Error(
+    'post-restore: a value read from a database cannot be bound back; no account rows were changed.'
+  );
+};
+
+const first = (rows: Row[]): Row | undefined => rows[0];
+
+/** `SELECT <columns> <query>` on one connection, each row read as its columns say. */
+async function pgRows(
+  sql: ExactPostgres,
+  columns: readonly Column[],
+  query: string,
+  params: unknown[] = []
+): Promise<Row[]> {
+  const rows: Row[] = await sql.unsafe(
+    `SELECT ${columns.map(readAs).join(', ')} ${query}`,
+    params.map(bindable)
+  );
+  for (const row of rows)
+    for (const [name, kind] of columns)
+      if (kind === 'id' || kind === 'bigint') row[name] = big(row[name]);
+  return rows;
+}
+
+const DEPROVISION_SQL =
+  "FROM audit_entries WHERE community_id IS NULL AND action = 'system.community.deprovision' AND resource_type = 'system' AND outcome = 'success'";
+
+/** The successful system-level deprovision entries of a PostgreSQL database, `created_at` as epoch milliseconds. */
+async function pgDeprovisionEntries(
+  fx: ExactPostgres
+): Promise<DeprovisionEntry[]> {
+  return (await pgRows(fx, DEPROVISION_COLUMNS, DEPROVISION_SQL)).map(
+    (entry) => ({
+      resource_ids: entry.resource_ids,
+      created_atMs: timestampTextToEpochMs(entry.created_at),
+    })
+  );
+}
+
+/** A deprovisioned community's marks (id, is_active, deprovisioned_at) as PostgreSQL reads them. */
+async function pgDeprovisionMarks(
+  fx: ExactPostgres,
+  id: bigint
+): Promise<DeprovisionMarks | undefined> {
+  return first(
+    await pgRows(fx, COMMUNITY_MARK_COLUMNS, 'FROM communities WHERE id = $1', [
+      id,
+    ])
+  ) as DeprovisionMarks | undefined;
+}
+
+/** PostgreSQL reads for classifyLineage, then its two refusals. */
+async function checkLineagePostgres(
+  fx: ExactPostgres,
+  tx: ExactPostgres
+): Promise<'verified'> {
+  const newestAudit = first(
+    await pgRows(
+      tx,
+      AUDIT_COLUMNS,
+      'FROM audit_entries ORDER BY id DESC LIMIT 1'
+    )
+  );
+  const newestAuditPair = newestAudit && {
+    restored: newestAudit,
+    frozen: first(
+      await pgRows(fx, AUDIT_COLUMNS, 'FROM audit_entries WHERE id = $1', [
+        newestAudit.id,
+      ])
+    ),
+  };
+  // The lineage rests on the newest entry no replay can write or alter:
+  // not a successful claim, whether or not an earlier replay copied it.
+  const anchor =
+    newestAudit &&
+    first(
+      await pgRows(
+        tx,
+        AUDIT_COLUMNS,
+        // PostgreSQL has no `IS 'literal'` predicate (that spelling is
+        // SQLite's); on these NOT NULL columns `=` is the same test.
+        "FROM audit_entries WHERE NOT (action = 'claim_token.consume' AND outcome = 'success') ORDER BY id DESC LIMIT 1"
+      )
+    );
+  const anchorPair = anchor && {
+    restored: anchor,
+    frozen: first(
+      await pgRows(fx, AUDIT_COLUMNS, 'FROM audit_entries WHERE id = $1', [
+        anchor.id,
+      ])
+    ),
+  };
+  const newestUser = first(
+    await pgRows(
+      tx,
+      USER_CREATED_COLUMNS,
+      'FROM users ORDER BY created_at DESC, id DESC LIMIT 1'
+    )
+  );
+  const newestUserPair = newestUser && {
+    restored: newestUser,
+    frozen: first(
+      await pgRows(fx, USER_CREATED_COLUMNS, 'FROM users WHERE id = $1', [
+        newestUser.id,
+      ])
+    ),
+  };
+  const frozenCommunities = new Map(
+    (await pgRows(fx, COMMUNITY_IDENTITY_COLUMNS, 'FROM communities')).map(
+      (row) => [row.id as bigint, row]
+    )
+  );
+  const communities: LineageEvidence['communities'] = (
+    await pgRows(tx, COMMUNITY_IDENTITY_COLUMNS, 'FROM communities')
+  ).map((row) => ({
+    restored: row,
+    frozen: frozenCommunities.get(row.id as bigint),
+  }));
+  // A different slug is accepted for one recorded lifecycle change only: the
+  // marks are read when a community differs, and at no other time.
+  const differing = differingCommunities(communities);
+  for (const c of differing)
+    c.marks = await pgDeprovisionMarks(fx, c.restored.id as bigint);
+  const { unanchored, mismatched } = classifyLineage({
+    newestAudit: newestAuditPair,
+    anchor: anchorPair,
+    newestUser: newestUserPair,
+    communities,
+    deprovisions: differing.length > 0 ? await pgDeprovisionEntries(fx) : [],
+  });
+  // A mismatch is never made safe by an unanchored database beside it: the
+  // override skips the whole check, so it is named only when nothing did.
+  return lineageRefusal(unanchored, mismatched);
+}
+
+/** A column name the replay can quote into SQL text. */
+const PLAIN_NAME = /^[a-z_][a-z0-9_]*$/;
+
+/**
+ * How a column of a replaced table is read and bound, by the type the restored
+ * database gives it. A type outside this list refuses: the replay does not
+ * know that it can copy such a column exactly.
+ */
+const kindFor = (dataType: string): ColumnKind => {
+  switch (dataType) {
+    case 'integer':
+    case 'smallint':
+      return 'id'; // ids and references, and any other int4: a BigInt
+    case 'bigint':
+    case 'text':
+    case 'character varying':
+    case 'numeric':
+      return 'plain';
+    case 'boolean':
+      return 'boolean';
+    case 'timestamp without time zone':
+      return 'timestamp';
+    case 'jsonb':
+      return 'json';
+    default:
+      throw new Error(
+        `post-restore: a replaced table has a column of type ${dataType}, which the replay cannot copy exactly; no account rows were changed.`
+      );
+  }
+};
+
+/**
+ * The columns of `table` in one database, in ordinal order with the type
+ * information_schema.columns reports, or none when the table is not there.
+ * The table is the one its unqualified name resolves to, which is the one
+ * every statement of the replay addresses.
+ */
+async function columnsOf(
+  sql: ExactPostgres,
+  table: string
+): Promise<Array<{ name: string; dataType: string }>> {
+  const rows = await sql.unsafe<{ column_name: string; data_type: string }[]>(
+    `SELECT c.column_name, c.data_type
+     FROM information_schema.columns c
+     WHERE c.table_name = $1
+       AND c.table_schema = (
+         SELECT n.nspname FROM pg_class cl
+         JOIN pg_namespace n ON n.oid = cl.relnamespace
+         WHERE cl.oid = to_regclass($1)
+       )
+     ORDER BY c.ordinal_position`,
+    [table]
+  );
+  return rows.map((row) => ({
+    name: row.column_name,
+    dataType: row.data_type,
+  }));
+}
+
+/**
+ * The columns a RECONCILED_TABLES table has in both databases, in the frozen
+ * order, each read and bound as the restored database types it. Refuses when
+ * the table is missing from either database, when a column name cannot be
+ * quoted, or when a column has a type the replay cannot copy exactly.
+ */
+async function sharedColumns(
+  fx: ExactPostgres,
+  tx: ExactPostgres,
+  table: string
+): Promise<Column[]> {
+  const frozenColumns = await columnsOf(fx, table);
+  const restoredTypes = new Map(
+    (await columnsOf(tx, table)).map((c) => [c.name, c.dataType])
+  );
+  if (frozenColumns.length === 0 || restoredTypes.size === 0)
+    throw new Error(
+      `post-restore: table ${table} is missing from the ${frozenColumns.length === 0 ? 'frozen' : 'restored'} database, so its rows cannot be replaced; no account rows were changed.`
+    );
+  const shared: Column[] = [];
+  for (const { name } of frozenColumns) {
+    const dataType = restoredTypes.get(name);
+    if (dataType === undefined) continue;
+    if (!PLAIN_NAME.test(name))
+      throw new Error(
+        `post-restore: table ${table} has a column whose name the replay cannot quote; no account rows were changed.`
+      );
+    shared.push([name, kindFor(dataType)]);
+  }
+  return shared;
+}
+
+/**
+ * replayAccountChanges on PostgreSQL (issue #325): the same decisions, in the
+ * same order, with the same refusals, taken by the pure functions from rows
+ * read as the SQLite `exact` rows. One transaction on the restored database
+ * holds every read and write, so a refusal rolls everything back; the frozen
+ * database is read inside one read-only REPEATABLE READ transaction, and at
+ * no other time. `frozen` and `restored` are clients opened with the BigInt
+ * type (ExactPostgres). The transaction ends with the credential purge: the
+ * replay can restore credential material, and the session-revocation triggers
+ * on users and communities delete sessions on the way.
+ *
+ * Last of the replay, the two serial sequences are moved past the ids it
+ * copied: an INSERT with an explicit id does not move a sequence, so the
+ * application's next audit or claim-token write would fail on a duplicate key,
+ * and the application swallows an audit write failure.
+ */
+export async function replayAccountChangesPostgres(
+  frozen: ExactPostgres,
+  restored: ExactPostgres,
+  /** Entries with a greater audit id are read; a BigInt carries one past 2^53. */
+  afterAuditId: number | bigint,
+  options: { tempSource?: () => string; allowUnrelatedLineage?: boolean } = {}
+): Promise<ReplayResult> {
+  // A number past 2^53 may stand for either of two audit ids: refused here,
+  // before anything is read, rather than replayed from another id.
+  checkAfterAuditId(afterAuditId);
+  const result: ReplayResult = {
+    replayed: [],
+    missing: [],
+    removed: [],
+    conflicts: [],
+    lineage: 'skipped',
+    reconciled: {},
+    communitiesUpdated: [],
+  };
+  const nextToken = options.tempSource ?? randomUUID;
+  await restored.begin((tx) =>
+    frozen.begin('ISOLATION LEVEL REPEATABLE READ READ ONLY', async (fx) => {
+      // Lineage first (fail closed, before any write).
+      if (!options.allowUnrelatedLineage) {
+        await checkLineagePostgres(fx, tx);
+        result.lineage = 'verified';
+      }
+      const placeholders = ACCOUNT_CHANGE_AUDIT_ACTIONS.map(
+        (_, i) => `$${i + 2}`
+      ).join(',');
+      // Bound as a BigInt: the id is exact, whatever its size.
+      const entries: AccountChangeEntry[] = (
+        await pgRows(
+          fx,
+          ACCOUNT_ENTRY_COLUMNS,
+          `FROM audit_entries WHERE id > $1 AND outcome = 'success' AND action IN (${placeholders})`,
+          [BigInt(afterAuditId), ...ACCOUNT_CHANGE_AUDIT_ACTIONS]
+        )
+      ).map((entry) => ({
+        id: entry.id as bigint,
+        action: entry.action as string,
+        actor_id: entry.actor_id as bigint | null,
+        resource_ids: entry.resource_ids as string | null,
+      }));
+      // The audit log is only an extra signal (password changes and user
+      // updates commit before their audit write, and audit failures are
+      // swallowed), so the frozen and restored account rows are compared
+      // directly, on every security-relevant column, as on SQLite.
+      const frozenRows = await pgRows(fx, USER_COLUMNS, 'FROM users');
+      const idOf = (row: Row) => row.id as bigint;
+      const frozenById = new Map(frozenRows.map((r) => [idOf(r), r]));
+      const restoredRows = await pgRows(tx, USER_COLUMNS, 'FROM users');
+      const restoredById = new Map(restoredRows.map((r) => [idOf(r), r]));
+      const { userIds, ambiguous } = selectAccounts(
+        frozenRows,
+        restoredRows,
+        entries
+      );
+      refuseAmbiguous(ambiguous);
+
+      // Lock first, in the order the application takes these locks
+      // (admin.repository.ts): every community, then every user.
+      await tx.unsafe('SELECT id FROM communities ORDER BY id FOR UPDATE');
+      await tx.unsafe('SELECT id FROM users ORDER BY id FOR UPDATE');
+      const exists = async (id: bigint) =>
+        (await tx.unsafe('SELECT 1 FROM users WHERE id = $1', [id])).length > 0;
+      const taken = async (t: string, e: string) =>
+        (
+          await tx.unsafe(
+            'SELECT 1 FROM users WHERE username = $1 OR username_normalized = $1 OR email = $2 OR email_normalized = $2 LIMIT 1',
+            [t, e]
+          )
+        ).length > 0;
+      const holder = async (v: string) =>
+        first(
+          await pgRows(
+            tx,
+            ID_COLUMNS,
+            'FROM users WHERE username = $1 OR username_normalized = $1 OR email = $1 OR email_normalized = $1 LIMIT 1',
+            [v]
+          )
+        );
+      const stage =
+        'UPDATE users SET username = $1, username_normalized = $2, email = $3, email_normalized = $4 WHERE id = $5';
+      const tombstoned =
+        'UPDATE users SET is_active = $1::boolean, username = $2, username_normalized = $3, email = $4, email_normalized = $5 WHERE id = $6';
+      const updateUser = `UPDATE users SET ${ACCOUNT_COLUMNS.map(
+        (c, i) => `${quoted(c[0])} = ${bindAs(c, i)}`
+      ).join(', ')} WHERE id = $${ACCOUNT_COLUMNS.length + 1}`;
+      const missing: bigint[] = [];
+      const rows: Array<{ id: bigint; row: Row }> = [];
+      const reserved = new Set<string>(); // final values and generated values
+      for (const id of userIds) {
+        const row = frozenById.get(id);
+        if (!row) continue;
+        if (!(await exists(id))) {
+          missing.push(id);
+          continue;
+        }
+        rows.push({ id, row });
+        for (const c of IDENTIFIER_COLUMNS)
+          if (typeof row[c] === 'string') reserved.add(row[c] as string);
+      }
+      // Unique identifiers can be swapped between users after the backup, or
+      // still held by an account deleted afterwards. So, as on SQLite, every
+      // final value is reserved, each affected user is staged onto a
+      // temporary and the finals are applied last, all in this one
+      // transaction. A temporary is protected by an explicit disjointness
+      // check, not by its shape: it must equal no stored identifier, no final
+      // value and no other generated value.
+      const generate = async (prefix: string, id: bigint) => {
+        for (let attempt = 0; attempt < 100; attempt++) {
+          const t = `${prefix} ${nextToken()} ${id}`;
+          const e = `${t}@replay.invalid`;
+          if (reserved.has(t) || reserved.has(e) || (await taken(t, e)))
+            continue;
+          reserved.add(t);
+          reserved.add(e);
+          return { t, e };
+        }
+        throw new Error('post-restore: no collision-free temporary found');
+      };
+      // Deleted after the backup: deactivate and release the identifiers.
+      for (const id of restoredById.keys())
+        if (!frozenById.has(id)) {
+          const { t, e } = await generate('restore-removed', id);
+          await tx.unsafe(tombstoned, [false, t, t, e, e, id]);
+          result.removed.push(reportId(id));
+        }
+      for (const { id } of rows) {
+        const { t, e } = await generate('replay tmp', id);
+        await tx.unsafe(stage, [t, t, e, e, id]);
+      }
+      for (const { id, row } of rows) {
+        await tx.unsafe(
+          updateUser,
+          ACCOUNT_COLUMNS.map(([name]) => bindable(row[name])).concat(id)
+        );
+        result.replayed.push(reportId(id));
+      }
+
+      // Authority tables, replaced from the frozen database after the account
+      // replay (same transaction, lineage already proven).
+      const userIdsNow = new Set(
+        (await pgRows(tx, ID_COLUMNS, 'FROM users')).map(idOf)
+      );
+      const communityIdsNow = new Set(
+        (await pgRows(tx, ID_COLUMNS, 'FROM communities')).map(idOf)
+      );
+      for (const spec of RECONCILED_TABLES) {
+        const shared = await sharedColumns(fx, tx, spec.name);
+        const rowsF = await pgRows(fx, shared, `FROM ${quoted(spec.name)}`);
+        await tx.unsafe(`DELETE FROM ${quoted(spec.name)}`);
+        const insert = `INSERT INTO ${quoted(spec.name)} (${shared
+          .map(([name]) => quoted(name))
+          .join(', ')}) VALUES (${shared.map(bindAs).join(', ')})`;
+        const tally = { copied: 0, skipped: 0, actorsNulled: 0 };
+        for (const r of rowsF) {
+          // Skip (and count) rows naming a user or a community with no
+          // restored row: every foreign key is enforced here, so inserting one
+          // would abort the whole replay.
+          const action = authorityRowAction(
+            spec,
+            r,
+            userIdsNow,
+            communityIdsNow
+          );
+          if (action === 'skip') tally.skipped++;
+          else {
+            for (const c of action.nullColumns) {
+              r[c] = null;
+              tally.actorsNulled++;
+            }
+            await tx.unsafe(
+              insert,
+              shared.map(([name]) => bindable(r[name]))
+            );
+            tally.copied++;
+          }
+        }
+        result.reconciled[spec.name] = tally;
+      }
+
+      // Claim history: a consumed claim token is the evidence that a community
+      // was claimed, so a community claimed after the backup must not become
+      // claimable again (bootstrap.repository.ts
+      // communityUnclaimedAndEmptySql). Consumed or superseded tokens and the
+      // successful-claim audit entries are copied for restored communities,
+      // with the same skip and null rules as on SQLite.
+      const upsertToken = `INSERT INTO claim_tokens (${CLAIM_TOKEN_COLUMNS.map(
+        ([name]) => quoted(name)
+      ).join(', ')}) VALUES (${CLAIM_TOKEN_COLUMNS.map(bindAs).join(', ')})
+         ON CONFLICT (id) DO UPDATE SET issued_by = EXCLUDED.issued_by, consumed_at = EXCLUDED.consumed_at, consumed_by = EXCLUDED.consumed_by, superseded_at = EXCLUDED.superseded_at`;
+      const tally = { copied: 0, skipped: 0, actorsNulled: 0 };
+      for (const r of await pgRows(
+        fx,
+        CLAIM_TOKEN_COLUMNS,
+        'FROM claim_tokens WHERE consumed_at IS NOT NULL OR superseded_at IS NOT NULL'
+      )) {
+        const action = claimTokenAction(r, userIdsNow, communityIdsNow);
+        if (action === 'skip') {
+          tally.skipped++;
+          continue;
+        }
+        for (const c of action.nullColumns) {
+          r[c] = null;
+          tally.actorsNulled++;
+        }
+        // A guard SQLite has not: the upsert would move another token onto
+        // this one, and a token is evidence. The id must already be the same
+        // token (same community, same hash), else nothing is changed.
+        const held = first(
+          await pgRows(
+            tx,
+            CLAIM_TOKEN_GUARD_COLUMNS,
+            'FROM claim_tokens WHERE id = $1',
+            [r.id]
+          )
+        );
+        if (
+          held &&
+          (held.community_id !== r.community_id ||
+            held.token_hash !== r.token_hash)
+        )
+          throw new Error(
+            `post-restore: claim token ${r.id} of the restored database is not the frozen claim token ${r.id} (another community or token hash); no account rows were changed.`
+          );
+        await tx.unsafe(
+          upsertToken,
+          CLAIM_TOKEN_COLUMNS.map(([name]) => bindable(r[name]))
+        );
+        tally.copied++;
+      }
+      result.reconciled.claim_tokens = tally;
+
+      // Every successful claim entry, not only those past the restored
+      // maximum: on a rerun the entries an earlier replay copied, and those it
+      // skipped because the community had no restored row yet, sit at or below
+      // that maximum.
+      const insertAudit = `INSERT INTO audit_entries (${AUDIT_COLUMNS.map(
+        ([name]) => quoted(name)
+      ).join(', ')}) VALUES (${AUDIT_COLUMNS.map(bindAs).join(', ')})`;
+      const auditTally = { copied: 0, skipped: 0, actorsNulled: 0 };
+      for (const r of await pgRows(
+        fx,
+        AUDIT_COLUMNS,
+        "FROM audit_entries WHERE action = 'claim_token.consume' AND outcome = 'success'"
+      )) {
+        const earlier = first(
+          await pgRows(tx, AUDIT_COLUMNS, 'FROM audit_entries WHERE id = $1', [
+            r.id,
+          ])
+        );
+        const action = claimAuditAction(
+          r,
+          earlier,
+          userIdsNow,
+          communityIdsNow
+        );
+        if (action === 'keep') continue;
+        if (action === 'restoreActor') {
+          // The copy an earlier replay made without its actor, identical
+          // otherwise, now that the account has a restored row again.
+          await tx.unsafe(
+            'UPDATE audit_entries SET actor_id = $1 WHERE id = $2',
+            [bindable(r.actor_id), bindable(r.id)]
+          );
+          auditTally.copied++;
+          continue;
+        }
+        if (action === 'skip') {
+          auditTally.skipped++;
+          continue;
+        }
+        // The claiming account was created after the backup: keep the claim
+        // evidence, drop the actor reference.
+        if (action.nullActor) {
+          r.actor_id = null;
+          auditTally.actorsNulled++;
+        }
+        await tx.unsafe(
+          insertAudit,
+          AUDIT_COLUMNS.map(([name]) => bindable(r[name]))
+        );
+        auditTally.copied++;
+      }
+      result.reconciled.claim_audit = auditTally;
+
+      // Community enable/withdrawal flags, and the tombstone slug of a
+      // community deprovisioned since the backup: the deprovision freed the
+      // old slug, which a community created since can hold in the frozen
+      // database alone.
+      const restoredCommunities = new Map(
+        (await pgRows(tx, COMMUNITY_COLUMNS, 'FROM communities')).map(
+          (r) => [idOf(r), r] as const
+        )
+      );
+      const frozenCommunities = await pgRows(
+        fx,
+        COMMUNITY_COLUMNS,
+        'FROM communities'
+      );
+      // One frozen snapshot: the deprovision entries are read once.
+      const deprovisions = await pgDeprovisionEntries(fx);
+      const tombstones = new Map<bigint, string>(); // community id -> slug to copy
+      for (const fc of frozenCommunities) {
+        const rc = restoredCommunities.get(idOf(fc));
+        if (!(rc && typeof fc.slug === 'string' && fc.slug !== rc.slug))
+          continue;
+        const marks = await pgDeprovisionMarks(fx, idOf(fc));
+        if (isDeprovisionedSinceBackup(rc, fc, marks, deprovisions))
+          tombstones.set(idOf(fc), fc.slug);
+      }
+      // Two passes. A restored community can still hold the tombstone slug
+      // another one is about to receive (the writer takes the first free
+      // candidate, so that slug was freed first): each such holder moves to a
+      // temporary slug before any final one is applied. A holder that keeps
+      // its slug would put two communities on one slug, which the unique
+      // index forbids: refused, before anything is kept.
+      const holderOf = new Map<string, bigint>(); // restored slug -> community id
+      for (const [id, rc] of restoredCommunities)
+        if (typeof rc.slug === 'string') holderOf.set(rc.slug, id);
+      const slugTaken = async (slug: string) =>
+        (
+          await tx.unsafe('SELECT 1 FROM communities WHERE slug = $1 LIMIT 1', [
+            slug,
+          ])
+        ).length > 0;
+      const finalSlugs = new Set(tombstones.values());
+      const temporarySlug = async (id: bigint) => {
+        for (let attempt = 0; attempt < 100; attempt++) {
+          const t = `restore-slug ${nextToken()} ${id}`;
+          if (!finalSlugs.has(t) && !(await slugTaken(t))) return t;
+        }
+        throw new Error('post-restore: no collision-free temporary found');
+      };
+      for (const [id, slug] of tombstones) {
+        const holderId = holderOf.get(slug);
+        if (holderId === undefined) continue;
+        if (!tombstones.has(holderId))
+          throw new Error(
+            `post-restore: the tombstone slug ${slug} of community ${id} is held by community ${holderId} in the restored database; no rows were changed.`
+          );
+        await tx.unsafe('UPDATE communities SET slug = $1 WHERE id = $2', [
+          await temporarySlug(holderId),
+          holderId,
+        ]);
+      }
+      const updateCommunity = `UPDATE communities SET ${COMMUNITY_SET_COLUMNS.map(
+        (c, i) => `${quoted(c[0])} = ${bindAs(c, i)}`
+      ).join(', ')} WHERE id = $${COMMUNITY_SET_COLUMNS.length + 1}`;
+      for (const fc of frozenCommunities) {
+        const id = idOf(fc);
+        const rc = restoredCommunities.get(id);
+        if (!rc) continue;
+        const tombstone = tombstones.get(id);
+        if (!communityNeedsUpdate(fc, rc, tombstone !== undefined)) continue;
+        await tx.unsafe(updateCommunity, [
+          ...COMMUNITY_AUTHORITY_COLUMNS.map((c) => bindable(fc[c])),
+          bindable(tombstone ?? rc.slug),
+          id,
+        ]);
+        result.communitiesUpdated.push(reportId(id));
+      }
+
+      // Accounts created after the backup cannot be re-created here: report
+      // any identifier a restored account still holds, so the re-creation
+      // will not fail.
+      for (const id of missing) {
+        const row = frozenById.get(id);
+        if (!row) continue;
+        for (const c of IDENTIFIER_COLUMNS) {
+          const v = row[c];
+          const held = typeof v === 'string' ? await holder(v) : undefined;
+          if (held)
+            result.conflicts.push({
+              id: reportId(id),
+              column: c,
+              heldBy: reportId(idOf(held)),
+            });
+        }
+      }
+      result.missing = missing.map(reportId);
+
+      // LAST, the sequences, so that every earlier failure rolls back before
+      // one of them moves. They never move backwards.
+      for (const table of SEQUENCED_TABLES) {
+        const [owner] = await tx.unsafe<{ name: string | null }[]>(
+          "SELECT pg_get_serial_sequence($1, 'id') AS name",
+          [table]
+        );
+        const name = owner?.name;
+        if (!name)
+          throw new Error(
+            `post-restore: the restored ${table} table has no id sequence, so the next application write cannot be kept clear of the copied ids; no account rows were changed.`
+          );
+        // The name is bound, never interpolated: it is split in SQL.
+        const [sequence] = await tx.unsafe<
+          {
+            start_value: unknown;
+            increment_by: unknown;
+            last_value: unknown;
+          }[]
+        >(
+          "SELECT start_value, increment_by, last_value FROM pg_sequences WHERE schemaname = split_part($1, '.', 1) AND sequencename = split_part($1, '.', 2)",
+          [name]
+        );
+        const [greatest] = await tx.unsafe<{ max_id: unknown }[]>(
+          `SELECT max(id) AS max_id FROM ${quoted(table)}`
+        );
+        const startValue = big(sequence?.start_value);
+        const incrementBy = big(sequence?.increment_by);
+        if (startValue === null || incrementBy === null)
+          throw new Error(
+            `post-restore: the id sequence of the restored ${table} table was not found, so the next application write cannot be kept clear of the copied ids; no account rows were changed.`
+          );
+        // A sequence that was never used reports no last_value: it stands on
+        // the value before its first one.
+        const lastValue = big(sequence.last_value) ?? startValue - incrementBy;
+        const maxId = big(greatest?.max_id);
+        if (maxId !== null && maxId > lastValue)
+          await tx.unsafe('SELECT setval($1, $2::bigint)', [name, maxId]);
+      }
+      // The replay may restore credential material, and the revocation
+      // triggers above have deleted sessions: purge again, in this transaction.
+      await purgePostgres(tx, Date.now());
+    })
+  );
+  reportReplay(result);
   return result;
 }
 
-function parseArgs(argv: string[]): {
-  profile: 'sqlite' | 'postgres';
-  file?: string;
+const USAGE =
+  'usage: post-restore.ts sqlite <restored-file> [--replay-from <frozen-db> --after-audit-id <n>] | postgres [--replay-from --after-audit-id <n> [--allow-unrelated-lineage]] (the database URLs come from the environment)';
+
+const IS_POSTGRES_URL = /^postgres(ql)?:\/\//;
+
+type SqliteArgs = {
+  profile: 'sqlite';
+  file: string;
   replayFrom?: string;
   afterAuditId?: number;
   allowUnrelatedLineage?: boolean;
-} {
+};
+
+type PostgresArgs =
+  | { profile: 'postgres'; replay: false }
+  | {
+      profile: 'postgres';
+      replay: true;
+      afterAuditId: bigint;
+      allowUnrelatedLineage: boolean;
+    };
+
+function parseArgs(argv: string[]): SqliteArgs | PostgresArgs {
   const [profile, ...rest] = argv;
   if (profile === 'postgres') {
-    // The credential must never ride in argv (process list, shell history).
-    if (
-      rest.some(
-        (a) => a.startsWith('--replay-from') || a === '--after-audit-id'
-      )
-    )
+    // The credentials never ride in argv (process list, shell history): the
+    // restored database comes from DATABASE_URL and the frozen one from
+    // POST_RESTORE_FROZEN_DATABASE_URL. So --replay-from is a bare switch, and
+    // no argument is ever echoed back.
+    let replayFrom = false;
+    let allowUnrelatedLineage = false;
+    let afterAuditId: bigint | undefined;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === '--replay-from') {
+        // A value after it would be the frozen database's URL.
+        if (rest[i + 1] !== undefined && !rest[i + 1].startsWith('--'))
+          throw new Error(
+            'post-restore: --replay-from takes no value: set POST_RESTORE_FROZEN_DATABASE_URL in the environment, because the frozen database URL must never be an argument.'
+          );
+        replayFrom = true;
+      } else if (arg === '--allow-unrelated-lineage') {
+        // DANGEROUS: skips the ancestry check; ids may name different people.
+        allowUnrelatedLineage = true;
+      } else if (arg === '--after-audit-id') {
+        const value = rest[i + 1] ?? '';
+        // Digits only and at most 2^63 - 1. The id is passed on as a BigInt,
+        // so one past 2^53 is still exactly the entry it names.
+        if (!/^\d+$/.test(value) || BigInt(value) > 2n ** 63n - 1n)
+          throw new Error(
+            '--after-audit-id must be a non-negative integer that fits 64 bits'
+          );
+        afterAuditId = BigInt(value);
+        i += 1;
+      } else
+        throw new Error(
+          'postgres takes only --replay-from, --after-audit-id and --allow-unrelated-lineage: set DATABASE_URL in the environment, because a database URL must never be an argument'
+        );
+    }
+    if (replayFrom !== (afterAuditId !== undefined))
+      throw new Error('--replay-from and --after-audit-id go together');
+    if (!replayFrom && allowUnrelatedLineage)
       throw new Error(
-        'post-restore: automated account/authority replay is SQLite-only; on PostgreSQL only the credential purge runs. Keep the restored database out of service and follow the manual review checklist in docs/OPERATIONS-GOVERNANCE.md 6.5 (follow-up: "PG post-restore replay").'
+        '--allow-unrelated-lineage only applies to a replay (--replay-from)'
       );
-    if (rest.length > 0)
-      throw new Error(
-        'postgres takes no arguments: set DATABASE_URL in the environment'
-      );
-    return { profile };
+    return afterAuditId === undefined
+      ? { profile, replay: false }
+      : { profile, replay: true, afterAuditId, allowUnrelatedLineage };
   }
-  if (profile !== 'sqlite' || !rest[0])
-    throw new Error(
-      'usage: post-restore.ts sqlite <restored-file> [--replay-from <frozen-db> --after-audit-id <n>] | postgres (DATABASE_URL env)'
-    );
-  const out: ReturnType<typeof parseArgs> = { profile, file: rest[0] };
+  if (profile !== 'sqlite' || !rest[0]) throw new Error(USAGE);
+  const out: SqliteArgs = { profile, file: rest[0] };
   for (let i = 1; i < rest.length; i += 2) {
-    if (rest[i] === '--replay-from') out.replayFrom = rest[i + 1];
-    else if (rest[i] === '--allow-unrelated-lineage') {
+    if (rest[i] === '--replay-from') {
+      // Without a value this used to purge only and exit 0: an operator who
+      // asked for a replay silently got none.
+      if (rest[i + 1] === undefined)
+        throw new Error(
+          '--replay-from requires a value (the frozen database file)'
+        );
+      out.replayFrom = rest[i + 1];
+    } else if (rest[i] === '--allow-unrelated-lineage') {
       // DANGEROUS: skips the ancestry check; ids may name different people.
       out.allowUnrelatedLineage = true;
       i -= 1; // flag takes no value
@@ -1271,21 +2262,126 @@ function parseArgs(argv: string[]): {
   return out;
 }
 
+/**
+ * How the replay's two clients are opened: one connection, int8 as BigInt
+ * (ExactPostgres), and no notice printed, so stdout carries the report alone.
+ */
+const EXACT_CLIENT_OPTIONS = {
+  max: 1,
+  types: { bigint: postgres.BigInt },
+  onnotice: () => undefined,
+} as const;
+
+/**
+ * The frozen pre-restore database, opened read only:
+ * `default_transaction_read_only` is a startup parameter of the connection,
+ * so no statement sent through this client can write. The caller checks the
+ * server reports it as `on`.
+ */
+export function openFrozenClient(url: string): ExactPostgres {
+  // Sent as the startup parameter `default_transaction_read_only=true`.
+  return postgres(url, {
+    ...EXACT_CLIENT_OPTIONS,
+    connection: { default_transaction_read_only: true },
+  });
+}
+
+/**
+ * The text an error prints as. A refusal of this tool (it carries ids only)
+ * prints as it is. A postgres.js error (it has a `code`) prints as one fixed
+ * sentence with its SQLSTATE code and constraint name alone: its message,
+ * detail and where clauses can quote a row value, and a connection error
+ * names the host.
+ */
+function printable(error: unknown): string {
+  const { code, constraint_name } = (error ?? {}) as {
+    code?: unknown;
+    constraint_name?: unknown;
+  };
+  if (typeof code !== 'string')
+    return error instanceof Error ? error.message : String(error);
+  const state = /^[A-Z0-9_]{1,63}$/.test(code) ? code : 'unknown';
+  const constraint =
+    typeof constraint_name === 'string' &&
+    /^[A-Za-z0-9_]{1,63}$/.test(constraint_name)
+      ? ` (${constraint_name})`
+      : '';
+  return `post-restore: a database error occurred (${state}${constraint}).`;
+}
+
+/**
+ * `run`, with a postgres.js error replaced by the one sentence that may be
+ * printed.
+ */
+async function printed<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    throw new Error(printable(error));
+  }
+}
+
+/**
+ * The `postgres` profile: the credential purge (committed), then the replay
+ * from the frozen database when one is asked for.
+ */
+async function mainPostgres(args: PostgresArgs): Promise<void> {
+  // Every argument and environment check comes before any connection is
+  // opened, and none of these values is ever printed.
+  const url = process.env.DATABASE_URL;
+  if (!url || !IS_POSTGRES_URL.test(url))
+    throw new Error('DATABASE_URL must be a postgresql:// URL');
+  const replayArgs = args.replay ? args : undefined;
+  let frozenUrl: string | undefined;
+  if (replayArgs) {
+    frozenUrl = process.env.POST_RESTORE_FROZEN_DATABASE_URL;
+    if (!frozenUrl || !IS_POSTGRES_URL.test(frozenUrl))
+      throw new Error(
+        'POST_RESTORE_FROZEN_DATABASE_URL must be set to a postgresql:// URL in the environment for --replay-from'
+      );
+  }
+  const client = postgres(url, EXACT_CLIENT_OPTIONS);
+  let frozen: ExactPostgres | undefined;
+  try {
+    // Always purge first, and commit it: backup-era sessions, login codes and
+    // claim tokens must never survive, even when the replay is refused.
+    const purge = await printed(() => applyPostRestorePostgres(client));
+    let replay: ReplayResult | undefined;
+    if (replayArgs && frozenUrl) {
+      try {
+        frozen = openFrozenClient(frozenUrl);
+        const [setting] = await frozen.unsafe<
+          {
+            default_transaction_read_only: string;
+          }[]
+        >('SHOW default_transaction_read_only');
+        if (setting?.default_transaction_read_only !== 'on')
+          throw new Error(
+            'post-restore: the frozen database connection is not read only, so nothing was replayed'
+          );
+        replay = await replayAccountChangesPostgres(
+          frozen,
+          client,
+          replayArgs.afterAuditId,
+          { allowUnrelatedLineage: replayArgs.allowUnrelatedLineage }
+        );
+      } catch (error) {
+        throw new Error(
+          `${printable(error)} Sessions, login codes and claim tokens were purged.`
+        );
+      }
+    }
+    console.log(json({ purge, replay }));
+  } finally {
+    await frozen?.end();
+    await client.end();
+  }
+}
+
 async function main(argv: string[]): Promise<void> {
   const args = parseArgs(argv);
-  if (args.profile === 'postgres') {
-    const url = process.env.DATABASE_URL;
-    if (!url || !/^postgres(ql)?:\/\//.test(url))
-      throw new Error('DATABASE_URL must be a postgresql:// URL');
-    const client = postgres(url, { max: 1 });
-    try {
-      console.log(JSON.stringify(await applyPostRestorePostgres(client)));
-    } finally {
-      await client.end();
-    }
-    return;
-  }
-  const db = new Database(args.file!, { fileMustExist: true });
+  if (args.profile === 'postgres') return mainPostgres(args);
+  const db = new Database(args.file, { fileMustExist: true });
   try {
     // Always purge first: backup-era sessions, login codes and claim tokens must
     // never survive, even when the replay is refused. The replay's lineage and

@@ -160,7 +160,9 @@ import {
   unique as pgUnique,
   uniqueIndex as pgUniqueIndex,
   primaryKey as pgPrimaryKey,
+  date as pgDate,
   timestamp as pgTimestamp,
+  jsonb as pgJsonb,
   numeric as pgNumeric,
   decimal as pgDecimal,
   uuid as pgUuid,
@@ -368,14 +370,10 @@ function canonicalLiteral(def: any): string {
   }
 }
 
-// The canonical literal for a column, or `undefined` when the column has no
-// LITERAL default (shape `none`, `app`, or `sqlExpr`). SQL-expression defaults
-// (`.defaultNow()`, `.defaultRandom()`) are intentionally NOT compared — their
-// SQL text is dialect-specific.
-function literalDefault(column: any): string | undefined {
-  if (defaultShape(column) !== 'literal') return undefined;
-  return canonicalLiteral(column.default);
-}
+// (The `literalDefault(column)` helper that used to live here — an UNPROTECTED
+// second `canonicalLiteral()` pass — is REMOVED in Round 25, §1 / R25.6: the
+// comparator's literal branch now derives both values from the already-protected
+// db facets (`dbLiteralValue`), so the bypass cannot be reintroduced by reuse.)
 
 // ---------------------------------------------------------------------------
 // DEFAULT GENERATOR IDENTITY (mechanism AND content, not just shape)
@@ -609,6 +607,152 @@ function dbDefaultIdentity(column: any): string {
     return `sqlExpr:${safeRender(def)}`;
   }
   return `literal:${canonicalLiteral(def)}`;
+}
+
+// ---------------------------------------------------------------------------
+// DRIZZLE-KIT DDL DEFAULT TEXT — MIRROR OF THE TWO SNAPSHOT SERIALIZERS
+// (Round 25, §1 / R25.1; deferral D28).
+// ---------------------------------------------------------------------------
+//
+// Two EQUAL JS literal defaults can produce DIFFERENT database defaults,
+// because drizzle-kit 0.31.11 serialises each dialect with its own rules.
+// The canonical JS value (`canonicalLiteral`) is therefore NOT sufficient:
+// the comparator additionally compares the TEXT each dialect's serializer
+// writes after `DEFAULT`. These two pure functions mirror the installed
+// source branch for branch (a raw pass-through is `${value}` — template
+// interpolation — because that is what the DDL emitters print). They only
+// ever run on NON-SQL literal defaults (shape `literal`); a SQL-expression
+// default never reaches them. They may THROW on a pathological value (an
+// Invalid Date's `toISOString()`, `JSON.stringify` of a bigint on a json
+// column) — the comparator routes them through `safeIdentity`, so a throw
+// becomes a NAMED failure, never a crash.
+
+/** `escapeSingleQuotes` (`node_modules/drizzle-kit/bin.cjs:8078`). */
+function kitEscapeSingleQuotes(s: string): string {
+  return s.replace(/'/g, "''");
+}
+
+/** `isPgArrayType` (`bin.cjs:8068`). */
+function kitIsPgArrayType(sqlType: string): boolean {
+  return sqlType.match(/.*\[\d*\].*|.*\[\].*/g) !== null;
+}
+
+/** `buildArrayString` (`bin.cjs:16849-16872`), verbatim. */
+function kitBuildArrayString(array: any[], sqlType: string): string {
+  sqlType = sqlType.split('[')[0];
+  const values = array
+    .map((value: any) => {
+      if (typeof value === 'number' || typeof value === 'bigint') {
+        return value.toString();
+      } else if (typeof value === 'boolean') {
+        return value ? 'true' : 'false';
+      } else if (Array.isArray(value)) {
+        return kitBuildArrayString(value, sqlType);
+      } else if (value instanceof Date) {
+        if (sqlType === 'date') {
+          return `"${value.toISOString().split('T')[0]}"`;
+        } else if (sqlType === 'timestamp') {
+          return `"${value.toISOString().replace('T', ' ').slice(0, 23)}"`;
+        } else {
+          return `"${value.toISOString()}"`;
+        }
+      } else if (typeof value === 'object') {
+        return `"${JSON.stringify(value).replaceAll('"', '\\"')}"`;
+      }
+      return `"${value}"`;
+    })
+    .join(',');
+  return `{${values}}`;
+}
+
+/**
+ * The text drizzle-kit 0.31.11 writes after `DEFAULT` for a column's NON-SQL
+ * literal default on PostgreSQL: a line-for-line mirror of
+ * `generatePgSnapshot` (`node_modules/drizzle-kit/bin.cjs:17021-17045`) plus
+ * the emitters' ` DEFAULT ${column.default}`. May THROW on a pathological
+ * value.
+ */
+function pgKitDefaultDdl(column: any): string {
+  const value = column.default;
+  const sqlTypeLowered = column.getSQLType().toLowerCase();
+  if (typeof value === 'string') {
+    return `'${kitEscapeSingleQuotes(value)}'`;
+  }
+  if (sqlTypeLowered === 'jsonb' || sqlTypeLowered === 'json') {
+    return `'${JSON.stringify(value)}'::${sqlTypeLowered}`;
+  }
+  if (value instanceof Date) {
+    if (sqlTypeLowered === 'date') {
+      return `'${value.toISOString().split('T')[0]}'`;
+    } else if (sqlTypeLowered === 'timestamp') {
+      return `'${value.toISOString().replace('T', ' ').slice(0, 23)}'`;
+    } else {
+      return `'${value.toISOString()}'`;
+    }
+  }
+  if (kitIsPgArrayType(sqlTypeLowered) && Array.isArray(value)) {
+    return `'${kitBuildArrayString(value, sqlTypeLowered)}'`;
+  }
+  return `${value}`;
+}
+
+/**
+ * True when `pgKitDefaultDdl` takes its JSON branch (`bin.cjs:17028-17029`): a
+ * NON-STRING value on a `json`/`jsonb` column — the ONLY branch that appends a
+ * `::<type>` cast. The branch, not the text, decides: a STRING default on a
+ * jsonb column takes the string branch (`bin.cjs:17025-17026`) and carries no
+ * cast even when the string itself ends in `::jsonb`.
+ */
+function pgKitDefaultTakesJsonBranch(column: any): boolean {
+  const sqlTypeLowered = column.getSQLType().toLowerCase();
+  return (
+    typeof column.default !== 'string' &&
+    (sqlTypeLowered === 'jsonb' || sqlTypeLowered === 'json')
+  );
+}
+
+/**
+ * The pg DDL default with the trailing `::<type>` cast of the JSON branch
+ * DROPPED: that cast is a no-op (it casts to the column's own type), so two
+ * texts that differ only by it are the same stored default. Only the JSON
+ * branch is cast-stripped; every other branch is compared verbatim.
+ */
+function pgKitDefaultDdlComparable(column: any): string {
+  const text = pgKitDefaultDdl(column);
+  if (!pgKitDefaultTakesJsonBranch(column)) return text;
+  const suffix = `::${column.getSQLType().toLowerCase()}`;
+  return text.endsWith(suffix) ? text.slice(0, -suffix.length) : text;
+}
+
+/**
+ * The canonical literal VALUE behind a DATABASE-default facet: `literal:<v>` ->
+ * `<v>` (Round 25, §1 / R25.6). A facet that is not a literal identity (`none`,
+ * `sqlExpr:…`, or a `<render-failed:…>` marker) is returned UNCHANGED, so a
+ * failed facet is never mistaken for a value.
+ */
+function dbLiteralValue(dbFacet: string): string {
+  return dbFacet.startsWith('literal:')
+    ? dbFacet.slice('literal:'.length)
+    : dbFacet;
+}
+
+/**
+ * The text drizzle-kit 0.31.11 writes after `DEFAULT` for a column's NON-SQL
+ * literal default on SQLite: a line-for-line mirror of
+ * `generateSqliteSnapshot` (`node_modules/drizzle-kit/bin.cjs:18611-18617`).
+ * Note the generic object branch: ANY `object` — including a `Date`, an array,
+ * and `null` (`typeof null === 'object'`) — becomes the JSON string WITH its
+ * quotes. May THROW on a pathological value.
+ */
+function sqliteKitDefaultDdl(column: any): string {
+  const value = column.default;
+  if (typeof value === 'string') {
+    return `'${kitEscapeSingleQuotes(value)}'`;
+  }
+  if (typeof value === 'object' || Array.isArray(value)) {
+    return `'${JSON.stringify(value)}'`;
+  }
+  return `${value}`;
 }
 
 /**
@@ -1554,6 +1698,32 @@ function safeIdentity(fn: () => string): string {
 
 function columnNames(config: any): string[] {
   return config.columns.map((c: any) => c.name).sort();
+}
+
+/**
+ * The SQL column names occurring MORE THAN ONCE in a raw `config.columns`
+ * array (sorted, distinct) — Round 25, §4 / R25.4. A duplicate physical
+ * name is silently collapsed by every last-write-wins map keyed by SQL name
+ * (the comparator's `pgCols`/`sqliteCols`/`jsKeyByName` and the two
+ * membership pins), so it must be rejected BEFORE any such map is built.
+ * One raw-array check covers the JS-property duplicate too: `getTableConfig`
+ * returns `Object.values(table[Table.Symbol.Columns])` on both dialects
+ * (`node_modules/drizzle-orm/pg-core/utils.js`, `sqlite-core/utils.js`), and
+ * `Symbol.Columns` is `Object.fromEntries` over the declared JS properties
+ * (`pg-core/table.js:43`, `sqlite-core/table.js:31`) — every JS-property
+ * column appears exactly once in the raw array, and the extra-config
+ * builder only adds indexes/checks/FKs/policies over those same columns.
+ */
+function duplicateColumnNames(columns: any[]): string[] {
+  const seen = new Set<string>();
+  const dups = new Set<string>();
+  for (const c of columns ?? []) {
+    const n = c?.name;
+    if (typeof n !== 'string') continue;
+    if (seen.has(n)) dups.add(n);
+    else seen.add(n);
+  }
+  return [...dups].sort();
 }
 
 // `asc` / `nulls` live in the index column's `indexConfig` (pg:
@@ -2567,16 +2737,46 @@ function comparePair(
       // Both sides carry a LITERAL default. Their canonical values must match
       // too — a shape-only comparison would miss e.g. pg `.default(true)` vs
       // sqlite `.default(false)` (both `literal`).
-      const pgLit = literalDefault(pg);
-      const liteLit = literalDefault(lite);
+      // Round 25, §1 / R25.6: both values are DERIVED from the db facets
+      // computed above (already inside `safeIdentity`) — never recomputed
+      // through a second, unprotected `canonicalLiteral()` pass.
+      const pgLit = dbLiteralValue(pgFacets.db);
+      const liteLit = dbLiteralValue(liteFacets.db);
       if (pgLit !== liteLit) {
         // Distinct key from the SHAPE drift above (`.default`): a literal-VALUE
         // drift must live under `.defaultValue` so a key-only allowlist entry
         // scoped to `.default` (which justifies a shape drift) can never mask a
         // future value drift on the same column. See finding 1.
         drifts.push(
-          makeDrift(table, `${name}.defaultValue`, '', pgLit!, liteLit!)
+          makeDrift(table, `${name}.defaultValue`, '', pgLit, liteLit)
         );
+      } else {
+        // Round 25, §1 / R25.1: EQUAL JS values can still produce DIFFERENT
+        // database defaults, because drizzle-kit 0.31.11 serialises each
+        // dialect with its own rules (`pgKitDefaultDdl` / `sqliteKitDefaultDdl`
+        // mirror them). A `new Date(0)` default is an ISO timestamp literal on
+        // PostgreSQL but the JSON string `'"1970-01-01T00:00:00.000Z"'` (WITH
+        // the embedded double quotes) on SQLite; an explicit `null` is `null`
+        // vs the four-character string `'null'`. So two EQUAL canonical values
+        // additionally require EQUAL DDL texts (pg's no-op `::<type>` cast
+        // dropped). Keyed `.defaultDdl`, distinct from `.default` (shape) and
+        // `.defaultValue` (JS value). There is deliberately NO allowlist entry
+        // for this key: the drift can never be masked.
+        const failuresBefore = renderFailures.length;
+        renderCtx = { table, surface: `defaultDdl:${name}` };
+        const pgDdl = safeIdentity(() => pgKitDefaultDdlComparable(pg));
+        const liteDdl = safeIdentity(() => sqliteKitDefaultDdl(lite));
+        renderCtx = { table, surface: `default:${name}` };
+        // A computation that THREW (an Invalid Date's `toISOString()`) is a
+        // NAMED `{ table, surface: 'defaultDdl:<column>', reason }` failure,
+        // never a crash — and its placeholder must not compare EQUAL to another
+        // placeholder: a failed computation on EITHER side is a drift too.
+        const ddlFailed = renderFailures.length !== failuresBefore;
+        if (ddlFailed || pgDdl !== liteDdl) {
+          drifts.push(
+            makeDrift(table, `${name}.defaultDdl`, '', pgDdl, liteDdl)
+          );
+        }
       }
     } else if (pgShape === 'sqlExpr') {
       // Both sides use a SQL-expression default. The SHAPE matches, but the
@@ -2828,6 +3028,34 @@ function liveForeignTargetOffenders(
   walk(pgExported, pgTableConfig);
   walk(sqliteExported, sqliteTableConfig);
   return out.sort();
+}
+
+/**
+ * LIVE DUPLICATE-TABLE-NAME CENSUS (Round 25, §4 / R25.4): two DISTINCT
+ * exported table objects of the SAME dialect with the same SQL name are an
+ * offender — drizzle-kit would emit two `CREATE TABLE` statements for one
+ * name. Brand-filtered by dialect (as `liveForeignTargetOffenders`): a pg
+ * table and a sqlite table that share a SQL name are NOT duplicates of each
+ * other (they are the two halves of a pair). Returns one `<dialect>.<name>`
+ * entry per duplicated (dialect, name), sorted; the live census asserts [].
+ */
+function liveDuplicateTableNameOffenders(
+  tables: Iterable<unknown> = collectSchemaTables()
+): string[] {
+  const seen = new Set<string>();
+  const dups = new Set<string>();
+  for (const t of tables) {
+    const dialect = safeIs(t, PgTable)
+      ? 'pg'
+      : safeIs(t, SQLiteTable)
+        ? 'sqlite'
+        : null;
+    if (dialect === null) continue;
+    const key = `${dialect}.${getTableName(t as any)}`;
+    if (seen.has(key)) dups.add(key);
+    else seen.add(key);
+  }
+  return [...dups].sort();
 }
 
 /**
@@ -10621,5 +10849,490 @@ describe('schema dialect parity round-24 clock-finiteness + update-hook census (
     // pg hook is NOT reported.
     expect(offenders).toEqual(['sqlite.r24_update.a.onUpdateFn not-current']);
     expect(offenders.some((o) => o.startsWith('pg.'))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ROUND 25, PART 1 (slice 1) — equal literal defaults whose DDL texts differ.
+//
+// Reviewer blocker (sol, verbatim): "Equal JavaScript defaults can produce
+// different database defaults." Drizzle Kit 0.31.11 serialises a column's
+// NON-SQL literal default PER DIALECT (`node_modules/drizzle-kit/bin.cjs`):
+//   - PostgreSQL (`generatePgSnapshot`, 17021-17045): a string is quoted and
+//     escaped; ELSE a `jsonb`/`json` column -> `'${JSON.stringify(v)}'::<type>`;
+//     ELSE a `Date` -> `date` / exactly `timestamp` / full ISO; ELSE an array on
+//     an array-typed column -> `'${buildArrayString(...)}'` (16849-16872); ELSE
+//     the value RAW.
+//   - SQLite (`generateSqliteSnapshot`, 18611-18617): a string is quoted and
+//     escaped; ELSE ANY `object` (a `Date`, an array, `null`) -> the JSON string
+//     WITH its quotes; ELSE raw.
+// The canonical JS VALUE therefore cannot decide: `comparePair` additionally
+// compares the two DDL texts under the `.defaultDdl` key (NO allowlist entry).
+//
+//   R25.1  the same-shape `literal` branch compares the two DDL texts
+//          (`pgKitDefaultDdlComparable` vs `sqliteKitDefaultDdl`).
+//   R25.6  the same branch derives both JS values from the ALREADY-PROTECTED db
+//          facets (`dbLiteralValue`); `literalDefault()` is removed.
+//   R25.2  sol's EXACT counterexample, reproduced on the LIVE pair.
+//   R25.3  the whole-class sweep (REJECTED / ACCEPTED / Invalid Date) plus the
+//          one-sided-literal (shape-drift) verdict.
+// ---------------------------------------------------------------------------
+
+describe('schema dialect parity round-25 equal-literal DDL text (#192)', () => {
+  it("R25.2: sol's counterexample on the LIVE pair — an equal `Date` default is REJECTED under `users.last_login_at.defaultDdl`", () => {
+    // No `src/**` edit: the two LIVE column objects are mutated in place and
+    // restored in `finally`.
+    const pair = realPairs().get('users')!;
+    const pgCol = pgTableConfig(pair.pg).columns.find(
+      (c: any) => c.name === 'last_login_at'
+    ) as any;
+    const liteCol = sqliteTableConfig(pair.sqlite).columns.find(
+      (c: any) => c.name === 'last_login_at'
+    ) as any;
+    expect(pgCol).toBeDefined();
+    expect(liteCol).toBeDefined();
+    const before = collectRealDrifts().map((d) => d.line);
+    const savedPg = pgCol.default;
+    const savedLite = liteCol.default;
+    const epoch = new Date(0);
+    const iso = epoch.toISOString();
+    try {
+      pgCol.default = epoch;
+      liteCol.default = epoch;
+      renderFailures.length = 0;
+      // (1) The OLD comparison is still blind: both sides are `literal` and the
+      // two canonical JS values are EQUAL.
+      expect(defaultShape(pgCol)).toBe('literal');
+      expect(defaultShape(liteCol)).toBe('literal');
+      expect(dbDefaultIdentity(pgCol)).toBe(
+        `literal:json:${JSON.stringify(epoch)}`
+      );
+      expect(dbDefaultIdentity(pgCol)).toBe(dbDefaultIdentity(liteCol));
+      // (4) The two texts the INSTALLED drizzle-kit writes, derived here from
+      // the column's REAL `getSQLType()` by the cited rules — NOT through the
+      // mirror, and without assuming which `Date` branch the column takes.
+      const pgSqlType: string = pgCol.getSQLType().toLowerCase();
+      const expectPg =
+        pgSqlType === 'date'
+          ? `'${iso.split('T')[0]}'`
+          : pgSqlType === 'timestamp'
+            ? `'${iso.replace('T', ' ').slice(0, 23)}'`
+            : `'${iso}'`;
+      const expectLite = `'${JSON.stringify(epoch)}'`;
+      expect(pgKitDefaultDdl(pgCol)).toBe(expectPg);
+      expect(sqliteKitDefaultDdl(liteCol)).toBe(expectLite);
+      // The live comparator, under the mutation.
+      const drifts = collectRealDrifts();
+      // No SHAPE (`.default`) and no JS-VALUE (`.defaultValue`) drift: only the
+      // new key can see it.
+      expect(
+        drifts.filter(
+          (d) =>
+            d.key.startsWith('users.last_login_at.default') &&
+            !d.key.endsWith('.defaultDdl')
+        )
+      ).toEqual([]);
+      // (2) The live comparator emits the drift.
+      const hit = drifts.filter(
+        (d) => d.key === 'users.last_login_at.defaultDdl'
+      );
+      expect(hit.length).toBe(1);
+      expect(hit[0].line).toBe(
+        `[SCHEMA DRIFT] users.last_login_at.defaultDdl: pg=${expectPg} sqlite=${expectLite}`
+      );
+      // (3) UNMATCHED — the file's own matching logic: no KNOWN_DIFFERENCES
+      // entry accounts for it, so the gate's `unmatched: 0` pin FAILS with
+      // exactly this ONE line.
+      expect(
+        KNOWN_DIFFERENCES.filter((k) => k.match(hit[0])).map((k) => k.id)
+      ).toEqual([]);
+      const all = [...drifts, ...registryDrifts()];
+      const unmatched = all.filter((d) => {
+        const m = /pg=(.+) sqlite=(.+)$/.exec(d.line);
+        const allowedTypeSig =
+          d.key.endsWith('.typeSig') &&
+          !!m &&
+          ALLOWED_TYPE_SIGNATURE_PAIRS.has(`${m[1]} <=> ${m[2]}`);
+        return !allowedTypeSig && !KNOWN_DIFFERENCES.some((k) => k.match(d));
+      });
+      expect(unmatched.map((d) => d.line)).toEqual([hit[0].line]);
+      // Nothing failed to render: the rejection is the TEXT comparison alone.
+      expect(renderFailures).toEqual([]);
+    } finally {
+      pgCol.default = savedPg;
+      liteCol.default = savedLite;
+      renderFailures.length = 0;
+    }
+    // (5) After the restore the live drift list is byte-identical.
+    expect(collectRealDrifts().map((d) => d.line)).toEqual(before);
+  });
+
+  it('R25.3: the whole-class sweep — equal literals with DIFFERENT DDL texts are REJECTED, identical texts are ACCEPTED', () => {
+    const tsMs = () => sqliteInteger('a', { mode: 'timestamp_ms' });
+    const jsonLite = () => sqliteText('a', { mode: 'json' });
+    const epoch = new Date(0);
+    const iso = epoch.toISOString();
+    const q = (s: string) => `'${s}'`;
+    const j = (v: unknown) => q(JSON.stringify(v));
+    interface Row {
+      label: string;
+      pg: () => any;
+      lite: () => any;
+      value: any;
+      /** What drizzle-kit writes after `DEFAULT` on each side. */
+      pgDdl: string;
+      liteDdl: string;
+    }
+    const run = (row: Row): { drifts: Drift[]; pgCol: any; liteCol: any } => {
+      const pgT = pgTable('r25_sweep', {
+        a: row.pg().default(row.value),
+      });
+      const liteT = sqliteTable('r25_sweep', {
+        a: row.lite().default(row.value),
+      });
+      const pgCol = pgTableConfig(pgT).columns[0] as any;
+      const liteCol = sqliteTableConfig(liteT).columns[0] as any;
+      renderFailures.length = 0;
+      const drifts = comparePair(
+        'r25_sweep',
+        pgTableConfig(pgT),
+        sqliteTableConfig(liteT)
+      );
+      return { drifts, pgCol, liteCol };
+    };
+    const ddlLines = (drifts: Drift[]) =>
+      drifts
+        .filter((d) => d.key === 'r25_sweep.a.defaultDdl')
+        .map((d) => d.line);
+
+    // REJECTED — every row has EQUAL canonical JS values (the JS-value
+    // comparison emits nothing) and DIFFERENT DDL texts.
+    const rejected: Row[] = [
+      {
+        label: 'Date(0) on a pg `date` column (bin.cjs:17031-17032)',
+        pg: () => pgDate('a'),
+        lite: tsMs,
+        value: epoch,
+        pgDdl: q(iso.split('T')[0]),
+        liteDdl: j(epoch),
+      },
+      {
+        label:
+          'Date(0) on pg `timestamp` (the HH:MM:SS.sss branch, 17033-17034)',
+        pg: () => pgTimestamp('a'),
+        lite: tsMs,
+        value: epoch,
+        pgDdl: q(iso.replace('T', ' ').slice(0, 23)),
+        liteDdl: j(epoch),
+      },
+      {
+        label: 'Date(0) on pg `timestamp (3)` (full ISO branch, 17035-17036)',
+        pg: () => pgTimestamp('a', { precision: 3 }),
+        lite: tsMs,
+        value: epoch,
+        pgDdl: q(iso),
+        liteDdl: j(epoch),
+      },
+      {
+        label: 'an EXPLICIT null (pg raw, sqlite JSON `null`, 17041 / 18615)',
+        pg: () => pgText('a'),
+        lite: () => sqliteText('a'),
+        value: null,
+        pgDdl: 'null',
+        liteDdl: q('null'),
+      },
+      {
+        label: '[] on a NON-json pg column (pg raw empty string, 17041)',
+        pg: () => pgText('a'),
+        lite: () => sqliteText('a'),
+        value: [],
+        pgDdl: '',
+        liteDdl: q('[]'),
+      },
+      {
+        label: '[] on a pg array-typed column (buildArrayString, 17038-17039)',
+        pg: () => pgInteger('a').array(),
+        lite: () => sqliteText('a'),
+        value: [],
+        pgDdl: q('{}'),
+        liteDdl: q('[]'),
+      },
+      {
+        label: '[1, 2] on a pg array-typed column (`{1,2}` vs `[1,2]`)',
+        pg: () => pgInteger('a').array(),
+        lite: () => sqliteText('a'),
+        value: [1, 2],
+        pgDdl: q('{1,2}'),
+        liteDdl: q('[1,2]'),
+      },
+      {
+        label: 'a Date INSIDE a pg array-typed column (16858-16865)',
+        pg: () => pgDate('a').array(),
+        lite: () => sqliteText('a'),
+        value: [epoch],
+        pgDdl: q(`{"${iso.split('T')[0]}"}`),
+        liteDdl: j([epoch]),
+      },
+      {
+        label: '{ a: 1 } on a NON-json pg column (pg raw `[object Object]`)',
+        pg: () => pgText('a'),
+        lite: () => sqliteText('a'),
+        value: { a: 1 },
+        pgDdl: '[object Object]',
+        liteDdl: q('{"a":1}'),
+      },
+      {
+        label: 'a Uint8Array on a NON-json pg column (pg raw `1,2`)',
+        pg: () => pgText('a'),
+        lite: () => sqliteText('a'),
+        value: new Uint8Array([1, 2]),
+        pgDdl: '1,2',
+        liteDdl: q('{"0":1,"1":2}'),
+      },
+    ];
+    for (const row of rejected) {
+      const { drifts, pgCol, liteCol } = run(row);
+      // Precondition — the OLD comparison is blind on this row: same shape,
+      // equal canonical values, no JS-value drift and no failed render.
+      expect(defaultShape(pgCol), row.label).toBe('literal');
+      expect(defaultShape(liteCol), row.label).toBe('literal');
+      expect(dbDefaultIdentity(pgCol), row.label).toBe(
+        dbDefaultIdentity(liteCol)
+      );
+      expect(
+        drifts.filter((d) => d.key === 'r25_sweep.a.defaultValue'),
+        row.label
+      ).toEqual([]);
+      expect(
+        drifts.some((d) => d.key === 'r25_sweep.a.default'),
+        row.label
+      ).toBe(false);
+      expect(renderFailures, row.label).toEqual([]);
+      // The exact texts of the cited drizzle-kit lines, under the new key.
+      expect(pgKitDefaultDdl(pgCol), row.label).toBe(row.pgDdl);
+      expect(sqliteKitDefaultDdl(liteCol), row.label).toBe(row.liteDdl);
+      expect(ddlLines(drifts), row.label).toEqual([
+        `[SCHEMA DRIFT] r25_sweep.a.defaultDdl: pg=${row.pgDdl} sqlite=${row.liteDdl}`,
+      ]);
+      renderFailures.length = 0;
+    }
+
+    // REJECTED — an INVALID Date on a pg `timestamp` column: `toISOString()`
+    // throws (bin.cjs:17034), which must become a NAMED failure — never a
+    // crash — and a drift (the placeholder never equals the sqlite text).
+    {
+      const badDate = new Date(NaN);
+      renderFailures.length = 0;
+      let drifts: Drift[] = [];
+      expect(() => {
+        drifts = comparePair(
+          'r25_bad_date',
+          pgTableConfig(
+            pgTable('r25_bad_date', {
+              a: pgTimestamp('a').default(badDate),
+            })
+          ),
+          sqliteTableConfig(
+            sqliteTable('r25_bad_date', {
+              a: tsMs().default(badDate),
+            })
+          )
+        );
+      }).not.toThrow();
+      // Equal canonical values (`json:null` — an Invalid Date stringifies to
+      // null), so the JS-value comparison is blind here too.
+      expect(
+        drifts.filter((d) => d.key === 'r25_bad_date.a.defaultValue')
+      ).toEqual([]);
+      expect(
+        drifts
+          .filter((d) => d.key === 'r25_bad_date.a.defaultDdl')
+          .map((d) => d.line)
+      ).toEqual([
+        `[SCHEMA DRIFT] r25_bad_date.a.defaultDdl: pg=<render-failed:error> sqlite=${q('null')}`,
+      ]);
+      expect(renderFailures).toEqual([
+        { table: 'r25_bad_date', surface: 'defaultDdl:a', reason: 'error' },
+      ]);
+      renderFailures.length = 0;
+    }
+
+    // ACCEPTED — identical texts (pg's no-op `::<type>` cast dropped) and NO
+    // named failure. These are the live shapes: strings, booleans, numbers and
+    // `[]` on four jsonb columns.
+    const accepted: Row[] = [
+      {
+        label: 'a string containing a single quote (both escape it, 8078)',
+        pg: () => pgText('a'),
+        lite: () => sqliteText('a'),
+        value: "it's",
+        pgDdl: q("it''s"),
+        liteDdl: q("it''s"),
+      },
+      {
+        label: 'true',
+        pg: () => pgBoolean('a'),
+        lite: () => sqliteInteger('a', { mode: 'boolean' }),
+        value: true,
+        pgDdl: 'true',
+        liteDdl: 'true',
+      },
+      {
+        label: 'false',
+        pg: () => pgBoolean('a'),
+        lite: () => sqliteInteger('a', { mode: 'boolean' }),
+        value: false,
+        pgDdl: 'false',
+        liteDdl: 'false',
+      },
+      {
+        label: '0',
+        pg: () => pgInteger('a'),
+        lite: () => sqliteInteger('a'),
+        value: 0,
+        pgDdl: '0',
+        liteDdl: '0',
+      },
+      {
+        label:
+          '10n (raw on both sides; the sqlite serializer never reads the type)',
+        pg: () => pgBigint('a', { mode: 'bigint' }),
+        lite: () => sqliteInteger('a'),
+        value: 10n,
+        pgDdl: '10',
+        liteDdl: '10',
+      },
+      {
+        label: '[] on pg jsonb vs sqlite json text (17029 vs 18615)',
+        pg: () => pgJsonb('a'),
+        lite: jsonLite,
+        value: [],
+        pgDdl: q('[]'),
+        liteDdl: q('[]'),
+      },
+      {
+        label: '{ a: 1 } on pg jsonb vs sqlite json text',
+        pg: () => pgJsonb('a'),
+        lite: jsonLite,
+        value: { a: 1 },
+        pgDdl: q('{"a":1}'),
+        liteDdl: q('{"a":1}'),
+      },
+      {
+        label: 'a Date on pg jsonb vs the same Date on sqlite',
+        pg: () => pgJsonb('a'),
+        lite: jsonLite,
+        value: epoch,
+        pgDdl: j(epoch),
+        liteDdl: j(epoch),
+      },
+      {
+        label:
+          'a string ENDING IN `::jsonb` on a jsonb column (string branch: no cast)',
+        pg: () => pgJsonb('a'),
+        lite: jsonLite,
+        value: 'x::jsonb',
+        pgDdl: q('x::jsonb'),
+        liteDdl: q('x::jsonb'),
+      },
+    ];
+    for (const row of accepted) {
+      const { drifts, pgCol, liteCol } = run(row);
+      expect(dbDefaultIdentity(pgCol), row.label).toBe(
+        dbDefaultIdentity(liteCol)
+      );
+      expect(
+        drifts.filter(
+          (d) =>
+            d.key === 'r25_sweep.a.defaultDdl' ||
+            d.key === 'r25_sweep.a.defaultValue'
+        ),
+        row.label
+      ).toEqual([]);
+      expect(renderFailures, row.label).toEqual([]);
+      expect(pgKitDefaultDdlComparable(pgCol), row.label).toBe(row.pgDdl);
+      expect(sqliteKitDefaultDdl(liteCol), row.label).toBe(row.liteDdl);
+      renderFailures.length = 0;
+    }
+    // The JSON branch's cast is real in the raw pg text and is the ONLY thing
+    // dropped (`pg='[]'::jsonb` vs `sqlite='[]'` is the live four-column shape).
+    // A builder is not a column: build real tables to get `getSQLType()`.
+    const builtCol = (builder: any) =>
+      pgTableConfig(pgTable('r25_cast', { a: builder })).columns[0] as any;
+    const jsonArrCol = builtCol(pgJsonb('a').default([]));
+    expect(pgKitDefaultDdl(jsonArrCol)).toBe(`'[]'::jsonb`);
+    expect(pgKitDefaultDdlComparable(jsonArrCol)).toBe(`'[]'`);
+    expect(pgKitDefaultTakesJsonBranch(jsonArrCol)).toBe(true);
+    // The STRING branch carries no cast, even when the text ends in `::jsonb`.
+    const jsonStrCol = builtCol(pgJsonb('a').default('x::jsonb'));
+    expect(pgKitDefaultDdl(jsonStrCol)).toBe(`'x::jsonb'`);
+    expect(pgKitDefaultDdlComparable(jsonStrCol)).toBe(`'x::jsonb'`);
+    expect(pgKitDefaultTakesJsonBranch(jsonStrCol)).toBe(false);
+    expect(
+      pgKitDefaultTakesJsonBranch(builtCol(pgText('a').default('x')))
+    ).toBe(false);
+
+    // THE SWEEP'S ONE-SIDED VERDICT, AS A CONTROL: a literal default present on
+    // ONE side only is a SHAPE drift (`<col>.default`), whose line names
+    // `literal` on exactly one side; the JS-value and DDL-text comparisons are
+    // in the `else if` arm and are NOT reached. All four shape-key allowlist
+    // matchers are value-anchored (`pg=none sqlite=app`, `pg=sqlExpr
+    // sqlite=app`) and none accepts `literal`, so the line is UNMATCHED and
+    // FAILS the gate. A literal HIDDEN under an app generator (shape `app` on
+    // both sides) is a `.dualDefault` drift, which has no allowlist entry, and
+    // the `.defaultFn` comparison names the hidden db value. Either way a
+    // one-sided dialect-dependent literal can never be accepted.
+    const oneSided = [
+      comparePair(
+        'r25_one',
+        pgTableConfig(
+          pgTable('r25_one', { a: pgText('a').default(epoch as any) })
+        ),
+        sqliteTableConfig(sqliteTable('r25_one', { a: sqliteText('a') }))
+      ),
+      comparePair(
+        'r25_one',
+        pgTableConfig(pgTable('r25_one', { a: pgText('a') })),
+        sqliteTableConfig(
+          sqliteTable('r25_one', {
+            a: sqliteText('a').default(epoch as any),
+          })
+        )
+      ),
+      comparePair(
+        'r25_one',
+        pgTableConfig(
+          pgTable('r25_one', {
+            a: pgText('a').$defaultFn((() => new Date()) as any),
+          })
+        ),
+        sqliteTableConfig(
+          sqliteTable('r25_one', {
+            a: sqliteText('a')
+              .default(epoch as any)
+              .$defaultFn((() => new Date()) as any),
+          })
+        )
+      ),
+    ];
+    renderFailures.length = 0;
+    expect(oneSided.map((d) => d.map((x) => x.key))).toEqual([
+      ['r25_one.a.default'],
+      ['r25_one.a.default'],
+      ['r25_one.a.dualDefault', 'r25_one.a.defaultFn'],
+    ]);
+    expect(
+      oneSided
+        .flat()
+        .filter((d) => !KNOWN_DIFFERENCES.some((k) => k.match(d)))
+        .map((d) => d.line)
+    ).toEqual([
+      '[SCHEMA DRIFT] r25_one.a.default: pg=literal sqlite=none',
+      '[SCHEMA DRIFT] r25_one.a.default: pg=none sqlite=literal',
+      '[SCHEMA DRIFT] r25_one.a.dualDefault: pg=<missing> sqlite=present',
+      `[SCHEMA DRIFT] r25_one.a.defaultFn: pg=db=none;app=app:now sqlite=db=literal:json:${JSON.stringify(epoch)};app=app:now`,
+    ]);
+    expect(renderFailures).toEqual([]);
+    renderFailures.length = 0;
   });
 });

@@ -425,17 +425,42 @@ type DefaultGenerator =
 // and are pasted verbatim from the runtime under vitest (the stable CI runner —
 // D19): a transformer change makes the generator UNMAPPED and the 24-entry pin
 // FAILS LOUDLY, so a human re-maps and re-pins (fail loud, not fail silent).
-//   - `now`          : `() => /* @__PURE__ */ new Date()` (the 23 timestamp app
-//     defaults; the `/* @__PURE__ */` annotation is added by the transform).
+// Last re-mapped 2026-12-13 (R25.14): `main` moved from vite 6 (esbuild) to
+// vite 8.4.2 (oxc), so both keys were re-pinned to the oxc re-print observed
+// under vitest 4.1.12:
+//   - `now`          : `() => new Date()` (the 23 timestamp app defaults; oxc
+//     adds no annotation).
 //   - `uuid-v4-weak` : the Math.random()-based UUID v4 generator on `files.id`.
+//     Under oxc its re-print KEEPS the source comment line
+//     (`// Generate UUID for SQLite`) and is printed with tab indentation that
+//     FOLLOWS THE SOURCE TEXT, so this fingerprint also follows that comment
+//     and that indentation. Either difference fails LOUD (`unmappable`).
 //     The weakness (Math.random(), NOT a CSPRNG) is a known, separately tracked
 //     issue; the name records it honestly and this slice does NOT change the
 //     product code.
 const APP_DEFAULT_GENERATOR_NAMES: Record<string, string> = {
-  '() => /* @__PURE__ */ new Date()': 'now',
-  '() => {\n      return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(\n        /[xy]/g,\n        function(c) {\n          const r = Math.random() * 16 | 0;\n          const v = c === "x" ? r : r & 3 | 8;\n          return v.toString(16);\n        }\n      );\n    }':
+  '() => new Date()': 'now',
+  '() => {\n\t\t// Generate UUID for SQLite\n\t\treturn "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function(c) {\n\t\t\tconst r = Math.random() * 16 | 0;\n\t\t\tconst v = c === "x" ? r : r & 3 | 8;\n\t\t\treturn v.toString(16);\n\t\t});\n\t}':
     'uuid-v4-weak',
 };
+
+/**
+ * The registered SOURCE for an approved generator NAME, taken from
+ * `APP_DEFAULT_GENERATOR_NAMES` (R25.14). Test factories that need an approved
+ * source build it from here — never from a hard-coded rendering — so a
+ * transformer re-map moves every consumer with the map (the way R23.4/R23.5
+ * already took the uuid source from the map). Throws if the name has no key.
+ */
+function approvedGeneratorSource(name: string): string {
+  const source = Object.keys(APP_DEFAULT_GENERATOR_NAMES).find(
+    (k) => APP_DEFAULT_GENERATOR_NAMES[k] === name
+  );
+  if (source === undefined)
+    throw new Error(
+      `no approved generator source registered for name: ${name}`
+    );
+  return source;
+}
 
 // ---------------------------------------------------------------------------
 // APPROVED-GENERATOR BEHAVIOUR CONTRACT (Round 23, §1 / R23.1).
@@ -497,6 +522,12 @@ const APP_GENERATOR_BEHAVIOUR: Record<string, BehaviourContract> = {
  * differently (a regex literal with significant whitespace, a nested template
  * literal, an unmapped source) can never compare EQUAL. The source is the
  * TRANSFORMER's re-print of the function (D19), not the file's original text.
+ * Under vite 8 (oxc), observed 2026-12-13: `now` prints `() => new Date()`;
+ * the uuid generator's re-print keeps its `// Generate UUID for SQLite`
+ * comment line and tab indentation that follows the source text, so its
+ * fingerprint follows that comment and indentation too. Either difference
+ * fails LOUD (`unmappable`); a transformer change makes the generator
+ * unmapped, the pin fails loudly, and a human re-maps and re-pins (D19).
  *
  * `Function.prototype.toString.call(fn)` (NOT `fn.toString()`) is used so an
  * OWN `toString` property on the function object cannot replace the fingerprint
@@ -3233,16 +3264,20 @@ function rlsEnabled(
 //     A positional parse goes through `unframeParts` (the FIX 1 / R20.8 controls
 //     do), never `split('|')`.
 //
-// D19. THE FINGERPRINT IS TRANSFORMER-DEPENDENT (Round 21, §1). `fn.toString()`
-//     returns the TRANSFORMER's re-print of the function, NOT the file's original
-//     text: under vitest the live `now` generator prints `() => /* @__PURE__ */ new
-//     Date()` (the `/* @__PURE__ */` annotation is added by the transform) and the
-//     UUID generator prints the transformer's re-print; under a different runner
-//     (e.g. `tsx`) the same function prints `()=>new Date`. The gate's stable
-//     runtime is the one CI uses (vitest). The map keys are pinned to that
-//     rendering, and a transformer change makes the generator UNMAPPED → the
-//     24-entry pin FAILS LOUDLY → a human re-maps and re-pins (fail loud, not fail
-//     silent).
+// D19. THE FINGERPRINT IS TRANSFORMER-DEPENDENT (Round 21, §1; re-mapped
+//     R25.14). `fn.toString()` returns the TRANSFORMER's re-print of the
+//     function, NOT the file's original text. Observed under vite 8 (oxc) with
+//     vitest 4.1.12 (2026-12-13): the live `now` generator prints
+//     `() => new Date()` (no annotation is added), and the UUID generator's
+//     re-print KEEPS its `// Generate UUID for SQLite` comment line and is
+//     printed with tab indentation that FOLLOWS THE SOURCE TEXT — so under
+//     this transformer the uuid fingerprint also follows that comment and
+//     that indentation, and either difference fails LOUD (`unmappable`). The
+//     gate's stable runtime is the one CI uses (vitest). The map keys are
+//     pinned to that rendering, and a transformer change makes the generator
+//     UNMAPPED → the 24-entry pin FAILS LOUDLY → a human re-maps and re-pins
+//     (fail loud, not fail silent). Last done 2026-12-13: `main` moved from
+//     vite 6 to vite 8.4.2.
 //
 // D20. A NATIVE / BOUND GENERATOR FAILS CLOSED (Round 21, §1). Every bound
 //     function prints the SAME `[native code]` text, so two DIFFERENT bound
@@ -3269,7 +3304,11 @@ function rlsEnabled(
 //     (do not duplicate). `Function.prototype.toString.call(fn)` returns the
 //     TRANSFORMER's re-print of the function, not the file's original text; the
 //     map keys are pinned to the vitest rendering and a transformer change makes
-//     the generator UNMAPPED -> the 24-entry pin FAILS LOUDLY (D19).
+//     the generator UNMAPPED -> the 24-entry pin FAILS LOUDLY (D19). Under the
+//     current vite 8 (oxc) rendering, `now` prints `() => new Date()` and the
+//     uuid generator's re-print keeps its comment line with source-following
+//     tab indentation (D19, re-mapped 2026-12-13 when `main` moved from
+//     vite 6 to vite 8.4.2); either difference fails LOUD (`unmappable`).
 //
 // D24. THE FK TARGET SCHEMA IS COMPARED, BUT THE TARGET'S SCHEMA-QUALIFIED NAME
 //     IS NORMALISED (Round 22, §3). The FK identity uses `getTableUniqueName`
@@ -8694,24 +8733,76 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
     expect(defaultGenerator(pgBadCol)).not.toBe(defaultGenerator(pgNowCol));
   });
 
-  it('A.5: a changed app generator is rejected, and a pure reformat is NOT', () => {
+  it('A.5: a changed app generator is rejected, and a reformat of the same generator never yields a second identity', () => {
     // Control 5 — `() => new Date()` -> app:now; `() => new Date(0)` source is
     // NOT in the map -> the generator FAILS CLOSED (Round 22, §2): computing its
     // identity raises `SqlIdentityError('unmappable')` rather than yielding a
-    // comparable `app:unmapped:…`. A pure reformat of the SAME generator maps to
-    // the SAME name (the pin survives a pure reformat).
+    // comparable `app:unmapped:…`.
+    // REFORMATS (R25.14): the fingerprint is the transformer's re-print (D19),
+    // so a reformat of ONE generator has no guaranteed rendering. The property
+    // asserted here is printer-independent: for each reformat the gate either
+    // gives the SAME name or fails closed (`unmappable`); it never gives a
+    // second comparable identity. Which outcome a given variant gets is a
+    // fact about the current printer (vite 8 / oxc), NOT asserted here. The
+    // variants below survive prettier (a block body; a body carrying a
+    // comment) and are written in this test file, so they are transformed
+    // like live code. (The previous control compared two identical texts —
+    // prettier had erased the extra spaces — and so tested nothing.)
     const mk = (fn: any) => pgTable('a_app', { a: pgText('a').$defaultFn(fn) });
     const nowCol = pgTableConfig(mk(() => new Date())).columns[0] as any;
     const zeroCol = pgTableConfig(mk(() => new Date(0))).columns[0] as any;
-    // A pure reformat: extra spaces the whitespace-collapse removes.
-    const reformatCol = pgTableConfig(mk(() => new Date())).columns[0] as any;
+    const blockCol = pgTableConfig(
+      mk(() => {
+        return new Date();
+      })
+    ).columns[0] as any;
+    const commentCol = pgTableConfig(
+      mk(() => {
+        // a timestamp
+        return new Date();
+      })
+    ).columns[0] as any;
+    const uuidReformatCol = pgTableConfig(
+      mk(() => {
+        return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(
+          /[xy]/g,
+          function (c) {
+            const r = (Math.random() * 16) | 0;
+            const v = c === 'x' ? r : (r & 3) | 8;
+            return v.toString(16);
+          }
+        );
+      })
+    ).columns[0] as any;
     expect(defaultShape(nowCol)).toBe('app');
     expect(defaultGenerator(nowCol)).toBe('app:now');
     // Unmapped -> FAIL CLOSED (never a comparable `app:unmapped:` identity).
     expect(() => defaultGenerator(zeroCol)).toThrow(SqlIdentityError);
-    // Whitespace-collapsed source of the reformat equals the canonical source.
-    expect(appGeneratorSource(reformatCol)).toBe(appGeneratorSource(nowCol));
-    expect(defaultGenerator(reformatCol)).toBe('app:now');
+    // The reformat property: same name, or fail closed — never a second
+    // comparable identity. No outcome is pinned per variant.
+    const identityOrUnmappable = (col: any): string => {
+      try {
+        return defaultGenerator(col);
+      } catch (e) {
+        if (e instanceof SqlIdentityError) return 'unmappable';
+        throw e;
+      }
+    };
+    for (const [label, col, sameName] of [
+      ['now, block body', blockCol, 'app:now'],
+      ['now, body with a comment', commentCol, 'app:now'],
+      [
+        'uuid generator, reformat without its comment',
+        uuidReformatCol,
+        'app:uuid-v4-weak',
+      ],
+    ] as const) {
+      const identity = identityOrUnmappable(col);
+      expect(
+        identity === sameName || identity === 'unmappable',
+        `${label}: expected ${sameName} or unmappable, got ${identity}`
+      ).toBe(true);
+    }
   });
 
   it('A.6: the named-generator map has no stale entries and no unmapped live generator', () => {
@@ -8726,15 +8817,24 @@ describe('schema dialect parity default-generator pin (#192 round 12)', () => {
         }
       }
     }
-    // No stale map entry: every key appears in the live schema.
+    // No stale map entry: every key appears in the live schema. The failure
+    // message carries the live sources as JSON strings, paste-ready for the
+    // next re-map (R25.14).
     for (const key of Object.keys(APP_DEFAULT_GENERATOR_NAMES)) {
-      expect(liveSources.has(key), `stale map key: ${key}`).toBe(true);
+      expect(
+        liveSources.has(key),
+        `stale map key: ${JSON.stringify(key)}; live generator source(s): ${[...liveSources].map((s) => JSON.stringify(s)).join(', ')}`
+      ).toBe(true);
     }
-    // No unmapped live generator.
+    // No unmapped live generator. The failure message carries each unmapped
+    // live source as a JSON string (R25.14).
     const unmapped = [...liveSources].filter(
       (s) => APP_DEFAULT_GENERATOR_NAMES[s] === undefined
     );
-    expect(unmapped).toEqual([]);
+    expect(
+      unmapped,
+      `unmapped live generator source(s): ${unmapped.map((s) => JSON.stringify(s)).join(', ')}`
+    ).toEqual([]);
     // Both known generators are present.
     expect(liveSources.size).toBe(2);
   });
@@ -11975,7 +12075,7 @@ describe('schema dialect parity round-23 generator-behaviour + hardening (#192)'
     // approved `now` source, but the captured `Date` binding returns epoch zero.
     const epochDefault = Function(
       'Date',
-      'return () => /* @__PURE__ */ new Date()'
+      `return ${approvedGeneratorSource('now')}`
     )(
       class extends Date {
         constructor() {
@@ -11986,7 +12086,7 @@ describe('schema dialect parity round-23 generator-behaviour + hardening (#192)'
     // The SOURCE is APPROVED (byte-identical to the map key) — verified at
     // runtime, not assumed.
     const src = Function.prototype.toString.call(epochDefault);
-    expect(src).toBe('() => /* @__PURE__ */ new Date()');
+    expect(src).toBe(approvedGeneratorSource('now'));
     expect(generatorName(epochDefault)).toBe('now');
     // The BEHAVIOUR contract REJECTS it (epoch zero is not current).
     expect(APP_GENERATOR_BEHAVIOUR.now(epochDefault).ok).toBe(false);
@@ -12004,7 +12104,7 @@ describe('schema dialect parity round-23 generator-behaviour + hardening (#192)'
     // invalid one — a different defect from `not-a-date`).
     const invalidDateDefault = Function(
       'Date',
-      'return () => /* @__PURE__ */ new Date()'
+      `return ${approvedGeneratorSource('now')}`
     )(
       class extends Date {
         constructor() {
@@ -12015,7 +12115,7 @@ describe('schema dialect parity round-23 generator-behaviour + hardening (#192)'
     // The SOURCE is APPROVED (byte-identical to the map key) — verified at
     // runtime, not assumed.
     const src = Function.prototype.toString.call(invalidDateDefault);
-    expect(src).toBe('() => /* @__PURE__ */ new Date()');
+    expect(src).toBe(approvedGeneratorSource('now'));
     expect(generatorName(invalidDateDefault)).toBe('now');
     // The BEHAVIOUR contract REJECTS it — `not-finite`, NOT `not-current`.
     const result = APP_GENERATOR_BEHAVIOUR.now(invalidDateDefault);
@@ -12025,9 +12125,7 @@ describe('schema dialect parity round-23 generator-behaviour + hardening (#192)'
 
   it('R23.4: an APPROVED `uuid-v4-weak` SOURCE with a frozen `Math` is caught as `constant`', () => {
     // Take the source text FROM THE MAP so it is identical by construction.
-    const uuidSource = Object.keys(APP_DEFAULT_GENERATOR_NAMES).find(
-      (k) => APP_DEFAULT_GENERATOR_NAMES[k] === 'uuid-v4-weak'
-    )!;
+    const uuidSource = approvedGeneratorSource('uuid-v4-weak');
     const constantUuid = Function(
       'Math',
       `return ${uuidSource}`
@@ -12054,9 +12152,7 @@ describe('schema dialect parity round-23 generator-behaviour + hardening (#192)'
       reason: '',
     });
     // ...and the live `uuid-v4-weak` generator returns two DIFFERENT v4 strings.
-    const uuidSource = Object.keys(APP_DEFAULT_GENERATOR_NAMES).find(
-      (k) => APP_DEFAULT_GENERATOR_NAMES[k] === 'uuid-v4-weak'
-    )!;
+    const uuidSource = approvedGeneratorSource('uuid-v4-weak');
     const liveUuid = Function('Math', `return ${uuidSource}`)(Math);
     expect(APP_GENERATOR_BEHAVIOUR['uuid-v4-weak'](liveUuid)).toEqual({
       ok: true,
@@ -12240,11 +12336,11 @@ describe('schema dialect parity round-24 clock-finiteness + update-hook census (
     // report the epoch-zero hook BY NAME and NOT the good one.
     const realDateNow = Function(
       'Date',
-      'return () => /* @__PURE__ */ new Date()'
+      `return ${approvedGeneratorSource('now')}`
     )(Date);
     const epochDateNow = Function(
       'Date',
-      'return () => /* @__PURE__ */ new Date()'
+      `return ${approvedGeneratorSource('now')}`
     )(
       class extends Date {
         constructor() {
@@ -12254,10 +12350,10 @@ describe('schema dialect parity round-24 clock-finiteness + update-hook census (
     );
     // Both sources are APPROVED and byte-identical to the map key.
     expect(Function.prototype.toString.call(realDateNow)).toBe(
-      '() => /* @__PURE__ */ new Date()'
+      approvedGeneratorSource('now')
     );
     expect(Function.prototype.toString.call(epochDateNow)).toBe(
-      '() => /* @__PURE__ */ new Date()'
+      approvedGeneratorSource('now')
     );
     // A pg column with the REAL `Date` update hook, a sqlite column with the
     // epoch-zero update hook. Insert defaults are left intact (none), so the
@@ -14523,7 +14619,7 @@ describe('schema dialect parity round-25 case-variant duplicate names on SQLite 
 
 describe('schema dialect parity round-25 behaviour-census hardening (#192)', () => {
   const approvedNow = (DateLike: any): (() => Date) =>
-    Function('Date', 'return () => /* @__PURE__ */ new Date()')(DateLike);
+    Function('Date', `return ${approvedGeneratorSource('now')}`)(DateLike);
 
   it('R25.7: a table whose config cannot be read is an OFFENDER (`<dialect>.<table> -> <config-extraction-failed>`), never a silent skip', () => {
     const broken = {
@@ -14586,7 +14682,7 @@ describe('schema dialect parity round-25 behaviour-census hardening (#192)', () 
       }
     );
     expect(Function.prototype.toString.call(throwing)).toBe(
-      '() => /* @__PURE__ */ new Date()'
+      approvedGeneratorSource('now')
     );
     const pgBad = pgTable('r25_throws', {
       b: pgText('b').$onUpdateFn(throwing as any),
@@ -16211,5 +16307,52 @@ describe('schema dialect parity round-25 non-integer number literal defaults on 
     }
     expect(collectRealDrifts().map((d) => d.line)).toEqual(before);
     expect(renderFailures).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ROUND 25, PART 8 (R25.14) — re-map the generator fingerprints to the
+// transformer on `main` (vite 8 / oxc) and leave no rendering hard-coded
+// outside the map. `main` moved from vite 6 (esbuild) to vite 8.4.2 while
+// this branch was open; the two map keys were re-pinned to the oxc re-print
+// (see the map comment and D19). Every test factory that needs an approved
+// source now takes it from the map via `approvedGeneratorSource`, so a
+// future transformer change fails LOUD at the map/A.6 and moves every
+// consumer with it. A.6 owns "the keys equal the live sources"; this block
+// does not duplicate it.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-25 generator re-map to vite 8 (#192)', () => {
+  it('R25.14: a generator built from the map (real globals captured) is byte-identical to its key, maps to its name, and satisfies its behaviour contract', () => {
+    const rows: ReadonlyArray<{
+      name: string;
+      build: (source: string) => () => unknown;
+    }> = [
+      {
+        name: 'now',
+        build: (source) => Function('Date', `return ${source}`)(Date),
+      },
+      {
+        name: 'uuid-v4-weak',
+        build: (source) => Function('Math', `return ${source}`)(Math),
+      },
+    ];
+    // Table-driven over the approved names in the map, in map order.
+    expect(rows.map((r) => r.name)).toEqual([
+      ...new Set(Object.values(APP_DEFAULT_GENERATOR_NAMES)),
+    ]);
+    for (const row of rows) {
+      const source = approvedGeneratorSource(row.name);
+      const fn = row.build(source);
+      // Positive controls: byte-identical source, maps to the name, and the
+      // behaviour contract accepts the real-globals generator.
+      expect(generatorSource(fn), row.name).toBe(source);
+      expect(generatorName(fn), row.name).toBe(row.name);
+      expect(APP_GENERATOR_BEHAVIOUR[row.name](fn), row.name).toEqual({
+        ok: true,
+        reason: '',
+      });
+    }
+    // The helper itself fails closed on an unregistered name.
+    expect(() => approvedGeneratorSource('no-such-generator')).toThrow();
   });
 });

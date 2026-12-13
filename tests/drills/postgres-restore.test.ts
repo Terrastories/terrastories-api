@@ -1945,5 +1945,113 @@ describe.skipIf(Boolean(reason))(
         await restored.unsafe('SELECT count(*)::int AS n FROM sessions')
       ).toEqual([{ n: 0 }]);
     }, 120_000);
+
+    /**
+     * The command line as an operator runs it: the two URLs in the
+     * environment, never in the arguments. By default it replays everything
+     * past the backup's highest audit id.
+     */
+    const commandLine = (
+      env: Record<string, string>,
+      args: string[] = [
+        'postgres',
+        '--replay-from',
+        '--after-audit-id',
+        String(marker),
+      ]
+    ) =>
+      spawnSync('npx', ['tsx', CLI, ...args], {
+        encoding: 'utf8',
+        env: { ...process.env, ...env },
+      });
+
+    it('the command line refuses the same database for frozen and restored before it purges', async () => {
+      // Not purged beforehand: nothing of this command may purge it.
+      const { restored, restoredUrl } = await restorePair('cli_same');
+      const password = decodeURIComponent(new URL(restoredUrl).password);
+      expect(password).not.toBe('');
+      const sessions = () =>
+        restored.unsafe('SELECT count(*)::int AS n FROM sessions');
+      const superseded = () =>
+        restored.unsafe<{ id: number; superseded_at: bigint | null }[]>(
+          'SELECT id, superseded_at FROM claim_tokens ORDER BY id'
+        );
+      const sessionsBefore = await sessions();
+      const supersededBefore = await superseded();
+      expect(sessionsBefore[0]!.n).toBeGreaterThan(0);
+      expect(supersededBefore.length).toBeGreaterThan(0);
+      // The frozen database is the restored one by another spelling of its
+      // URL: postgres.js passes a URL parameter it does not know on to the
+      // server, so this is another connection string for the same database.
+      const r = commandLine({
+        DATABASE_URL: restoredUrl,
+        POST_RESTORE_FROZEN_DATABASE_URL: `${restoredUrl}?application_name=drill-frozen-alias`,
+      });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain('are the same database');
+      expect(r.stderr).not.toContain(password);
+      expect(r.stdout).not.toContain('"purge"'); // no report: nothing ran
+      expect(await sessions()).toEqual(sessionsBefore);
+      expect(await superseded()).toEqual(supersededBefore);
+    }, 120_000);
+
+    it('the command line purges, then refuses a replay after it has begun to write, and changes no account row', async () => {
+      const { frozen, restored, frozenUrl, restoredUrl } =
+        await restorePair('cli_refused');
+      // The staging of the token guard case, in the frozen database: the
+      // viewer is disabled, a steward is removed, and the backup's token id
+      // is another token. The replay writes the first two, then refuses.
+      await frozen.unsafe('UPDATE users SET is_active = false WHERE id = $1', [
+        ids.viewerAlpha,
+      ]);
+      await frozen.unsafe(
+        'DELETE FROM community_stewards WHERE community_id = $1',
+        [ids.alpha]
+      );
+      await frozen.unsafe(
+        'UPDATE claim_tokens SET community_id = $1, token_hash = $2, consumed_at = $3 WHERE id = $4',
+        [ids.beta, 'drill-another-token-hash', Date.now(), seededToken]
+      );
+      const before = await snapshot(restored);
+      const password = decodeURIComponent(new URL(restoredUrl).password);
+      const r = commandLine({
+        DATABASE_URL: restoredUrl,
+        POST_RESTORE_FROZEN_DATABASE_URL: frozenUrl,
+      });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain('claim token');
+      // The refusal says what did happen before it.
+      const lastLine = r.stderr.trim().split('\n').at(-1)!;
+      expect(
+        lastLine.endsWith('Sessions, login codes and claim tokens were purged.')
+      ).toBe(true);
+      expect(r.stderr).not.toContain(password);
+      expect(r.stderr).not.toContain('drill-another-token-hash');
+      // The purge was committed before the replay...
+      expect(
+        await restored.unsafe('SELECT count(*)::int AS n FROM sessions')
+      ).toEqual([{ n: 0 }]);
+      // ... and no account row, steward row or community flag changed.
+      expect(await snapshot(restored)).toEqual(before);
+    }, 120_000);
+
+    it('the command line prints one fixed sentence for an error it does not own', async () => {
+      // No server is reached: postgres.js refuses this URL while the client
+      // is constructed, and its own error quotes the value it refuses.
+      const base = new URL(url!);
+      const password = decodeURIComponent(base.password);
+      const r = commandLine({
+        DATABASE_URL: `${base.toString()}?target_session_attrs=drill-unsupported-value`,
+        POST_RESTORE_FROZEN_DATABASE_URL: base.toString(),
+      });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain('unexpected error');
+      // One line, the fixed sentence, and nothing of the error itself.
+      expect(r.stderr.trim().split('\n').at(-1)).toBe(
+        'post-restore: an unexpected error occurred; its text is not printed because it may quote a connection string or a row value.'
+      );
+      expect(r.stderr).not.toContain('drill-unsupported-value');
+      expect(r.stderr).not.toContain(password);
+    }, 120_000);
   }
 );

@@ -1441,14 +1441,41 @@ describe.skipIf(Boolean(reason))(
       expect(await sequences(restored)).toEqual(sequencesBefore);
     }, 120_000);
 
+    it('refuses, naming a replaced table the restored database lacks, before it locks anything', async () => {
+      const { frozen, restored } = await restorePair('missing_table', {
+        purge: true,
+      });
+      await restored.unsafe('DROP TABLE auth_throttle');
+      const others = REPLAY_TABLES.filter(
+        ([table]) => table !== 'auth_throttle'
+      );
+      const snapshotOthers = async (): Promise<Record<string, string[]>> => {
+        const out: Record<string, string[]> = {};
+        for (const [table, order] of others)
+          out[table] = await rowsAsText(restored, table, order);
+        return out;
+      };
+      const before = await snapshotOthers();
+      const sequencesBefore = await sequences(restored);
+      const message = await refusalOf(() =>
+        replayAccountChangesPostgres(frozen, restored, marker)
+      );
+      expect(message).toContain(
+        'table auth_throttle is missing from the restored database'
+      );
+      expect(await snapshotOthers()).toEqual(before);
+      expect(await sequences(restored)).toEqual(sequencesBefore);
+    }, 120_000);
+
     it('rolls both sequences back with the rows when the sequence step fails after the first one', async () => {
       const { frozen, restored } = await restorePair('seq_fail', {
         purge: true,
       });
       // After the backup: the viewer is disabled, the seeded token is
-      // consumed, a claim entry is written past the marker and a second token
-      // is issued and consumed. So the audit_entries step really restarts,
-      // and the claim_tokens step has a copied id above the sequence.
+      // consumed, a claim entry is written past the marker and, after two
+      // plain unconsumed tokens, a consumed token is issued. So the
+      // audit_entries step really restarts, and the claim_tokens step has a
+      // copied id above the sequence.
       await frozen.unsafe('UPDATE users SET is_active = false WHERE id = $1', [
         ids.viewerAlpha,
       ]);
@@ -1464,6 +1491,17 @@ describe.skipIf(Boolean(reason))(
         resourceType: 'claim_token',
         resourceIds: [seededToken, ids.adminAlpha],
       });
+      // Two plain, unconsumed tokens take the next ids (2 and 3): never
+      // consumed, the replay does not copy them, and the consumed token
+      // below takes id 4, so the replay must restart claim_tokens at 5.
+      await frozen.unsafe(
+        "INSERT INTO claim_tokens (community_id, token_hash, issued_by, created_at, expires_at) VALUES ($1, 'drill-plain-claim-hash-1', $2, $3, $4)",
+        [ids.alpha, ids.adminAlpha, now - 1000, now + 3_600_000]
+      );
+      await frozen.unsafe(
+        "INSERT INTO claim_tokens (community_id, token_hash, issued_by, created_at, expires_at) VALUES ($1, 'drill-plain-claim-hash-2', $2, $3, $4)",
+        [ids.alpha, ids.adminAlpha, now - 1000, now + 3_600_000]
+      );
       const issued = await frozen.unsafe<{ id: number }[]>(
         "INSERT INTO claim_tokens (community_id, token_hash, issued_by, created_at, expires_at, consumed_at, consumed_by) VALUES ($1, 'drill-second-claim-hash', $2, $3, $4, $5, $6) RETURNING id",
         [
@@ -1488,11 +1526,15 @@ describe.skipIf(Boolean(reason))(
           isCalled: true,
         },
       });
-      // The restored claim_tokens sequence cannot pass its current value: a
-      // restart above MAXVALUE fails (22023), and PostgreSQL 13 lets MAXVALUE
-      // come down to the current last value, equal is allowed, no lower.
+      // One plain token on the restored copy takes id 2, so its sequence
+      // stands on 2; MAXVALUE 2 is allowed (equal to the current value),
+      // and the restart at 5 the copied id 4 needs is above it (22023).
+      await restored.unsafe(
+        "INSERT INTO claim_tokens (community_id, token_hash, issued_by, created_at, expires_at) VALUES ($1, 'drill-restored-plain-claim-hash', $2, $3, $4)",
+        [ids.alpha, ids.adminAlpha, now - 1000, now + 3_600_000]
+      );
       const { name } = await sequenceState(restored, 'claim_tokens');
-      await restored.unsafe(`ALTER SEQUENCE ${name} MAXVALUE ${seededToken}`);
+      await restored.unsafe(`ALTER SEQUENCE ${name} MAXVALUE 2`);
       const before = await snapshot(restored);
       const sequencesBefore = await sequences(restored);
       const message = await refusalOf(
@@ -1794,30 +1836,36 @@ describe.skipIf(Boolean(reason))(
       expect(begun.frozen.statements.length).toBeGreaterThan(0);
       for (const statement of begun.frozen.statements)
         expect(statement.startsWith('SELECT')).toBe(true);
-      // The restored transaction locks first: every table the replay reads a
-      // decision from or writes, before the first of those reads.
+      // The restored transaction names every table it will lock first, then
+      // locks them: every table the replay reads a decision from or writes,
+      // before the first of those reads.
       expect(begun.restored.times).toBe(1);
       expect(begun.restored.options).toEqual([]);
-      const [lockTimeout, lockTables] = begun.restored.statements;
+      const lockedTables = [
+        'users',
+        'communities',
+        'audit_entries',
+        'claim_tokens',
+        'sessions',
+        'login_codes',
+        'export_tokens',
+        ...RECONCILED_TABLES.map((spec) => spec.name),
+      ];
+      expect(begun.restored.statements.slice(0, lockedTables.length)).toEqual(
+        lockedTables.map(() => 'SELECT to_regclass($1) AS relation')
+      );
+      const [lockTimeout, lockTables] = begun.restored.statements.slice(
+        lockedTables.length
+      );
       expect(lockTimeout).toBe("SET LOCAL lock_timeout = '10s'");
       expect(lockTables).toBe(
-        `LOCK TABLE ${[
-          'users',
-          'communities',
-          'audit_entries',
-          'claim_tokens',
-          'sessions',
-          'login_codes',
-          'export_tokens',
-          ...RECONCILED_TABLES.map((spec) => spec.name),
-        ]
-          .map((table) => `"${table}"`)
-          .join(', ')} IN SHARE ROW EXCLUSIVE MODE`
+        `LOCK TABLE ${lockedTables.map((table) => `"${table}"`).join(', ')} IN SHARE ROW EXCLUSIVE MODE`
       );
-      const firstSelect = begun.restored.statements.findIndex((statement) =>
-        statement.startsWith('SELECT')
+      const firstSelect = begun.restored.statements.findIndex(
+        (statement, index) =>
+          index > lockedTables.length + 1 && statement.startsWith('SELECT')
       );
-      expect(firstSelect).toBeGreaterThan(1);
+      expect(firstSelect).toBeGreaterThan(lockedTables.length + 1);
     }, 120_000);
 
     it('refuses the same database for frozen and restored, changing nothing', async () => {

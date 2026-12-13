@@ -1773,9 +1773,9 @@ async function columnsOf(
  * The columns a RECONCILED_TABLES table has in both databases, in the frozen
  * order, each read and bound as the restored database types it. Refuses when
  * the table is missing from either database, when a column name cannot be
- * quoted, or when a column has a type the replay cannot copy exactly. (The
- * restored database's tables are locked first, before this runs, so one
- * missing there ends the replay at the table lock, as a database error.)
+ * quoted, or when a column has a type the replay cannot copy exactly. (A
+ * replaced table missing from the restored database is named before the
+ * lock is taken, so it never reaches this check there.)
  */
 async function sharedColumns(
   fx: ExactPostgres,
@@ -1805,8 +1805,9 @@ async function sharedColumns(
 
 /**
  * Every table the replay reads a decision from or writes on the restored
- * database. It locks all of them in one statement, before its first read: a
- * writer that is in flight finishes first, and none can start until the
+ * database. It names all of them first, then locks all of them in one
+ * statement, before its first decision read: a writer that is in flight
+ * finishes first, and none can start until the
  * replay's transaction has ended (SHARE ROW EXCLUSIVE lets plain readers
  * through and blocks INSERT, UPDATE and DELETE from other sessions). So no
  * row a decision rests on can change, and none can appear, between the read
@@ -2049,9 +2050,10 @@ export async function assertDistinctDatabases(
  * (assertDistinctDatabases): the purge at the end of the replay must never
  * reach the frozen one. One transaction on the restored database holds every
  * read and write, so a refusal rolls everything back, and its first statements
- * lock every table the replay reads a decision from or writes
- * (REPLAY_LOCKED_TABLES), before the first of those reads. The frozen
- * database is read inside one read-only REPEATABLE READ transaction, and at
+ * name every table the replay reads a decision from or writes
+ * (REPLAY_LOCKED_TABLES), then lock them, before the first of those reads.
+ * The frozen database is read inside one read-only REPEATABLE READ
+ * transaction, and at
  * no other time. `frozen` and `restored` are clients opened with the BigInt
  * type (ExactPostgres). The credential purge then runs once more, in the same
  * transaction: the replay can restore credential material, and the
@@ -2089,10 +2091,25 @@ export async function replayAccountChangesPostgres(
   const nextToken = options.tempSource ?? randomUUID;
   await restored.begin((tx) =>
     frozen.begin('ISOLATION LEVEL REPEATABLE READ READ ONLY', async (fx) => {
-      // Lock first (REPLAY_LOCKED_TABLES): a writer that is in flight
-      // finishes before the first read below, and none can start until this
-      // transaction has ended. A lock not granted in 10 s is a database
-      // error (55P03), and nothing is changed.
+      // Name every table the lock below needs, before SET LOCAL and the
+      // lock: a table the restored database lacks would otherwise end the
+      // replay at that lock as a nameless database error (42P01), and the
+      // named refusal sharedColumns uses for the restored side would never
+      // be reached. One bound query per table (REPLAY_LOCKED_TABLES):
+      // to_regclass reads NULL for a table that is not there. Then lock: a
+      // writer that is in flight finishes before the first read below, and
+      // none can start until this transaction has ended. A lock not granted
+      // in 10 s is a database error (55P03), and nothing is changed.
+      for (const table of REPLAY_LOCKED_TABLES) {
+        const [relation] = await tx.unsafe<{ relation: unknown }[]>(
+          'SELECT to_regclass($1) AS relation',
+          [table]
+        );
+        if (!relation || relation.relation === null)
+          throw new PostRestoreRefusal(
+            `post-restore: table ${table} is missing from the restored database, so its rows cannot be replaced; no account rows were changed.`
+          );
+      }
       await tx.unsafe("SET LOCAL lock_timeout = '10s'");
       await tx.unsafe(
         `LOCK TABLE ${replayLockedList()} IN SHARE ROW EXCLUSIVE MODE`

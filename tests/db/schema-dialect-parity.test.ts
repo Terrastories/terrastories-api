@@ -162,6 +162,7 @@ import {
   primaryKey as pgPrimaryKey,
   date as pgDate,
   timestamp as pgTimestamp,
+  doublePrecision as pgDoublePrecision,
   jsonb as pgJsonb,
   numeric as pgNumeric,
   decimal as pgDecimal,
@@ -735,6 +736,32 @@ function dbLiteralValue(dbFacet: string): string {
   return dbFacet.startsWith('literal:')
     ? dbFacet.slice('literal:'.length)
     : dbFacet;
+}
+
+/**
+ * The JS spellings (`NaN`, `Infinity`, `-Infinity`) of the NON-FINITE number
+ * literals among `values` — sorted, distinct (Round 25, §11 / R25.11).
+ *
+ * A NON-FINITE number is the literal whose EQUAL DDL text cannot be vouched
+ * for: both mirrors write it RAW (`DEFAULT NaN`) and it is type-legal on
+ * every number column. SQLite 3.54.1 (run through better-sqlite3 13.2.0)
+ * accepts `DEFAULT NaN` / `DEFAULT Infinity` on a REAL, INTEGER, NUMERIC or
+ * TEXT column and stores the TEXT `'NaN'` / `'Infinity'`; `DEFAULT -Infinity`
+ * fails at DDL time with `near "Infinity": syntax error`. PostgreSQL was not
+ * run: its documentation (`datatype-numeric.html`, §8.1.2-8.1.3) says the
+ * special values are written QUOTED, so the unquoted text is not a documented
+ * PostgreSQL constant. The TEXT is well-formed on both sides, so the text
+ * comparison cannot see it — the comparator fails CLOSED on the VALUE
+ * (`non-finite-default:<spellings>`). See D30.
+ */
+function nonFiniteDefaultSpellings(values: readonly unknown[]): string[] {
+  return [
+    ...new Set(
+      values
+        .filter((v) => typeof v === 'number' && !Number.isFinite(v))
+        .map((v) => String(v))
+    ),
+  ].sort();
 }
 
 /**
@@ -3069,6 +3096,69 @@ function rlsEnabled(
 //           only the EXACT pair is reported there, for the PostgreSQL half.
 //     Nor does the gate match names ACROSS a pair case-insensitively: a pg
 //     column `Foo` beside a sqlite column `foo` is two `presence` drifts.
+//
+// D30. THE DDL-DEFAULT COMPARISON IS TEXTUAL — WHAT IT REJECTS BY NAME AND WHAT
+//     IT LEAVES (Round 25, §11 / R25.11). `pgKitDefaultDdlComparable` and
+//     `sqliteKitDefaultDdl` compare the TEXT after `DEFAULT`; two EQUAL texts
+//     are assumed to mean the same in both dialects. REJECTED BY NAME — a NAMED
+//     failure `non-finite-default:<value>[,<value>…]` plus the `.defaultDdl`
+//     drift, on any column type: a NUMBER literal that is not finite. Both
+//     mirrors write it RAW (`DEFAULT NaN`) and it is type-legal on every
+//     number column. SQLite 3.54.1 (run, better-sqlite3 13.2.0): `NaN` and
+//     `Infinity` are accepted on a REAL, INTEGER, NUMERIC or TEXT column and
+//     stored as the TEXT `'NaN'` / `'Infinity'` — SILENT; `DEFAULT -Infinity`
+//     fails at DDL time (`near "Infinity": syntax error`). PostgreSQL was not
+//     run. `datatype-numeric.html` §8.1.2-8.1.3 says the special values are
+//     written QUOTED (`UPDATE table SET x = '-Infinity'`), so the unquoted text
+//     is not a documented PostgreSQL constant; whether PostgreSQL rejects the
+//     DDL or reads a NaN was not verified — the gate fails closed on either.
+//     LEFT (every SQLite statement below was RUN; for PostgreSQL only the
+//     documentation read is cited):
+//       (a) SILENT on both, NOT GUARDED — a finite number with more fractional
+//           digits than the pg column's declared scale: the same page says a
+//           `numeric(p,s)` column "will round the value to the specified
+//           number of fractional digits", and SQLite keeps it (`1.5` and
+//           `1e-7` on a REAL column are stored as REAL). Type-legal on the six
+//           allowlisted `numeric(10,6)` <=> `real` pairs. It needs a second
+//           named reason, which this part does not add.
+//       (b) LOUD on PostgreSQL by documentation, SILENT on SQLite — a finite
+//           integer out of the pg column's range. The same page: `integer` is
+//           -2147483648 to +2147483647 and `bigint` is -9223372036854775808
+//           to +9223372036854775807, and "Attempts to store values outside of
+//           the allowed range will result in an error" (when it is raised was
+//           not verified; the text was not seen). SQLite: `2147483648` on
+//           INTEGER -> INTEGER `2147483648`; `9223372036854775808` on INTEGER
+//           or NUMERIC -> REAL `9.2233720368547758e+18`.
+//       (c) SILENT on SQLite, NOT VERIFIED on PostgreSQL — a FINITE
+//           non-integer on an integer column: `1.5` and `2.5` on INTEGER are
+//           stored as REAL `1.5` / `2.5`. Type-legal. The page read says the
+//           integer types "store whole numbers" and nothing about a fraction,
+//           so there is no guard until that is verified.
+//       (d) NOT TYPE-LEGAL — a boolean on a non-boolean column: `.default()`
+//           takes the column's own data type, and a boolean is legal only on
+//           `pgBoolean` / `integer({ mode: 'boolean' })`. SQLite run, for the
+//           record: `true` is INTEGER `1`, TEXT `'1'` or REAL `1.0`.
+//       (e) LOUD on PostgreSQL by documentation — a STRING on a numeric
+//           column: `sql-syntax-lexical.html` §4.1.2.7, a string assigned to
+//           a column "is automatically coerced" through the type's input
+//           routine. Type-legal on `pgNumeric` and `sqliteNumeric` (both are
+//           string columns by default), but no `numeric` pair is in
+//           `ALLOWED_TYPE_SIGNATURE_PAIRS` except
+//           `PgNumericNumber:numeric(10,6) <=> SQLiteReal`, so the gate
+//           already reports an unmatched `.typeSig` drift. SQLite run: `'5'`
+//           -> INTEGER `5`, `'abc'` -> TEXT `'abc'`, `'NaN'` -> TEXT `'NaN'`.
+//       (f) LOUD on both — a string containing the character with code zero:
+//           "The character with the code zero cannot be in a string constant"
+//           (`sql-syntax-lexical.html` §4.1.2.2), and SQLite fails at DDL
+//           time too (`unrecognized token: "'a"`). A string with a backslash
+//           is literal on both while `standard_conforming_strings` is `on`
+//           (its default, same page; SQLite run).
+//       (g) LOUD on SQLite — a JSON literal containing a single quote: no
+//           mirror escapes it, so the text `DEFAULT '["it's"]'` is not SQL
+//           (SQLite run: `near "s": syntax error`; PostgreSQL not verified).
+//     A `Date`, an explicit `null` and a pg array never give equal texts off
+//     a jsonb / json pair (Part 1, R25.3); on that pair a `Date` is a JSON
+//     string on both.
 
 // ---------------------------------------------------------------------------
 // The comparator
@@ -3356,10 +3446,30 @@ function comparePair(
         renderCtx = { table, surface: `defaultDdl:${name}` };
         const pgDdl = safeIdentity(() => pgKitDefaultDdlComparable(pg));
         const liteDdl = safeIdentity(() => sqliteKitDefaultDdl(lite));
+        // Round 25, §11 / R25.11: the comparison above is TEXTUAL, and a
+        // NON-FINITE number is the literal whose EQUAL text it cannot vouch
+        // for: both mirrors write `DEFAULT NaN` raw, SQLite stores the TEXT
+        // 'NaN', and PostgreSQL was not run (D30). When EITHER side's literal
+        // is such a number, record a NAMED failure under the SAME surface as a
+        // throwing computation — `non-finite-default:<value>[,<value>…]`, the
+        // JS spellings of both sides, sorted and distinct — so the existing
+        // `ddlFailed` rule below pushes the `.defaultDdl` drift even when the
+        // two texts are EQUAL. The key has no allowlist entry, so it can never
+        // be masked. Every other literal is untouched: the guard reads only
+        // `column.default`.
+        const nonFinite = nonFiniteDefaultSpellings([pg.default, lite.default]);
+        if (nonFinite.length > 0) {
+          safeIdentity(() => {
+            throw new SqlIdentityError(
+              `non-finite-default:${nonFinite.join(',')}`
+            );
+          });
+        }
         renderCtx = { table, surface: `default:${name}` };
-        // A computation that THREW (an Invalid Date's `toISOString()`) is a
-        // NAMED `{ table, surface: 'defaultDdl:<column>', reason }` failure,
-        // never a crash — and its placeholder must not compare EQUAL to another
+        // A computation that THREW (an Invalid Date's `toISOString()`) — or the
+        // R25.11 guard above — is a NAMED
+        // `{ table, surface: 'defaultDdl:<column>', reason }` failure, never a
+        // crash — and its placeholder must not compare EQUAL to another
         // placeholder: a failed computation on EITHER side is a drift too.
         const ddlFailed = renderFailures.length !== failuresBefore;
         if (ddlFailed || pgDdl !== liteDdl) {
@@ -14012,5 +14122,203 @@ describe('schema dialect parity round-25 behaviour-census hardening (#192)', () 
         sqliteTable('r25_plain', { a: sqliteText('a') }),
       ] as any)
     ).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 25 part 5 — equal DDL texts that mean different things (R25.11). The
+// Part 1 comparison (`.defaultDdl`) is TEXTUAL: it can see that two defaults
+// are SPELLED differently, not that one spelling means two things. The sweep
+// of every literal kind — what is rejected by name, what is loud where, and
+// what is left — is deferral D30.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-25 equal DDL texts with different meanings (#192)', () => {
+  const T = 'r25_meaning';
+  /** The two built columns of one pair: the pg column, the sqlite column. */
+  type Columns = [any, any];
+  /** A `pgDoublePrecision` / `sqliteReal` pair — an ALLOWED type pair. */
+  const floatPair = (v: number): Columns => [
+    pgDoublePrecision('a').default(v),
+    sqliteReal('a').default(v),
+  ];
+  /** A `pgInteger` / `sqliteInteger` pair — an ALLOWED type pair. */
+  const intPair = (v: number): Columns => [
+    pgInteger('a').default(v),
+    sqliteInteger('a').default(v),
+  ];
+  const pairs = [
+    ['float', floatPair],
+    ['integer', intPair],
+  ] as const;
+  /** The comparator with BOTH table objects; reads the two built columns. */
+  const run = ([pgCol, liteCol]: Columns) => {
+    const pg = pgTable(T, { a: pgCol });
+    const lite = sqliteTable(T, { a: liteCol });
+    renderFailures.length = 0;
+    const drifts = comparePair(
+      T,
+      pgTableConfig(pg),
+      sqliteTableConfig(lite),
+      undefined,
+      pg,
+      lite
+    );
+    return {
+      drifts,
+      pg: pgTableConfig(pg).columns[0] as any,
+      lite: sqliteTableConfig(lite).columns[0] as any,
+    };
+  };
+  /** R19.7's naming — the string the live fail-closed control prints. */
+  const printed = (): string[] =>
+    renderFailures.map((f) => `${f.table}.${f.surface}:${f.reason}`);
+  /** The `.defaultDdl` drift lines of column `a`. */
+  const ddlLines = (drifts: Drift[]): string[] =>
+    drifts.filter((d) => d.key === `${T}.a.defaultDdl`).map((d) => d.line);
+  /** The gate's own matching logic (`unmatched`), as in R25.2. */
+  const unmatched = (drifts: Drift[]): string[] =>
+    drifts
+      .filter((d) => !KNOWN_DIFFERENCES.some((k) => k.match(d)))
+      .map((d) => d.line);
+
+  it('R25.11: a NON-FINITE number default — equal on both sides, EQUAL DDL text — is EXACTLY one NAMED failure plus the `.defaultDdl` drift, unmatched by KNOWN_DIFFERENCES', () => {
+    const rows: ReadonlyArray<{ label: string; value: number; text: string }> =
+      [
+        { label: 'NaN', value: NaN, text: 'NaN' },
+        { label: 'Infinity', value: Infinity, text: 'Infinity' },
+        { label: '-Infinity', value: -Infinity, text: '-Infinity' },
+      ];
+    // The detector: every non-finite number, by its JS spelling, sorted and
+    // distinct; nothing else (a finite number, a string that spells like one,
+    // null, undefined).
+    expect(nonFiniteDefaultSpellings([Infinity, NaN, -Infinity, NaN])).toEqual([
+      '-Infinity',
+      'Infinity',
+      'NaN',
+    ]);
+    expect(
+      nonFiniteDefaultSpellings([
+        0,
+        1.5,
+        Number.MAX_SAFE_INTEGER,
+        'NaN',
+        null,
+        undefined,
+        10n,
+      ])
+    ).toEqual([]);
+    for (const [pairName, pair] of pairs) {
+      for (const row of rows) {
+        const label = `${pairName}: ${row.label}`;
+        const reason = `non-finite-default:${row.text}`;
+        const { drifts, pg, lite } = run(pair(row.value));
+        // THE BLIND SPOT — everything the text comparison looks at is EQUAL:
+        // same shape, same canonical JS value, and the SAME raw text …
+        expect(defaultShape(pg), label).toBe('literal');
+        expect(dbDefaultIdentity(pg), label).toBe(dbDefaultIdentity(lite));
+        expect(pgKitDefaultDdl(pg), label).toBe(row.text);
+        expect(sqliteKitDefaultDdl(lite), label).toBe(row.text);
+        // … so there is no shape drift and no JS-value drift: the ONLY drift
+        // is `.defaultDdl`, carrying the two equal texts …
+        expect(
+          drifts.map((d) => d.key),
+          label
+        ).toEqual([`${T}.a.defaultDdl`]);
+        expect(ddlLines(drifts), label).toEqual([
+          `[SCHEMA DRIFT] ${T}.a.defaultDdl: pg=${row.text} sqlite=${row.text}`,
+        ]);
+        // … and EXACTLY one NAMED failure, under the string R19.7 fails with.
+        expect(renderFailures, label).toEqual([
+          { table: T, surface: 'defaultDdl:a', reason },
+        ]);
+        expect(printed(), label).toEqual([`${T}.defaultDdl:a:${reason}`]);
+        // UNMATCHED — the file's own matching logic: no KNOWN_DIFFERENCES
+        // entry accounts for the line, so the gate's `unmatched: 0` pin FAILS.
+        expect(
+          KNOWN_DIFFERENCES.filter((k) => k.match(drifts[0])).map((k) => k.id),
+          label
+        ).toEqual([]);
+        expect(unmatched(drifts), label).toEqual(ddlLines(drifts));
+      }
+    }
+    // The guard reads the VALUE on either side, whatever the column type: a
+    // JSON pair spells the SAME text and would store the same JSON `null`, and
+    // is still reported (the loud direction).
+    run([
+      pgJsonb('a').default(NaN),
+      sqliteText('a', { mode: 'json' }).default(NaN),
+    ]);
+    expect(printed()).toEqual([`${T}.defaultDdl:a:non-finite-default:NaN`]);
+    renderFailures.length = 0;
+  });
+
+  it('R25.11: a FINITE number gives NEITHER a named failure nor a drift — `0`, `1.5`, `Number.MAX_SAFE_INTEGER` (negative control)', () => {
+    for (const [pairName, pair] of pairs) {
+      for (const value of [0, 1.5, Number.MAX_SAFE_INTEGER]) {
+        const label = `${pairName}: ${value}`;
+        const { drifts, pg, lite } = run(pair(value));
+        // Same raw text on both sides, as before.
+        expect(pgKitDefaultDdlComparable(pg), label).toBe(`${value}`);
+        expect(sqliteKitDefaultDdl(lite), label).toBe(`${value}`);
+        expect(renderFailures, label).toEqual([]);
+        expect(drifts, label).toEqual([]);
+      }
+    }
+    renderFailures.length = 0;
+  });
+
+  it('R25.11: LIVE — no live column carries a non-finite default (41 drift lines, 0 named failures); one spliced into the live `themes` pair is fatal through R19.7', () => {
+    // No `src/**` edit: the two LIVE `center_lat` columns of `themes` (pg
+    // `numeric(10,6)`, sqlite `real`) are given a `NaN` default in place and
+    // restored in `finally` — the in-place technique of R25.2.
+    const pair = realPairs().get('themes')!;
+    const pgCol = pgTableConfig(pair.pg).columns.find(
+      (c: any) => c.name === 'center_lat'
+    ) as any;
+    const liteCol = sqliteTableConfig(pair.sqlite).columns.find(
+      (c: any) => c.name === 'center_lat'
+    ) as any;
+    expect(pgCol).toBeDefined();
+    expect(liteCol).toBeDefined();
+    const saved = [pgCol.default, liteCol.default];
+    // The live run: 41 schema drift lines, nothing failed to render.
+    renderFailures.length = 0;
+    const before = collectRealDrifts().map((d) => d.line);
+    expect(before).toHaveLength(41);
+    expect(renderFailures).toEqual([]);
+    try {
+      pgCol.default = NaN;
+      liteCol.default = NaN;
+      renderFailures.length = 0;
+      const after = collectRealDrifts();
+      // (1) NAMED, under the exact string R19.7 fails with.
+      expect(renderFailures).toEqual([
+        {
+          table: 'themes',
+          surface: 'defaultDdl:center_lat',
+          reason: 'non-finite-default:NaN',
+        },
+      ]);
+      expect(printed()).toEqual([
+        'themes.defaultDdl:center_lat:non-finite-default:NaN',
+      ]);
+      // (2) The ONE new drift line — equal texts — that the `unmatched: 0`
+      // pin fails with; every other line is byte-identical.
+      const hit = after.filter((d) => d.key === 'themes.center_lat.defaultDdl');
+      expect(hit.map((d) => d.line)).toEqual([
+        '[SCHEMA DRIFT] themes.center_lat.defaultDdl: pg=NaN sqlite=NaN',
+      ]);
+      expect(after.map((d) => d.line).filter((l) => l !== hit[0].line)).toEqual(
+        before
+      );
+    } finally {
+      pgCol.default = saved[0];
+      liteCol.default = saved[1];
+      renderFailures.length = 0;
+    }
+    // After the restore the live drift list is byte-identical (41 lines) and
+    // nothing fails.
+    expect(collectRealDrifts().map((d) => d.line)).toEqual(before);
+    expect(renderFailures).toEqual([]);
   });
 });

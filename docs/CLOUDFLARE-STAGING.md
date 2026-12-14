@@ -97,10 +97,14 @@ and roadmap Phase 9; this document does not declare a release ready.
    SQLite, run the
    post-restore step (`scripts/ops/post-restore.ts sqlite <restored-file>
 --replay-from <frozen-db> --after-audit-id <n>`) before serving to purge credentials and replay
-   account changes. On PostgreSQL, `post-restore.ts postgres` only purges
-   credentials; account and authority changes since the backup are reconciled
-   by hand against the frozen pre-restore database before it serves (the
-   automated `--replay-from` is SQLite-only). On D1 there is no `post-restore.ts`;
+   account changes. On PostgreSQL, the automated replay exists too: run
+   `post-restore.ts postgres --replay-from --after-audit-id <n>` with
+   `DATABASE_URL` and `POST_RESTORE_FROZEN_DATABASE_URL` in the environment,
+   as [OPERATIONS-GOVERNANCE.md §6.5](./OPERATIONS-GOVERNANCE.md#65-restore-drills-rporto-targets-and-rollback-policy)
+   ("PostgreSQL replay") describes. Without `--replay-from` it only purges
+   credentials; account and authority changes since the backup are then
+   reconciled by hand against the frozen pre-restore database before it
+   serves. On D1 there is no `post-restore.ts`;
    the equivalent credential revocation is the R1a emergency global
    session/code/token revocation (OPERATIONS-GOVERNANCE §3, R1a) run against
    the restored database, and account changes since the backup are reconciled by

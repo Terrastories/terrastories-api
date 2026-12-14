@@ -47,9 +47,9 @@ function detectEnvironment(): Environment {
 /**
  * Returns a Node `require` function, or null outside Node.
  *
- * dotenv is loaded this way (at call time, with no import statement) so a
- * static import cannot pull the Node-only dotenv package (fs/path/os) into
- * the Cloudflare Workers bundle built from src/worker.ts.
+ * dotenv and node:fs are loaded this way (at call time, with no import
+ * statement) so a static import cannot pull the Node-only dotenv package
+ * (fs/path/os) into the Cloudflare Workers bundle built from src/worker.ts.
  */
 function getNodeRequire(): NodeJS.Require | null {
   if (
@@ -74,39 +74,21 @@ function getNodeRequire(): NodeJS.Require | null {
  * 3. Base .env fills any remaining missing values
  *
  * This loader is a no-op outside Node (e.g. Cloudflare Workers): there is
- * no dotenv to load and process.env is left untouched.
+ * no filesystem to read and process.env is left untouched.
  *
- * dotenv reads its own options from the process environment, so a value
- * exported by the operator — or injected into process.env by the first
- * file loaded — could change how (or whether) later files load:
- *
- * - dotenv 18.0.10 (`optionsFromEnv` in dist/index.cjs), with
- *   `DOTENV_<NAME>` winning over `DOTENV_CONFIG_<NAME>`: PATH, ENCODING,
- *   QUIET, DEBUG, OVERRIDE and FAST.
- * - dotenv 17.2.2 (`lib/env-options.js`, only used by the `dotenv/config`
- *   preload entry this loader never imports): the `DOTENV_CONFIG_*`
- *   spellings of ENCODING, PATH, QUIET, DEBUG and OVERRIDE, plus
- *   `DOTENV_CONFIG_DOTENV_KEY` (exposed as `options.DOTENV_KEY`). Its
- *   `lib/main.js` `configDotenv` reads no path/encoding/override option
- *   from the environment — only `DOTENV_CONFIG_DEBUG` /
- *   `DOTENV_CONFIG_QUIET` on the target env object, to decide logging —
- *   while `config` (never called here) reads `options.DOTENV_KEY` /
- *   `process.env.DOTENV_KEY` to enter the encrypted `.env.vault` branch.
- *
- * Neutralised on both calls below: every option is pinned explicitly
- * (`path`, `encoding: 'utf8'`, `override: false`, `quiet: true`,
- * `debug: false`, `fast: false` — 18-only, ignored by 17 — and
- * `processEnv: process.env`, which no `DOTENV_*` variable can set in
- * either version but which pins the target object), explicit options
- * win over env-derived ones in 18, and every `DOTENV_*` key is removed
- * from `process.env` around the calls (see below), so even the options
- * dotenv 17 reads from the target env ahead of the explicit ones
- * (`DOTENV_CONFIG_DEBUG` / `DOTENV_CONFIG_QUIET`, for logging) cannot
- * be driven by the runtime environment or by a file loaded earlier.
- * `DOTENV_KEY` needs no option pin: only `configDotenv()` is called,
- * which exists with the same `(options?)` signature in both versions,
- * ignores `DOTENV_KEY` in 17 (so the vault branch is unreachable), and
- * in 18 `config` is merely an alias for it.
+ * Files are read and parsed directly instead of calling
+ * `dotenv.config()` / `dotenv.configDotenv()`: those entry points read
+ * their options from `DOTENV_*` variables in the environment — including
+ * values an earlier file injected into `process.env` — so pinning options
+ * on the call cannot fully isolate them (e.g. dotenv 17.2.2 re-reads
+ * `DOTENV_CONFIG_DEBUG` / `DOTENV_CONFIG_QUIET` from the target env after
+ * populating it). `dotenv.parse()` is pure by contrast: verified in
+ * dotenv 17.2.2 (`lib/main.js`) and 18.0.10 (`dist/index.cjs`) it reads
+ * nothing from `process.env`; 18's optional `fast` parse option is taken
+ * only from an explicit argument, omitted here so the default parser
+ * always runs. `DOTENV_*` keys found in a file are never copied into
+ * `process.env`, so they cannot steer loading. A missing file (`ENOENT`)
+ * is skipped; any other read error is thrown.
  *
  * @param {Environment} environment - The target environment
  * @param {boolean} skipEnvFiles - Skip .env loading (useful for testing)
@@ -119,63 +101,33 @@ function loadEnvironmentFile(
     return; // Skip loading .env files (useful for testing)
   }
 
-  // Outside Node (workerd) there is no dotenv and process.env is untouched.
+  // Outside Node (workerd) there is no filesystem and process.env is untouched.
   const nodeRequire = getNodeRequire();
   if (!nodeRequire) {
     return;
   }
   const dotenv = nodeRequire('dotenv') as typeof import('dotenv');
+  const fs = nodeRequire('node:fs') as typeof import('node:fs');
 
   // Explicit process.env values must win over dotenv files so CI/runtime
-  // configuration cannot be silently replaced by local development defaults.
-  // Every env-driven dotenv option is pinned on both calls (see above) so
-  // neither the runtime environment nor the first file can flip encoding,
-  // override, path or parser behaviour for the second file. The options
-  // are built in a variable (not a fresh literal) because `fast` exists
-  // only in dotenv 18's types; 17 ignores the unknown key at runtime.
-  // The processEnv cast bridges the populate-input value type, which is
-  // `string` in 17's types and `string | undefined` in 18's; the runtime
-  // object passed is process.env either way.
+  // configuration cannot be silently replaced by local development defaults:
+  // a key is set only when still undefined, so the runtime wins first,
+  // then .env.{environment}, then .env.
   const runtimeEnvironment = process.env.NODE_ENV;
-  const envFile = `.env.${environment}`;
-  const pinnedOptions = {
-    encoding: 'utf8',
-    override: false,
-    quiet: true,
-    debug: false,
-    fast: false,
-    processEnv: process.env as Record<string, string>,
-  };
-
-  // Remove every DOTENV_* key dotenv reads in either version (the list
-  // above) from process.env around both calls, so neither the runtime
-  // environment nor the first file can drive dotenv's own options.
-  // Non-DOTENV_* values loaded from the files stay loaded; DOTENV_*
-  // keys set by a file are dropped again between the calls and after
-  // the second, then the runtime's own DOTENV_* values are restored.
-  const savedDotenvEnv: Record<string, string> = {};
-  for (const key of Object.keys(process.env)) {
-    if (!key.startsWith('DOTENV_')) continue;
-    const value = process.env[key];
-    if (value !== undefined) savedDotenvEnv[key] = value;
-    delete process.env[key];
-  }
-  const clearInjectedDotenvEnv = (): void => {
-    for (const key of Object.keys(process.env)) {
-      if (key.startsWith('DOTENV_')) delete process.env[key];
+  for (const envFile of [`.env.${environment}`, '.env']) {
+    let content: string;
+    try {
+      content = fs.readFileSync(envFile, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      throw error;
     }
-  };
-  try {
-    dotenv.configDotenv({ ...pinnedOptions, path: envFile });
-
-    clearInjectedDotenvEnv();
-
-    // Base .env only fills values that remain unset after the environment-specific
-    // file, preserving precedence: process.env > .env.{environment} > .env.
-    dotenv.configDotenv({ ...pinnedOptions, path: '.env' });
-  } finally {
-    clearInjectedDotenvEnv();
-    Object.assign(process.env, savedDotenvEnv);
+    const parsed = dotenv.parse(content);
+    for (const [key, value] of Object.entries(parsed)) {
+      // dotenv control keys from a file never reach process.env.
+      if (key.startsWith('DOTENV_')) continue;
+      if (process.env[key] === undefined) process.env[key] = value;
+    }
   }
 
   // Runtime mode is an operator opt-in. Files may fill configuration defaults,

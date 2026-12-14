@@ -1,7 +1,9 @@
 /**
- * scripts/ops/post-restore.ts command line (#136): the SQLite form runs the
- * purge and the account replay; the PostgreSQL form takes its URL only from
- * DATABASE_URL, never from argv.
+ * scripts/ops/post-restore.ts command line (#136, #325): the SQLite form runs
+ * the purge and the account replay; the PostgreSQL form runs the same replay,
+ * and takes the restored URL only from DATABASE_URL and the frozen one only
+ * from POST_RESTORE_FROZEN_DATABASE_URL, never from argv. These run with no
+ * PostgreSQL server: every case here is refused, or needs no connection.
  */
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
@@ -9,6 +11,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import Sqlite from 'better-sqlite3';
+import { timestampTextToEpochMs } from '../../scripts/ops/post-restore.js';
 
 const CLI = path.join(process.cwd(), 'scripts/ops/post-restore.ts');
 const run = (args: string[], env: Record<string, string> = {}) =>
@@ -16,6 +19,17 @@ const run = (args: string[], env: Record<string, string> = {}) =>
     encoding: 'utf8',
     env: { ...process.env, ...env },
   });
+
+/**
+ * Environment of a replay that nothing listens on: were the command to open a
+ * connection before it refused, it would fail with a driver error instead of
+ * the refusal these tests look for, and could change nothing.
+ */
+const REPLAY_ENV = {
+  DATABASE_URL: 'postgresql://u:db-secret@127.0.0.1:1/db',
+  POST_RESTORE_FROZEN_DATABASE_URL:
+    'postgresql://u:db-secret@127.0.0.1:1/frozen',
+};
 
 function makeDb(file: string, active: number) {
   const db = new Sqlite(file);
@@ -302,14 +316,129 @@ describe('post-restore CLI', () => {
     }
   );
 
-  it('postgres: refuses --replay-from instead of doing a partial job', () => {
+  it('sqlite: refuses --replay-from without a value instead of purging only', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-drill-pr-'));
+    const file = path.join(dir, 'restored.db');
+    makeDb(file, 1).close();
+    // It used to purge and exit 0: an operator who asked for a replay got none.
+    const r = run(['sqlite', file, '--replay-from']);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('--replay-from requires a value');
+    // An incomplete command is refused before it changes anything.
+    const check = new Sqlite(file);
+    expect(check.prepare('SELECT count(*) AS n FROM sessions').get()).toEqual({
+      n: 1,
+    });
+    check.close();
+  });
+
+  it('postgres: refuses a value after --replay-from without echoing it', () => {
     const r = run(
-      ['postgres', '--replay-from', 'frozen.dump', '--after-audit-id', '0'],
-      { DATABASE_URL: 'postgresql://u:secret@localhost/db' }
+      [
+        'postgres',
+        '--replay-from',
+        'postgresql://u:secret@localhost/frozen',
+        '--after-audit-id',
+        '0',
+      ],
+      {
+        DATABASE_URL: 'postgresql://u:secret@127.0.0.1:1/db',
+        POST_RESTORE_FROZEN_DATABASE_URL:
+          'postgresql://u:secret@127.0.0.1:1/frozen',
+      }
     );
     expect(r.status).toBe(2);
-    expect(r.stderr).toContain('SQLite-only');
+    expect(r.stderr).toContain('POST_RESTORE_FROZEN_DATABASE_URL');
     expect(r.stderr).not.toContain('secret');
+  });
+
+  it('postgres: --replay-from and --after-audit-id go together, and --allow-unrelated-lineage needs --replay-from', () => {
+    const refusals: Array<[string[], string]> = [
+      [['--replay-from'], '--replay-from and --after-audit-id go together'],
+      [
+        ['--after-audit-id', '0'],
+        '--replay-from and --after-audit-id go together',
+      ],
+      [
+        ['--allow-unrelated-lineage'],
+        '--allow-unrelated-lineage only applies to a replay (--replay-from)',
+      ],
+    ];
+    for (const [flags, message] of refusals) {
+      const r = run(['postgres', ...flags], REPLAY_ENV);
+      expect(r.status, `${flags.join(' ')}: ${r.stderr}`).toBe(2);
+      expect(r.stderr).toContain(message);
+    }
+  });
+
+  it.each([
+    'abc',
+    '-1',
+    '1.5',
+    '',
+    '9223372036854775808', // 2^63: one past what a 64-bit id can be
+    '9'.repeat(309),
+  ])('postgres: rejects --after-audit-id %j before any connection', (value) => {
+    const r = run(
+      ['postgres', '--replay-from', '--after-audit-id', value],
+      REPLAY_ENV
+    );
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('non-negative integer that fits 64 bits');
+  });
+
+  it('postgres: --replay-from without POST_RESTORE_FROZEN_DATABASE_URL is refused before any connection', () => {
+    const args = ['postgres', '--replay-from', '--after-audit-id', '0'];
+    const unset = run(args, {
+      ...REPLAY_ENV,
+      POST_RESTORE_FROZEN_DATABASE_URL: '',
+    });
+    expect(unset.status).toBe(2);
+    expect(unset.stderr).toContain('POST_RESTORE_FROZEN_DATABASE_URL');
+    expect(unset.stderr).not.toContain('db-secret');
+    const notAUrl = run(args, {
+      ...REPLAY_ENV,
+      POST_RESTORE_FROZEN_DATABASE_URL: 'sqlite:/tmp/frozen.db',
+    });
+    expect(notAUrl.status).toBe(2);
+    expect(notAUrl.stderr).toContain('POST_RESTORE_FROZEN_DATABASE_URL');
+    expect(notAUrl.stderr).not.toContain('/tmp/frozen.db');
+    expect(notAUrl.stderr).not.toContain('db-secret');
+  });
+
+  it('reads a PostgreSQL timestamp text as UTC epoch milliseconds whatever the process time zone, and refuses any other text', () => {
+    const saved = process.env.TZ;
+    // A host three hours off UTC: a Date would read the text as local time.
+    process.env.TZ = 'America/Sao_Paulo';
+    try {
+      expect(timestampTextToEpochMs('2026-12-13 12:00:00.000')).toBe(
+        1797163200000n
+      );
+      expect(timestampTextToEpochMs('2026-01-01 03:00:00.001')).toBe(
+        1767236400001n
+      );
+    } finally {
+      if (saved === undefined) delete process.env.TZ;
+      else process.env.TZ = saved;
+    }
+    // The same instants, read again on this host's own time zone.
+    expect(timestampTextToEpochMs('2026-12-13 12:00:00.000')).toBe(
+      1797163200000n
+    );
+    for (const text of [
+      '2026-12-13T12:00:00.000Z',
+      '2026-12-13 12:00:00',
+      '2026-12-13 12:00:00.0000',
+      '2026-12-13 12:00:00.000 BC',
+      ' 2026-12-13 12:00:00.000',
+      '2026-12-13 12:00:00.000\n',
+      '',
+      null,
+      1797163200000,
+    ])
+      expect(() => timestampTextToEpochMs(text)).toThrow(
+        /no account rows were changed/
+      );
   });
 
   it('postgres: refuses a URL on the command line and requires DATABASE_URL', () => {

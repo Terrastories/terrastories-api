@@ -13,7 +13,8 @@
     "scripts/openapi/**/*",
     "scripts/perf/**/*",
     "tests/openapi/**/*",
-    "tests/scripts/perf/**/*"
+    "tests/scripts/perf/**/*",
+    "scripts/ops/post-restore.ts"
   ],
   "exclude": ["node_modules", "dist"]
 }

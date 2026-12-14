@@ -73,6 +73,16 @@ function getNodeRequire(): NodeJS.Require | null {
  * 2. Environment-specific .env.{environment} fills missing values
  * 3. Base .env fills any remaining missing values
  *
+ * This loader is a no-op outside Node (e.g. Cloudflare Workers): there is
+ * no dotenv to load and process.env is left untouched.
+ *
+ * Both dotenv calls pin `override: false` and an explicit `path`. Without
+ * this, newer dotenv versions honour DOTENV_OVERRIDE /
+ * DOTENV_CONFIG_OVERRIDE and DOTENV_PATH / DOTENV_CONFIG_PATH from the
+ * environment (including values injected by the first file), which could
+ * let a file overwrite runtime values or redirect the base file away
+ * from .env.
+ *
  * @param {Environment} environment - The target environment
  * @param {boolean} skipEnvFiles - Skip .env loading (useful for testing)
  */
@@ -93,13 +103,17 @@ function loadEnvironmentFile(
 
   // Explicit process.env values must win over dotenv files so CI/runtime
   // configuration cannot be silently replaced by local development defaults.
+  // Pin override: false on both calls so dotenv's environment-variable
+  // options (DOTENV_OVERRIDE / DOTENV_CONFIG_OVERRIDE) cannot flip this,
+  // and pin the paths so DOTENV_PATH / DOTENV_CONFIG_PATH cannot redirect
+  // either file.
   const runtimeEnvironment = process.env.NODE_ENV;
   const envFile = `.env.${environment}`;
-  dotenv.config({ path: envFile });
+  dotenv.config({ path: envFile, override: false, quiet: true });
 
   // Base .env only fills values that remain unset after the environment-specific
   // file, preserving precedence: process.env > .env.{environment} > .env.
-  dotenv.config();
+  dotenv.config({ path: '.env', override: false, quiet: true });
 
   // Runtime mode is an operator opt-in. Files may fill configuration defaults,
   // but must not turn an unset NODE_ENV into development-tool authorization.

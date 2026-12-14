@@ -7,6 +7,12 @@ import type { AppConfig, Environment } from '../src/shared/config/types.js';
 
 describe('Configuration System', () => {
   const originalEnv = process.env;
+  const dotenvOptionKeys = [
+    'DOTENV_OVERRIDE',
+    'DOTENV_CONFIG_OVERRIDE',
+    'DOTENV_PATH',
+    'DOTENV_CONFIG_PATH',
+  ] as const;
 
   beforeEach(() => {
     // Reset process.env before each test and clear any loaded config
@@ -21,9 +27,11 @@ describe('Configuration System', () => {
     process.env.SESSION_SECRET =
       'test-session-secret-at-least-32-characters-long';
     delete process.env.LOG_LEVEL;
+    for (const key of dotenvOptionKeys) delete process.env[key];
   });
 
   afterEach(() => {
+    for (const key of dotenvOptionKeys) delete process.env[key];
     // Restore original environment
     process.env = originalEnv;
   });
@@ -213,6 +221,46 @@ describe('Configuration System', () => {
         const config = loadConfig(true, false);
 
         expect(config.server.port).toBe(3300);
+      } finally {
+        process.chdir(previousCwd);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should ignore DOTENV_OVERRIDE injected by .env.development', () => {
+      const previousCwd = process.cwd();
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));
+      try {
+        fs.writeFileSync(path.join(tempDir, '.env'), 'PORT=3100\n');
+        fs.writeFileSync(
+          path.join(tempDir, '.env.development'),
+          'DOTENV_OVERRIDE=true\nDOTENV_CONFIG_OVERRIDE=true\n'
+        );
+        process.env.PORT = '3300';
+        process.chdir(tempDir);
+
+        const config = loadConfig(true, false);
+
+        expect(config.server.port).toBe(3300);
+      } finally {
+        process.chdir(previousCwd);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should ignore DOTENV_PATH overrides and still load .env', () => {
+      const previousCwd = process.cwd();
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));
+      try {
+        fs.writeFileSync(path.join(tempDir, '.env'), 'HOST=127.0.0.1\n');
+        const missingPath = path.join(tempDir, 'does-not-exist.env');
+        process.env.DOTENV_CONFIG_PATH = missingPath;
+        process.env.DOTENV_PATH = missingPath;
+        process.chdir(tempDir);
+
+        const config = loadConfig(true, false);
+
+        expect(config.server.host).toBe('127.0.0.1');
       } finally {
         process.chdir(previousCwd);
         fs.rmSync(tempDir, { recursive: true, force: true });

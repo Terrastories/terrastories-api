@@ -114,25 +114,28 @@ function loadEnvironmentFile(
   // a key is set only when still undefined, so the runtime wins first,
   // then .env.{environment}, then .env.
   const runtimeEnvironment = process.env.NODE_ENV;
-  for (const envFile of [`.env.${environment}`, '.env']) {
-    let content: string;
-    try {
-      content = fs.readFileSync(envFile, 'utf8');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
-      throw error;
+  try {
+    for (const envFile of [`.env.${environment}`, '.env']) {
+      let content: string;
+      try {
+        content = fs.readFileSync(envFile, 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+        throw error;
+      }
+      const parsed = dotenv.parse(content);
+      for (const [key, value] of Object.entries(parsed)) {
+        // dotenv control keys from a file never reach process.env.
+        if (key.startsWith('DOTENV_')) continue;
+        if (process.env[key] === undefined) process.env[key] = value;
+      }
     }
-    const parsed = dotenv.parse(content);
-    for (const [key, value] of Object.entries(parsed)) {
-      // dotenv control keys from a file never reach process.env.
-      if (key.startsWith('DOTENV_')) continue;
-      if (process.env[key] === undefined) process.env[key] = value;
-    }
+  } finally {
+    // Runtime mode is an operator opt-in. Files may fill configuration
+    // defaults, but must not turn an unset NODE_ENV into development-tool
+    // authorization, even when a later file read throws.
+    if (runtimeEnvironment === undefined) delete process.env.NODE_ENV;
   }
-
-  // Runtime mode is an operator opt-in. Files may fill configuration defaults,
-  // but must not turn an unset NODE_ENV into development-tool authorization.
-  if (runtimeEnvironment === undefined) delete process.env.NODE_ENV;
 }
 
 /**

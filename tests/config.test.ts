@@ -433,6 +433,28 @@ describe('Configuration System', () => {
       }
     });
 
+    it('leaves an unset NODE_ENV unset when a later env file read throws', () => {
+      const previousCwd = process.cwd();
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));
+      try {
+        delete process.env.NODE_ENV;
+        // Runtime mode unset selects production; that file tries to switch
+        // on development mode, then reading .env (a directory) throws.
+        fs.writeFileSync(
+          path.join(tempDir, '.env.production'),
+          'NODE_ENV=development\n'
+        );
+        fs.mkdirSync(path.join(tempDir, '.env'));
+        process.chdir(tempDir);
+
+        expect(() => loadConfig(true, false)).toThrow();
+        expect(process.env.NODE_ENV).toBeUndefined();
+      } finally {
+        process.chdir(previousCwd);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
     it('should ignore DOTENV_KEY and a .env.vault file and load plaintext files', () => {
       const previousCwd = process.cwd();
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));

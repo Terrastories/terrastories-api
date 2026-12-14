@@ -76,12 +76,35 @@ function getNodeRequire(): NodeJS.Require | null {
  * This loader is a no-op outside Node (e.g. Cloudflare Workers): there is
  * no dotenv to load and process.env is left untouched.
  *
- * Both dotenv calls pin `override: false` and an explicit `path`. Without
- * this, newer dotenv versions honour DOTENV_OVERRIDE /
- * DOTENV_CONFIG_OVERRIDE and DOTENV_PATH / DOTENV_CONFIG_PATH from the
- * environment (including values injected by the first file), which could
- * let a file overwrite runtime values or redirect the base file away
- * from .env.
+ * dotenv reads its own options from the process environment, so a value
+ * exported by the operator — or injected into process.env by the first
+ * file loaded — could change how (or whether) later files load:
+ *
+ * - dotenv 18.0.10 (`optionsFromEnv` in dist/index.cjs), with
+ *   `DOTENV_<NAME>` winning over `DOTENV_CONFIG_<NAME>`: PATH, ENCODING,
+ *   QUIET, DEBUG, OVERRIDE and FAST.
+ * - dotenv 17.2.2 (`lib/env-options.js`, only used by the `dotenv/config`
+ *   preload entry this loader never imports): the `DOTENV_CONFIG_*`
+ *   spellings of ENCODING, PATH, QUIET, DEBUG and OVERRIDE, plus
+ *   `DOTENV_CONFIG_DOTENV_KEY` (exposed as `options.DOTENV_KEY`). Its
+ *   `lib/main.js` `configDotenv` reads no path/encoding/override option
+ *   from the environment — only `DOTENV_CONFIG_DEBUG` /
+ *   `DOTENV_CONFIG_QUIET` on the target env object, to decide logging —
+ *   while `config` (never called here) reads `options.DOTENV_KEY` /
+ *   `process.env.DOTENV_KEY` to enter the encrypted `.env.vault` branch.
+ *
+ * Neutralised on both calls below: every option is pinned explicitly
+ * (`path`, `encoding: 'utf8'`, `override: false`, `quiet: true`,
+ * `debug: false`, `fast: false` — 18-only, ignored by 17 — and
+ * `processEnv: process.env`, which no `DOTENV_*` variable can set in
+ * either version but which pins the target object), and explicit
+ * options win over env-derived ones in 18. `DOTENV_KEY` needs no option
+ * pin: only `configDotenv()` is called, which exists with the same
+ * `(options?)` signature in both versions, ignores `DOTENV_KEY` in 17
+ * (so the vault branch is unreachable), and in 18 `config` is merely an
+ * alias for it. Residual on 17: `DOTENV_CONFIG_DEBUG` /
+ * `DOTENV_CONFIG_QUIET` can still choose whether log lines print; they
+ * cannot change which values load or their precedence.
  *
  * @param {Environment} environment - The target environment
  * @param {boolean} skipEnvFiles - Skip .env loading (useful for testing)
@@ -103,17 +126,29 @@ function loadEnvironmentFile(
 
   // Explicit process.env values must win over dotenv files so CI/runtime
   // configuration cannot be silently replaced by local development defaults.
-  // Pin override: false on both calls so dotenv's environment-variable
-  // options (DOTENV_OVERRIDE / DOTENV_CONFIG_OVERRIDE) cannot flip this,
-  // and pin the paths so DOTENV_PATH / DOTENV_CONFIG_PATH cannot redirect
-  // either file.
+  // Every env-driven dotenv option is pinned on both calls (see above) so
+  // neither the runtime environment nor the first file can flip encoding,
+  // override, path or parser behaviour for the second file. The options
+  // are built in a variable (not a fresh literal) because `fast` exists
+  // only in dotenv 18's types; 17 ignores the unknown key at runtime.
+  // The processEnv cast bridges the populate-input value type, which is
+  // `string` in 17's types and `string | undefined` in 18's; the runtime
+  // object passed is process.env either way.
   const runtimeEnvironment = process.env.NODE_ENV;
   const envFile = `.env.${environment}`;
-  dotenv.config({ path: envFile, override: false, quiet: true });
+  const pinnedOptions = {
+    encoding: 'utf8',
+    override: false,
+    quiet: true,
+    debug: false,
+    fast: false,
+    processEnv: process.env as Record<string, string>,
+  };
+  dotenv.configDotenv({ ...pinnedOptions, path: envFile });
 
   // Base .env only fills values that remain unset after the environment-specific
   // file, preserving precedence: process.env > .env.{environment} > .env.
-  dotenv.config({ path: '.env', override: false, quiet: true });
+  dotenv.configDotenv({ ...pinnedOptions, path: '.env' });
 
   // Runtime mode is an operator opt-in. Files may fill configuration defaults,
   // but must not turn an unset NODE_ENV into development-tool authorization.

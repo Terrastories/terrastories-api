@@ -2493,10 +2493,12 @@ describe.skipIf(Boolean(reason))(
       // at this same server through its own local socket (trust auth in the
       // official image): no password is written into pg_subscription
       // .subconninfo or into the server's statement log. The drill cannot
-      // create a standby, but it can create this subscriber.
-      const connection = `host=/var/run/postgresql port=${
-        sourceUrl.port || '5432'
-      } dbname=${sourceName} user=${decodeURIComponent(sourceUrl.username)}`;
+      // create a standby, but it can create this subscriber. The port is the
+      // server's own, which can differ from the one the drill connects
+      // through (a container published as 15432:5432).
+      const [{ port: serverPort }] =
+        await admin.unsafe<{ port: string }[]>('SHOW port');
+      const connection = `host=/var/run/postgresql port=${serverPort} dbname=${sourceName} user=${decodeURIComponent(sourceUrl.username)}`;
       let subscriptionCreated = false;
       try {
         await admin.unsafe('CREATE PUBLICATION drill_pub_for_sub');

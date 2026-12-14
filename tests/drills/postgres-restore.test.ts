@@ -2488,9 +2488,15 @@ describe.skipIf(Boolean(reason))(
       expect(password).not.toBe('');
       // pg_subscription is cluster-wide: a subscription in the source
       // database is seen from the frozen one, as a subscriber's would be.
-      // Created disabled, with no slot, pointing at this same server; the
-      // drill cannot create a standby, but it can create this subscriber.
-      const connection = `host=${sourceUrl.hostname} port=${sourceUrl.port || '5432'} dbname=${sourceName} user=${decodeURIComponent(sourceUrl.username)} password=${password}`;
+      // Created disabled, with no slot. PostgreSQL 13 connects to the
+      // publisher once, even for a disabled subscription, so it is pointed
+      // at this same server through its own local socket (trust auth in the
+      // official image): no password is written into pg_subscription
+      // .subconninfo or into the server's statement log. The drill cannot
+      // create a standby, but it can create this subscriber.
+      const connection = `host=/var/run/postgresql port=${
+        sourceUrl.port || '5432'
+      } dbname=${sourceName} user=${decodeURIComponent(sourceUrl.username)}`;
       let subscriptionCreated = false;
       try {
         await admin.unsafe('CREATE PUBLICATION drill_pub_for_sub');
@@ -2498,6 +2504,13 @@ describe.skipIf(Boolean(reason))(
           `CREATE SUBSCRIPTION drill_sub_for_pr362 CONNECTION '${connection.replace(/'/g, "''")}' PUBLICATION drill_pub_for_sub WITH (enabled = false, create_slot = false)`
         );
         subscriptionCreated = true;
+        // The server keeps exactly that string, with no password in it.
+        expect(
+          await admin.unsafe(
+            'SELECT subconninfo FROM pg_subscription WHERE subname = $1',
+            ['drill_sub_for_pr362']
+          )
+        ).toEqual([{ subconninfo: connection }]);
         const r = commandLine({
           DATABASE_URL: restoredUrl,
           POST_RESTORE_FROZEN_DATABASE_URL: frozenUrl,

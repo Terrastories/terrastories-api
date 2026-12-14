@@ -845,10 +845,7 @@ export function claimTokenAction(
 }
 
 export type ClaimAuditAction =
-  | 'keep'
-  | 'restoreActor'
-  | 'skip'
-  | { nullActor: boolean };
+  'keep' | 'restoreActor' | 'skip' | { nullActor: boolean };
 
 /**
  * What the claim history replay does with one frozen successful claim entry,
@@ -1453,18 +1450,20 @@ const USER_CREATED_COLUMNS: readonly Column[] = [
   ['created_at', 'timestamp'],
 ];
 const COMMUNITY_SET_COLUMNS: readonly Column[] = [
-  ...COMMUNITY_AUTHORITY_COLUMNS.map(
-    (name): Column => [name, COMMUNITY_KINDS[name]]
-  ),
+  ...COMMUNITY_AUTHORITY_COLUMNS.map((name): Column => [
+    name,
+    COMMUNITY_KINDS[name],
+  ]),
   ['slug', 'plain'],
 ];
 const COMMUNITY_COLUMNS: readonly Column[] = [
   ['id', 'id'],
   ['slug', 'plain'],
   ['created_at', 'timestamp'],
-  ...COMMUNITY_AUTHORITY_COLUMNS.map(
-    (name): Column => [name, COMMUNITY_KINDS[name]]
-  ),
+  ...COMMUNITY_AUTHORITY_COLUMNS.map((name): Column => [
+    name,
+    COMMUNITY_KINDS[name],
+  ]),
 ];
 /** (id, slug, created_at): what the lineage check compares for a community. */
 const COMMUNITY_IDENTITY_COLUMNS = COMMUNITY_COLUMNS.slice(0, 3);

@@ -2160,9 +2160,9 @@ describe.skipIf(Boolean(reason))(
             calls += 1;
             if (calls === 1)
               allocation.pending = other
-                .unsafe<
-                  { id: number }[]
-                >("SELECT nextval(pg_get_serial_sequence('audit_entries', 'id')) AS id")
+                .unsafe<{ id: number }[]>(
+                  "SELECT nextval(pg_get_serial_sequence('audit_entries', 'id')) AS id"
+                )
                 .then(
                   (rows) => {
                     settled = true;

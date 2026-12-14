@@ -2418,6 +2418,29 @@ function duplicateColumnNames(
 // `CREATE INDEX `foo``, and the second fails with `index foo already exists`.
 
 /**
+ * What PostgreSQL STORES for a name: the first 63 UTF-8 BYTES, never splitting
+ * a multi-byte character (Round 26, part 3 / R26.8). PostgreSQL documentation,
+ * §4.1.1 "Identifiers and Key Words" (read for this block): "The system uses
+ * no more than `NAMEDATALEN`-1 bytes of an identifier; longer names can be
+ * written in commands, but they will be truncated. By default, `NAMEDATALEN`
+ * is 64 so the maximum identifier length is 63 bytes." The fetched page says
+ * nothing about a cut inside a multi-byte character; this function cuts
+ * BEFORE that character, so the stored name stays valid UTF-8.
+ */
+function pgIdentifier(name: string): string {
+  let bytes = 0;
+  let end = 0;
+  for (const ch of name) {
+    const cp = ch.codePointAt(0)!;
+    const len = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0xffff ? 3 : 4;
+    if (bytes + len > 63) break;
+    bytes += len;
+    end += ch.length;
+  }
+  return name.slice(0, end);
+}
+
+/**
  * SQLite's identifier fold: `A`-`Z` -> `a`-`z`, every other character as
  * written (see the block comment above).
  */
@@ -2427,24 +2450,27 @@ function sqliteFold(name: string): string {
 
 /**
  * The key a name is filed under in the duplicate check of ONE dialect. On
- * PostgreSQL (and for a name SQLite does not fold) it is the name itself;
- * on SQLite, for a name the engine folds, it is the folded name.
+ * PostgreSQL it is `pgIdentifier(written)` — what the engine stores, at most
+ * 63 bytes (R26.8) — for EVERY kind of compared name. On SQLite, for a name
+ * the engine folds, it is the folded name; otherwise the name itself.
  */
 function duplicateKey(
   written: string,
   folds: boolean,
   dialect: 'pg' | 'sqlite'
 ): string {
-  return dialect === 'sqlite' && folds ? sqliteFold(written) : written;
+  if (dialect === 'pg') return pgIdentifier(written);
+  return folds ? sqliteFold(written) : written;
 }
 
 /**
  * The names occurring MORE THAN ONCE — sorted, distinct, AS WRITTEN, so a
  * reader sees the variant (`Foo,foo`). A group is every entry filed under one
- * `duplicateKey`; on `pg` that is the exact name, so the result is the exact
- * duplicate list. `folds` says whether SQLite folds THIS name: a column
- * name, a table name, or a name the dialect writes as an INDEX name — yes; a
- * CHECK or FOREIGN KEY name — no (Round 26, part 2 / R26.5).
+ * `duplicateKey`; on `pg` that is `pgIdentifier(name)`, so two spellings that
+ * agree in their first 63 bytes are one stored name (R26.8). `folds` says
+ * whether SQLite folds THIS name: a column name, a table name, or a name the
+ * dialect writes as an INDEX name — yes; a CHECK or FOREIGN KEY name — no
+ * (Round 26, part 2 / R26.5).
  */
 function repeatedNames(
   entries: ReadonlyArray<{ written: string; folds: boolean }>,
@@ -3821,13 +3847,23 @@ function rlsEnabled(
 //     writes for them — the table is at (g). GUARDED, per table and per
 //     dialect: a duplicate CONSTRAINT name (namespace C), a duplicate INDEX
 //     name (namespace I), two identical unnamed entries of one kind, and a
-//     duplicate SQL column name — all compared EXACTLY on both dialects; ON
-//     SQLITE ONLY, also the ASCII case variant of a column name, of a table
-//     name and of every name the dialect writes as an INDEX name (R25.10 for
-//     the plain / unique index; R26.5 adds the unique constraint and the
-//     column-level `.unique()`). GUARDED across tables, per dialect and
-//     schema: the same index name on two tables and the same table name twice
-//     (the exact name on both dialects, the ASCII case variant on SQLite).
+//     duplicate SQL column name — on SQLite compared by the full name (with
+//     the ASCII fold below where it applies). ON SQLITE ONLY, also the ASCII
+//     case variant of a column name, of a table name and of every name the
+//     dialect writes as an INDEX name (R25.10 for the plain / unique index;
+//     R26.5 adds the unique constraint and the column-level `.unique()`).
+//     GUARDED across tables, per dialect and schema: the same index name on
+//     two tables and the same table name twice. GUARDED (Round 26, part 3 /
+//     R26.8): on the POSTGRESQL side EVERY compared name above — namespaces
+//     C and I, the index-name census, the SQL column names, the table-name
+//     census — is filed under `pgIdentifier`, the first 63 UTF-8 bytes never
+//     splitting a multi-byte character. PostgreSQL §4.1.1: "The system uses
+//     no more than `NAMEDATALEN`-1 bytes of an identifier; longer names can
+//     be written in commands, but they will be truncated. By default,
+//     `NAMEDATALEN` is 64 so the maximum identifier length is 63 bytes."
+//     GUARDED (Round 26, part 3 / R26.9): an index name equal to a TABLE
+//     name, in the index-name census — exact after `pgIdentifier` on
+//     PostgreSQL, the ASCII fold on SQLite.
 //     NOT GUARDED:
 //       (a) a name equal to what drizzle-kit DERIVES for an unnamed index
 //           (`<table>_<cols>_index`): an unnamed index beside an explicit one
@@ -3849,10 +3885,13 @@ function rlsEnabled(
 //       (d) a single unnamed CHECK (not type-legal) makes `checkKeys` throw a
 //           TypeError out of `comparePair`, so two unnamed CHECKs are never
 //           reported.
-//       (e) an index name equal to a NON-INDEX relation — a table, a view, a
-//           matview, a sequence, an enum type — and view / enum / sequence /
-//           schema / role names generally: the census walks `Table` objects
-//           and compares index names among themselves. SQLite run: `CREATE
+//       (e) an index name equal to a NON-INDEX relation OTHER than a table —
+//           a view, a matview, a sequence, an enum type — and view / enum /
+//           sequence / schema / role names generally: the census walks
+//           `Table` objects, so TABLE names joined the index namespace in
+//           Round 26, part 3 / R26.9 (GUARDED above), while views,
+//           materialized views, sequences, enum types, schemas and roles are
+//           NOT guarded and are outside this slice. SQLite run: `CREATE
 //           TABLE files (a text); CREATE INDEX files ON files(a)` -> `there is
 //           already a table named files`, the same for a table `Files` beside
 //           an index `files` (Round 25 part 4). drizzle-kit's loader exits 1 on
@@ -4994,9 +5033,10 @@ function liveForeignTargetOffenders(
 function liveDuplicateTableNameOffenders(
   tables: Iterable<unknown> = collectSchemaTables()
 ): string[] {
-  // The key's name component is the name the ENGINE compares (the exact text
-  // on pg, the ASCII fold on SQLite — R25.10); the spellings written under one
-  // key are kept apart, so an offender names them AS WRITTEN (`Files,files`).
+  // The key's name component is the name the ENGINE compares (the stored
+  // 63-byte name on pg — R26.8; the ASCII fold on SQLite — R25.10); the
+  // spellings written under one key are kept apart, so an offender names them
+  // AS WRITTEN (`Files,files`).
   const spellings = new Map<string, { dialect: string; names: Set<string> }>();
   const dups = new Set<string>();
   for (const t of new Set(tables)) {
@@ -5057,6 +5097,16 @@ function liveDuplicateTableNameOffenders(
  * table whose config cannot be read is an offender too (fail closed, as
  * `liveForeignTargetOffenders` does).
  *
+ * Round 26, part 3 / R26.9: every TABLE name is also a member of this same
+ * namespace, filed under the same key as the index names (exact after
+ * `pgIdentifier` on PostgreSQL; the ASCII fold on SQLite). An index is a
+ * relation on PostgreSQL, so its name must differ from every relation of the
+ * schema, tables included; on SQLite an index name must differ from every
+ * table name, ignoring ASCII case. An index name that hits a table name is
+ * therefore an offender naming that table, even when the index sits on the
+ * very table bearing the name. Views, materialized views, sequences, enum
+ * types, schemas and roles are NOT members — outside this slice (D29 (e)).
+ *
  * Returns one `<dialect>.<name> -> <table>[, <table>]` per duplicated name
  * (the default pg schema prints as the bare name, the tables are sorted, the
  * empty name prints `<empty>`), the whole list sorted; the live census
@@ -5071,6 +5121,11 @@ function liveDuplicateIndexNameOffenders(
   // The spellings written under each key — `Foo` and `foo` under one SQLite
   // name (R25.10), so an offender names them AS WRITTEN.
   const spellings = new Map<string, Set<string>>();
+  // R26.9: the TABLE objects (and spellings) filed under each key — a table
+  // name is a member of the index namespace, so an index name equal to a
+  // table name is an offender even on its own table.
+  const relationObjects = new Map<string, Set<unknown>>();
+  const relationSpellings = new Map<string, Set<string>>();
   for (const t of new Set(tables)) {
     const dialect = safeIs(t, PgTable)
       ? 'pg'
@@ -5078,6 +5133,22 @@ function liveDuplicateIndexNameOffenders(
         ? 'sqlite'
         : null;
     if (dialect === null) continue;
+    {
+      const schema =
+        dialect === 'pg'
+          ? String((t as any)[(Table as any).Symbol.Schema] ?? 'public')
+          : '';
+      const tableName = getTableName(t as any);
+      const key = frameParts(
+        dialect,
+        schema,
+        duplicateKey(tableName, true, dialect)
+      );
+      if (!relationObjects.has(key)) relationObjects.set(key, new Set());
+      if (!relationSpellings.has(key)) relationSpellings.set(key, new Set());
+      relationObjects.get(key)!.add(t);
+      relationSpellings.get(key)!.add(tableName);
+    }
     let cfg: any;
     try {
       // One call per branch: the two readers are generic and cannot be called
@@ -5098,9 +5169,9 @@ function liveDuplicateIndexNameOffenders(
         : '';
     for (const m of tableMembers(cfg, dialect)) {
       if (m.name === undefined || !inNamespace(m, 'I')) continue;
-      // The name the ENGINE compares: exact on pg; on SQLite the ASCII fold
-      // of every name the dialect writes as an index name (R25.10; Round 26
-      // part 2 / R26.5).
+      // The name the ENGINE compares: the stored 63-byte name on pg (R26.8);
+      // on SQLite the ASCII fold of every name the dialect writes as an
+      // index name (R25.10; Round 26 part 2 / R26.5).
       const key = frameParts(
         dialect,
         schema,
@@ -5113,11 +5184,20 @@ function liveDuplicateIndexNameOffenders(
     }
   }
   for (const [key, objects] of users) {
-    if (objects.size < 2) continue;
+    const relations = relationObjects.get(key);
+    const hitsTable = relations !== undefined && relations.size > 0;
+    if (objects.size < 2 && !hitsTable) continue;
     const [dialect, schema] = unframeParts(key);
-    const name = [...spellings.get(key)!].sort().map(printedName).join(',');
+    const allSpellings = new Set([
+      ...spellings.get(key)!,
+      ...(relationSpellings.get(key) ?? []),
+    ]);
+    const name = [...allSpellings].sort().map(printedName).join(',');
     const owners = [
-      ...new Set([...objects].map((o) => getTableName(o as any))),
+      ...new Set([
+        ...[...objects].map((o) => getTableName(o as any)),
+        ...[...(relations ?? [])].map((o) => getTableName(o as any)),
+      ]),
     ].sort();
     const label =
       schema === '' || schema === 'public'
@@ -19647,5 +19727,483 @@ describe('schema dialect parity round-26 SQLite index names as drizzle-kit emits
     expect(liveForeignTargetOffenders()).toEqual([]);
     expect(liveAppGeneratorBehaviourOffenders()).toEqual([]);
     expect(liveNullsOrderingOffenders()).toHaveLength(32);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 26, part 3 — a name is what PostgreSQL stores (R26.8: at most 63
+// bytes) and an index name must not be a table name (R26.9). The unit rule is
+// `pgIdentifier` above; every compared name on the PostgreSQL side is filed
+// under it through `duplicateKey` (namespaces C and I, the index-name census,
+// the SQL column names, the table-name census). SQLite keeps comparing full
+// names, with its ASCII fold where Part 2's membership table says so.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity round-26 PostgreSQL identifier limit (#192)', () => {
+  type Dialect = 'pg' | 'sqlite';
+  const T = 'r26_pglen';
+  const A63 = 'a'.repeat(63);
+  /** sol's exact counterexample pair: the same first 63 bytes, then x / y. */
+  const X = `${A63}x`;
+  const Y = `${A63}y`;
+  /** 62 ASCII bytes + `é` (2 bytes) + x / y: both cut to the 62 ASCII bytes. */
+  const MBX = `${'a'.repeat(62)}éx`;
+  const MBY = `${'a'.repeat(62)}éy`;
+  /** Differ at byte 63 — inside the stored name, so they stay two names. */
+  const DIFF1 = `${'a'.repeat(62)}x${'z'.repeat(10)}`;
+  const DIFF2 = `${'a'.repeat(62)}y${'z'.repeat(10)}`;
+  const readConfig = (dialect: Dialect, table: any): any =>
+    dialect === 'pg' ? pgTableConfig(table) : sqliteTableConfig(table);
+  const clean = (dialect: Dialect): any =>
+    dialect === 'pg'
+      ? pgTable(T, { a: pgText('a'), b: pgText('b') })
+      : sqliteTable(T, { a: sqliteText('a'), b: sqliteText('b') });
+  /** A `T` table of one dialect with two indexes named `n1` / `n2`. */
+  const withIndexes = (dialect: Dialect, n1: string, n2: string): any =>
+    dialect === 'pg'
+      ? pgTable(T, { a: pgText('a'), b: pgText('b') }, (t) => [
+          pgIndex(n1).on(t.a),
+          pgIndex(n2).on(t.b),
+        ])
+      : sqliteTable(T, { a: sqliteText('a'), b: sqliteText('b') }, (t) => [
+          sqliteIndex(n1).on(t.a),
+          sqliteIndex(n2).on(t.b),
+        ]);
+  const compare = (pg: any, lite: any): Drift[] => {
+    renderFailures.length = 0;
+    return comparePair(
+      T,
+      pgTableConfig(pg),
+      sqliteTableConfig(lite),
+      undefined,
+      pg,
+      lite
+    );
+  };
+  const printed = (): string[] =>
+    renderFailures.map((f) => `${f.table}.${f.surface}:${f.reason}`);
+
+  it('R26.8: `pgIdentifier` — the first 63 UTF-8 BYTES, never splitting a multi-byte character (hand-computed)', () => {
+    const rows: ReadonlyArray<[string, string, string]> = [
+      ['empty', '', ''],
+      ['short name unchanged', 'abc', 'abc'],
+      ['63 ASCII bytes unchanged', 'a'.repeat(63), 'a'.repeat(63)],
+      ['64 ASCII bytes cut to 63', 'a'.repeat(64), 'a'.repeat(63)],
+      [
+        '62 ASCII + é(2 bytes) + x: the cut is before é',
+        `${'a'.repeat(62)}éx`,
+        'a'.repeat(62),
+      ],
+      [
+        'the same with y: the two COLLIDE',
+        `${'a'.repeat(62)}éy`,
+        'a'.repeat(62),
+      ],
+      [
+        '31 é (62 bytes) + a + 20 more bytes cut to 63 bytes',
+        `${'é'.repeat(31)}a${'b'.repeat(20)}`,
+        `${'é'.repeat(31)}a`,
+      ],
+      [
+        '21 € (3 bytes each = 63 bytes) unchanged',
+        '€'.repeat(21),
+        '€'.repeat(21),
+      ],
+      ['22 € cut to 21', '€'.repeat(22), '€'.repeat(21)],
+    ];
+    for (const [label, input, expected] of rows) {
+      expect(pgIdentifier(input), label).toBe(expected);
+    }
+    // The byte counts behind the rows above, stated plainly.
+    const bytes = (s: string): number => new TextEncoder().encode(s).length;
+    expect(bytes('é')).toBe(2);
+    expect(bytes('€')).toBe(3);
+    expect(bytes(pgIdentifier(`${'é'.repeat(31)}a${'b'.repeat(20)}`))).toBe(63);
+    expect(pgIdentifier(MBX)).toBe(pgIdentifier(MBY));
+    // Differing INSIDE the first 63 bytes stays two names.
+    expect(pgIdentifier(DIFF1)).not.toBe(pgIdentifier(DIFF2));
+  });
+
+  it('R26.8: two index names with the same first 63 bytes on ONE table are a duplicate on PostgreSQL (both full spellings NAMED) and nothing on SQLite — sol’s counterexample, a multi-byte case, and the differ-inside negative', () => {
+    // label | n1 | n2 | pg indexes | sqlite indexes
+    const rows: ReadonlyArray<[string, string, string, string[], string[]]> = [
+      ["sol: 'a'×63 + x / y", X, Y, [X, Y], []],
+      ['multi-byte: 62 ASCII + é + x / y', MBX, MBY, [MBX, MBY], []],
+      ['differ inside the first 63 bytes', DIFF1, DIFF2, [], []],
+    ];
+    for (const [label, n1, n2, pgExpected, liteExpected] of rows) {
+      for (const dialect of ['pg', 'sqlite'] as const) {
+        const expected = dialect === 'pg' ? pgExpected : liteExpected;
+        expect(
+          duplicateMemberNames(
+            readConfig(dialect, withIndexes(dialect, n1, n2)),
+            dialect
+          ).indexes,
+          `${label} (${dialect})`
+        ).toEqual(expected);
+      }
+    }
+    // NAMED through the comparator, and REJECTED: sol's pair on the pg side
+    // alone (clean sqlite counterpart) is one NAMED failure and no drift;
+    // the same declarations on SQLite alone give nothing from this rule.
+    const drifts = compare(withIndexes('pg', X, Y), clean('sqlite'));
+    expect(printed()).toEqual([`${T}.indexes:duplicate-index-name:${X},${Y}`]);
+    expect(drifts).toEqual([]);
+    compare(clean('pg'), withIndexes('sqlite', X, Y));
+    expect(printed()).toEqual([]);
+  });
+
+  it('R26.8: a CHECK and a foreign key with the same first 63 bytes are one constraint name on PostgreSQL and two on SQLite', () => {
+    const rows: ReadonlyArray<[string, string, string, string[], string[]]> = [
+      ['CHECK + FK, same first 63 bytes', X, Y, [X, Y], []],
+      ['CHECK + FK, differ inside', DIFF1, DIFF2, [], []],
+    ];
+    const target = {
+      pg: pgTable('r26_pglen_tgt', { id: pgText('id') }),
+      sqlite: sqliteTable('r26_pglen_tgt', { id: sqliteText('id') }),
+    };
+    const withCheckFk = (dialect: Dialect, ck: string, fk: string): any =>
+      dialect === 'pg'
+        ? pgTable(T, { a: pgText('a'), tid: pgText('t_id') }, (t) => [
+            pgCheck(ck, sql`${t.a} <> ''`),
+            pgForeignKey({
+              columns: [t.tid],
+              foreignColumns: [target.pg.id],
+              name: fk,
+            }),
+          ])
+        : sqliteTable(
+            T,
+            { a: sqliteText('a'), tid: sqliteText('t_id') },
+            (t) => [
+              sqliteCheck(ck, sql`${t.a} <> ''`),
+              sqliteForeignKey({
+                columns: [t.tid],
+                foreignColumns: [target.sqlite.id],
+                name: fk,
+              }),
+            ]
+          );
+    for (const [label, ck, fk, pgExpected, liteExpected] of rows) {
+      for (const dialect of ['pg', 'sqlite'] as const) {
+        const expected = dialect === 'pg' ? pgExpected : liteExpected;
+        const dups = duplicateMemberNames(
+          readConfig(dialect, withCheckFk(dialect, ck, fk)),
+          dialect
+        );
+        expect(dups.constraints, `${label} (${dialect})`).toEqual(expected);
+        expect(dups.indexes, `${label} (${dialect})`).toEqual([]);
+      }
+    }
+    // NAMED through the comparator on the pg side only.
+    compare(withCheckFk('pg', X, Y), withCheckFk('sqlite', X, Y));
+    expect(printed()).toEqual([
+      `${T}.constraints:duplicate-constraint-name:${X},${Y}`,
+    ]);
+  });
+
+  it('R26.8: two SQL column names with the same first 63 bytes are a duplicate on PostgreSQL and nothing on SQLite', () => {
+    // label | c1 | c2 | pg | sqlite
+    const rows: ReadonlyArray<[string, string, string, string[], string[]]> = [
+      ['same first 63 bytes', X, Y, [X, Y], []],
+      ['multi-byte collision', MBX, MBY, [MBX, MBY], []],
+      ['differ inside the first 63 bytes', DIFF1, DIFF2, [], []],
+    ];
+    const withColumns = (dialect: Dialect, c1: string, c2: string): any =>
+      dialect === 'pg'
+        ? pgTable(T, { c1: pgText(c1), c2: pgText(c2) })
+        : sqliteTable(T, { c1: sqliteText(c1), c2: sqliteText(c2) });
+    for (const [label, c1, c2, pgExpected, liteExpected] of rows) {
+      for (const dialect of ['pg', 'sqlite'] as const) {
+        const expected = dialect === 'pg' ? pgExpected : liteExpected;
+        expect(
+          duplicateColumnNames(
+            readConfig(dialect, withColumns(dialect, c1, c2)).columns,
+            dialect
+          ),
+          `${label} (${dialect})`
+        ).toEqual(expected);
+      }
+    }
+    // NAMED through the comparator, and REJECTED (no column map is built).
+    const drifts = compare(withColumns('pg', X, Y), clean('sqlite'));
+    expect(printed()).toEqual([`${T}.columns:duplicate-column-name:${X},${Y}`]);
+    expect(drifts).toEqual([]);
+    compare(clean('pg'), withColumns('sqlite', X, Y));
+    expect(printed()).toEqual([]);
+  });
+
+  it('R26.8: the CENSUSES file names under `pgIdentifier` — the same two index names on TWO tables, and two TABLES sharing their first 63 bytes, are offenders on PostgreSQL and nothing on SQLite', () => {
+    // label | n1 | n2 | pg offenders | sqlite offenders
+    const idxRows: ReadonlyArray<[string, string, string, string[]]> = [
+      ['index names, two tables', X, Y, [`pg.${X},${Y} -> ${T}_a, ${T}_b`]],
+      [
+        'multi-byte index names, two tables',
+        MBX,
+        MBY,
+        [`pg.${MBX},${MBY} -> ${T}_a, ${T}_b`],
+      ],
+    ];
+    const oneIndex = (dialect: Dialect, table: string, name: string): any =>
+      dialect === 'pg'
+        ? pgTable(table, { a: pgText('a') }, (t) => [pgIndex(name).on(t.a)])
+        : sqliteTable(table, { a: sqliteText('a') }, (t) => [
+            sqliteIndex(name).on(t.a),
+          ]);
+    for (const [label, n1, n2, pgExpected] of idxRows) {
+      expect(
+        liveDuplicateIndexNameOffenders([
+          oneIndex('pg', `${T}_a`, n1),
+          oneIndex('pg', `${T}_b`, n2),
+        ]),
+        `${label} (pg)`
+      ).toEqual(pgExpected);
+      expect(
+        liveDuplicateIndexNameOffenders([
+          oneIndex('sqlite', `${T}_a`, n1),
+          oneIndex('sqlite', `${T}_b`, n2),
+        ]),
+        `${label} (sqlite)`
+      ).toEqual([]);
+    }
+    // Differ inside the first 63 bytes: nothing, on either dialect.
+    expect(
+      liveDuplicateIndexNameOffenders([
+        oneIndex('pg', `${T}_a`, DIFF1),
+        oneIndex('pg', `${T}_b`, DIFF2),
+      ])
+    ).toEqual([]);
+    // Two TABLES whose names share their first 63 bytes (table-name census).
+    const named = (dialect: Dialect, name: string): any =>
+      dialect === 'pg'
+        ? pgTable(name, { a: pgText('a') })
+        : sqliteTable(name, { a: sqliteText('a') });
+    expect(
+      liveDuplicateTableNameOffenders([named('pg', X), named('pg', Y)])
+    ).toEqual([`pg.${X},${Y}`]);
+    expect(
+      liveDuplicateTableNameOffenders([named('sqlite', X), named('sqlite', Y)])
+    ).toEqual([]);
+    expect(
+      liveDuplicateTableNameOffenders([
+        named('pg', `${'a'.repeat(62)}éx`),
+        named('pg', `${'a'.repeat(62)}éy`),
+      ])
+    ).toEqual([`pg.${MBX},${MBY}`]);
+    expect(
+      liveDuplicateTableNameOffenders([named('pg', DIFF1), named('pg', DIFF2)])
+    ).toEqual([]);
+  });
+
+  it('R26.8: LIVE — no live name is longer than 63 bytes and none collides after truncation; 41 drift lines, 0 named failures, every census list empty', () => {
+    const bytes = (s: string): number => new TextEncoder().encode(s).length;
+    const longNames: string[] = [];
+    const memberOffenders: string[] = [];
+    const columnOffenders: string[] = [];
+    for (const t of collectSchemaTables()) {
+      const dialect = safeIs(t, PgTable)
+        ? 'pg'
+        : safeIs(t, SQLiteTable)
+          ? 'sqlite'
+          : null;
+      if (dialect === null) continue;
+      const cfg: any =
+        dialect === 'pg'
+          ? pgTableConfig(t as any)
+          : sqliteTableConfig(t as any);
+      const tableName = getTableName(t as any);
+      const names: Array<[string, string]> = [['table', tableName]];
+      for (const c of cfg.columns ?? []) names.push(['column', c.name]);
+      for (const m of tableMembers(cfg, dialect)) {
+        if (m.name !== undefined) names.push([m.kind, m.name]);
+      }
+      for (const [kind, n] of names) {
+        if (typeof n === 'string' && bytes(n) > 63) {
+          longNames.push(`${dialect}.${tableName}.${kind}:${n}`);
+        }
+      }
+      const dups = duplicateMemberNames(cfg, dialect);
+      if (
+        dups.constraints.length + dups.indexes.length + dups.unnamed.length >
+        0
+      ) {
+        memberOffenders.push(`${dialect}.${tableName}:${JSON.stringify(dups)}`);
+      }
+      const colDups = duplicateColumnNames(cfg.columns, dialect);
+      if (colDups.length > 0) {
+        columnOffenders.push(`${dialect}.${tableName}:${colDups.join(',')}`);
+      }
+    }
+    // No live name exceeds 63 bytes on either dialect, so none can collide
+    // after truncation; the censuses below prove the same from the guards.
+    expect(longNames).toEqual([]);
+    expect(memberOffenders).toEqual([]);
+    expect(columnOffenders).toEqual([]);
+    expect(liveDuplicateTableNameOffenders()).toEqual([]);
+    expect(liveDuplicateIndexNameOffenders()).toEqual([]);
+    expect(collectRealDrifts()).toHaveLength(41);
+    expect(renderFailures).toEqual([]);
+  });
+});
+
+describe('schema dialect parity round-26 index names equal to table names (#192)', () => {
+  type Dialect = 'pg' | 'sqlite';
+  const printed = (): string[] =>
+    renderFailures.map((f) => `${f.table}.${f.surface}:${f.reason}`);
+  const compare = (table: string, pg: any, lite: any): Drift[] => {
+    renderFailures.length = 0;
+    return comparePair(
+      table,
+      pgTableConfig(pg),
+      sqliteTableConfig(lite),
+      undefined,
+      pg,
+      lite
+    );
+  };
+
+  it('R26.9: sol’s exact counterexample — an index named `files` on an existing column, added to BOTH `files` declarations: the index identities compare EQUAL (no drift, no NAMED failure) and the census reports it on BOTH dialects, naming the table', () => {
+    const pgFiles = pgTable('files', { a: pgText('a') }, (t) => [
+      pgIndex('files').on(t.a),
+    ]);
+    const liteFiles = sqliteTable('files', { a: sqliteText('a') }, (t) => [
+      sqliteIndex('files').on(t.a),
+    ]);
+    // The identities are the same on both sides, and the per-table guard
+    // does not fire: an index named as its own table is a CENSUS offender,
+    // not a per-table duplicate.
+    expect(compare('files', pgFiles, liteFiles)).toEqual([]);
+    expect(printed()).toEqual([]);
+    expect(liveDuplicateIndexNameOffenders([pgFiles])).toEqual([
+      'pg.files -> files',
+    ]);
+    expect(liveDuplicateIndexNameOffenders([liteFiles])).toEqual([
+      'sqlite.files -> files',
+    ]);
+    expect(liveDuplicateIndexNameOffenders([pgFiles, liteFiles])).toEqual([
+      'pg.files -> files',
+      'sqlite.files -> files',
+    ]);
+  });
+
+  it('R26.9: table-driven — SQLite folds the table name (index `Files`, a table-level `unique(Files)`, a column `.unique(Files)` beside table `files` are all reported; the same on PostgreSQL are not), an exact index named `files` on ANOTHER table is reported on both, a truncated index name hitting a table name is reported on PostgreSQL only, and an index named like no table gives nothing', () => {
+    const A63 = 'a'.repeat(63);
+    const X = `${A63}x`;
+    const Y = `${A63}y`;
+    const files = (dialect: Dialect): any =>
+      dialect === 'pg'
+        ? pgTable('files', { a: pgText('a') })
+        : sqliteTable('files', { a: sqliteText('a') });
+    const other = (dialect: Dialect, extra: (t: any) => any[]): any =>
+      dialect === 'pg'
+        ? pgTable('r26_other', { a: pgText('a') }, extra)
+        : sqliteTable('r26_other', { a: sqliteText('a') }, extra);
+    // label | build(dialect) -> the tables | pg | sqlite
+    const rows: ReadonlyArray<
+      [string, (dialect: Dialect) => any[], string[], string[]]
+    > = [
+      [
+        'index(Files) on another table beside table files',
+        (d) => [
+          files(d),
+          other(d, (t) =>
+            d === 'pg'
+              ? [pgIndex('Files').on(t.a)]
+              : [sqliteIndex('Files').on(t.a)]
+          ),
+        ],
+        [],
+        ['sqlite.Files,files -> files, r26_other'],
+      ],
+      [
+        "table-level unique('Files') on another table beside table files",
+        (d) => [
+          files(d),
+          other(d, (t) =>
+            d === 'pg'
+              ? [pgUnique('Files').on(t.a)]
+              : [sqliteUnique('Files').on(t.a)]
+          ),
+        ],
+        [],
+        ['sqlite.Files,files -> files, r26_other'],
+      ],
+      [
+        "column .unique('Files') on another table beside table files",
+        (d) => [
+          files(d),
+          d === 'pg'
+            ? pgTable('r26_other', { a: pgText('a').unique('Files') })
+            : sqliteTable('r26_other', { a: sqliteText('a').unique('Files') }),
+        ],
+        [],
+        ['sqlite.Files,files -> files, r26_other'],
+      ],
+      [
+        'index(files) exact, on ANOTHER table',
+        (d) => [
+          files(d),
+          other(d, (t) =>
+            d === 'pg'
+              ? [pgIndex('files').on(t.a)]
+              : [sqliteIndex('files').on(t.a)]
+          ),
+        ],
+        ['pg.files -> files, r26_other'],
+        ['sqlite.files -> files, r26_other'],
+      ],
+      [
+        'index(files_idx) on the files table itself (no table name hit)',
+        (d) => [
+          d === 'pg'
+            ? pgTable('files', { a: pgText('a') }, (t) => [
+                pgIndex('files_idx').on(t.a),
+              ])
+            : sqliteTable('files', { a: sqliteText('a') }, (t) => [
+                sqliteIndex('files_idx').on(t.a),
+              ]),
+        ],
+        [],
+        [],
+      ],
+      [
+        'a 64-byte index name whose first 63 bytes are a TABLE name (truncation)',
+        (d) => [
+          d === 'pg'
+            ? pgTable(Y, { a: pgText('a') })
+            : sqliteTable(Y, { a: sqliteText('a') }),
+          other(d, (t) =>
+            d === 'pg' ? [pgIndex(X).on(t.a)] : [sqliteIndex(X).on(t.a)]
+          ),
+        ],
+        [`pg.${X},${Y} -> ${Y}, r26_other`],
+        [],
+      ],
+    ];
+    for (const [label, build, pgExpected, liteExpected] of rows) {
+      expect(
+        liveDuplicateIndexNameOffenders(build('pg')),
+        `${label} (pg)`
+      ).toEqual(pgExpected);
+      expect(
+        liveDuplicateIndexNameOffenders(build('sqlite')),
+        `${label} (sqlite)`
+      ).toEqual(liteExpected);
+    }
+  });
+
+  it('R26.9: LIVE — no live index (plain, unique, unique-constraint or column `.unique()`) is named as a table on either dialect', () => {
+    expect(liveDuplicateIndexNameOffenders()).toEqual([]);
+    // The positive control in the same test, so a broken census fails it:
+    // a duplicated index name across two tables is still an offender.
+    const liteIndexed = (table: string, name: string): any =>
+      sqliteTable(table, { a: sqliteText('a') }, (t) => [
+        sqliteIndex(name).on(t.a),
+      ]);
+    expect(
+      liveDuplicateIndexNameOffenders([
+        liteIndexed('r26_idx_a', 'dup'),
+        liteIndexed('r26_idx_b', 'dup'),
+      ])
+    ).toEqual(['sqlite.dup -> r26_idx_a, r26_idx_b']);
   });
 });

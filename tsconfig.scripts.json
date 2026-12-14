@@ -14,7 +14,8 @@
     "scripts/perf/**/*",
     "tests/openapi/**/*",
     "tests/scripts/perf/**/*",
-    "tests/db/schema-dialect-parity.test.ts"
+    "tests/db/schema-dialect-parity.test.ts",
+    "scripts/ops/post-restore.ts"
   ],
   "exclude": ["node_modules", "dist"]
 }

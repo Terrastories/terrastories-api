@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { loadConfig, getConfig } from '../src/shared/config/index.js';
@@ -7,6 +8,33 @@ import type { AppConfig, Environment } from '../src/shared/config/types.js';
 
 describe('Configuration System', () => {
   const originalEnv = process.env;
+  // Every variable either dotenv version reads options from, plus
+  // DOTENV_KEY. Cleared so a value inherited from the host environment
+  // cannot make a fixture pass (or fail) without its files loading.
+  const dotenvOptionKeys = [
+    'DOTENV_KEY',
+    'DOTENV_CONFIG_DOTENV_KEY',
+    'DOTENV_ENCODING',
+    'DOTENV_CONFIG_ENCODING',
+    'DOTENV_PATH',
+    'DOTENV_CONFIG_PATH',
+    'DOTENV_QUIET',
+    'DOTENV_CONFIG_QUIET',
+    'DOTENV_DEBUG',
+    'DOTENV_CONFIG_DEBUG',
+    'DOTENV_OVERRIDE',
+    'DOTENV_CONFIG_OVERRIDE',
+    'DOTENV_FAST',
+    'DOTENV_CONFIG_FAST',
+  ] as const;
+
+  function clearDotenvEnvOptions(): void {
+    for (const key of dotenvOptionKeys) delete process.env[key];
+    // Sweep anything else dotenv-shaped a loaded file may have injected.
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith('DOTENV_')) delete process.env[key];
+    }
+  }
 
   beforeEach(() => {
     // Reset process.env before each test and clear any loaded config
@@ -21,9 +49,11 @@ describe('Configuration System', () => {
     process.env.SESSION_SECRET =
       'test-session-secret-at-least-32-characters-long';
     delete process.env.LOG_LEVEL;
+    clearDotenvEnvOptions();
   });
 
   afterEach(() => {
+    clearDotenvEnvOptions();
     // Restore original environment
     process.env = originalEnv;
   });
@@ -205,14 +235,251 @@ describe('Configuration System', () => {
       const previousCwd = process.cwd();
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));
       try {
-        fs.writeFileSync(path.join(tempDir, '.env'), 'PORT=3100\n');
-        fs.writeFileSync(path.join(tempDir, '.env.development'), 'PORT=3200\n');
+        fs.writeFileSync(
+          path.join(tempDir, '.env'),
+          'PORT=3100\nHOST=127.0.0.1\n'
+        );
+        fs.writeFileSync(
+          path.join(tempDir, '.env.development'),
+          'PORT=3200\nLOG_LEVEL=warn\n'
+        );
         process.env.PORT = '3300';
         process.chdir(tempDir);
 
         const config = loadConfig(true, false);
 
         expect(config.server.port).toBe(3300);
+        // Both files still loaded: LOG_LEVEL is unique to
+        // .env.development and HOST is unique to .env — neither
+        // assertion can pass with nothing loaded.
+        expect(config.logging.level).toBe('warn');
+        expect(config.server.host).toBe('127.0.0.1');
+      } finally {
+        process.chdir(previousCwd);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('never calls dotenv.config or dotenv.configDotenv', () => {
+      const previousCwd = process.cwd();
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));
+      try {
+        fs.writeFileSync(
+          path.join(tempDir, '.env'),
+          'PORT=3100\nHOST=127.0.0.1\n'
+        );
+        fs.writeFileSync(
+          path.join(tempDir, '.env.development'),
+          'PORT=3200\nLOG_LEVEL=warn\n'
+        );
+        process.chdir(tempDir);
+
+        // The config loader requires dotenv through createRequire,
+        // so spy on that same required module object.
+        const dotenvModule = createRequire(import.meta.url)(
+          'dotenv'
+        ) as typeof import('dotenv');
+        const configSpy = vi.spyOn(dotenvModule, 'config');
+        const configDotenvSpy = vi.spyOn(dotenvModule, 'configDotenv');
+        try {
+          const config = loadConfig(true, false);
+
+          expect(configSpy).not.toHaveBeenCalled();
+          expect(configDotenvSpy).not.toHaveBeenCalled();
+          // Both files still loaded via parse + read:
+          // LOG_LEVEL is unique to .env.development, HOST to .env.
+          expect(config.logging.level).toBe('warn');
+          expect(config.server.host).toBe('127.0.0.1');
+        } finally {
+          configSpy.mockRestore();
+          configDotenvSpy.mockRestore();
+        }
+      } finally {
+        process.chdir(previousCwd);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('ignores dotenv control keys injected by a file', () => {
+      const previousCwd = process.cwd();
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));
+      try {
+        fs.writeFileSync(
+          path.join(tempDir, '.env'),
+          'PORT=3100\nHOST=127.0.0.1\n'
+        );
+        fs.writeFileSync(
+          path.join(tempDir, '.env.development'),
+          [
+            'DOTENV_CONFIG_DEBUG=true',
+            'DOTENV_CONFIG_QUIET=false',
+            'DOTENV_OVERRIDE=true',
+            'DOTENV_CONFIG_PATH=nowhere',
+            'DOTENV_CONFIG_ENCODING=nope',
+            'PORT=3200',
+            'LOG_LEVEL=warn',
+            '',
+          ].join('\n')
+        );
+        process.env.PORT = '3300';
+        process.chdir(tempDir);
+
+        const logged: string[] = [];
+        const record = (...args: unknown[]): void => {
+          logged.push(args.map((arg) => String(arg)).join(' '));
+        };
+        const consoleSpies = [
+          vi.spyOn(console, 'log').mockImplementation(record),
+          vi.spyOn(console, 'warn').mockImplementation(record),
+          vi.spyOn(console, 'error').mockImplementation(record),
+          vi.spyOn(console, 'info').mockImplementation(record),
+        ];
+        try {
+          const config = loadConfig(true, false);
+
+          // Runtime wins, and both files still loaded:
+          // LOG_LEVEL is unique to .env.development, HOST to .env.
+          expect(config.server.port).toBe(3300);
+          expect(config.logging.level).toBe('warn');
+          expect(config.server.host).toBe('127.0.0.1');
+        } finally {
+          for (const spy of consoleSpies) spy.mockRestore();
+        }
+
+        // Nothing logged despite the injected debug/quiet keys.
+        expect(logged).toEqual([]);
+        // No DOTENV_* key from the file reached process.env.
+        expect(
+          Object.keys(process.env).filter((key) => key.startsWith('DOTENV_'))
+        ).toEqual([]);
+        for (const key of [
+          'DOTENV_CONFIG_DEBUG',
+          'DOTENV_CONFIG_QUIET',
+          'DOTENV_OVERRIDE',
+          'DOTENV_CONFIG_PATH',
+          'DOTENV_CONFIG_ENCODING',
+        ]) {
+          expect(process.env[key]).toBeUndefined();
+        }
+      } finally {
+        process.chdir(previousCwd);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('ignores runtime dotenv control keys and leaves them unchanged', () => {
+      const previousCwd = process.cwd();
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));
+      try {
+        fs.writeFileSync(
+          path.join(tempDir, '.env'),
+          'PORT=3100\nHOST=127.0.0.1\n'
+        );
+        fs.writeFileSync(
+          path.join(tempDir, '.env.development'),
+          'PORT=3200\nLOG_LEVEL=warn\nDOTENV_CONFIG_DEBUG=false\nDOTENV_KEY=file-key\n'
+        );
+        process.env.PORT = '3300';
+        const runtimeDotenvEnv = {
+          DOTENV_CONFIG_DEBUG: 'true',
+          DOTENV_CONFIG_QUIET: 'false',
+          DOTENV_OVERRIDE: 'true',
+          DOTENV_CONFIG_PATH: 'nowhere',
+          DOTENV_CONFIG_ENCODING: 'nope',
+          DOTENV_FAST: 'true',
+          DOTENV_KEY: 'runtime-key',
+        };
+        for (const [key, value] of Object.entries(runtimeDotenvEnv)) {
+          process.env[key] = value;
+        }
+        process.chdir(tempDir);
+
+        const config = loadConfig(true, false);
+
+        // Runtime wins, and both files still loaded:
+        // LOG_LEVEL is unique to .env.development, HOST to .env.
+        expect(config.server.port).toBe(3300);
+        expect(config.logging.level).toBe('warn');
+        expect(config.server.host).toBe('127.0.0.1');
+        // Runtime DOTENV_* values are unchanged (not cleared, not
+        // overwritten by the file's differing DOTENV_* values).
+        for (const [key, value] of Object.entries(runtimeDotenvEnv)) {
+          expect(process.env[key]).toBe(value);
+        }
+      } finally {
+        process.chdir(previousCwd);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('loads .env when the environment-specific file is missing', () => {
+      const previousCwd = process.cwd();
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));
+      try {
+        // No .env.development in this directory.
+        fs.writeFileSync(
+          path.join(tempDir, '.env'),
+          'HOST=127.0.0.1\nPORT=3100\n'
+        );
+        process.chdir(tempDir);
+
+        const config = loadConfig(true, false);
+
+        expect(config.server.host).toBe('127.0.0.1');
+        expect(config.server.port).toBe(3100);
+      } finally {
+        process.chdir(previousCwd);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('leaves an unset NODE_ENV unset when a later env file read throws', () => {
+      const previousCwd = process.cwd();
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));
+      try {
+        delete process.env.NODE_ENV;
+        // Runtime mode unset selects production; that file tries to switch
+        // on development mode, then reading .env (a directory) throws.
+        fs.writeFileSync(
+          path.join(tempDir, '.env.production'),
+          'NODE_ENV=development\n'
+        );
+        fs.mkdirSync(path.join(tempDir, '.env'));
+        process.chdir(tempDir);
+
+        expect(() => loadConfig(true, false)).toThrow();
+        expect(process.env.NODE_ENV).toBeUndefined();
+      } finally {
+        process.chdir(previousCwd);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should ignore DOTENV_KEY and a .env.vault file and load plaintext files', () => {
+      const previousCwd = process.cwd();
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));
+      try {
+        fs.writeFileSync(path.join(tempDir, '.env'), 'HOST=127.0.0.1\n');
+        fs.writeFileSync(
+          path.join(tempDir, '.env.development'),
+          'LOG_LEVEL=warn\n'
+        );
+        // The loader reads only the plaintext .env files and parses
+        // them directly, so DOTENV_KEY cannot divert it into the
+        // encrypted `<path>.vault` branch (which would fail to
+        // decrypt this content).
+        const vault = 'DOTENV_VAULT_DEVELOPMENT=not-real-ciphertext\n';
+        fs.writeFileSync(path.join(tempDir, '.env.vault'), vault);
+        fs.writeFileSync(path.join(tempDir, '.env.development.vault'), vault);
+        process.env.DOTENV_KEY = `dotenv://:${'0'.repeat(64)}@dotenvx.com/vault/.env.vault?environment=development`;
+        process.chdir(tempDir);
+
+        const config = loadConfig(true, false);
+
+        // Plaintext files loaded: LOG_LEVEL is unique to
+        // .env.development, HOST is unique to .env.
+        expect(config.logging.level).toBe('warn');
+        expect(config.server.host).toBe('127.0.0.1');
       } finally {
         process.chdir(previousCwd);
         fs.rmSync(tempDir, { recursive: true, force: true });

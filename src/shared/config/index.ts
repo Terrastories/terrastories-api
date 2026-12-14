@@ -47,9 +47,9 @@ function detectEnvironment(): Environment {
 /**
  * Returns a Node `require` function, or null outside Node.
  *
- * dotenv is loaded this way (at call time, with no import statement) so a
- * static import cannot pull the Node-only dotenv package (fs/path/os) into
- * the Cloudflare Workers bundle built from src/worker.ts.
+ * dotenv and node:fs are loaded this way (at call time, with no import
+ * statement) so a static import cannot pull the Node-only dotenv package
+ * (fs/path/os) into the Cloudflare Workers bundle built from src/worker.ts.
  */
 function getNodeRequire(): NodeJS.Require | null {
   if (
@@ -73,6 +73,23 @@ function getNodeRequire(): NodeJS.Require | null {
  * 2. Environment-specific .env.{environment} fills missing values
  * 3. Base .env fills any remaining missing values
  *
+ * This loader is a no-op outside Node (e.g. Cloudflare Workers): there is
+ * no filesystem to read and process.env is left untouched.
+ *
+ * Files are read and parsed directly instead of calling
+ * `dotenv.config()` / `dotenv.configDotenv()`: those entry points read
+ * their options from `DOTENV_*` variables in the environment — including
+ * values an earlier file injected into `process.env` — so pinning options
+ * on the call cannot fully isolate them (e.g. dotenv 17.2.2 re-reads
+ * `DOTENV_CONFIG_DEBUG` / `DOTENV_CONFIG_QUIET` from the target env after
+ * populating it). `dotenv.parse()` is pure by contrast: verified in
+ * dotenv 17.2.2 (`lib/main.js`) and 18.0.10 (`dist/index.cjs`) it reads
+ * nothing from `process.env`; 18's optional `fast` parse option is taken
+ * only from an explicit argument, omitted here so the default parser
+ * always runs. `DOTENV_*` keys found in a file are never copied into
+ * `process.env`, so they cannot steer loading. A missing file (`ENOENT`)
+ * is skipped; any other read error is thrown.
+ *
  * @param {Environment} environment - The target environment
  * @param {boolean} skipEnvFiles - Skip .env loading (useful for testing)
  */
@@ -84,26 +101,41 @@ function loadEnvironmentFile(
     return; // Skip loading .env files (useful for testing)
   }
 
-  // Outside Node (workerd) there is no dotenv and process.env is untouched.
+  // Outside Node (workerd) there is no filesystem and process.env is untouched.
   const nodeRequire = getNodeRequire();
   if (!nodeRequire) {
     return;
   }
   const dotenv = nodeRequire('dotenv') as typeof import('dotenv');
+  const fs = nodeRequire('node:fs') as typeof import('node:fs');
 
   // Explicit process.env values must win over dotenv files so CI/runtime
-  // configuration cannot be silently replaced by local development defaults.
+  // configuration cannot be silently replaced by local development defaults:
+  // a key is set only when still undefined, so the runtime wins first,
+  // then .env.{environment}, then .env.
   const runtimeEnvironment = process.env.NODE_ENV;
-  const envFile = `.env.${environment}`;
-  dotenv.config({ path: envFile });
-
-  // Base .env only fills values that remain unset after the environment-specific
-  // file, preserving precedence: process.env > .env.{environment} > .env.
-  dotenv.config();
-
-  // Runtime mode is an operator opt-in. Files may fill configuration defaults,
-  // but must not turn an unset NODE_ENV into development-tool authorization.
-  if (runtimeEnvironment === undefined) delete process.env.NODE_ENV;
+  try {
+    for (const envFile of [`.env.${environment}`, '.env']) {
+      let content: string;
+      try {
+        content = fs.readFileSync(envFile, 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+        throw error;
+      }
+      const parsed = dotenv.parse(content);
+      for (const [key, value] of Object.entries(parsed)) {
+        // dotenv control keys from a file never reach process.env.
+        if (key.startsWith('DOTENV_')) continue;
+        if (process.env[key] === undefined) process.env[key] = value;
+      }
+    }
+  } finally {
+    // Runtime mode is an operator opt-in. Files may fill configuration
+    // defaults, but must not turn an unset NODE_ENV into development-tool
+    // authorization, even when a later file read throws.
+    if (runtimeEnvironment === undefined) delete process.env.NODE_ENV;
+  }
 }
 
 /**

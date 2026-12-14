@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { loadConfig, getConfig } from '../src/shared/config/index.js';
 import type { AppConfig, Environment } from '../src/shared/config/types.js';
 
@@ -170,6 +173,50 @@ describe('Configuration System', () => {
       const config = loadConfig(true, false);
 
       expect(config.database.url).toBe('./runtime-explicit.db');
+    });
+
+    it('should load values from dotenv files with environment-specific precedence', () => {
+      const previousCwd = process.cwd();
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));
+      try {
+        fs.writeFileSync(
+          path.join(tempDir, '.env'),
+          'PORT=3100\nHOST=127.0.0.1\n'
+        );
+        fs.writeFileSync(
+          path.join(tempDir, '.env.development'),
+          'PORT=3200\nLOG_LEVEL=warn\n'
+        );
+        process.chdir(tempDir);
+
+        const config = loadConfig(true, false);
+
+        expect(config.server.port).toBe(3200);
+        expect(config.logging.level).toBe('warn');
+        // A value only the base .env sets still reaches the config (tier 3).
+        expect(config.server.host).toBe('127.0.0.1');
+      } finally {
+        process.chdir(previousCwd);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should preserve explicit runtime values over temporary dotenv files', () => {
+      const previousCwd = process.cwd();
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-env-'));
+      try {
+        fs.writeFileSync(path.join(tempDir, '.env'), 'PORT=3100\n');
+        fs.writeFileSync(path.join(tempDir, '.env.development'), 'PORT=3200\n');
+        process.env.PORT = '3300';
+        process.chdir(tempDir);
+
+        const config = loadConfig(true, false);
+
+        expect(config.server.port).toBe(3300);
+      } finally {
+        process.chdir(previousCwd);
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
     });
 
     it('should load valid production configuration', () => {

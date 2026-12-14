@@ -97,14 +97,16 @@ function getNodeRequire(): NodeJS.Require | null {
  * (`path`, `encoding: 'utf8'`, `override: false`, `quiet: true`,
  * `debug: false`, `fast: false` — 18-only, ignored by 17 — and
  * `processEnv: process.env`, which no `DOTENV_*` variable can set in
- * either version but which pins the target object), and explicit
- * options win over env-derived ones in 18. `DOTENV_KEY` needs no option
- * pin: only `configDotenv()` is called, which exists with the same
- * `(options?)` signature in both versions, ignores `DOTENV_KEY` in 17
- * (so the vault branch is unreachable), and in 18 `config` is merely an
- * alias for it. Residual on 17: `DOTENV_CONFIG_DEBUG` /
- * `DOTENV_CONFIG_QUIET` can still choose whether log lines print; they
- * cannot change which values load or their precedence.
+ * either version but which pins the target object), explicit options
+ * win over env-derived ones in 18, and every `DOTENV_*` key is removed
+ * from `process.env` around the calls (see below), so even the options
+ * dotenv 17 reads from the target env ahead of the explicit ones
+ * (`DOTENV_CONFIG_DEBUG` / `DOTENV_CONFIG_QUIET`, for logging) cannot
+ * be driven by the runtime environment or by a file loaded earlier.
+ * `DOTENV_KEY` needs no option pin: only `configDotenv()` is called,
+ * which exists with the same `(options?)` signature in both versions,
+ * ignores `DOTENV_KEY` in 17 (so the vault branch is unreachable), and
+ * in 18 `config` is merely an alias for it.
  *
  * @param {Environment} environment - The target environment
  * @param {boolean} skipEnvFiles - Skip .env loading (useful for testing)
@@ -144,11 +146,37 @@ function loadEnvironmentFile(
     fast: false,
     processEnv: process.env as Record<string, string>,
   };
-  dotenv.configDotenv({ ...pinnedOptions, path: envFile });
 
-  // Base .env only fills values that remain unset after the environment-specific
-  // file, preserving precedence: process.env > .env.{environment} > .env.
-  dotenv.configDotenv({ ...pinnedOptions, path: '.env' });
+  // Remove every DOTENV_* key dotenv reads in either version (the list
+  // above) from process.env around both calls, so neither the runtime
+  // environment nor the first file can drive dotenv's own options.
+  // Non-DOTENV_* values loaded from the files stay loaded; DOTENV_*
+  // keys set by a file are dropped again between the calls and after
+  // the second, then the runtime's own DOTENV_* values are restored.
+  const savedDotenvEnv: Record<string, string> = {};
+  for (const key of Object.keys(process.env)) {
+    if (!key.startsWith('DOTENV_')) continue;
+    const value = process.env[key];
+    if (value !== undefined) savedDotenvEnv[key] = value;
+    delete process.env[key];
+  }
+  const clearInjectedDotenvEnv = (): void => {
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith('DOTENV_')) delete process.env[key];
+    }
+  };
+  try {
+    dotenv.configDotenv({ ...pinnedOptions, path: envFile });
+
+    clearInjectedDotenvEnv();
+
+    // Base .env only fills values that remain unset after the environment-specific
+    // file, preserving precedence: process.env > .env.{environment} > .env.
+    dotenv.configDotenv({ ...pinnedOptions, path: '.env' });
+  } finally {
+    clearInjectedDotenvEnv();
+    Object.assign(process.env, savedDotenvEnv);
+  }
 
   // Runtime mode is an operator opt-in. Files may fill configuration defaults,
   // but must not turn an unset NODE_ENV into development-tool authorization.

@@ -130,6 +130,8 @@ export default [
       '*.js',
       'eslint.config.js',
       'rails-source/',
+      // Leftover probe dirs from dotenv-hardening tests (hard kills skip cleanup)
+      '.dotenv-setup-probe-*/',
     ],
   },
 ];

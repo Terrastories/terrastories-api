@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   ARGON2ID_ALGORITHM,
   ARGON2ID_PARAMS_JSON,
+  RAILS_BCRYPT_ALGORITHM,
 } from '../../src/shared/auth-policy.js';
 import { createHash } from 'node:crypto';
 import { MediaCleanupCoordinator } from '../../src/services/media-cleanup.service.js';
@@ -12,6 +13,7 @@ import {
   type FoundationStorage,
 } from '../../src/services/hono-foundation.service.js';
 import { DirectUploadSessionResponseSchema } from '../../src/shared/schemas/media-uploads-v2.js';
+import { VerifierMaterialSchema } from '../../src/shared/schemas/users-admin.js';
 import Sqlite from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
@@ -200,7 +202,7 @@ describe('V2 OpenAPI runtime contract', () => {
         cookie: `ts_session=${token![1]}`,
       };
     };
-    return { app, call, derivedKey, login, addMember };
+    return { app, call, db, community, derivedKey, login, addMember };
   }
 
   /** Assert the status is documented and a mapped schema accepts the body. */
@@ -264,6 +266,633 @@ describe('V2 OpenAPI runtime contract', () => {
     await check(await call('POST', t, { body: {} }), 'POST', t, 400);
     const bad = { ...good, derivedKey: makeDerivedKey() };
     await check(await call('POST', t, { body: bad }), 'POST', t, 401);
+  });
+
+  it('every listed auth operation documents request and success schemas', () => {
+    const verifier = {
+      algorithm: ARGON2ID_ALGORITHM,
+      salt: makeVerifierSalt(),
+      params: JSON.parse(ARGON2ID_PARAMS_JSON) as Record<string, unknown>,
+      derivedKey: makeDerivedKey(),
+    };
+    // Mutations with a body: a valid sample must satisfy both the mapped
+    // zod schema and the emitted JSON schema, and the body is required.
+    const withBody: Array<[string, string, unknown]> = [
+      ['POST', '/v2/auth/prelogin', { identifier: 'contract_admin' }],
+      [
+        'POST',
+        '/v2/auth/login',
+        { identifier: 'contract_admin', derivedKey: makeDerivedKey() },
+      ],
+      ['PATCH', '/v2/auth/me', { displayName: 'Contract Renamed' }],
+      [
+        'POST',
+        '/v2/auth/password',
+        { currentDerivedKey: makeDerivedKey(), ...verifier },
+      ],
+      [
+        'POST',
+        '/v2/auth/recovery/redeem',
+        { code: 'contract-recovery-code', password: verifier },
+      ],
+    ];
+    for (const [method, template, sample] of withBody) {
+      const label = `${method} ${template}`;
+      const op = operationFor(method, template) as unknown as {
+        requestBody?: {
+          required: boolean;
+          content: Record<string, { schema?: unknown }>;
+        };
+      };
+      const emitted = op.requestBody?.content['application/json']?.schema;
+      expect(emitted, `${label} request schema`).toBeDefined();
+      expect(op.requestBody?.required, label).toBe(true);
+      const parsed = z
+        .fromJSONSchema(inlineRefs(emitted) as never)
+        .safeParse(sample);
+      expect(
+        parsed.success ? 'valid' : JSON.stringify(parsed.error.issues),
+        `${label} emitted request schema`
+      ).toBe('valid');
+      const mapped = SCHEMA_MAP[label]?.request;
+      expect(mapped, `${label} mapped request schema`).toBeDefined();
+      expect(mapped!.safeParse(sample).success, label).toBe(true);
+    }
+    // JSON successes: a 200 schema is documented and mapped.
+    for (const [method, template] of [
+      ['POST', '/v2/auth/prelogin'],
+      ['POST', '/v2/auth/login'],
+      ['GET', '/v2/auth/me'],
+      ['PATCH', '/v2/auth/me'],
+      ['POST', '/v2/auth/password'],
+      ['POST', '/v2/auth/recovery/redeem'],
+    ] as const) {
+      const label = `${method} ${template}`;
+      expect(
+        operationFor(method, template).responses['200']?.content?.[
+          'application/json'
+        ]?.schema,
+        `${label} 200 schema`
+      ).toBeDefined();
+      expect(
+        SCHEMA_MAP[label]?.response,
+        `${label} mapped response schema`
+      ).toBeDefined();
+    }
+    // Bodyless successes: 204 is documented with no content and no body.
+    for (const template of ['/v2/auth/logout', '/v2/auth/revoke']) {
+      const op = operationFor('POST', template) as unknown as {
+        requestBody?: unknown;
+      };
+      expect(op.requestBody, template).toBeUndefined();
+      const res204 = operationFor('POST', template).responses['204'];
+      expect(res204, template).toBeDefined();
+      expect(res204?.content, template).toBeUndefined();
+    }
+  });
+
+  it('emitted and mapped auth request schemas reject malformed bodies', async () => {
+    const verifier = {
+      algorithm: ARGON2ID_ALGORITHM,
+      salt: makeVerifierSalt(),
+      params: JSON.parse(ARGON2ID_PARAMS_JSON) as Record<string, unknown>,
+      derivedKey: makeDerivedKey(),
+    };
+    const validKey = makeDerivedKey();
+    // A wrapped Rails-bcrypt hash string is a valid derived-key wire shape.
+    const bcryptKey = `$2b$12$${'A'.repeat(53)}`;
+    const invalid: Array<[string, string, unknown, string]> = [
+      ['POST', '/v2/auth/prelogin', {}, 'missing identifier'],
+      [
+        'POST',
+        '/v2/auth/login',
+        { identifier: 'contract_admin', derivedKey: 'zz' },
+        'malformed derivedKey',
+      ],
+      ['PATCH', '/v2/auth/me', {}, 'empty patch'],
+      [
+        'PATCH',
+        '/v2/auth/me',
+        { currentDerivedKey: validKey },
+        'step-up-only patch',
+      ],
+      [
+        'PATCH',
+        '/v2/auth/me',
+        { displayName: 'Contract Renamed', currentDerivedKey: 'zz' },
+        'malformed step-up key',
+      ],
+      [
+        'POST',
+        '/v2/auth/password',
+        { currentDerivedKey: 'zz', ...verifier },
+        'malformed currentDerivedKey',
+      ],
+    ];
+    for (const [method, template, sample, label] of invalid) {
+      const op = operationFor(method, template) as unknown as {
+        requestBody?: {
+          content: Record<string, { schema?: unknown }>;
+        };
+      };
+      const emitted = op.requestBody?.content['application/json']?.schema;
+      expect(
+        z.fromJSONSchema(inlineRefs(emitted) as never).safeParse(sample)
+          .success,
+        `${method} ${template} emitted: ${label}`
+      ).toBe(false);
+      const mapped = SCHEMA_MAP[`${method} ${template}`]?.request;
+      expect(mapped, `${method} ${template}`).toBeDefined();
+      expect(mapped!.safeParse(sample).success, label).toBe(false);
+    }
+    // `params` is the one deliberate documented/runtime split (see
+    // Argon2idParamsWireSchema): the emitted document carries the strict
+    // canonical three-field shape, while the runtime schema accepts any
+    // object and lets `isCanonicalArgon2idParams` decide, exactly as on
+    // `main` before #148. These samples are therefore rejected by the
+    // emitted schema and accepted by the mapped (runtime) one; their live
+    // original results are asserted in the next test.
+    const documentedOnly: Array<[string, string, unknown, string]> = [
+      [
+        'POST',
+        '/v2/auth/login',
+        {
+          identifier: 'contract_admin',
+          derivedKey: validKey,
+          upgrade: { ...verifier, params: {} },
+        },
+        'empty upgrade params',
+      ],
+      [
+        'POST',
+        '/v2/auth/login',
+        {
+          identifier: 'contract_admin',
+          derivedKey: validKey,
+          upgrade: { ...verifier, params: { ...verifier.params, extra: 1 } },
+        },
+        'extra upgrade params key',
+      ],
+      [
+        'POST',
+        '/v2/auth/password',
+        { currentDerivedKey: validKey, ...verifier, params: {} },
+        'empty params',
+      ],
+      [
+        'POST',
+        '/v2/auth/password',
+        {
+          currentDerivedKey: validKey,
+          ...verifier,
+          params: { ...verifier.params, extra: 1 },
+        },
+        'extra params key',
+      ],
+      [
+        'POST',
+        '/v2/auth/recovery/redeem',
+        {
+          code: 'contract-recovery-code',
+          password: { ...verifier, params: {} },
+        },
+        'redeem empty params',
+      ],
+      [
+        'POST',
+        '/v2/auth/recovery/redeem',
+        {
+          code: 'contract-recovery-code',
+          password: { ...verifier, params: { ...verifier.params, extra: 1 } },
+        },
+        'redeem extra params key',
+      ],
+      [
+        'POST',
+        '/v2/bootstrap',
+        {
+          community: { name: 'Contract Bootstrap' },
+          admin: {
+            username: 'contract_boot',
+            email: 'boot@contract.test',
+            password: { ...verifier, params: {} },
+          },
+        },
+        'bootstrap empty params',
+      ],
+      [
+        'POST',
+        '/v2/bootstrap/claim',
+        {
+          token: 'contract-claim-token',
+          username: 'contract_claim',
+          email: 'claim@contract.test',
+          password: { ...verifier, params: { ...verifier.params, extra: 1 } },
+        },
+        'claim extra params key',
+      ],
+    ];
+    for (const [method, template, sample, label] of documentedOnly) {
+      const op = operationFor(method, template) as unknown as {
+        requestBody?: {
+          content: Record<string, { schema?: unknown }>;
+        };
+      };
+      const emitted = op.requestBody?.content['application/json']?.schema;
+      expect(
+        z.fromJSONSchema(inlineRefs(emitted) as never).safeParse(sample)
+          .success,
+        `${method} ${template} emitted: ${label}`
+      ).toBe(false);
+      const mapped = SCHEMA_MAP[`${method} ${template}`]?.request;
+      expect(mapped, `${method} ${template}`).toBeDefined();
+      expect(mapped!.safeParse(sample).success, label).toBe(true);
+    }
+    // The same runtime schema backs POST /v2/users and the admin password
+    // reset, which have no schema-map entry of their own.
+    expect(
+      VerifierMaterialSchema.safeParse({ ...verifier, params: {} }).success,
+      'verifier material empty params runtime'
+    ).toBe(true);
+    expect(
+      VerifierMaterialSchema.safeParse({
+        ...verifier,
+        params: { ...verifier.params, extra: 1 },
+      }).success,
+      'verifier material extra params key runtime'
+    ).toBe(true);
+    // The bcrypt wire shape passes both the login schemas.
+    const loginSample = { identifier: 'contract_admin', derivedKey: bcryptKey };
+    const loginEmitted = (
+      operationFor('POST', '/v2/auth/login') as unknown as {
+        requestBody?: { content: Record<string, { schema?: unknown }> };
+      }
+    ).requestBody?.content['application/json']?.schema;
+    expect(
+      z.fromJSONSchema(inlineRefs(loginEmitted) as never).safeParse(loginSample)
+        .success,
+      'bcrypt derivedKey emitted'
+    ).toBe(true);
+    expect(
+      SCHEMA_MAP['POST /v2/auth/login']!.request!.safeParse(loginSample)
+        .success,
+      'bcrypt derivedKey mapped'
+    ).toBe(true);
+    // The live route rejects the same malformed body with a documented 400.
+    // (`params` bodies are covered live by the next test: they keep their
+    // original, non-400-on-the-wire results.)
+    const { call, login } = await setup();
+    const cookie = await login();
+    await check(
+      await call('PATCH', '/v2/auth/me', { cookie, body: {} }),
+      'PATCH',
+      '/v2/auth/me',
+      400
+    );
+  });
+
+  it('params keep their original runtime acceptance: extra keys succeed, empty hits the canonical check', async () => {
+    const canonical = JSON.parse(ARGON2ID_PARAMS_JSON) as Record<
+      string,
+      unknown
+    >;
+    const material = (params: Record<string, unknown>) => ({
+      algorithm: ARGON2ID_ALGORITHM,
+      salt: makeVerifierSalt(),
+      params,
+      derivedKey: makeDerivedKey(),
+    });
+    const errorOf = async (res: Response): Promise<string> =>
+      ((await res.clone().json()) as { error: string }).error;
+    // Password change: `params: {}` is the requirements 400 (not the wire
+    // schema's "Invalid request"), and canonical-plus-extra succeeds.
+    {
+      const { call, login, derivedKey } = await setup();
+      const cookie = await login();
+      const empty = await call('POST', '/v2/auth/password', {
+        cookie,
+        body: { currentDerivedKey: derivedKey, ...material({}) },
+      });
+      expect(await errorOf(empty)).toBe('Password does not meet requirements');
+      await check(empty, 'POST', '/v2/auth/password', 400);
+      await check(
+        await call('POST', '/v2/auth/password', {
+          cookie,
+          body: {
+            currentDerivedKey: derivedKey,
+            ...material({ ...canonical, extra: 1 }),
+          },
+        }),
+        'POST',
+        '/v2/auth/password',
+        200
+      );
+    }
+    // An Argon2id login ignores `upgrade` entirely, so an empty upgrade
+    // params still logs in with the correct key.
+    {
+      const { call, derivedKey } = await setup();
+      await check(
+        await call('POST', '/v2/auth/login', {
+          body: {
+            identifier: 'contract_admin',
+            derivedKey,
+            upgrade: material({}),
+          },
+        }),
+        'POST',
+        '/v2/auth/login',
+        200
+      );
+    }
+    // A wrapped-bcrypt login reaches the service: empty upgrade params is
+    // the uniform 401 (throttle/audit path, not a wire 400), and
+    // canonical-plus-extra upgrades the account atomically.
+    {
+      const { call, db, community } = await setup();
+      const bcryptKey = `$2b$12$${'A'.repeat(53)}`;
+      await db.insert(usersSqlite).values({
+        email: 'wrapped@contract.test',
+        username: 'contract_wrapped',
+        emailNormalized: normalizeSearchText('wrapped@contract.test'),
+        usernameNormalized: normalizeSearchText('contract_wrapped'),
+        firstName: 'Wrapped',
+        lastName: 'Contract',
+        passwordHash: 'wrapped-seed-legacy-anchor',
+        passwordAlgorithm: RAILS_BCRYPT_ALGORITHM,
+        passwordSalt: bcryptKey.slice(7, 29),
+        passwordParams: JSON.stringify({ cost: 12 }),
+        passwordVerifier: sha256Of(new TextEncoder().encode(bcryptKey)),
+        role: 'member',
+        communityId: community!.id,
+        isActive: true,
+      });
+      const rejected = await call('POST', '/v2/auth/login', {
+        body: {
+          identifier: 'contract_wrapped',
+          derivedKey: bcryptKey,
+          upgrade: material({}),
+        },
+      });
+      expect(await errorOf(rejected)).toBe('Invalid credentials');
+      await check(rejected, 'POST', '/v2/auth/login', 401);
+      const upgradedKey = makeDerivedKey();
+      await check(
+        await call('POST', '/v2/auth/login', {
+          body: {
+            identifier: 'contract_wrapped',
+            derivedKey: bcryptKey,
+            upgrade: {
+              ...material({ ...canonical, extra: 1 }),
+              derivedKey: upgradedKey,
+            },
+          },
+        }),
+        'POST',
+        '/v2/auth/login',
+        200
+      );
+      const rows = await db.select().from(usersSqlite);
+      const row = rows.find((user) => user.username === 'contract_wrapped');
+      expect(row?.passwordAlgorithm).toBe(ARGON2ID_ALGORITHM);
+      expect(JSON.parse(row?.passwordParams ?? '{}')).toEqual(canonical);
+      await check(
+        await call('POST', '/v2/auth/login', {
+          body: { identifier: 'contract_wrapped', derivedKey: upgradedKey },
+        }),
+        'POST',
+        '/v2/auth/login',
+        200
+      );
+    }
+    // Recovery redeem shares VerifierMaterialSchema: empty params is the
+    // requirements 400 and does not consume the code; canonical-plus-extra
+    // redeems the same code.
+    {
+      const { call, login, derivedKey } = await setup();
+      const cookie = await login();
+      const generated = await call('POST', '/v2/auth/recovery-codes', {
+        cookie,
+        body: { currentDerivedKey: derivedKey },
+      });
+      expect(generated.status).toBe(201);
+      const codes = ((await generated.json()) as { data: { codes: string[] } })
+        .data.codes;
+      const emptyRedeem = await call('POST', '/v2/auth/recovery/redeem', {
+        body: { code: codes[0]!, password: material({}) },
+      });
+      expect(await errorOf(emptyRedeem)).toBe(
+        'Password does not meet requirements'
+      );
+      await check(emptyRedeem, 'POST', '/v2/auth/recovery/redeem', 400);
+      await check(
+        await call('POST', '/v2/auth/recovery/redeem', {
+          body: {
+            code: codes[0]!,
+            password: material({ ...canonical, extra: 1 }),
+          },
+        }),
+        'POST',
+        '/v2/auth/recovery/redeem',
+        200
+      );
+    }
+    // The admin password reset shares the same schema: empty params is the
+    // requirements 400, canonical-plus-extra resets (204).
+    {
+      const { call, login, addMember } = await setup();
+      const cookie = await login();
+      const member = await addMember();
+      const reset = '/v2/users/:id/password-reset';
+      const resetPath = `/v2/users/${member.id}/password-reset`;
+      const emptyReset = await call('POST', resetPath, {
+        cookie,
+        body: material({}),
+      });
+      expect(await errorOf(emptyReset)).toBe(
+        'Password does not meet requirements'
+      );
+      await check(emptyReset, 'POST', reset, 400);
+      await check(
+        await call('POST', resetPath, {
+          cookie,
+          body: material({ ...canonical, extra: 1 }),
+        }),
+        'POST',
+        reset,
+        204
+      );
+    }
+  });
+
+  it('prelogin bcrypt branch, unknown fake and null-field super_admin validate', async () => {
+    const { call, db, community, addMember } = await setup();
+    // A migrated wrapped-bcrypt account: prelogin serves its stored shape.
+    await db.insert(usersSqlite).values({
+      email: 'wrapped@contract.test',
+      username: 'contract_wrapped',
+      emailNormalized: normalizeSearchText('wrapped@contract.test'),
+      usernameNormalized: normalizeSearchText('contract_wrapped'),
+      firstName: 'Wrapped',
+      lastName: 'Contract',
+      // Prelogin reads only algorithm/salt/params; the legacy hash anchor
+      // is never inspected on this path.
+      passwordHash: 'wrapped-seed-legacy-anchor',
+      passwordAlgorithm: RAILS_BCRYPT_ALGORITHM,
+      passwordSalt: 'abcdefghijklmnopqrstuv',
+      passwordParams: JSON.stringify({ cost: 12 }),
+      passwordVerifier: 'a'.repeat(64),
+      role: 'member',
+      communityId: community!.id,
+      isActive: true,
+    });
+    const bcryptPrelogin = await call('POST', '/v2/auth/prelogin', {
+      body: { identifier: 'contract_wrapped' },
+    });
+    await check(bcryptPrelogin.clone(), 'POST', '/v2/auth/prelogin', 200);
+    expect(await bcryptPrelogin.json()).toMatchObject({
+      algorithm: RAILS_BCRYPT_ALGORITHM,
+      params: { cost: 12 },
+    });
+    // An unknown identifier gets the deterministic Argon2id-shaped fake.
+    await check(
+      await call('POST', '/v2/auth/prelogin', {
+        body: { identifier: 'nobody@contract.test' },
+      }),
+      'POST',
+      '/v2/auth/prelogin',
+      200
+    );
+    // A member-role profile validates against the same /me schema.
+    const member = await addMember();
+    await check(
+      await call('GET', '/v2/auth/me', { cookie: member.cookie }),
+      'GET',
+      '/v2/auth/me',
+      200
+    );
+    // A null-community super_admin with null email/displayName: login and
+    // /me bodies carry the nulls the schema allows.
+    const rootKey = makeDerivedKey();
+    await db.insert(usersSqlite).values({
+      email: null,
+      username: 'contract_root',
+      usernameNormalized: normalizeSearchText('contract_root'),
+      firstName: 'Root',
+      lastName: 'Contract',
+      ...(await argon2Seed(rootKey)),
+      role: 'super_admin',
+      communityId: null,
+      isActive: true,
+    });
+    const rootLogin = await call('POST', '/v2/auth/login', {
+      body: { identifier: 'contract_root', derivedKey: rootKey },
+    });
+    await check(rootLogin.clone(), 'POST', '/v2/auth/login', 200);
+    expect(await rootLogin.json()).toMatchObject({
+      user: { role: 'super_admin', communityId: null, email: null },
+    });
+    const rootToken = /ts_session=([^;]+)/.exec(
+      rootLogin.headers.get('set-cookie') ?? ''
+    );
+    await check(
+      await call('GET', '/v2/auth/me', {
+        cookie: `ts_session=${rootToken![1]}`,
+      }),
+      'GET',
+      '/v2/auth/me',
+      200
+    );
+  });
+
+  it('prelogin, me, patch, logout and revoke answer as documented', async () => {
+    const { call, login } = await setup();
+    await check(
+      await call('POST', '/v2/auth/prelogin', {
+        body: { identifier: 'contract_admin' },
+      }),
+      'POST',
+      '/v2/auth/prelogin',
+      200
+    );
+    const cookie = await login();
+    await check(
+      await call('GET', '/v2/auth/me', { cookie }),
+      'GET',
+      '/v2/auth/me',
+      200
+    );
+    await check(
+      await call('PATCH', '/v2/auth/me', {
+        cookie,
+        body: { displayName: 'Contract Renamed' },
+      }),
+      'PATCH',
+      '/v2/auth/me',
+      200
+    );
+    await check(
+      await call('POST', '/v2/auth/logout', { cookie }),
+      'POST',
+      '/v2/auth/logout',
+      204
+    );
+    const cookieAgain = await login();
+    await check(
+      await call('POST', '/v2/auth/revoke', { cookie: cookieAgain }),
+      'POST',
+      '/v2/auth/revoke',
+      204
+    );
+  });
+
+  it('password change answers 200 as documented', async () => {
+    const { call, login, derivedKey } = await setup();
+    const cookie = await login();
+    await check(
+      await call('POST', '/v2/auth/password', {
+        cookie,
+        body: {
+          currentDerivedKey: derivedKey,
+          algorithm: ARGON2ID_ALGORITHM,
+          salt: makeVerifierSalt(),
+          params: JSON.parse(ARGON2ID_PARAMS_JSON) as Record<string, unknown>,
+          derivedKey: makeDerivedKey(),
+        },
+      }),
+      'POST',
+      '/v2/auth/password',
+      200
+    );
+  });
+
+  it('recovery redeem answers 200 as documented', async () => {
+    const { call, login, derivedKey } = await setup();
+    const cookie = await login();
+    const generated = await call('POST', '/v2/auth/recovery-codes', {
+      cookie,
+      body: { currentDerivedKey: derivedKey },
+    });
+    expect(generated.status).toBe(201);
+    const codes = ((await generated.json()) as { data: { codes: string[] } })
+      .data.codes;
+    expect(codes.length).toBeGreaterThan(0);
+    await check(
+      await call('POST', '/v2/auth/recovery/redeem', {
+        body: {
+          code: codes[0]!,
+          password: {
+            algorithm: ARGON2ID_ALGORITHM,
+            salt: makeVerifierSalt(),
+            params: JSON.parse(ARGON2ID_PARAMS_JSON) as Record<string, unknown>,
+            derivedKey: makeDerivedKey(),
+          },
+        },
+      }),
+      'POST',
+      '/v2/auth/recovery/redeem',
+      200
+    );
   });
 
   it('public and protected reads, 404 and a 201 write', async () => {

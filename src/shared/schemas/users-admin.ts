@@ -7,6 +7,7 @@
  */
 import { z } from 'zod';
 import { ARGON2ID_ALGORITHM, DERIVED_KEY_PATTERN } from '../auth-policy.js';
+import { Argon2idParamsWireSchema } from './auth.js';
 import { MAX_DATABASE_ID } from '../types/public.js';
 
 export const MAX_USER_PAGE_LIMIT = 100;
@@ -80,7 +81,7 @@ export const VerifierMaterialSchema = z
   .object({
     algorithm: z.literal(ARGON2ID_ALGORITHM),
     salt: z.string().min(1).max(128),
-    params: z.record(z.string(), z.unknown()),
+    params: Argon2idParamsWireSchema,
     // The wire carries the raw Argon2id-derived digest; the server stores
     // SHA-256 of it (SPEC-V2 §7 step 3).
     derivedKey: z.string().regex(DERIVED_KEY_PATTERN),

@@ -22,6 +22,12 @@ import {
 
 const DEFAULT_LIST_LIMIT = 200;
 
+// The one fixed readiness-probe file, directly in the media root. A root
+// dot-file sits outside the orphan sweeper's prefixes, so the name must be
+// fixed: a leftover can then only ever be this single file, overwritten and
+// removed by the next probe once storage recovers.
+const READINESS_PROBE_FILE = '.terrastories-ready-probe';
+
 // Shared by adapters for the same filesystem root, including request and cron
 // instances. Fencing cancels stalled streams and awaits handle closure.
 const activeLocalWrites = new Map<
@@ -60,7 +66,8 @@ async function walkStorageDir(
 
 export async function createLocalStorage(
   directory: string,
-  openFile = open
+  openFile = open,
+  unlinkFile: (path: string) => Promise<void> = unlink
 ): Promise<FoundationStorage> {
   const root = await realpath(directory);
 
@@ -142,7 +149,7 @@ export async function createLocalStorage(
       await rename(tmpPath, targetPath);
     } catch (error) {
       await handle.close().catch(() => {});
-      await unlink(tmpPath).catch(() => {});
+      await unlinkFile(tmpPath).catch(() => {});
       throw error;
     }
   };
@@ -278,7 +285,7 @@ export async function createLocalStorage(
           return { size };
         } catch (error) {
           await handle.close().catch(() => {});
-          await unlink(tmpPath).catch(() => {});
+          await unlinkFile(tmpPath).catch(() => {});
           throw error;
         }
       } finally {
@@ -308,7 +315,7 @@ export async function createLocalStorage(
         const info = await lstat(filename);
         // A directory key addresses no object; nothing to delete.
         if (info.isDirectory()) return;
-        await unlink(filename);
+        await unlinkFile(filename);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
         throw error;
@@ -352,5 +359,47 @@ export async function createLocalStorage(
     getSystemObject: (key) => readSystemObject(key),
 
     putSystemObject: (key, bytes) => writeSystemObject(key, bytes),
+
+    async readinessProbe() {
+      // The root must already exist: creating it here would mask an
+      // unmounted volume as healthy. A one-byte write to the single fixed
+      // probe file proves the root is writable now; it is never a valid
+      // storage key and no user-visible bytes are ever written. Removal is
+      // part of the probe: a leftover is overwritten and removed by the
+      // next probe, and a removal failure reports not ready instead of
+      // hiding behind a successful write.
+      const info = await stat(root);
+      if (!info.isDirectory())
+        throw new Error('Storage root is not a directory');
+      const probePath = path.join(root, READINESS_PROBE_FILE);
+      const handle = await openFile(probePath, 'w', 0o600);
+      let failure: unknown;
+      try {
+        await handle.write(new Uint8Array(1));
+      } catch (error) {
+        failure = error;
+      }
+      try {
+        await handle.close();
+      } catch (error) {
+        failure ??= error;
+      }
+      try {
+        await unlinkFile(probePath);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        // ENOENT means a concurrent probe removed the one fixed file
+        // first; no leftover remains, so it is not a failure.
+        if (code !== 'ENOENT') {
+          const removalError = new Error(
+            'Storage readiness probe file could not be removed',
+            { cause: error }
+          ) as NodeJS.ErrnoException;
+          if (code) removalError.code = code;
+          throw removalError;
+        }
+      }
+      if (failure) throw failure;
+    },
   };
 }

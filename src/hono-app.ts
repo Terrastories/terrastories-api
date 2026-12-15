@@ -40,19 +40,21 @@ import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { cors } from 'hono/cors';
 import { bodyLimit } from 'hono/body-limit';
-import { z } from 'zod';
 import {
   AUTH_LOGIN_FAILURE_BODY,
-  DERIVED_KEY_PATTERN,
-  ARGON2ID_ALGORITHM,
   AuthLoginRejected,
   clientIpOf,
   isCanonicalArgon2idParams,
   isCanonicalVerifierSalt,
-  isDerivedKeyOrBcryptHash,
   sessionCookieMaxAge,
   type SessionKind,
 } from './shared/auth-policy.js';
+import {
+  LoginRequestSchema,
+  PasswordChangeRequestSchema,
+  PatchAuthMeRequestSchema,
+  PreloginRequestSchema,
+} from './shared/schemas/auth.js';
 import type {
   FoundationUser,
   HonoFoundationRepository,
@@ -195,7 +197,10 @@ export interface FoundationOptions {
   mapboxAccessToken?: string;
   /** Offline mode ignores Mapbox/Protomaps external provider credentials. */
   offlineMode?: boolean;
-  /** Deadline for the /ready database probe (default 3000 ms). */
+  /**
+   * Deadline for the /ready probes — database, plus storage where the
+   * adapter provides one (Node local storage; default 3000 ms).
+   */
   readinessTimeoutMs?: number;
   /**
    * Register work that may outlive its request (e.g. past the /ready
@@ -209,71 +214,6 @@ export interface FoundationOptions {
    */
   logger?: Logger;
 }
-const preloginSchema = z
-  .object({
-    identifier: z.string().min(1).max(254),
-    communitySlug: z.string().min(1).max(255).optional(),
-  })
-  .strict();
-/**
- * A client-derived key as the wire carries it: a 64-hex Argon2id digest, or
- * the bcrypt hash string a wrapped Rails account sends (SPEC-V2 §7 step 4).
- * The wire shape is not the algorithm selector — the stored account decides —
- * so a shape that does not match the account is an ordinary uniform 401 from
- * the service, never a 400 that would reveal the account's algorithm. A value
- * that is neither shape is malformed input and fails here, before resolution,
- * independently of any account.
- */
-const derivedKeyWire = z
-  .string()
-  .refine(isDerivedKeyOrBcryptHash, { message: 'Invalid derived key' });
-const loginSchema = z
-  .object({
-    identifier: z.string().min(1).max(254),
-    communitySlug: z.string().min(1).max(255).optional(),
-    derivedKey: derivedKeyWire,
-    upgrade: z
-      .object({
-        algorithm: z.string().min(1).max(64),
-        salt: z.string().min(1).max(128),
-        params: z.record(z.string(), z.unknown()),
-        // The upgrade material is always the Argon2id digest; the wrapped
-        // bcrypt string is the login's own `derivedKey`, never this field.
-        derivedKey: z.string().regex(DERIVED_KEY_PATTERN),
-      })
-      .strict()
-      .optional(),
-    deviceSession: z.boolean().optional(),
-  })
-  .strict();
-const mePatchSchema = z
-  .object({
-    displayName: z.string().trim().min(1).max(255).nullable().optional(),
-    // Same bounds as the admin edit (src/shared/schemas/users-admin.ts).
-    username: z.string().trim().min(1).max(254).optional(),
-    email: z.string().trim().email().max(254).optional(),
-    // Step-up: required (checked in the service, uniformly) whenever a login
-    // identifier changes; ignored for a display-name-only patch.
-    currentDerivedKey: derivedKeyWire.optional(),
-  })
-  .strict()
-  .refine(
-    (value) =>
-      value.displayName !== undefined ||
-      value.username !== undefined ||
-      value.email !== undefined
-  );
-const passwordChangeSchema = z
-  .object({
-    // A still-wrapped account verifies its bcrypt hash string as the current
-    // key; the new material below is always the Argon2id digest.
-    currentDerivedKey: derivedKeyWire,
-    algorithm: z.literal(ARGON2ID_ALGORITHM),
-    salt: z.string().min(1).max(128),
-    params: z.record(z.string(), z.unknown()),
-    derivedKey: z.string().regex(DERIVED_KEY_PATTERN),
-  })
-  .strict();
 const publicUser = (user: FoundationUser) => ({
   id: user.id,
   email: user.email,
@@ -467,10 +407,13 @@ export function createHonoApp(options: FoundationOptions) {
   app.notFound((c) => c.json({ error: 'Not found' }, 404));
   app.get('/health', (c) => c.json({ status: 'ok' }));
   app.get('/ready', async (c) => {
-    await withDeadline(
-      options.repository.readiness(),
-      options.readinessTimeoutMs ?? 3000
-    );
+    const probes: Promise<unknown>[] = [options.repository.readiness()];
+    // Node local storage also probes its media root. Workers adapters omit
+    // the probe, and `isWorkers` keeps Workers /ready database-only anyway.
+    // Both probes share the one readiness deadline.
+    if (!options.isWorkers && options.storage.readinessProbe)
+      probes.push(options.storage.readinessProbe());
+    await withDeadline(Promise.all(probes), options.readinessTimeoutMs ?? 3000);
     return c.json({ status: 'ready' });
   });
   app.post(
@@ -491,7 +434,7 @@ export function createHonoApp(options: FoundationOptions) {
       } catch {
         return c.json({ error: 'Invalid request' }, 400);
       }
-      const parsed = preloginSchema.safeParse(body);
+      const parsed = PreloginRequestSchema.safeParse(body);
       if (!parsed.success) return c.json({ error: 'Invalid request' }, 400);
       const result = await authService.prelogin(parsed.data);
       // Unconfigured secret is a server fault, not a credential failure: the
@@ -518,7 +461,7 @@ export function createHonoApp(options: FoundationOptions) {
       } catch {
         return c.json({ error: 'Invalid request' }, 400);
       }
-      const parsed = loginSchema.safeParse(body);
+      const parsed = LoginRequestSchema.safeParse(body);
       if (!parsed.success) return c.json({ error: 'Invalid request' }, 400);
       // Unconfigured secret is a server fault, not a credential failure: the
       // body stays content-free and names no setting (SPEC-V2 §7).
@@ -655,12 +598,12 @@ export function createHonoApp(options: FoundationOptions) {
     } catch {
       return c.json({ error: 'Invalid request' }, 400);
     }
-    const parsed = mePatchSchema.safeParse(body);
+    const parsed = PatchAuthMeRequestSchema.safeParse(body);
     if (!parsed.success) return c.json({ error: 'Invalid request' }, 400);
     const actor = c.get('actor');
     const { displayName, username, email, currentDerivedKey } = parsed.data;
     if (username === undefined && email === undefined) {
-      // Display name only (the refine guarantees it is present): no step-up.
+      // Display name only (the union guarantees one field is present): no step-up.
       const stored = await authService.updateOwnProfile(
         actor,
         displayName ?? null,
@@ -699,7 +642,7 @@ export function createHonoApp(options: FoundationOptions) {
     } catch {
       return c.json({ error: 'Invalid request' }, 400);
     }
-    const parsed = passwordChangeSchema.safeParse(body);
+    const parsed = PasswordChangeRequestSchema.safeParse(body);
     if (!parsed.success) return c.json({ error: 'Invalid request' }, 400);
     const params = parsed.data.params;
     if (

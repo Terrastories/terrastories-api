@@ -15,6 +15,15 @@ import {
   UpdateCommunityStatusRequestSchema,
 } from '../../src/shared/schemas/admin.js';
 import {
+  AuthMeResponseSchema,
+  AuthUserResponseSchema,
+  LoginRequestSchema,
+  PasswordChangeRequestSchema,
+  PatchAuthMeRequestSchema,
+  PreloginRequestSchema,
+  PreloginResponseSchema,
+} from '../../src/shared/schemas/auth.js';
+import {
   RecoveryCodesRequestSchema,
   RecoveryCodesResponseSchema,
   RecoveryRedeemRequestSchema,
@@ -97,17 +106,26 @@ export interface RouteSchemas {
   response?: z.ZodType;
 }
 
-/** Login's inline response (`src/hono-app.ts`): the public user projection. */
-const LoginResponseSchema = z.object({
-  user: z.looseObject({
-    id: z.number(),
-    role: z.string(),
-    communityId: z.number().nullable(),
-  }),
-});
-
 export const SCHEMA_MAP: Record<string, RouteSchemas> = {
-  'POST /v2/auth/login': { response: LoginResponseSchema },
+  'POST /v2/auth/prelogin': {
+    request: PreloginRequestSchema,
+    response: PreloginResponseSchema,
+  },
+  'POST /v2/auth/login': {
+    request: LoginRequestSchema,
+    response: AuthUserResponseSchema,
+  },
+  // Logout and revoke take no body and answer 204 with no content, so they
+  // document no request or success-response schema.
+  'GET /v2/auth/me': { response: AuthMeResponseSchema },
+  'PATCH /v2/auth/me': {
+    request: PatchAuthMeRequestSchema,
+    response: AuthUserResponseSchema,
+  },
+  'POST /v2/auth/password': {
+    request: PasswordChangeRequestSchema,
+    response: AuthUserResponseSchema,
+  },
   'POST /v2/media/uploads': {
     request: CreateDirectUploadRequestSchema,
     response: DirectUploadSessionResponseSchema,
@@ -120,7 +138,10 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
     request: RecoveryCodesRequestSchema,
     response: RecoveryCodesResponseSchema,
   },
-  'POST /v2/auth/recovery/redeem': { request: RecoveryRedeemRequestSchema },
+  'POST /v2/auth/recovery/redeem': {
+    request: RecoveryRedeemRequestSchema,
+    response: AuthUserResponseSchema,
+  },
   'GET /v2/bootstrap': { response: BootstrapStatusResponseSchema },
   'POST /v2/bootstrap': {
     request: BootstrapRequestSchema,

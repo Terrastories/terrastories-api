@@ -1,7 +1,13 @@
 import { defineConfig } from 'drizzle-kit';
+import * as fs from 'node:fs';
 import * as dotenv from 'dotenv';
+import { loadEnvFile } from './src/shared/config/env-file.js';
 
-dotenv.config();
+// Load `.env` by reading and parsing the fixed path directly (see
+// `loadEnvFile` in src/shared/config/env-file.ts) instead of
+// `dotenv.config()`: a bare config() takes its path from shell
+// DOTENV_PATH and its override behaviour from shell DOTENV_OVERRIDE.
+loadEnvFile('.env', fs.readFileSync, dotenv.parse, process.env);
 
 // Determine database type from URL
 const databaseUrl = process.env.DATABASE_URL || './data.db';

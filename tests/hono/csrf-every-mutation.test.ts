@@ -404,9 +404,7 @@ describe('CSRF guard over every mutation route (#138)', () => {
         'sec-fetch-site': 'cross-site',
       });
       if (isCsrfRefusal(status, json)) {
-        failures.push(
-          `GET ${route.path} -> ${status} ${JSON.stringify(json)}`
-        );
+        failures.push(`GET ${route.path} -> ${status} ${JSON.stringify(json)}`);
       }
     }
     expect(checked).toBe(reads.length);

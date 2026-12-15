@@ -20,6 +20,12 @@ export interface Step extends Endpoint {
   saveCookieAs?: string;
   /** Replay a previously saved cookie even after logout cleared the cookie jar. */
   useSavedCookie?: string;
+  /**
+   * Transform the saved cookie when replaying it (e.g. tamper one character
+   * of a live token); the saved value itself is unchanged. Requires
+   * `useSavedCookie`.
+   */
+  transformSavedCookie?: (cookie: string) => string;
 }
 export interface Journey {
   persona: string;
@@ -243,7 +249,14 @@ export async function runJourneys(options: {
           if (step.useSavedCookie) {
             const saved = savedCookies[step.useSavedCookie];
             if (!saved) throw new Error('Saved session cookie is unavailable');
-            headers.set('cookie', saved);
+            headers.set(
+              'cookie',
+              step.transformSavedCookie
+                ? step.transformSavedCookie(saved)
+                : saved
+            );
+          } else if (step.transformSavedCookie) {
+            throw new Error('transformSavedCookie requires useSavedCookie');
           } else if (cookie && !isExternalTarget && !headers.has('cookie'))
             headers.set('cookie', cookie);
           if (step.saveCookieAs) {

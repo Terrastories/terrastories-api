@@ -21,6 +21,33 @@ function jobText(workflow: string, jobKey: string, nextJobKey: string) {
   return workflow.slice(start, end);
 }
 
+// The block of one Compose service: from its two-space `name:` key until
+// the next service key at the same indent (commented-out services do not
+// terminate the block), so limits are pinned to the `api` service itself
+// rather than merely appearing somewhere in the file.
+function serviceBlock(compose: string, serviceName: string) {
+  const marker = `\n  ${serviceName}:\n`;
+  const start = compose.indexOf(marker);
+  expect(
+    start,
+    `compose must define service ${serviceName}`
+  ).toBeGreaterThanOrEqual(0);
+  const rest = compose.slice(start + marker.length);
+  const next = rest.search(/\n  [A-Za-z0-9_-]+:\n/);
+  return next === -1 ? rest : rest.slice(0, next);
+}
+
+function sectionBetween(text: string, startMarker: string, endMarker: string) {
+  const start = text.indexOf(startMarker);
+  expect(start, `script must contain ${startMarker}`).toBeGreaterThanOrEqual(0);
+  const end = text.indexOf(endMarker, start + startMarker.length);
+  expect(
+    end,
+    `script must contain ${endMarker} after ${startMarker}`
+  ).toBeGreaterThan(start);
+  return text.slice(start, end);
+}
+
 describe('container runtime gate (#142 S11)', () => {
   const workflow = read('.github/workflows/docker-ci.yml');
   const buildJob = jobText(workflow, 'docker-build', 'docker-compose-test');
@@ -67,6 +94,42 @@ describe('container runtime gate (#142 S11)', () => {
     expect(script).toContain('POST /v2/auth/prelogin');
     expect(script).toContain('Connection: close');
     expect(script).toContain('in-flight request did not complete');
+    // The held body is released only after shutdown has begun (loopback
+    // probe refused twice), never on a fixed timer that could false-pass
+    // on a slow runner before SIGTERM lands.
+    expect(script).not.toContain('HOLDER_HOLD_MS');
+    expect(script).toContain('shutdown_begun=true');
+    expect(script).toContain('probe_failures');
+    expect(script).toContain('touch "$WORK_DIR/release-holder"');
+    expect(script).toContain('existsSync(releaseFile)');
+    const stopStart = script.indexOf('STOP_PID=$!');
+    const releaseAt = script.indexOf('touch "$WORK_DIR/release-holder"');
+    expect(stopStart).toBeGreaterThanOrEqual(0);
+    expect(releaseAt).toBeGreaterThan(stopStart);
+
+    // Cleanup must not abort early when the holder has already exited:
+    // errexit is disabled before the kill so container/temp removal runs.
+    const cleanupBlock = sectionBetween(
+      script,
+      'cleanup() {',
+      'trap cleanup EXIT'
+    );
+    const errexitOff = cleanupBlock.indexOf('set +e');
+    const killAt = cleanupBlock.indexOf('kill "$HOLDER_PID"');
+    expect(errexitOff).toBeGreaterThanOrEqual(0);
+    expect(killAt).toBeGreaterThan(errexitOff);
+
+    // Each mode runs under its Compose api limits, not unlimited.
+    const productionSection = sectionBetween(
+      script,
+      'if [ "$MODE" = "production" ]; then\n  docker run',
+      '# MODE=field-kit:'
+    );
+    expect(productionSection).toContain('--cpus=1.0');
+    expect(productionSection).toContain('--memory=512m');
+    const fieldKitSection = script.slice(script.indexOf('# MODE=field-kit:'));
+    expect(fieldKitSection).toContain('--cpus=0.5');
+    expect(fieldKitSection).toContain('--memory=256m');
 
     // Offline field-kit start: no network, asserted, probed via exec.
     expect(script).toContain('--network none');
@@ -94,15 +157,20 @@ describe('container runtime gate (#142 S11)', () => {
   });
 
   it('keeps Compose stop grace past the drain deadline and docs in sync', () => {
-    const prodCompose = read('docker-compose.prod.yml');
-    const fieldKitCompose = read('docker-compose.field-kit.yml');
-    for (const compose of [prodCompose, fieldKitCompose]) {
-      expect(compose).toContain('stop_grace_period: 20s');
+    // Limits are asserted inside the api service block of each file, so a
+    // sidecar carrying the same value cannot satisfy the check.
+    const prodApi = serviceBlock(read('docker-compose.prod.yml'), 'api');
+    const fieldKitApi = serviceBlock(
+      read('docker-compose.field-kit.yml'),
+      'api'
+    );
+    for (const api of [prodApi, fieldKitApi]) {
+      expect(api).toContain('stop_grace_period: 20s');
     }
-    expect(prodCompose).toContain("cpus: '1.0'");
-    expect(prodCompose).toContain('memory: 512M');
-    expect(fieldKitCompose).toContain("cpus: '0.5'");
-    expect(fieldKitCompose).toContain('memory: 256M');
+    expect(prodApi).toContain("cpus: '1.0'");
+    expect(prodApi).toContain('memory: 512M');
+    expect(fieldKitApi).toContain("cpus: '0.5'");
+    expect(fieldKitApi).toContain('memory: 256M');
 
     const docs = read('docs/OPERATIONS-GOVERNANCE.md');
     expect(docs).toContain('512M / 256M');
@@ -111,5 +179,15 @@ describe('container runtime gate (#142 S11)', () => {
     expect(docs).toContain('--network none');
     expect(docs).toContain('scripts/ci/container-runtime-gate.sh');
     expect(docs).toContain('10 s by default');
+    // Restart delays differ per service in docker-compose.prod.yml.
+    expect(docs).toContain('`db` policy declares unless-stopped, 10 s delay');
+    // Memory failure wording is not 137-only: heap exhaustion aborts too.
+    expect(docs).toContain('exit 137');
+    expect(docs).toContain('exit 134');
+    // The gate applies the Compose api limits and confirms shutdown
+    // began before completing the held request.
+    expect(docs).toContain('--cpus=1.0 --memory=512m');
+    expect(docs).toContain('--cpus=0.5 --memory=256m');
+    expect(docs).toContain('begun refusing new connections');
   });
 });

@@ -3,15 +3,20 @@
 #
 # Proves against a locally built image (the same image Docker CI builds):
 #   MODE=production  GET /ready and /health answer 200 and /v2/bootstrap is
-#                    well-formed; a request held in flight (headers sent,
-#                    body incomplete) completes while `docker stop` drains
-#                    the container, and the container exits 0 within
+#                    well-formed (under the Compose production api limits,
+#                    1.0 CPU / 512M); a request held in flight (headers
+#                    sent, body incomplete) is completed only after the
+#                    gate confirms via a `docker exec` loopback probe that
+#                    SIGTERM shutdown has begun (the listener refuses new
+#                    connections), while `docker stop` drains the
+#                    container, and the container exits 0 within
 #                    STOP_TIMEOUT_SECONDS (default 20s, past the app's
 #                    default 10s drain deadline) with the graceful-shutdown
 #                    log line. Any non-200 readiness, a failed `docker
 #                    stop`, or a non-zero container exit fails this script.
 #   MODE=field-kit   The same image starts with `--network none` (no
-#                    external network at all) and answers /ready and
+#                    external network at all, under the Compose field-kit
+#                    api limits, 0.5 CPU / 256M) and answers /ready and
 #                    /v2/bootstrap over container loopback via
 #                    `docker exec`, then stops with exit code 0.
 #
@@ -22,7 +27,7 @@
 #     bash scripts/ci/container-runtime-gate.sh
 #
 # Optional env: GATE_PORT (3001), CONTAINER_NAME, STOP_TIMEOUT_SECONDS (20),
-# READY_ATTEMPTS (12), READY_INTERVAL_SECONDS (5), HOLDER_HOLD_MS (2500),
+# READY_ATTEMPTS (12), READY_INTERVAL_SECONDS (5),
 # and the JWT_SECRET / SESSION_SECRET / AUTH_SERVER_SECRET /
 # BOOTSTRAP_SECRET values (generated with openssl when unset; never logged).
 
@@ -33,7 +38,6 @@ IMAGE="${IMAGE:-}"
 STOP_TIMEOUT_SECONDS="${STOP_TIMEOUT_SECONDS:-20}"
 READY_ATTEMPTS="${READY_ATTEMPTS:-12}"
 READY_INTERVAL_SECONDS="${READY_INTERVAL_SECONDS:-5}"
-HOLDER_HOLD_MS="${HOLDER_HOLD_MS:-2500}"
 GATE_PORT="${GATE_PORT:-3001}"
 
 case "$MODE" in
@@ -53,6 +57,9 @@ WORK_DIR="$(mktemp -d)"
 HOLDER_PID=""
 
 cleanup() {
+  # Cleanup must run to completion even when the holder already exited:
+  # a failing kill or docker rm here must not skip the remaining removal.
+  set +e
   if [ -n "$HOLDER_PID" ]; then
     kill "$HOLDER_PID" 2>/dev/null
   fi
@@ -146,6 +153,8 @@ assert_container_running() {
 
 if [ "$MODE" = "production" ]; then
   docker run --name "$CONTAINER_NAME" -d \
+    --cpus=1.0 \
+    --memory=512m \
     -p "${GATE_PORT}:3001" \
     -e NODE_ENV=production \
     -e DATABASE_URL=/app/data/docker-ci.sqlite \
@@ -205,16 +214,16 @@ NODE
     }'
 
   # Hold one request in flight with an incomplete body, then complete it
-  # while `docker stop` is draining. This mirrors the in-process drain
-  # proof in tests/hono/runtime-readiness.test.ts through the container
-  # boundary (dumb-init -> node SIGTERM -> server.close -> handler settles).
+  # only once shutdown has begun, while `docker stop` is draining. This
+  # mirrors the in-process drain proof in
+  # tests/hono/runtime-readiness.test.ts through the container boundary
+  # (dumb-init -> node SIGTERM -> server.close -> handler settles).
   cat >"$WORK_DIR/holder.mjs" <<'NODE'
 import net from 'node:net';
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 
-const [portRaw, readyFile, resultFile, holdMsRaw] = process.argv.slice(2);
+const [portRaw, readyFile, resultFile, releaseFile] = process.argv.slice(2);
 const port = Number(portRaw);
-const holdMs = Number(holdMsRaw);
 let response = '';
 
 const socket = net.connect(port, '127.0.0.1');
@@ -255,15 +264,21 @@ socket.write(
     'Connection: close\r\n\r\n{'
 );
 writeFileSync(readyFile, 'in-flight\n');
-await new Promise((resolve) => setTimeout(resolve, holdMs));
-socket.write('}');
+// Complete the body only after the gate confirms SIGTERM shutdown has
+// begun (its loopback probe is refused by the closing listener) and
+// touches the release file; a fixed timer here could false-pass on a
+// slow runner by finishing before the signal ever arrives.
+while (!existsSync(releaseFile) && !timedOut) {
+  await new Promise((resolve) => setTimeout(resolve, 50));
+}
+if (!timedOut) socket.write('}');
 await closed;
 clearTimeout(gaveUp);
 finishHeldRequest();
 NODE
 
   node "$WORK_DIR/holder.mjs" "$GATE_PORT" "$WORK_DIR/inflight" \
-    "$WORK_DIR/holder-result" "$HOLDER_HOLD_MS" &
+    "$WORK_DIR/holder-result" "$WORK_DIR/release-holder" &
   HOLDER_PID=$!
 
   inflight=false
@@ -283,6 +298,41 @@ NODE
   docker stop --time "$STOP_TIMEOUT_SECONDS" "$CONTAINER_NAME" \
     >"$WORK_DIR/docker-stop.log" 2>&1 &
   STOP_PID=$!
+
+  # Confirm shutdown has begun before releasing the held request: probe
+  # /ready over container loopback via docker exec (bypassing the
+  # published-port proxy) until new connections are refused twice in a
+  # row, which is server.close() taking effect. Requiring two failures
+  # keeps a single transient probe error from releasing the holder
+  # before SIGTERM lands. If the holder dies first, the loop breaks and
+  # the holder-status check below fails the gate.
+  shutdown_begun=false
+  probe_failures=0
+  for _ in $(seq 1 100); do
+    if ! kill -0 "$HOLDER_PID" 2>/dev/null; then
+      break
+    fi
+    if docker exec "$CONTAINER_NAME" node --input-type=module -e '
+        try {
+          const probe = await fetch("http://127.0.0.1:3001/ready");
+          if (probe.status !== 200) process.exit(1);
+        } catch {
+          process.exit(1);
+        }' >/dev/null 2>&1; then
+      probe_failures=0
+    else
+      probe_failures=$((probe_failures + 1))
+      if [ "$probe_failures" -ge 2 ]; then
+        shutdown_begun=true
+        break
+      fi
+    fi
+    sleep 0.2
+  done
+  if [ "$shutdown_begun" = "true" ]; then
+    touch "$WORK_DIR/release-holder"
+  fi
+
   wait "$HOLDER_PID"
   holder_status=$?
   HOLDER_PID=""
@@ -307,6 +357,8 @@ fi
 # MODE=field-kit: no network at all. Published ports cannot exist under
 # `--network none`, so readiness is probed over container loopback.
 docker run --name "$CONTAINER_NAME" -d \
+  --cpus=0.5 \
+  --memory=256m \
   --network none \
   -e NODE_ENV=field-kit \
   -e OFFLINE_MODE=true \

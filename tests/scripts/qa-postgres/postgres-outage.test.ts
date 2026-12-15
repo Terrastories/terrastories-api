@@ -12,6 +12,22 @@
  * stays 200, and once connections are allowed again the same app instance
  * and pool serve the pre-outage session cookie — no restart.
  *
+ * A second phase then breaks only the session store (the `sessions` table
+ * is renamed away while the rest of the database stays up): the global
+ * sovereignty middleware passes and the public communities route stays
+ * 200, so the protected routes' 503s can only come from the session
+ * lookup (`sessionContext`) itself — not from the earlier middleware.
+ * `/ready` also answers 503 in that phase because its probe reads the
+ * `sessions` table. Renaming the table back restores the same cookie.
+ *
+ * Cleanup re-enables connections and restores the table name in a
+ * `finally`, logging (not swallowing) any failure. If the process is
+ * killed mid-outage that `finally` never runs; recover manually from a
+ * maintenance database (e.g. `postgres`):
+ * `ALTER DATABASE "<test-db>" ALLOW_CONNECTIONS true;` and, if the
+ * sessions phase was interrupted, `ALTER TABLE sessions_tsapi_outage_hold
+ * RENAME TO sessions;`
+ *
  * Gated like the other persona wrappers: it resets the shared test database,
  * so it runs only under `npm run qa:personas:postgres` against a ready
  * target and skips cleanly everywhere else.
@@ -41,6 +57,7 @@ const decision = decidePostgresPersonaQa(
 const ORIGIN = 'https://api.example.test';
 const APP_NAME = 'tsapi-s7-outage-app';
 const CONTROL_NAME = 'tsapi-s7-outage-control';
+const SESSIONS_HOLD_NAME = 'sessions_tsapi_outage_hold';
 const EMAIL = 'outage-editor@outage.example.test';
 
 /**
@@ -100,6 +117,7 @@ describe(
           ReturnType<typeof openControlClient>
         > | null = null;
         let outage = false;
+        let sessionsRenamed = false;
         try {
           controlClient = await openControlClient(url);
           await appClient.unsafe('DROP SCHEMA IF EXISTS drizzle CASCADE');
@@ -162,6 +180,32 @@ describe(
                 communitySlug: 'outage-nation',
               }),
             });
+          // Fail closed means the exact generic body and no data either:
+          // nothing from the account or community may ride along.
+          const expect503NoLeak = async (res: Response, label: string) => {
+            const text = await res.text();
+            expect(res.status, `${label} during outage`).toBe(503);
+            expect(JSON.parse(text), label).toEqual({
+              error: 'Service unavailable',
+            });
+            expect(text, label).not.toContain(EMAIL);
+            expect(text, label).not.toContain('outage_editor');
+            expect(text, label).not.toContain('Outage Nation');
+            expect(res.headers.get('set-cookie'), label).toBeNull();
+          };
+          // Recovery is a reconnect, not an instant: poll briefly instead
+          // of asserting the first response after the outage. The last
+          // response is returned unconsumed so callers assert on it (and
+          // fail) if the deadline passes without a 200.
+          const getOkEventually = async (path: string, cookie?: string) => {
+            const deadline = Date.now() + 15_000;
+            let last = await get(path, cookie);
+            while (last.status !== 200 && Date.now() < deadline) {
+              await new Promise((resolve) => setTimeout(resolve, 200));
+              last = await get(path, cookie);
+            }
+            return last;
+          };
 
           // Baseline: ready, login works, protected reads serve the user.
           expect((await get('/ready')).status).toBe(200);
@@ -184,37 +228,27 @@ describe(
           await controlClient.unsafe(
             `ALTER DATABASE ${quotedDatabase} ALLOW_CONNECTIONS false`
           );
-          const terminated = await controlClient.unsafe(
+          const terminatedRows = (await controlClient.unsafe(
             'select pg_terminate_backend(pid) as terminated ' +
               'from pg_stat_activity ' +
               'where datname = $1 and application_name = $2',
             [databaseName, APP_NAME]
-          );
+          )) as unknown as Array<{ terminated?: unknown }>;
+          // Count only backends PostgreSQL confirms it terminated, not
+          // merely rows the query returned.
+          const terminatedCount = terminatedRows.filter(
+            (row) => row.terminated === true
+          ).length;
           expect(
-            terminated.length,
-            'at least one live app backend must have been terminated'
+            terminatedCount,
+            'at least one live app backend must have been terminated (pg_terminate_backend returned true)'
           ).toBeGreaterThan(0);
 
           for (const path of ['/v2/auth/me', '/v2/places']) {
-            const res = await get(path, cookie);
-            const text = await res.text();
-            expect(res.status, `${path} during outage`).toBe(503);
-            expect(JSON.parse(text)).toEqual({
-              error: 'Service unavailable',
-            });
-            // Fail closed means no data either: nothing from the account
-            // or community may ride along in the refusal.
-            expect(text).not.toContain(EMAIL);
-            expect(text).not.toContain('outage_editor');
-            expect(text).not.toContain('Outage Nation');
-            expect(res.headers.get('set-cookie')).toBeNull();
+            await expect503NoLeak(await get(path, cookie), path);
           }
-          const ready = await get('/ready');
-          expect(ready.status).toBe(503);
-          expect(await ready.json()).toEqual({ error: 'Service unavailable' });
-          const loginDuringOutage = await postLogin();
-          expect(loginDuringOutage.status).toBe(503);
-          expect(loginDuringOutage.headers.get('set-cookie')).toBeNull();
+          await expect503NoLeak(await get('/ready'), '/ready');
+          await expect503NoLeak(await postLogin(), 'POST /v2/auth/login');
           // Liveness is untouched: only readiness and protected work fail.
           const health = await get('/health');
           expect(health.status).toBe(200);
@@ -225,18 +259,95 @@ describe(
             `ALTER DATABASE ${quotedDatabase} ALLOW_CONNECTIONS true`
           );
           outage = false;
-          expect((await get('/ready')).status).toBe(200);
+          const readyAfter = await getOkEventually('/ready');
+          expect(
+            readyAfter.status,
+            '/ready must recover to 200 on the same pool after the outage'
+          ).toBe(200);
           const meAfter = await get('/v2/auth/me', cookie);
           expect(meAfter.status).toBe(200);
           expect(await meAfter.json()).toMatchObject({
             user: { id: user!.id, email: EMAIL, role: 'editor' },
           });
           expect((await get('/v2/places', cookie)).status).toBe(200);
+
+          // Session-store-only outage: the database stays up, so the
+          // global sovereignty middleware passes and this public route
+          // (registered before the session gate) stays 200. The 503s
+          // below can therefore only come from the session lookup.
+          sessionsRenamed = true;
+          await appClient.unsafe(
+            `ALTER TABLE sessions RENAME TO ${SESSIONS_HOLD_NAME}`
+          );
+          const publicCommunities = await get('/v2/public/communities');
+          expect(
+            publicCommunities.status,
+            'public communities must stay 200 while only sessions is down (database and sovereignty middleware are up)'
+          ).toBe(200);
+          for (const path of ['/v2/auth/me', '/v2/places']) {
+            await expect503NoLeak(await get(path, cookie), path);
+          }
+          // /ready probes the sessions table, so it fails here too even
+          // though the rest of the database is serving.
+          await expect503NoLeak(await get('/ready'), '/ready');
+          await expect503NoLeak(await postLogin(), 'POST /v2/auth/login');
+          const healthDuringSessionOutage = await get('/health');
+          expect(healthDuringSessionOutage.status).toBe(200);
+          expect(await healthDuringSessionOutage.json()).toEqual({
+            status: 'ok',
+          });
+
+          // Recovery: rename back, same app/pool/cookie, 200 again.
+          await appClient.unsafe(
+            `ALTER TABLE ${SESSIONS_HOLD_NAME} RENAME TO sessions`
+          );
+          sessionsRenamed = false;
+          const meAfterSessionOutage = await getOkEventually(
+            '/v2/auth/me',
+            cookie
+          );
+          expect(
+            meAfterSessionOutage.status,
+            '/v2/auth/me must recover to 200 once sessions is restored'
+          ).toBe(200);
+          expect(await meAfterSessionOutage.json()).toMatchObject({
+            user: { id: user!.id, email: EMAIL, role: 'editor' },
+          });
+          expect((await get('/v2/places', cookie)).status).toBe(200);
+          const readyAfterSessionOutage = await getOkEventually('/ready');
+          expect(readyAfterSessionOutage.status).toBe(200);
         } finally {
+          // Restore in connection order: the database must accept the
+          // app client's connection before the table can be renamed back.
+          // Failures are logged with the manual recovery command, never
+          // swallowed: a silently closed database fails later files
+          // confusingly.
           if (outage && controlClient) {
-            await controlClient
-              .unsafe(`ALTER DATABASE ${quotedDatabase} ALLOW_CONNECTIONS true`)
-              .catch(() => undefined);
+            try {
+              await controlClient.unsafe(
+                `ALTER DATABASE ${quotedDatabase} ALLOW_CONNECTIONS true`
+              );
+            } catch (error) {
+              console.error(
+                `[postgres-outage] failed to re-enable connections on database ${quotedDatabase}; ` +
+                  `manual recovery from a maintenance database (e.g. postgres): ` +
+                  `ALTER DATABASE ${quotedDatabase} ALLOW_CONNECTIONS true;`,
+                error
+              );
+            }
+          }
+          if (sessionsRenamed) {
+            try {
+              await appClient.unsafe(
+                `ALTER TABLE ${SESSIONS_HOLD_NAME} RENAME TO sessions`
+              );
+            } catch (error) {
+              console.error(
+                `[postgres-outage] failed to restore the sessions table; ` +
+                  `manual recovery: ALTER TABLE ${SESSIONS_HOLD_NAME} RENAME TO sessions;`,
+                error
+              );
+            }
           }
           await Promise.allSettled([
             appClient.end(),

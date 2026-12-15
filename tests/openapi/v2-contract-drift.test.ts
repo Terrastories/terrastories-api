@@ -96,4 +96,92 @@ describe('V2 OpenAPI document', () => {
     expect(me?.security).toEqual([{ cookieAuth: [] }]);
     expect(doc.paths['/v2/public/communities']?.get?.security).toEqual([]);
   });
+
+  // #148 S3 ratchet: every 2xx JSON operation must document a response
+  // schema. The only exemptions are bodyless 204s and binary downloads
+  // (media bytes, and the export zip/manifest download whose payload is
+  // bytes by content negotiation); a future JSON route without a mapped
+  // schema in scripts/openapi/schema-map.ts fails here instead of
+  // silently widening the undocumented surface again.
+  it('every 2xx JSON operation documents a response schema', () => {
+    const allowlisted = new Set([
+      // 204 No Content: documented with no body by design.
+      'DELETE /v2/admin/communities/{id} 204',
+      'DELETE /v2/attachments/{id} 204',
+      'POST /v2/auth/logout 204',
+      'POST /v2/auth/revoke 204',
+      'DELETE /v2/media/uploads/{id} 204',
+      'DELETE /v2/media/{id} 204',
+      'DELETE /v2/places/{id} 204',
+      'DELETE /v2/speakers/{id} 204',
+      'DELETE /v2/stories/{id} 204',
+      'DELETE /v2/stories/{id}/external-links/{linkId} 204',
+      'POST /v2/users/{id}/password-reset 204',
+      'DELETE /v2/users/{id}/sessions/{handle} 204',
+      // Binary payloads: bytes keyed `*/*`, or the negotiated zip download.
+      'GET /explore/media/{fileId} 200',
+      'GET /explore/media/{fileId} 206',
+      'GET /v2/media/{id} 200',
+      'GET /v2/media/{id} 206',
+      'GET /v2/public/communities/{slug}/media/{fileId} 200',
+      'GET /v2/public/communities/{slug}/media/{fileId} 206',
+      'GET /v2/community/export/download/{token} 200',
+      'GET /v2/community/export/download/{token} 206',
+    ]);
+    const doc = JSON.parse(readFileSync(OPENAPI_PATH, 'utf8')) as {
+      paths: Record<
+        string,
+        Record<
+          string,
+          {
+            responses: Record<
+              string,
+              {
+                content?: Record<string, { schema?: unknown }>;
+              }
+            >;
+          }
+        >
+      >;
+    };
+    const missing: string[] = [];
+    const seen = new Set<string>();
+    for (const [path, methods] of Object.entries(doc.paths)) {
+      for (const [method, op] of Object.entries(methods)) {
+        for (const [code, response] of Object.entries(op.responses)) {
+          if (Number(code) < 200 || Number(code) >= 300) continue;
+          const label = `${method.toUpperCase()} ${path} ${code}`;
+          seen.add(label);
+          if (allowlisted.has(label)) {
+            // An exemption must stay honest: 204s carry no content, and a
+            // binary exemption must really serve bytes, so neither can be
+            // used to hide a JSON operation that lost its schema.
+            if (code === '204') {
+              expect(response.content, label).toBeUndefined();
+            } else {
+              const mediaTypes = Object.keys(response.content ?? {});
+              expect(
+                mediaTypes.some(
+                  (type) => type === '*/*' || type === 'application/zip'
+                ),
+                `${label} is allowlisted as binary but serves no binary media type`
+              ).toBe(true);
+              for (const entry of Object.values(response.content ?? {}))
+                expect(entry.schema, label).toBeDefined();
+            }
+            continue;
+          }
+          if (!response.content?.['application/json']?.schema)
+            missing.push(label);
+        }
+      }
+    }
+    expect(missing, '2xx JSON operations without a response schema').toEqual(
+      []
+    );
+    expect(
+      [...allowlisted].filter((label) => !seen.has(label)),
+      'stale binary/204 allowlist entries (route or status removed?)'
+    ).toEqual([]);
+  });
 });

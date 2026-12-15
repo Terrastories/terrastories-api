@@ -1131,6 +1131,17 @@ describe('direct multipart media upload (#286)', () => {
     const amzDateOf = (ms: number) =>
       new Date(ms).toISOString().replace(/[:-]|\.\d{3}/g, '');
 
+    /** Signed expiry of a presigned URL: whole-second start plus its TTL. */
+    const signedExpiryMsOf = (url: string) => {
+      const params = new URL(url).searchParams;
+      const amzDate = params.get('X-Amz-Date')!;
+      const iso = amzDate.replace(
+        /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/,
+        '$1-$2-$3T$4:$5:$6Z'
+      );
+      return Date.parse(iso) + Number(params.get('X-Amz-Expires')) * 1000;
+    };
+
     /** Replay a presigned part PUT against the fake S3 endpoint at `now`. */
     const putViaFakeS3 = (
       target: { url: string; headers: Record<string, string> },
@@ -1453,6 +1464,89 @@ describe('direct multipart media upload (#286)', () => {
         expect(gone.status).toBe(410);
         expect(await gone.json()).toEqual({ error: 'Upload session expired' });
         // Abort still works at the absolute lifetime.
+        const aborted = await r2App.request(
+          `${API}/v2/media/uploads/${session.id}`,
+          {
+            method: 'DELETE',
+            headers: { cookie: cookies.editor! },
+          }
+        );
+        expect(aborted.status).toBe(204);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('never signs a part URL past the 12 h cap in the final second', async () => {
+      // Creation carries a .500 fraction, so the cap falls mid-second.
+      // SigV4 stamps whole seconds: a naive `max(1, remaining)` TTL would
+      // sign a URL in the last 100 ms that stays usable almost a second
+      // past the cap, after presign already answers 410.
+      const t0 = Date.parse('2026-06-01T12:00:00.500Z');
+      const cap = t0 + 12 * HOUR_MS;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(t0);
+      try {
+        const bytes = sparseMp4(1024);
+        const { res, json } = await createSession(
+          r2App,
+          cookies.editor!,
+          bytes
+        );
+        expect(res.status).toBe(201);
+        const session = DirectUploadSessionResponseSchema.parse(json).data;
+        const presign = () =>
+          post(
+            r2App,
+            `/v2/media/uploads/${session.id}/parts/presign`,
+            cookies.editor!
+          );
+
+        // 600 ms before the cap: one whole signed second still fits before
+        // it (signed 23:59:59, expires 00:00:00.000 <= cap .500).
+        vi.setSystemTime(cap - 600);
+        const lastSecond = await presign();
+        expect(lastSecond.status).toBe(200);
+        const lastBody = DirectUploadSessionResponseSchema.parse(
+          await lastSecond.json()
+        ).data;
+        expect(Date.parse(lastBody.expiresAt)).toBe(cap);
+        const lastUrl = new URL(lastBody.parts[0]!.url);
+        expect(lastUrl.searchParams.get('X-Amz-Date')).toBe(
+          amzDateOf(cap - 600)
+        );
+        expect(lastUrl.searchParams.get('X-Amz-Expires')).toBe('1');
+        // The signed expiry never exceeds the absolute cap.
+        expect(signedExpiryMsOf(lastBody.parts[0]!.url)).toBeLessThanOrEqual(
+          cap
+        );
+        expect(signedExpiryMsOf(lastBody.parts[0]!.url)).toBe(cap - 500);
+        expect(journalOf(session.id).expiresAt).toBe(cap);
+        // Accepted just before its signed expiry (cap - 500), refused just
+        // after the cap: the signed window ends by the cap on either side.
+        expect(
+          (await putViaFakeS3(lastBody.parts[0]!, bytes, cap - 501)).status
+        ).toBe(200);
+        const afterCap = await putViaFakeS3(lastBody.parts[0]!, bytes, cap + 1);
+        expect(afterCap.status).toBe(403);
+        expect(afterCap.body).toContain(
+          '<Message>Request has expired</Message>'
+        );
+
+        // 100 ms before the cap, in the same UTC second as the cap: no
+        // whole signed second fits before the cap, so no URL may be
+        // issued at all — the session answers 410, not a 1 s signature
+        // that would outlive the cap.
+        vi.setSystemTime(cap - 100);
+        const tooLate = await presign();
+        expect(tooLate.status).toBe(410);
+        expect(await tooLate.json()).toEqual({
+          error: 'Upload session expired',
+        });
+        expect(journalOf(session.id).expiresAt).toBe(cap);
+
+        vi.setSystemTime(cap);
+        expect((await presign()).status).toBe(410);
         const aborted = await r2App.request(
           `${API}/v2/media/uploads/${session.id}`,
           {

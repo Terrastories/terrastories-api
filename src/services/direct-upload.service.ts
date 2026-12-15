@@ -458,7 +458,9 @@ export class DirectUploadService {
       // `max(1, floor(remaining))` clamped a sub-second remainder up to a
       // 1 s signature starting at the truncated second). Sign only whole
       // seconds that end by the capped expiry; when none fits, no URL may
-      // be issued and the session is already expired for presign.
+      // be issued and the session is already expired for presign. Api mode
+      // signs nothing (its targets are API URLs gated by `expiresAt` in
+      // `putPart`), so the whole-second floor does not apply to it.
       const ttlSeconds =
         session.mode === 'presigned'
           ? Math.floor((expiresAt - Math.floor(nowMs / 1000) * 1000) / 1000)

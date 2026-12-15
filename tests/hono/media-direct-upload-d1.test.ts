@@ -10,7 +10,13 @@
  *
  * The second test adds the presign-refresh proof (#140): the same service
  * over a D1-backed repository, with the clock injected through the
- * `DirectUploadService` constructor.
+ * `DirectUploadService` constructor. The service and the R2 bucket fake run
+ * in the Node test process; what reaches real D1 is the repository — the
+ * community-active gate on every refresh (asserted below by deactivating
+ * the community mid-test: refresh answers 403 and the journal is
+ * unchanged) and the audit writes on create/abort (asserted as rows in
+ * `audit_entries`, which `auditDecision` only lands when the insert
+ * succeeds).
  */
 import { createHash } from 'node:crypto';
 import { expect, it } from 'vitest';
@@ -205,6 +211,14 @@ it('enforces presign refresh +2 h, the 12 h cap and 410 on D1 under an injected 
     const session = created.body.data;
     expect(session.mode).toBe('presigned');
     expect(Date.parse(session.expiresAt)).toBe(T0 + 2 * HOUR_MS);
+    // The create audit reached real D1 (auditDecision swallows insert
+    // failures, so the row's presence is the proof the D1 write landed).
+    const createAudit = await d1
+      .prepare(
+        "SELECT COUNT(*) AS total FROM audit_entries WHERE action = 'media.upload.session' AND outcome = 'success' AND actor_id = 1"
+      )
+      .first<{ total: number }>();
+    expect(Number(createAudit?.total)).toBe(1);
     const superseded = session.parts[0]!;
     const signedAt = new URL(superseded.url).searchParams;
     expect(signedAt.get('X-Amz-Date')).toBe('20260601T120000Z');
@@ -225,6 +239,24 @@ it('enforces presign refresh +2 h, the 12 h cap and 410 on D1 under an injected 
     ) as { createdAt: number; expiresAt: number };
     expect(journal.createdAt).toBe(T0);
     expect(journal.expiresAt).toBe(T0 + 3 * HOUR_MS);
+
+    // The refresh gate reads real D1: with the community deactivated the
+    // same refresh answers 403 and leaves the persisted journal untouched.
+    await d1.prepare('UPDATE communities SET is_active = 0 WHERE id = 1').run();
+    const gated = await service.reissueParts(
+      actor,
+      session.id,
+      'https://api.test'
+    );
+    expect(gated.status).toBe(403);
+    const gatedJournal = JSON.parse(
+      new TextDecoder().decode(
+        bucket.objects.get(`communities/1/.multipart/${session.id}.json`)!
+      )
+    ) as { createdAt: number; expiresAt: number };
+    expect(gatedJournal.createdAt).toBe(T0);
+    expect(gatedJournal.expiresAt).toBe(T0 + 3 * HOUR_MS);
+    await d1.prepare('UPDATE communities SET is_active = 1 WHERE id = 1').run();
 
     // One second past the original signatures, before the refreshed expiry:
     // the superseded URL is refused, the reissued one is accepted.
@@ -300,6 +332,12 @@ it('enforces presign refresh +2 h, the 12 h cap and 410 on D1 under an injected 
     expect(gone.body).toEqual({ error: 'Upload session expired' });
 
     expect((await service.abortUpload(actor, session.id)).status).toBe(204);
+    const abortAudit = await d1
+      .prepare(
+        "SELECT COUNT(*) AS total FROM audit_entries WHERE action = 'media.upload.abort' AND outcome = 'success' AND actor_id = 1"
+      )
+      .first<{ total: number }>();
+    expect(Number(abortAudit?.total)).toBe(1);
   } finally {
     await mf.dispose();
   }

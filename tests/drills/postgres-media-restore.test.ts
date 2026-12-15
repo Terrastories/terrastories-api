@@ -1,0 +1,431 @@
+/**
+ * Restore drill, Node/PostgreSQL media (#136, slice S13).
+ *
+ * Runs the real scripts/backup.sh (pg_dump + uploads + manifest archive)
+ * against a migrated, seeded PostgreSQL database and uploads tree, wipes
+ * the live uploads, pg_restores the dumped database into a fresh database,
+ * verifies the manifest, and reads the media back byte-identical through
+ * the app. Runs only with DRILL_POSTGRES_URL naming a dedicated *test*
+ * database, ALLOW_POSTGRES_TEST_RESET=true and pg_dump/pg_restore on PATH
+ * (the restore-drills CI job provides all three); otherwise skipped, or
+ * failed when DRILL_REQUIRE_POSTGRES=true.
+ */
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { drizzle } from 'drizzle-orm/postgres-js';
+import { migrate } from 'drizzle-orm/postgres-js/migrator';
+import { applyPostRestorePostgres } from '../../scripts/ops/post-restore.js';
+import { createPostgresClient } from '../../src/db/index.js';
+import { createHonoApp } from '../../src/hono-app.js';
+import { createLocalStorage } from '../../src/node-storage.js';
+import { HonoFoundationRepository } from '../../src/repositories/hono-foundation.repository.js';
+import { MediaCleanupCoordinator } from '../../src/services/media-cleanup.service.js';
+import { rawUploadRequest } from '../helpers/raw-upload.js';
+import { makeServerSecret } from '../hono/auth-test-utils.js';
+import {
+  DRILL_ACCOUNTS,
+  DRILL_KEY,
+  FILE_IDS,
+  migrationVersion,
+  seedDrillDataset,
+  writeDrillReport,
+  type DrillDb,
+  type DrillIds,
+} from './drill-helpers.js';
+
+const ORIGIN = 'https://drill.example.test';
+const SCRIPT = path.join(process.cwd(), 'scripts/backup.sh');
+const PNG_A = Uint8Array.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49,
+  0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06,
+  0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+]);
+const PNG_B = Uint8Array.from([...PNG_A, 1]);
+const UPLOAD_BYTES = Uint8Array.from([...PNG_A, 7, 7]);
+const SECRET_SENTINEL = 'drill-secret-sentinel-do-not-archive';
+const sha256 = (bytes: Uint8Array | Buffer) =>
+  createHash('sha256').update(bytes).digest('hex');
+
+const url = process.env.DRILL_POSTGRES_URL;
+
+function skipReason(): string | undefined {
+  if (!url) return 'DRILL_POSTGRES_URL is not set';
+  if (process.env.ALLOW_POSTGRES_TEST_RESET !== 'true')
+    return 'ALLOW_POSTGRES_TEST_RESET is not true';
+  const name = new URL(url).pathname.replace(/^\//, '');
+  if (!name.includes('test'))
+    return `database "${name}" is not a dedicated test database`;
+  for (const tool of ['pg_dump', 'pg_restore'])
+    if (spawnSync(tool, ['--version']).status !== 0)
+      return `${tool} is not on PATH`;
+  return undefined;
+}
+
+const reason = skipReason();
+if (reason) console.warn(`[restore-drill:postgres-media] skipped: ${reason}`);
+
+describe('PostgreSQL backup production wiring (#136)', () => {
+  it('mounts the uploads volume read-only into the backup service', () => {
+    const compose = readFileSync(
+      path.join(process.cwd(), 'docker-compose.prod.yml'),
+      'utf8'
+    );
+    expect(compose).toContain('uploads_data:/app/uploads:ro');
+    expect(compose).toContain('UPLOADS_DIR=/app/uploads');
+  });
+});
+
+if (reason && process.env.DRILL_REQUIRE_POSTGRES === 'true') {
+  describe('PostgreSQL media restore drill prerequisites (required in CI)', () => {
+    it('are present', () => {
+      throw new Error(`PostgreSQL media restore drill cannot run: ${reason}`);
+    });
+  });
+}
+
+async function buildApp(db: DrillDb, uploadsRoot: string) {
+  const storage = await createLocalStorage(uploadsRoot);
+  return createHonoApp({
+    repository: new HonoFoundationRepository(db),
+    serverSecret: makeServerSecret(),
+    secureCookies: false,
+    publicOrigin: ORIGIN,
+    corsOrigins: [],
+    storage,
+    mediaCleanup: new MediaCleanupCoordinator(db, storage),
+  });
+}
+
+async function login(
+  app: ReturnType<typeof createHonoApp>,
+  email: string,
+  slug: string
+): Promise<string> {
+  const res = await app.request(`${ORIGIN}/v2/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      identifier: email,
+      derivedKey: DRILL_KEY,
+      communitySlug: slug,
+    }),
+  });
+  expect(res.status).toBe(200);
+  return (res.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+}
+
+/** A URL with the password blanked: secrets travel as PGPASSWORD, never argv. */
+function bare(u: URL): string {
+  const copy = new URL(u.toString());
+  copy.password = '';
+  return copy.toString();
+}
+
+describe.skipIf(Boolean(reason))(
+  `PostgreSQL backup/media restore drill (#136)${reason ? ` [skipped: ${reason}]` : ''}`,
+  () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'tsapi-drill-pg-media-'));
+    const liveUploads = path.join(root, 'uploads');
+    const backups = path.join(root, 'backups');
+    let sourceUrl!: URL;
+    let sourceName = '';
+    let restoreName = '';
+    let toolEnv: NodeJS.ProcessEnv = {};
+    let source!: ReturnType<typeof createPostgresClient>;
+    let restored: ReturnType<typeof createPostgresClient> | undefined;
+    let ids!: DrillIds;
+    let mediaId = '';
+    let archiveName = '';
+    let backupMs = 0;
+
+    const runScript = (args: string[]) =>
+      spawnSync('bash', [SCRIPT, ...args], { encoding: 'utf8' });
+
+    /** Extract the archive under root/<label>; returns the backup dir inside. */
+    function extractTo(label: string): string {
+      const dir = path.join(root, label);
+      mkdirSync(dir, { recursive: true });
+      const tar = spawnSync(
+        'tar',
+        ['-xzf', path.join(backups, archiveName), '-C', dir],
+        { encoding: 'utf8' }
+      );
+      expect(tar.status, tar.stderr).toBe(0);
+      return path.join(dir, archiveName.replace(/\.tar\.gz$/, ''));
+    }
+
+    beforeAll(async () => {
+      sourceUrl = new URL(url!);
+      sourceName = sourceUrl.pathname.replace(/^\//, '');
+      restoreName = `${sourceName}_media_drill`;
+      expect(restoreName.length).toBeLessThan(64);
+      toolEnv = {
+        ...process.env,
+        PGPASSWORD: decodeURIComponent(sourceUrl.password),
+      };
+      for (const d of [liveUploads, backups]) mkdirSync(d, { recursive: true });
+
+      source = createPostgresClient(sourceUrl.toString(), { max: 2 });
+      await source.unsafe('DROP SCHEMA IF EXISTS drizzle CASCADE');
+      await source.unsafe('DROP SCHEMA IF EXISTS public CASCADE');
+      await source.unsafe('CREATE SCHEMA public');
+      const orm = drizzle(source);
+      await migrate(orm, { migrationsFolder: 'src/db/migrations/postgres' });
+      ids = await seedDrillDataset(orm);
+
+      // Bytes for the seeded files rows, then one app-uploaded media file.
+      for (const [communityId, bytes] of [
+        [ids.alpha, PNG_A],
+        [ids.beta, PNG_B],
+      ] as const) {
+        const dir = path.join(liveUploads, `communities/${communityId}`);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(path.join(dir, 'story.png'), bytes);
+      }
+      const app = await buildApp(orm, liveUploads);
+      const cookie = await login(
+        app,
+        DRILL_ACCOUNTS.editorAlpha,
+        'drill-alpha'
+      );
+      const raw = rawUploadRequest({
+        filename: 'photo.png',
+        contentType: 'image/png',
+        bytes: UPLOAD_BYTES,
+      });
+      const upload = await app.request(`${ORIGIN}/v2/media${raw.search}`, {
+        method: 'POST',
+        headers: { ...raw.headers, cookie },
+        body: raw.body,
+      });
+      expect(upload.status).toBe(201);
+      mediaId = ((await upload.json()) as { data: { id: string } }).data.id;
+
+      // Secret/env strays inside the uploads tree: never archived.
+      writeFileSync(path.join(liveUploads, '.env.production'), SECRET_SENTINEL);
+      writeFileSync(path.join(liveUploads, '.envrc'), SECRET_SENTINEL);
+      writeFileSync(
+        path.join(liveUploads, `communities/${ids.alpha}/tls.key`),
+        SECRET_SENTINEL
+      );
+      writeFileSync(path.join(liveUploads, 'api-secret.txt'), SECRET_SENTINEL);
+
+      // pg_dump/pg_restore must match the server major version.
+      const clientMajor = Number(
+        /(\d+)/.exec(
+          spawnSync('pg_dump', ['--version'], {
+            encoding: 'utf8',
+            env: toolEnv,
+          }).stdout.replace('pg_dump (PostgreSQL) ', '')
+        )?.[1]
+      );
+      const serverMajor = Math.floor(
+        Number(
+          (await source.unsafe('SHOW server_version_num'))[0]!
+            .server_version_num
+        ) / 10000
+      );
+      expect(clientMajor).toBe(serverMajor);
+
+      const started = Date.now();
+      const run = spawnSync('bash', [SCRIPT], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          BACKUP_DIR: backups,
+          UPLOADS_DIR: liveUploads,
+          POSTGRES_HOST: sourceUrl.hostname,
+          POSTGRES_PORT: sourceUrl.port || '5432',
+          POSTGRES_USER: decodeURIComponent(sourceUrl.username),
+          POSTGRES_DB: sourceName,
+          POSTGRES_PASSWORD: decodeURIComponent(sourceUrl.password),
+          BACKUP_RETENTION_DAYS: '7',
+        },
+      });
+      backupMs = Date.now() - started;
+      expect(run.status, run.stdout + run.stderr).toBe(0);
+      archiveName =
+        readdirSync(backups).find((f) => f.endsWith('.tar.gz')) ?? '';
+      expect(archiveName).toMatch(/^terrastories_backup_\d{8}_\d{6}\.tar\.gz$/);
+    }, 180_000);
+
+    afterAll(async () => {
+      await restored?.end();
+      if (source) {
+        await source.unsafe(`DROP DATABASE IF EXISTS "${restoreName}"`);
+        await source.end();
+      }
+    }, 120_000);
+
+    it('archive holds dump, uploads and manifest, without secret/env files', () => {
+      expect(statSync(path.join(backups, archiveName)).mode & 0o777).toBe(
+        0o600
+      );
+      const base = archiveName.replace(/\.tar\.gz$/, '');
+      // Loose dumps kept for compatibility.
+      expect(existsSync(path.join(backups, `${base}.sql.custom`))).toBe(true);
+      expect(existsSync(path.join(backups, `${base}.sql.gz`))).toBe(true);
+
+      const listing = spawnSync(
+        'tar',
+        ['-tzf', path.join(backups, archiveName)],
+        {
+          encoding: 'utf8',
+        }
+      ).stdout.split('\n');
+      const uploadedPath = `uploads/communities/${ids.alpha}/media/${mediaId}`;
+      expect(listing.some((l) => l.endsWith('/database.dump'))).toBe(true);
+      expect(listing.some((l) => l.endsWith('/manifest.tsv'))).toBe(true);
+      expect(listing.some((l) => l.endsWith('/backup_info.json'))).toBe(true);
+      expect(listing.some((l) => l.endsWith(`/${uploadedPath}`))).toBe(true);
+      expect(
+        listing.some((l) =>
+          l.endsWith(`uploads/communities/${ids.alpha}/story.png`)
+        )
+      ).toBe(true);
+      expect(listing.join('\n')).not.toContain('.env');
+      expect(listing.join('\n')).not.toContain('.envrc');
+      expect(listing.join('\n')).not.toContain('tls.key');
+      expect(listing.join('\n')).not.toContain('api-secret');
+
+      const extracted = extractTo('verify');
+      const verify = runScript(['--verify', extracted]);
+      expect(verify.status, verify.stdout + verify.stderr).toBe(0);
+
+      // Independent manifest check: format, coverage, hashes and sizes.
+      const manifest = readFileSync(
+        path.join(extracted, 'manifest.tsv'),
+        'utf8'
+      );
+      expect(manifest).not.toContain(SECRET_SENTINEL);
+      const entries = manifest
+        .trim()
+        .split('\n')
+        .map((line) => {
+          const [hash, size, p] = line.split('\t');
+          return { hash: hash!, size: Number(size), path: p! };
+        });
+      for (const entry of entries) {
+        expect(entry.hash).toMatch(/^[0-9a-f]{64}$/);
+        const bytes = readFileSync(path.join(extracted, entry.path));
+        expect(bytes.byteLength).toBe(entry.size);
+        expect(sha256(bytes)).toBe(entry.hash);
+      }
+      expect(entries.map((e) => e.path)).toContain('database.dump');
+      expect(entries.map((e) => e.path)).toContain(uploadedPath);
+      expect(
+        entries.some(
+          (e) => e.path.includes('secret') || e.path.includes('.env')
+        )
+      ).toBe(false);
+      const info = JSON.parse(
+        readFileSync(path.join(extracted, 'backup_info.json'), 'utf8')
+      ) as { uploads_files: number; manifest_sha256: string };
+      expect(info.uploads_files).toBeGreaterThanOrEqual(3);
+      expect(info.manifest_sha256).toBe(sha256(Buffer.from(manifest)));
+    }, 120_000);
+
+    it('after wiping uploads, restores dump + media byte-identical through the app', async () => {
+      const started = Date.now();
+      rmSync(liveUploads, { recursive: true, force: true });
+      expect(
+        existsSync(
+          path.join(liveUploads, `communities/${ids.alpha}/media/${mediaId}`)
+        )
+      ).toBe(false);
+
+      const extracted = extractTo('restore');
+      const verify = runScript(['--verify', extracted]);
+      expect(verify.status, verify.stdout + verify.stderr).toBe(0);
+
+      await source.unsafe(`DROP DATABASE IF EXISTS "${restoreName}"`);
+      await source.unsafe(`CREATE DATABASE "${restoreName}"`);
+      const targetUrl = new URL(sourceUrl.toString());
+      targetUrl.pathname = `/${restoreName}`;
+      const dumpFile = path.join(extracted, 'database.dump');
+      const restore = spawnSync(
+        'pg_restore',
+        [
+          '--no-owner',
+          '--no-privileges',
+          '--exit-on-error',
+          `--dbname=${bare(targetUrl)}`,
+          dumpFile,
+        ],
+        { encoding: 'utf8', env: toolEnv }
+      );
+      expect(restore.status, restore.stderr).toBe(0);
+
+      restored = createPostgresClient(targetUrl.toString(), { max: 2 });
+      await applyPostRestorePostgres(restored);
+      const app = await buildApp(
+        drizzle(restored),
+        path.join(extracted, 'uploads')
+      );
+      const cookie = await login(
+        app,
+        DRILL_ACCOUNTS.editorAlpha,
+        'drill-alpha'
+      );
+      const get = (u: string) =>
+        app.request(`${ORIGIN}${u}`, { headers: { cookie } });
+
+      const meta = await get(`/v2/media/${mediaId}/metadata`);
+      expect(meta.status).toBe(200);
+      expect(
+        ((await meta.json()) as { data: { checksum: string } }).data.checksum
+      ).toBe(sha256(UPLOAD_BYTES));
+      const bytes = await get(`/v2/media/${mediaId}`);
+      expect(bytes.status).toBe(200);
+      expect(
+        Buffer.from(await bytes.arrayBuffer()).equals(Buffer.from(UPLOAD_BYTES))
+      ).toBe(true);
+
+      // The seeded files rows ride along in dump + manifest (their fixture
+      // attachment role is not an app-readable association, so the app-read
+      // proof above uses the uploaded file; the manifest check covers them).
+      expect(
+        readFileSync(
+          path.join(extracted, `uploads/communities/${ids.alpha}/story.png`)
+        ).equals(Buffer.from(PNG_A))
+      ).toBe(true);
+      // Sovereignty survives the restore: the other community's media stays hidden.
+      expect((await get(`/v2/media/${FILE_IDS.betaStory}`)).status).toBe(404);
+
+      writeDrillReport('postgres-media', {
+        backup:
+          'scripts/backup.sh archive (pg_dump custom + uploads + manifest)',
+        schema: migrationVersion('postgresql'),
+        archive: archiveName,
+        timingsMs: { backup: backupMs, restore: Date.now() - started },
+      });
+    }, 180_000);
+
+    it('verification rejects a tampered uploads file', () => {
+      const extracted = extractTo('tamper');
+      const tampered = path.join(
+        extracted,
+        `uploads/communities/${ids.alpha}/media/${mediaId}`
+      );
+      const mutated = Uint8Array.from(UPLOAD_BYTES);
+      mutated[10] = 0xff;
+      writeFileSync(tampered, mutated);
+      const verify = runScript(['--verify', extracted]);
+      expect(verify.status).not.toBe(0);
+      expect(verify.stderr).toContain('sha256 mismatch');
+    }, 120_000);
+  }
+);

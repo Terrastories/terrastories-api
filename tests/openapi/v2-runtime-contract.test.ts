@@ -266,6 +266,179 @@ describe('V2 OpenAPI runtime contract', () => {
     await check(await call('POST', t, { body: bad }), 'POST', t, 401);
   });
 
+  it('every listed auth operation documents request and success schemas', () => {
+    const verifier = {
+      algorithm: ARGON2ID_ALGORITHM,
+      salt: makeVerifierSalt(),
+      params: JSON.parse(ARGON2ID_PARAMS_JSON) as Record<string, unknown>,
+      derivedKey: makeDerivedKey(),
+    };
+    // Mutations with a body: a valid sample must satisfy both the mapped
+    // zod schema and the emitted JSON schema, and the body is required.
+    const withBody: Array<[string, string, unknown]> = [
+      ['POST', '/v2/auth/prelogin', { identifier: 'contract_admin' }],
+      [
+        'POST',
+        '/v2/auth/login',
+        { identifier: 'contract_admin', derivedKey: makeDerivedKey() },
+      ],
+      ['PATCH', '/v2/auth/me', { displayName: 'Contract Renamed' }],
+      [
+        'POST',
+        '/v2/auth/password',
+        { currentDerivedKey: makeDerivedKey(), ...verifier },
+      ],
+      [
+        'POST',
+        '/v2/auth/recovery/redeem',
+        { code: 'contract-recovery-code', password: verifier },
+      ],
+    ];
+    for (const [method, template, sample] of withBody) {
+      const label = `${method} ${template}`;
+      const op = operationFor(method, template) as unknown as {
+        requestBody?: {
+          required: boolean;
+          content: Record<string, { schema?: unknown }>;
+        };
+      };
+      const emitted = op.requestBody?.content['application/json']?.schema;
+      expect(emitted, `${label} request schema`).toBeDefined();
+      expect(op.requestBody?.required, label).toBe(true);
+      const parsed = z
+        .fromJSONSchema(inlineRefs(emitted) as never)
+        .safeParse(sample);
+      expect(
+        parsed.success ? 'valid' : JSON.stringify(parsed.error.issues),
+        `${label} emitted request schema`
+      ).toBe('valid');
+      const mapped = SCHEMA_MAP[label]?.request;
+      expect(mapped, `${label} mapped request schema`).toBeDefined();
+      expect(mapped!.safeParse(sample).success, label).toBe(true);
+    }
+    // JSON successes: a 200 schema is documented and mapped.
+    for (const [method, template] of [
+      ['POST', '/v2/auth/prelogin'],
+      ['POST', '/v2/auth/login'],
+      ['GET', '/v2/auth/me'],
+      ['PATCH', '/v2/auth/me'],
+      ['POST', '/v2/auth/password'],
+      ['POST', '/v2/auth/recovery/redeem'],
+    ] as const) {
+      const label = `${method} ${template}`;
+      expect(
+        operationFor(method, template).responses['200']?.content?.[
+          'application/json'
+        ]?.schema,
+        `${label} 200 schema`
+      ).toBeDefined();
+      expect(
+        SCHEMA_MAP[label]?.response,
+        `${label} mapped response schema`
+      ).toBeDefined();
+    }
+    // Bodyless successes: 204 is documented with no content and no body.
+    for (const template of ['/v2/auth/logout', '/v2/auth/revoke']) {
+      const op = operationFor('POST', template) as unknown as {
+        requestBody?: unknown;
+      };
+      expect(op.requestBody, template).toBeUndefined();
+      const res204 = operationFor('POST', template).responses['204'];
+      expect(res204, template).toBeDefined();
+      expect(res204?.content, template).toBeUndefined();
+    }
+  });
+
+  it('prelogin, me, patch, logout and revoke answer as documented', async () => {
+    const { call, login } = await setup();
+    await check(
+      await call('POST', '/v2/auth/prelogin', {
+        body: { identifier: 'contract_admin' },
+      }),
+      'POST',
+      '/v2/auth/prelogin',
+      200
+    );
+    const cookie = await login();
+    await check(
+      await call('GET', '/v2/auth/me', { cookie }),
+      'GET',
+      '/v2/auth/me',
+      200
+    );
+    await check(
+      await call('PATCH', '/v2/auth/me', {
+        cookie,
+        body: { displayName: 'Contract Renamed' },
+      }),
+      'PATCH',
+      '/v2/auth/me',
+      200
+    );
+    await check(
+      await call('POST', '/v2/auth/logout', { cookie }),
+      'POST',
+      '/v2/auth/logout',
+      204
+    );
+    const cookieAgain = await login();
+    await check(
+      await call('POST', '/v2/auth/revoke', { cookie: cookieAgain }),
+      'POST',
+      '/v2/auth/revoke',
+      204
+    );
+  });
+
+  it('password change answers 200 as documented', async () => {
+    const { call, login, derivedKey } = await setup();
+    const cookie = await login();
+    await check(
+      await call('POST', '/v2/auth/password', {
+        cookie,
+        body: {
+          currentDerivedKey: derivedKey,
+          algorithm: ARGON2ID_ALGORITHM,
+          salt: makeVerifierSalt(),
+          params: JSON.parse(ARGON2ID_PARAMS_JSON) as Record<string, unknown>,
+          derivedKey: makeDerivedKey(),
+        },
+      }),
+      'POST',
+      '/v2/auth/password',
+      200
+    );
+  });
+
+  it('recovery redeem answers 200 as documented', async () => {
+    const { call, login, derivedKey } = await setup();
+    const cookie = await login();
+    const generated = await call('POST', '/v2/auth/recovery-codes', {
+      cookie,
+      body: { currentDerivedKey: derivedKey },
+    });
+    expect(generated.status).toBe(201);
+    const codes = ((await generated.json()) as { data: { codes: string[] } })
+      .data.codes;
+    expect(codes.length).toBeGreaterThan(0);
+    await check(
+      await call('POST', '/v2/auth/recovery/redeem', {
+        body: {
+          code: codes[0]!,
+          password: {
+            algorithm: ARGON2ID_ALGORITHM,
+            salt: makeVerifierSalt(),
+            params: JSON.parse(ARGON2ID_PARAMS_JSON) as Record<string, unknown>,
+            derivedKey: makeDerivedKey(),
+          },
+        },
+      }),
+      'POST',
+      '/v2/auth/recovery/redeem',
+      200
+    );
+  });
+
   it('public and protected reads, 404 and a 201 write', async () => {
     const { call, login } = await setup();
     const list = '/v2/public/communities';

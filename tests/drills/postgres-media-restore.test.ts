@@ -428,6 +428,20 @@ describe.skipIf(Boolean(reason))(
         expect(denied.stderr).toMatch(/cannot (traverse|read)/);
         expect(denied.stderr).toContain('--prepare-restore');
 
+        // B2: with uploads/ itself world-readable, verify must still
+        // reject when only the extracted top directory (or a parent
+        // above it) blocks traversal — the root-owned 0700 archive top
+        // directory shape. The older uploads-only check passed here.
+        expect(
+          spawnSync('chmod', ['-R', 'a+rX', path.join(extracted, 'uploads')])
+            .status
+        ).toBe(0);
+        const deniedTop = runScript(['--verify', extracted], {
+          BACKUP_APP_USER: 'nobody',
+        });
+        expect(deniedTop.status).not.toBe(0);
+        expect(deniedTop.stderr).toMatch(/cannot traverse/);
+
         // Unprivileged runs cannot chown to terrastories (which may not
         // even exist here): dry-run must print the exact chown/chmod
         // commands and modes the real restore would apply.

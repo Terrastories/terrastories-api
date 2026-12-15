@@ -31,15 +31,20 @@
 # always describes the database that will actually be restored.
 #
 # Restore: extract the archive, prepare it with `--prepare-restore <dir>`
-# (manifest verification, then chown the restored uploads to the app user
-# and set private modes), verify it with `--verify <dir>` (manifest entries,
-# sizes and sha256, the manifest_sha256/uploads_files recorded in
-# backup_info.json, no duplicate or unlisted files, and the app user can
-# read the restored uploads), pg_restore database.dump, then point
+# (manifest verification, then chown the restored uploads to the app user,
+# set private modes, and add execute permission for the app user's class
+# on <dir> and any parent directory that would block traversal to it),
+# verify it with `--verify <dir>` (manifest entries, sizes and sha256, the
+# manifest_sha256/uploads_files recorded in backup_info.json, no duplicate
+# or unlisted files, and the app user can traverse <dir> and its parents
+# and read the restored uploads), pg_restore database.dump, then point
 # HONO_STORAGE_ROOT at <dir>/uploads (and run the post-restore credential
 # purge before serving; OPERATIONS-GOVERNANCE 6.5). The app user is
 # BACKUP_APP_USER if set, else the existing UPLOADS_DIR owner if there is
 # one, else terrastories; BACKUP_APP_GROUP optionally pins the group.
+# When the uploads owner/group has no name in this container (the stock
+# postgres backup image has no uid 1001 user, so stat prints UNKNOWN),
+# the numeric uid/gid are used instead, for the user and the group alike.
 # BACKUP_RESTORE_DRY_RUN=1 makes --prepare-restore print the chown/chmod
 # commands it would run without changing anything (for unprivileged checks).
 # =============================================================================
@@ -214,7 +219,10 @@ verify_manifest_dir() {
 # else the owner of the existing uploads root (a live volume is owned by
 # the app user; root ownership means a fresh root-created tree, so fall
 # through), else the production default terrastories. A numeric value is
-# accepted as a uid.
+# accepted as a uid. An owner with no name in this container (stat prints
+# UNKNOWN, or ? on some implementations: the uploads volume is owned by
+# uid 1001, which the stock postgres backup image has no user for) falls
+# back to the numeric uid, exactly like a root-owned tree falls through.
 resolve_app_user() {
     if [ -n "${BACKUP_APP_USER:-}" ]; then
         printf '%s\n' "$BACKUP_APP_USER"
@@ -223,10 +231,13 @@ resolve_app_user() {
     if [ -d "$UPLOADS_DIR" ]; then
         local owner owner_uid
         owner=$(stat -c %U "$UPLOADS_DIR" 2>/dev/null || true)
-        if [ -n "$owner" ] && [ "$owner" != "?" ] && [ "$owner" != "root" ]; then
-            printf '%s\n' "$owner"
-            return 0
-        fi
+        case "$owner" in
+            ""|"?"|"UNKNOWN"|"root") ;;
+            *)
+                printf '%s\n' "$owner"
+                return 0
+                ;;
+        esac
         owner_uid=$(stat -c %u "$UPLOADS_DIR" 2>/dev/null || true)
         if [ -n "$owner_uid" ] && [ "$owner_uid" != "0" ]; then
             printf '%s\n' "$owner_uid"
@@ -238,17 +249,28 @@ resolve_app_user() {
 
 # App group for the chown in --prepare-restore: BACKUP_APP_GROUP when set,
 # else the existing uploads root's group (root groups are skipped, leaving
-# a user-only chown), else empty (user-only chown).
+# a user-only chown), else empty (user-only chown). An unnamed group
+# (UNKNOWN/?, as for the user above) falls back to the numeric gid, so
+# setting only BACKUP_APP_USER=1001 does not produce a bogus
+# 1001:UNKNOWN owner spec.
 resolve_app_group() {
     if [ -n "${BACKUP_APP_GROUP:-}" ]; then
         printf '%s\n' "$BACKUP_APP_GROUP"
         return 0
     fi
     if [ -d "$UPLOADS_DIR" ]; then
-        local group
+        local group group_gid
         group=$(stat -c %G "$UPLOADS_DIR" 2>/dev/null || true)
-        if [ -n "$group" ] && [ "$group" != "?" ] && [ "$group" != "root" ]; then
-            printf '%s\n' "$group"
+        case "$group" in
+            ""|"?"|"UNKNOWN"|"root") ;;
+            *)
+                printf '%s\n' "$group"
+                return 0
+                ;;
+        esac
+        group_gid=$(stat -c %g "$UPLOADS_DIR" 2>/dev/null || true)
+        if [ -n "$group_gid" ] && [ "$group_gid" != "0" ]; then
+            printf '%s\n' "$group_gid"
             return 0
         fi
     fi
@@ -281,9 +303,93 @@ app_user_permission_ok() {
     [ $((digit & bit)) -ne 0 ]
 }
 
-# Verify the app user can traverse every restored uploads directory and
-# read every restored uploads file in an extracted backup directory.
-# Returns non-zero naming the offending path and changes nothing.
+# Resolve a named or numeric app user to "<uid> <gid>..."; returns
+# non-zero when a named user does not exist in this container. A numeric
+# user's only known group is its uid (named users get every group id).
+app_ids_for_user() {
+    local app_user="$1" app_uid app_gids
+    case "$app_user" in
+        *[!0-9]*)
+            app_uid=$(id -u "$app_user" 2>/dev/null) || return 1
+            app_gids=$(id -G "$app_user" 2>/dev/null || id -g "$app_user" 2>/dev/null || printf '%s' "$app_uid")
+            printf '%s %s\n' "$app_uid" "$app_gids"
+            ;;
+        *)
+            printf '%s %s\n' "$app_user" "$app_user"
+            ;;
+    esac
+}
+
+# Print the canonical (symlink-resolved) form of a directory.
+canonical_dir() {
+    local dir="${1%/}"
+    [ -n "$dir" ] || dir="/"
+    (cd -- "$dir" 2>/dev/null && pwd -P)
+}
+
+# Print a directory and every parent up to /, root first, one per line.
+# Reaching <dir>/uploads traverses all of these, so a root-owned 0700
+# <dir> (the archive's top directory, created under umask 077) or a
+# private extraction parent blocks the app user even when every file
+# under uploads/ is readable.
+restore_path_chain() {
+    local canon p parent i
+    canon=$(canonical_dir "$1") || return 1
+    local -a rev=()
+    p="$canon"
+    while :; do
+        rev+=("$p")
+        [ "$p" = "/" ] && break
+        parent=$(dirname "$p")
+        [ "$parent" = "$p" ] && break
+        p="$parent"
+    done
+    for (( i=${#rev[@]} - 1; i >= 0; i-- )); do
+        printf '%s\n' "${rev[i]}"
+    done
+}
+
+# The permission class (u/g/o) that decides the app user's access to a
+# path: owner class when the uid matches, else group class when the
+# file's group is one of the app user's groups, else other.
+permission_class_for() {
+    local path="$1" app_uid="$2" app_gids="$3"
+    local fuid fgid gid
+    read -r fuid fgid _ <<< "$(stat -c '%u %g %a' "$path" 2>/dev/null)"
+    if [ "$fuid" = "$app_uid" ]; then
+        printf 'u\n'
+        return 0
+    fi
+    local -a gid_list=()
+    read -r -a gid_list <<< "$app_gids"
+    for gid in "${gid_list[@]}"; do
+        if [ "$fgid" = "$gid" ]; then
+            printf 'g\n'
+            return 0
+        fi
+    done
+    printf 'o\n'
+}
+
+# Add execute permission in the app user's class only, and only when the
+# app user cannot already traverse the path: traversal needs no read
+# permission, so this exposes no listing and preserves every other mode
+# bit (including setuid/setgid/sticky bits on already-fine ancestors,
+# which are left untouched).
+make_app_user_traversable() {
+    local path="$1" app_uid="$2" app_gids="$3" cls
+    if app_user_permission_ok "$path" 1 "$app_uid" "$app_gids"; then
+        return 0
+    fi
+    cls=$(permission_class_for "$path" "$app_uid" "$app_gids")
+    printf '+ chmod %s+x %s\n' "$cls" "$path"
+    chmod "${cls}+x" "$path" || true
+}
+
+# Verify the app user can traverse <dir> and its parents (up to /),
+# every restored uploads directory, and read every restored uploads
+# file in an extracted backup directory. Returns non-zero naming the
+# offending path and changes nothing.
 verify_app_user_can_read() {
     local dir="${1%/}"
     local uploads="$dir/uploads"
@@ -291,26 +397,24 @@ verify_app_user_can_read() {
         echo "ERROR: no uploads directory in $dir" >&2
         return 1
     fi
-    local app_user app_uid app_gids
+    local app_user app_uid app_gids ids
     app_user=$(resolve_app_user)
     if [ -z "$app_user" ]; then
         echo "ERROR: cannot resolve app user for $dir (set BACKUP_APP_USER)" >&2
         return 1
     fi
-    case "$app_user" in
-        *[!0-9]*)
-            if ! app_uid=$(id -u "$app_user" 2>/dev/null); then
-                echo "ERROR: cannot resolve app user '$app_user' (set BACKUP_APP_USER to the user that runs the app)" >&2
-                return 1
-            fi
-            app_gids=$(id -G "$app_user" 2>/dev/null || id -g "$app_user" 2>/dev/null || printf '%s' "$app_uid")
-            ;;
-        *)
-            app_uid="$app_user"
-            app_gids="$app_uid"
-            ;;
-    esac
+    if ! ids=$(app_ids_for_user "$app_user"); then
+        echo "ERROR: cannot resolve app user '$app_user' (set BACKUP_APP_USER to the user that runs the app)" >&2
+        return 1
+    fi
+    read -r app_uid app_gids <<< "$ids"
     local path
+    while IFS= read -r path; do
+        if ! app_user_permission_ok "$path" 1 "$app_uid" "$app_gids"; then
+            echo "ERROR: app user $app_user cannot traverse restored directory $path" >&2
+            return 1
+        fi
+    done < <(restore_path_chain "$dir")
     while IFS= read -r -d '' path; do
         if ! app_user_permission_ok "$path" 1 "$app_uid" "$app_gids"; then
             echo "ERROR: app user $app_user cannot traverse restored directory $path" >&2
@@ -328,10 +432,13 @@ verify_app_user_can_read() {
 
 # Prepare an extracted backup for serving: verify its manifest, hand the
 # uploads tree to the app user with private modes (directories 0700, files
-# 0600 — the app user is the owner, so owner bits are all it needs), then
-# prove the app user can read it. Archive trees are created by the backup
-# job (root, umask 077), so without this step the app user cannot traverse
-# or read restored media even though the manifest verifies.
+# 0600 — the app user is the owner, so owner bits are all it needs), add
+# traverse permission for the app user on <dir> and any blocking parent,
+# then prove the app user can reach and read it. Archive trees are
+# created by the backup job (root, umask 077), so without this step the
+# app user cannot traverse or read restored media even though the
+# manifest verifies. An app user that cannot be resolved at all fails
+# before anything is changed.
 # BACKUP_RESTORE_DRY_RUN=1 prints the commands instead of running them and
 # skips the readability proof (the tree is unchanged by design).
 prepare_restore_uploads() {
@@ -352,9 +459,27 @@ prepare_restore_uploads() {
         printf 'DRY-RUN: chown -R %s %s\n' "$owner_spec" "$uploads"
         printf 'DRY-RUN: find %s -type d -exec chmod 0700 {} +\n' "$uploads"
         printf 'DRY-RUN: find %s -type f -exec chmod 0600 {} +\n' "$uploads"
+        local ids app_uid app_gids trav_path canon
+        if ids=$(app_ids_for_user "$app_user" 2>/dev/null); then
+            read -r app_uid app_gids <<< "$ids"
+            while IFS= read -r trav_path; do
+                if ! app_user_permission_ok "$trav_path" 1 "$app_uid" "$app_gids"; then
+                    printf 'DRY-RUN: chmod %s+x %s\n' "$(permission_class_for "$trav_path" "$app_uid" "$app_gids")" "$trav_path"
+                fi
+            done < <(restore_path_chain "$dir")
+        else
+            canon=$(canonical_dir "$dir" || printf '%s' "$dir")
+            printf 'DRY-RUN: ensure app user %s can traverse %s and its parent directories\n' "$app_user" "$canon"
+        fi
         echo "Dry run only: no ownership or mode changes made; app-user readability check skipped"
         return 0
     fi
+    local ids app_uid app_gids trav_path
+    if ! ids=$(app_ids_for_user "$app_user"); then
+        echo "ERROR: cannot resolve app user '$app_user' (set BACKUP_APP_USER to the user that runs the app)" >&2
+        return 1
+    fi
+    read -r app_uid app_gids <<< "$ids"
     mkdir -p "$uploads"
     printf '+ chown -R %s %s\n' "$owner_spec" "$uploads"
     chown -R "$owner_spec" "$uploads"
@@ -362,6 +487,9 @@ prepare_restore_uploads() {
     find "$uploads" -type d -exec chmod 0700 {} +
     printf '+ find %s -type f -exec chmod 0600 {} +\n' "$uploads"
     find "$uploads" -type f -exec chmod 0600 {} +
+    while IFS= read -r trav_path; do
+        make_app_user_traversable "$trav_path" "$app_uid" "$app_gids"
+    done < <(restore_path_chain "$dir")
     verify_app_user_can_read "$dir"
 }
 

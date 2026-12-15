@@ -6,13 +6,19 @@
  * prove the throttle outcomes: with `trustProxy` off a rotating
  * `X-Forwarded-For` stays in one per-IP bucket, with it on only the
  * rightmost (proxy-appended) entry decides (a usable forwarded entry
- * beats the socket peer the Node entrypoint also supplies), on Workers
+ * beats the socket peer the Node entrypoint also supplies; an unusable
+ * rightmost entry falls back to that peer, and rotating addresses
+ * inside one IPv6 /64 — or switching between an IPv4 address and its
+ * IPv4-mapped form — stays in one bucket), on Workers
  * only `cf-connecting-ip` decides — proven both through the app flags
- * and through the real `src/worker.ts` entrypoint on workerd/D1 — a
- * rotating `x-real-ip` is ignored unless the operator explicitly names
- * it as the trusted-proxy header, the per-account counter blocks across
- * addresses, and the correct key is admitted again once `blockedUntil`
- * has passed. A throttled login answers the same uniform 401 as a wrong
+ * and through the real `src/worker.ts` entrypoint on workerd/D1, where
+ * an unusable cf value with a rotating chain still collapses to the
+ * single `unknown` bucket — while on Node a forged `cf-connecting-ip`
+ * is ignored in both trust modes, a rotating `x-real-ip` is ignored
+ * unless the operator explicitly names it as the trusted-proxy header,
+ * the per-account counter blocks across addresses, and the correct key
+ * is admitted again once `blockedUntil` has passed. A throttled login
+ * answers the same uniform 401 as a wrong
  * key, so "blocked" is proven by the correct key being refused (and by
  * the throttle row state), never by a distinct status.
  */
@@ -211,9 +217,17 @@ describe('forwarded-header spoofing against the login throttles (#138)', () => {
       { length: AUTH_THROTTLE_MAX_FAILURES },
       (_, i) => `203.0.113.${10 + i}`
     );
+    // A forged cf-connecting-ip is just as caller-controlled on Node as
+    // the forwarded headers: it must be ignored here too (only the
+    // Workers entrypoint may honour it).
+    const forgedCf = Array.from(
+      { length: AUTH_THROTTLE_MAX_FAILURES },
+      (_, i) => `198.51.100.${100 + i}`
+    );
     await failUnknownTenTimes(postLogin, (attempt) => ({
       'x-forwarded-for': rotated[attempt] as string,
       'x-real-ip': rotated[attempt] as string,
+      'cf-connecting-ip': forgedCf[attempt] as string,
     }));
 
     const rows = await throttleRows();
@@ -225,7 +239,7 @@ describe('forwarded-header spoofing against the login throttles (#138)', () => {
     expect(peerState.blockedUntil).toBe(
       NOW.getTime() + authThrottleBackoffMs(AUTH_THROTTLE_MAX_FAILURES)
     );
-    for (const spoofed of rotated) {
+    for (const spoofed of [...rotated, ...forgedCf]) {
       const state = await ipState(spoofed);
       expect(state.failures).toBe(0);
       expect(state.blocked).toBe(false);
@@ -240,6 +254,7 @@ describe('forwarded-header spoofing against the login throttles (#138)', () => {
         {
           'x-forwarded-for': '203.0.113.250',
           'x-real-ip': '203.0.113.250',
+          'cf-connecting-ip': '198.51.100.250',
         }
       )
     );
@@ -255,6 +270,7 @@ describe('forwarded-header spoofing against the login throttles (#138)', () => {
       {
         'x-forwarded-for': '203.0.113.250',
         'x-real-ip': '203.0.113.250',
+        'cf-connecting-ip': '198.51.100.250',
       }
     );
     expect(control.status).toBe(200);
@@ -279,8 +295,15 @@ describe('forwarded-header spoofing against the login throttles (#138)', () => {
       { length: AUTH_THROTTLE_MAX_FAILURES },
       (_, i) => `192.0.2.${10 + i}`
     );
+    // On Node a forged cf-connecting-ip must not outrank the trusted
+    // hop either: it rotates alongside the stuffed chain.
+    const forgedCf = Array.from(
+      { length: AUTH_THROTTLE_MAX_FAILURES },
+      (_, i) => `203.0.113.${100 + i}`
+    );
     await failUnknownTenTimes(postLogin, (attempt) => ({
       'x-forwarded-for': `${leftmost[attempt]}, ${middle[attempt]}, ${trustedHop}`,
+      'cf-connecting-ip': forgedCf[attempt] as string,
     }));
 
     const rows = await throttleRows();
@@ -289,7 +312,7 @@ describe('forwarded-header spoofing against the login throttles (#138)', () => {
     const hopState = await ipState(trustedHop);
     expect(hopState.failures).toBe(AUTH_THROTTLE_MAX_FAILURES);
     expect(hopState.blocked).toBe(true);
-    for (const spoofed of [...leftmost, ...middle]) {
+    for (const spoofed of [...leftmost, ...middle, ...forgedCf]) {
       const state = await ipState(spoofed);
       expect(state.failures).toBe(0);
       expect(state.blocked).toBe(false);
@@ -305,6 +328,16 @@ describe('forwarded-header spoofing against the login throttles (#138)', () => {
         { identifier: VICTIM_EMAIL, derivedKey: stretchedKey },
         {
           'x-forwarded-for': `203.0.113.250, 192.0.2.250, ${trustedHop}`,
+        }
+      )
+    );
+    // Rewriting the same hop in IPv4-mapped form is the same bucket:
+    // had the notation minted a fresh key, this login would succeed.
+    await expectUniform401(
+      await postLogin(
+        { identifier: VICTIM_EMAIL, derivedKey: stretchedKey },
+        {
+          'x-forwarded-for': `203.0.113.250, 192.0.2.250, ::ffff:${trustedHop}`,
         }
       )
     );
@@ -433,11 +466,69 @@ describe('forwarded-header spoofing against the login throttles (#138)', () => {
           headers: { 'Content-Type': 'application/json', ...headers },
           body: JSON.stringify({ identifier, derivedKey }),
         });
+      type ThrottleRow = {
+        key: string;
+        kind: string;
+        failures: number;
+        window_started_at: number;
+        blocked_until: number | null;
+      };
+      const allThrottleRows = async (): Promise<ThrottleRow[]> => {
+        const { results } = await db
+          .prepare(
+            'SELECT key, kind, failures, window_started_at, blocked_until FROM auth_throttle'
+          )
+          .all();
+        return results as unknown as ThrottleRow[];
+      };
       const cfIp = '203.0.113.60';
       const rotated = Array.from(
         { length: AUTH_THROTTLE_MAX_FAILURES },
         (_, i) => `198.51.100.${40 + i}`
       );
+      // First: an unusable cf-connecting-ip must not let the rotating
+      // chain decide — the entrypoint sets no trustProxy, so every
+      // attempt collapses into the single `unknown` bucket. (Sending no
+      // cf header at all would not discriminate: workerd fills in its
+      // own constant value, which would win either way.)
+      for (const [attempt, forwardedFor] of rotated.entries()) {
+        const response = await login(
+          `nobody-${attempt}@spoof.example.test`,
+          randomBytes(32).toString('hex'),
+          { 'cf-connecting-ip': 'not-an-ip', 'x-forwarded-for': forwardedFor }
+        );
+        expect(response.status).toBe(401);
+      }
+      const unknownKey = await keyRepository.ipThrottleKey(
+        'unknown',
+        authSecret
+      );
+      const unknownRows = await allThrottleRows();
+      expect(unknownRows).toHaveLength(1);
+      expect(unknownRows[0]?.kind).toBe('ip');
+      expect(unknownRows[0]?.key).toBe(unknownKey);
+      expect(unknownRows[0]?.failures).toBe(AUTH_THROTTLE_MAX_FAILURES);
+      expect(unknownRows[0]?.blocked_until).not.toBeNull();
+      for (const spoofed of rotated) {
+        expect(unknownKey).not.toBe(
+          await keyRepository.ipThrottleKey(spoofed, authSecret)
+        );
+      }
+      const unknownRefused = await login(VICTIM_EMAIL, stretchedKey, {
+        'cf-connecting-ip': 'not-an-ip',
+        'x-forwarded-for': '198.51.100.250',
+      });
+      expect(unknownRefused.status).toBe(401);
+      expect(await unknownRefused.json()).toEqual({
+        error: 'Invalid credentials',
+      });
+      // Control: a usable cf address is a clean bucket and succeeds.
+      const unknownControl = await login(VICTIM_EMAIL, stretchedKey, {
+        'cf-connecting-ip': '203.0.113.61',
+        'x-forwarded-for': '198.51.100.250',
+      });
+      expect(unknownControl.status).toBe(200);
+
       for (const [attempt, forwardedFor] of rotated.entries()) {
         const response = await login(
           `nobody-${attempt}@spoof.example.test`,
@@ -446,25 +537,25 @@ describe('forwarded-header spoofing against the login throttles (#138)', () => {
         );
         expect(response.status).toBe(401);
       }
-      const { results } = await db
-        .prepare(
-          'SELECT key, kind, failures, window_started_at, blocked_until FROM auth_throttle'
-        )
-        .all();
-      expect(results).toHaveLength(1);
-      const row = results[0] as unknown as {
-        key: string;
-        kind: string;
-        failures: number;
-        window_started_at: number;
-        blocked_until: number | null;
-      };
+      const rows = await allThrottleRows();
+      expect(rows).toHaveLength(2);
+      const cfKey = await keyRepository.ipThrottleKey(cfIp, authSecret);
+      expect(rows.map((entry) => entry.key).sort()).toEqual(
+        [unknownKey, cfKey].sort()
+      );
+      const row = rows.find((entry) => entry.key === cfKey) as ThrottleRow;
       expect(row.kind).toBe('ip');
       expect(row.failures).toBe(AUTH_THROTTLE_MAX_FAILURES);
-      expect(row.key).toBe(await keyRepository.ipThrottleKey(cfIp, authSecret));
       expect(row.blocked_until).not.toBeNull();
-      expect(row.blocked_until as number).toBeGreaterThan(
-        row.window_started_at
+      // blocked_until is the 10th failure's instant plus the ladder
+      // backoff, so it sits at least one backoff past the window start
+      // (and the ten attempts cannot stray a minute beyond it).
+      const backoffMs = authThrottleBackoffMs(AUTH_THROTTLE_MAX_FAILURES);
+      expect(row.blocked_until! - row.window_started_at).toBeGreaterThanOrEqual(
+        backoffMs
+      );
+      expect(row.blocked_until! - row.window_started_at).toBeLessThan(
+        backoffMs + 60_000
       );
       for (const spoofed of rotated) {
         expect(row.key).not.toBe(
@@ -480,7 +571,8 @@ describe('forwarded-header spoofing against the login throttles (#138)', () => {
       expect(refused.status).toBe(401);
       expect(await refused.json()).toEqual({ error: 'Invalid credentials' });
       const sessions = await db.prepare('SELECT id FROM sessions').all();
-      expect(sessions.results).toHaveLength(0);
+      // Only the unusable-cf control above has logged in.
+      expect(sessions.results).toHaveLength(1);
       const control = await login(VICTIM_EMAIL, stretchedKey, {
         'cf-connecting-ip': '203.0.113.61',
         'x-forwarded-for': '198.51.100.250',
@@ -653,6 +745,109 @@ describe('forwarded-header spoofing against the login throttles (#138)', () => {
     const body = (await secondControl.json()) as {
       user: { email: string };
     };
+    expect(body.user.email).toBe(VICTIM_EMAIL);
+  });
+
+  it('falls back to the socket peer when the rightmost forwarded entry is unusable', async () => {
+    // A rotating garbage tail behind a valid-looking left side must not
+    // mint a bucket per attempt: unusable entries are discarded and the
+    // transport's socket peer decides, so the attempts stay together.
+    let socketPeer = '198.51.100.24';
+    const { postLogin, stretchedKey, ipState, throttleRows, sessionCount } =
+      await setup({ trustProxy: true, socketPeer: () => socketPeer });
+    const unusable = [
+      'not-an-ip',
+      '256.1.1.1',
+      '1.2.3',
+      '999.1.1.1',
+      'fe80::1%eth0',
+      'garbage',
+      '1.2.3.256',
+      'x'.repeat(65),
+      '1.2.3.4.5',
+      'gg::1',
+    ];
+    expect(unusable).toHaveLength(AUTH_THROTTLE_MAX_FAILURES);
+    await failUnknownTenTimes(postLogin, (attempt) => ({
+      'x-forwarded-for': `203.0.113.${10 + attempt}, ${unusable[attempt]}`,
+    }));
+
+    const rows = await throttleRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.kind).toBe('ip');
+    const peerState = await ipState(socketPeer);
+    expect(peerState.failures).toBe(AUTH_THROTTLE_MAX_FAILURES);
+    expect(peerState.blocked).toBe(true);
+    for (const spoofed of unusable) {
+      const state = await ipState(spoofed);
+      expect(state.failures).toBe(0);
+      expect(state.blocked).toBe(false);
+    }
+
+    await expectUniform401(
+      await postLogin(
+        { identifier: VICTIM_EMAIL, derivedKey: stretchedKey },
+        { 'x-forwarded-for': '203.0.113.250, still-not-an-ip' }
+      )
+    );
+    expect(await sessionCount()).toBe(0);
+
+    // Control: the same garbage tail from a clean socket peer logs in,
+    // proving the peer's bucket — not the forwarded tail — decided.
+    socketPeer = '198.51.100.25';
+    const control = await postLogin(
+      { identifier: VICTIM_EMAIL, derivedKey: stretchedKey },
+      { 'x-forwarded-for': '203.0.113.250, still-not-an-ip' }
+    );
+    expect(control.status).toBe(200);
+    const body = (await control.json()) as { user: { email: string } };
+    expect(body.user.email).toBe(VICTIM_EMAIL);
+  });
+
+  it('keeps one per-IP bucket when the trusted hop rotates inside one IPv6 /64', async () => {
+    // Rotating the low 64 bits inside the subscriber span the trusted
+    // proxy appends must not mint fresh buckets (§6.8).
+    const socketPeer = '203.0.113.99';
+    const { postLogin, stretchedKey, ipState, throttleRows, sessionCount } =
+      await setup({ trustProxy: true, socketPeer });
+    const rotated = Array.from(
+      { length: AUTH_THROTTLE_MAX_FAILURES },
+      (_, i) => `2001:db8:abcd:1234::${(i + 1).toString(16)}`
+    );
+    await failUnknownTenTimes(postLogin, (attempt) => ({
+      'x-forwarded-for': `203.0.113.250, ${rotated[attempt]}`,
+    }));
+
+    const rows = await throttleRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.kind).toBe('ip');
+    const spanState = await ipState(rotated[0] as string);
+    expect(spanState.failures).toBe(AUTH_THROTTLE_MAX_FAILURES);
+    expect(spanState.blocked).toBe(true);
+    // Any other address in the same /64 reads the same blocked bucket.
+    const siblingState = await ipState('2001:db8:abcd:1234:ffff::1');
+    expect(siblingState.failures).toBe(AUTH_THROTTLE_MAX_FAILURES);
+    expect(siblingState.blocked).toBe(true);
+    const otherSpan = await ipState('2001:db8:abcd:9999::1');
+    expect(otherSpan.failures).toBe(0);
+    expect(otherSpan.blocked).toBe(false);
+    expect((await ipState(socketPeer)).failures).toBe(0);
+
+    await expectUniform401(
+      await postLogin(
+        { identifier: VICTIM_EMAIL, derivedKey: stretchedKey },
+        { 'x-forwarded-for': '203.0.113.250, 2001:db8:abcd:1234::beef' }
+      )
+    );
+    expect(await sessionCount()).toBe(0);
+
+    // Control: a neighbouring /64 is a different bucket and logs in.
+    const control = await postLogin(
+      { identifier: VICTIM_EMAIL, derivedKey: stretchedKey },
+      { 'x-forwarded-for': '203.0.113.250, 2001:db8:abcd:9999::1' }
+    );
+    expect(control.status).toBe(200);
+    const body = (await control.json()) as { user: { email: string } };
     expect(body.user.email).toBe(VICTIM_EMAIL);
   });
 

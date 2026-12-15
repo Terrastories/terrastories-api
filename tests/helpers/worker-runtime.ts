@@ -24,6 +24,10 @@ export type MiniflareD1Database = Awaited<
  * Bundle a worker gateway (which imports from `./src/worker.js`) to a single
  * ESM script for workerd. Fails when any output still imports anything at
  * runtime: the script must execute with no Node modules and no network.
+ *
+ * Also returns `inputs`: the esbuild metafile input paths bundled into the
+ * script, so callers can assert on what the bundle included (for example,
+ * that no `dotenv/` files are present).
  */
 export async function bundleWorkerModuleInputs(
   contents: string

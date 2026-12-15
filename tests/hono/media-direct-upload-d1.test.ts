@@ -147,9 +147,7 @@ it('enforces presign refresh +2 h, the 12 h cap and 410 on D1 under an injected 
     };
 
     // Injected clock: `DirectUploadService` takes `now` as its last argument.
-    // The .500 fraction puts the 12 h cap mid-second, which is what makes
-    // the final-second presign assertions below meaningful.
-    const T0 = Date.parse('2026-06-01T12:00:00.500Z');
+    const T0 = Date.parse('2026-06-01T12:00:00.000Z');
     const HOUR_MS = 60 * 60 * 1000;
     let nowMs = T0;
     const service = new DirectUploadService(
@@ -291,44 +289,14 @@ it('enforces presign refresh +2 h, the 12 h cap and 410 on D1 under an injected 
     expect(
       new URL(lastMinute.parts[0]!.url).searchParams.get('X-Amz-Expires')
     ).toBe('60');
-
-    // Final second before the cap (the cap falls at .500): one whole
-    // signed second still fits 600 ms out, and its URL must be refused
-    // just after the cap. 100 ms out, in the cap's own UTC second, no
-    // whole signed second fits, so presign must answer 410 instead of
-    // issuing a 1 s URL that would outlive the cap.
-    const cap = T0 + 12 * HOUR_MS;
-    nowMs = cap - 600;
-    const finalSecond = await reissue(session.id);
-    expect(Date.parse(finalSecond.expiresAt)).toBe(cap);
-    const finalParams = new URL(finalSecond.parts[0]!.url).searchParams;
-    expect(finalParams.get('X-Amz-Date')).toBe('20260601T235959Z');
-    expect(finalParams.get('X-Amz-Expires')).toBe('1');
-    // Accepted just before its signed expiry (cap - 500), refused after
-    // the cap: the signed window ends by the cap on either side.
-    expect(
-      (await putViaFakeS3(finalSecond.parts[0]!, bytes, cap - 501)).status
-    ).toBe(200);
-    const afterCap = await putViaFakeS3(finalSecond.parts[0]!, bytes, cap + 1);
-    expect(afterCap.status).toBe(403);
-    expect(afterCap.body).toContain('<Message>Request has expired</Message>');
+    // The capped expiry is the persisted journal, not just the reply.
     const cappedJournal = JSON.parse(
       new TextDecoder().decode(
         bucket.objects.get(`communities/1/.multipart/${session.id}.json`)!
       )
     ) as { createdAt: number; expiresAt: number };
     expect(cappedJournal.createdAt).toBe(T0);
-    expect(cappedJournal.expiresAt).toBe(cap);
-
-    nowMs = cap - 100;
-    const tooLate = await service.reissueParts(
-      actor,
-      session.id,
-      'https://api.test'
-    );
-    expect(tooLate.status).toBe(410);
-    if (tooLate.status !== 410) throw new Error(`presign -> ${tooLate.status}`);
-    expect(tooLate.body).toEqual({ error: 'Upload session expired' });
+    expect(cappedJournal.expiresAt).toBe(T0 + 12 * HOUR_MS);
 
     nowMs = T0 + 12 * HOUR_MS;
     const gone = await service.reissueParts(

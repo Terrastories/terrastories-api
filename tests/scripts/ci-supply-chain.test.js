@@ -113,7 +113,13 @@ describe('GitHub Actions supply-chain policy', () => {
       'MODE=field-kit IMAGE="terrastories-api:${{ matrix.target }}-test" ' +
         'bash scripts/ci/container-runtime-gate.sh'
     );
-    expect(gateScript).toContain('curl --fail --silent --show-error');
+    // Production probes must require exactly HTTP 200: curl's fail-on-error
+    // flag accepts any status below 400, so the gate captures the HTTP
+    // status and compares it to 200 instead of using that flag.
+    expect(gateScript).toContain('curl --silent --show-error --max-time 5');
+    expect(gateScript).toContain("--write-out '%{http_code}'");
+    expect(gateScript).toContain('answered HTTP ${code}, expected 200');
+    expect(gateScript).not.toContain('--fail');
     expect(gateScript).toContain('docker inspect');
     expect(gateScript).toContain('/v2/bootstrap');
     expect(gateScript).toContain("typeof bootstrap.open !== 'boolean'");

@@ -151,6 +151,26 @@ assert_container_running() {
   fi
 }
 
+# Fetch one URL and require exactly HTTP 200. curl's fail-on-error flag
+# alone accepts any status below 400 (for example 201), so the status is
+# captured with --write-out and compared to 200; the body is left in the
+# file named by $3 for the caller's body assertions. A transport failure
+# (no HTTP response at all) fails the gate with the container logs, via
+# fail(), instead of exiting silently under errexit.
+fetch_exact_200() {
+  local label="$1"
+  local url="$2"
+  local out_file="$3"
+  local code
+  if ! code="$(curl --silent --show-error --max-time 5 \
+    --output "$out_file" --write-out '%{http_code}' "$url")"; then
+    fail "GET ${label} failed before an HTTP response was received"
+  fi
+  if [ "$code" != "200" ]; then
+    fail "GET ${label} answered HTTP ${code}, expected 200"
+  fi
+}
+
 if [ "$MODE" = "production" ]; then
   docker run --name "$CONTAINER_NAME" -d \
     --cpus=1.0 \
@@ -167,8 +187,14 @@ if [ "$MODE" = "production" ]; then
 
   ready=false
   for _ in $(seq 1 "$READY_ATTEMPTS"); do
-    if curl --silent --fail --max-time 5 \
-      "http://127.0.0.1:${GATE_PORT}/ready" >/dev/null 2>&1; then
+    # Require exactly 200, not merely below 400: capture the HTTP status
+    # and compare it. A transport failure counts as a 000 attempt and the
+    # loop still retires into the explicit fail below.
+    ready_code="$(curl --silent --output /dev/null \
+      --write-out '%{http_code}' --max-time 5 \
+      "http://127.0.0.1:${GATE_PORT}/ready" 2>/dev/null)" \
+      || ready_code="000"
+    if [ "$ready_code" = "200" ]; then
       ready=true
       break
     fi
@@ -180,13 +206,17 @@ if [ "$MODE" = "production" ]; then
   fi
 
   # Explicit post-startup assertions (no retry masking): /ready must be
-  # 200 with status "ready", /health 200, and bootstrap well-formed.
-  ready_json="$(curl --fail --silent --show-error --max-time 5 \
-    "http://127.0.0.1:${GATE_PORT}/ready")"
-  health_json="$(curl --fail --silent --show-error --max-time 5 \
-    "http://127.0.0.1:${GATE_PORT}/health")"
-  bootstrap_json="$(curl --fail --silent --show-error --max-time 5 \
-    "http://127.0.0.1:${GATE_PORT}/v2/bootstrap")"
+  # exactly 200 with status "ready", /health and /v2/bootstrap exactly
+  # 200 and well-formed.
+  fetch_exact_200 "/ready" "http://127.0.0.1:${GATE_PORT}/ready" \
+    "$WORK_DIR/ready.json"
+  fetch_exact_200 "/health" "http://127.0.0.1:${GATE_PORT}/health" \
+    "$WORK_DIR/health.json"
+  fetch_exact_200 "/v2/bootstrap" \
+    "http://127.0.0.1:${GATE_PORT}/v2/bootstrap" "$WORK_DIR/bootstrap.json"
+  ready_json="$(cat "$WORK_DIR/ready.json")"
+  health_json="$(cat "$WORK_DIR/health.json")"
+  bootstrap_json="$(cat "$WORK_DIR/bootstrap.json")"
   READY_JSON="$ready_json" HEALTH_JSON="$health_json" \
     BOOTSTRAP_JSON="$bootstrap_json" node --input-type=module <<'NODE'
       const ready = JSON.parse(process.env.READY_JSON);
@@ -209,7 +239,10 @@ NODE
   # Production images must not expose the development seed endpoint.
   docker exec "$CONTAINER_NAME" node --input-type=module -e '
     for (const method of ["GET", "HEAD"]) {
-      const response = await fetch("http://127.0.0.1:3001/dev/seed", { method });
+      const response = await fetch("http://127.0.0.1:3001/dev/seed", {
+        method,
+        signal: AbortSignal.timeout(5_000),
+      });
       if (response.status !== 404) process.exit(1);
     }'
 
@@ -302,30 +335,43 @@ NODE
   # Confirm shutdown has begun before releasing the held request: probe
   # /ready over container loopback via docker exec (bypassing the
   # published-port proxy) until new connections are refused twice in a
-  # row, which is server.close() taking effect. Requiring two failures
-  # keeps a single transient probe error from releasing the holder
-  # before SIGTERM lands. If the holder dies first, the loop breaks and
-  # the holder-status check below fails the gate.
+  # row, which is server.close() taking effect. Only an ECONNREFUSED
+  # (probe exit 2) counts: any other probe failure (a non-200, a fetch
+  # timeout, or an exec error) resets the count instead of releasing
+  # the holder early, and requiring two refusals keeps a single
+  # transient refusal from releasing it before SIGTERM lands. If the
+  # holder dies first, the loop breaks and the holder-status check
+  # below fails the gate.
   shutdown_begun=false
   probe_failures=0
   for _ in $(seq 1 100); do
     if ! kill -0 "$HOLDER_PID" 2>/dev/null; then
       break
     fi
-    if docker exec "$CONTAINER_NAME" node --input-type=module -e '
+    probe_status=0
+    docker exec "$CONTAINER_NAME" node --input-type=module -e '
         try {
-          const probe = await fetch("http://127.0.0.1:3001/ready");
+          const probe = await fetch("http://127.0.0.1:3001/ready", {
+            signal: AbortSignal.timeout(5_000),
+          });
           if (probe.status !== 200) process.exit(1);
-        } catch {
-          process.exit(1);
-        }' >/dev/null 2>&1; then
+        } catch (error) {
+          const cause = error?.cause;
+          const refused =
+            cause?.code === "ECONNREFUSED" ||
+            cause?.errors?.some((entry) => entry?.code === "ECONNREFUSED");
+          process.exit(refused ? 2 : 1);
+        }' >/dev/null 2>&1 || probe_status=$?
+    if [ "$probe_status" -eq 0 ]; then
       probe_failures=0
-    else
+    elif [ "$probe_status" -eq 2 ]; then
       probe_failures=$((probe_failures + 1))
       if [ "$probe_failures" -ge 2 ]; then
         shutdown_begun=true
         break
       fi
+    else
+      probe_failures=0
     fi
     sleep 0.2
   done
@@ -384,13 +430,19 @@ fi
 check_offline() {
   docker exec "$CONTAINER_NAME" node --input-type=module -e '
     try {
-      const ready = await fetch("http://127.0.0.1:3001/ready");
+      const ready = await fetch("http://127.0.0.1:3001/ready", {
+        signal: AbortSignal.timeout(5_000),
+      });
       if (ready.status !== 200) process.exit(1);
       const readyBody = await ready.json();
       if (!readyBody || readyBody.status !== "ready") process.exit(1);
-      const health = await fetch("http://127.0.0.1:3001/health");
+      const health = await fetch("http://127.0.0.1:3001/health", {
+        signal: AbortSignal.timeout(5_000),
+      });
       if (health.status !== 200) process.exit(1);
-      const bootstrap = await fetch("http://127.0.0.1:3001/v2/bootstrap");
+      const bootstrap = await fetch("http://127.0.0.1:3001/v2/bootstrap", {
+        signal: AbortSignal.timeout(5_000),
+      });
       if (bootstrap.status !== 200) process.exit(1);
       const bootstrapBody = await bootstrap.json();
       if (!bootstrapBody || typeof bootstrapBody.open !== "boolean") {

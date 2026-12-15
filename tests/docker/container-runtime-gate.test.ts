@@ -80,6 +80,26 @@ describe('container runtime gate (#142 S11)', () => {
     expect(script).toContain('GET /ready did not answer 200');
     expect(script).toContain("ready.status !== 'ready'");
 
+    // curl's fail-on-error flag alone accepts any status below 400 (for
+    // example 201), so the script must capture the HTTP status and require
+    // exactly 200 for /ready, /health and /v2/bootstrap; no fail-on-error
+    // curl may remain anywhere in the script.
+    expect(script).not.toContain('--fail');
+    expect(script).toContain("--write-out '%{http_code}'");
+    expect(script).toContain('answered HTTP ${code}, expected 200');
+    expect(script).toContain('fetch_exact_200 "/ready"');
+    expect(script).toContain('fetch_exact_200 "/health"');
+    expect(script).toContain('fetch_exact_200 "/v2/bootstrap"');
+    expect(script).toContain('[ "$ready_code" = "200" ]');
+
+    // Loopback fetches are deadline-bounded so a stalled response cannot
+    // outlast the retry window, and the shutdown probe counts only an
+    // explicit ECONNREFUSED (probe exit 2), never any other failure.
+    expect(script.match(/AbortSignal\.timeout\(5_000\)/g)).toHaveLength(5);
+    expect(script).toContain('ECONNREFUSED');
+    expect(script).toContain('process.exit(refused ? 2 : 1)');
+    expect(script).toContain('[ "$probe_status" -eq 2 ]');
+
     // docker stop is bounded, and both its exit status and the
     // container's own exit code (0 = drained, 137 = SIGKILL) are checked.
     expect(script).toMatch(
@@ -189,5 +209,31 @@ describe('container runtime gate (#142 S11)', () => {
     expect(docs).toContain('--cpus=1.0 --memory=512m');
     expect(docs).toContain('--cpus=0.5 --memory=256m');
     expect(docs).toContain('begun refusing new connections');
+
+    // The merged field-kit profile inherits the base `db` service: the
+    // commented-out `db:` block does not remove it, it has no limits, and
+    // `api` waits for it healthy even though the app uses SQLite. The
+    // docs must say so, and the CI-gate paragraph must list every extra
+    // container the field-kit Compose profile runs.
+    expect(docs).not.toContain('there is no database service');
+    expect(docs).toContain(
+      'inherits the base `db` service (`postgis/postgis:13-master`'
+    );
+    expect(docs).toContain('does not remove the merged base service');
+    expect(docs).toContain(
+      'no CPU or memory limits and the base `5432:5432` port mapping'
+    );
+    expect(docs).toContain('does not start until PostgreSQL is healthy');
+    expect(docs).toContain('`condition: service_healthy`');
+    expect(docs).toContain('Field kit inherited `db`');
+    const ciGateParagraph = sectionBetween(
+      docs,
+      '**CI gate.**',
+      '## 2. Secrets inventory'
+    );
+    expect(ciGateParagraph).toContain('inherited `db`');
+    expect(ciGateParagraph).toContain('`field-backup`');
+    expect(ciGateParagraph).toContain('`tileserver`');
+    expect(ciGateParagraph).toContain('`nginx`');
   });
 });

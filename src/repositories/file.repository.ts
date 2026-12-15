@@ -43,6 +43,7 @@ import {
   type DialectTables,
 } from '../db/dialect.js';
 import type { Database } from '../db/index.js';
+import { parseJsonColumn } from '../shared/utils/canonical-json.js';
 
 /**
  * Options for listing files with filtering and pagination
@@ -240,9 +241,11 @@ export class FileRepository {
         isNull(filesTable.culturalRestrictions),
         sql`${filesTable.culturalRestrictions} = ${'{}'}`,
       ];
-      // The existing PostgreSQL adapter stores string inputs as JSONB strings.
-      // Its decoded "{}" value is the same empty metadata parsed by getFile;
-      // accept that historical representation without rewriting stored evidence.
+      // A row the V1 file service wrote holds its pre-encoded value on
+      // PostgreSQL as a jsonb STRING whose text is "{}": the same empty
+      // metadata, until migration 0021_files_jsonb_normalise converts it
+      // (and afterwards for anything a still-running V1 writer adds).
+      // Stored evidence is never rewritten by a read.
       if (this.dialect === 'postgresql') {
         unrestrictedMetadata.push(
           sql`${filesTable.culturalRestrictions} = ${JSON.stringify('{}')}`
@@ -597,14 +600,25 @@ export class FileRepository {
           };
         }
 
-        // Check cultural restrictions
+        // Check cultural restrictions. The column is JSON-mode on both
+        // dialects, but a legacy row may still decode to a JSON string;
+        // parseJsonColumn hands back the raw string when its text is not
+        // JSON. An undecodable restriction is unknown metadata: fail closed
+        // through the handler below, never treat it as unrestricted.
         if (file.culturalRestrictions) {
-          const restrictions =
-            typeof file.culturalRestrictions === 'string'
-              ? JSON.parse(file.culturalRestrictions)
-              : file.culturalRestrictions;
+          const restrictions: unknown = parseJsonColumn(
+            file.culturalRestrictions
+          );
+          if (restrictions === null || typeof restrictions !== 'object') {
+            throw new Error(
+              `Undecodable cultural restrictions for media file: ${filePath}`
+            );
+          }
 
-          if (restrictions.elderOnly && userId !== file.uploadedBy) {
+          if (
+            (restrictions as CulturalRestrictions).elderOnly &&
+            userId !== file.uploadedBy
+          ) {
             return {
               valid: false,
               reason: `Insufficient permissions to access elder-only media file: ${filePath}`,

@@ -5,6 +5,9 @@
  * same application-level behavior.
  */
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { CreatePreviewManifestInput } from '../src/repositories/imports.repository.js';
 import type { StoredNormalizedImportData } from '../src/shared/schemas/imports.js';
 
@@ -1911,7 +1914,8 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
       size: 123,
       communityId: tenant,
       uploadedBy: uploader,
-      culturalRestrictions: JSON.stringify(elderOnly ? { elderOnly } : {}),
+      // #192 slice 2: JSON-mode column — the object itself, on both backends.
+      culturalRestrictions: elderOnly ? { elderOnly } : {},
     });
     policyFileIds.push(file.id);
   }
@@ -1938,6 +1942,228 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
         : restricted?.culturalRestrictions,
       { elderOnly: true },
       'held metadata remains preserved for explicit disposition'
+    );
+  }
+
+  // 12a. #192 slice 2: files.metadata and files.cultural_restrictions are
+  // JSON columns on BOTH backends. A write takes the object and stores the
+  // JSON value itself — a jsonb object on PostgreSQL, the JSON text on
+  // SQLite — never a JSON-encoded string (the V1 pre-encoding, which
+  // PostgreSQL kept as a jsonb string scalar). A legacy row that still holds
+  // that string reads back as the object on both backends; a legacy
+  // restriction stays held, and one that cannot be decoded fails closed.
+  {
+    const isPg = dialectOf(database) === 'postgresql';
+    const backendName = isPg ? 'PostgreSQL' : 'SQLite';
+    const jsonCommunity = await communities.create({
+      name: 'File JSON Community',
+    });
+    const jsonUploader = await users.create({
+      email: 'file-json@example.test',
+      passwordHash: 'repository-contract-hash',
+      firstName: 'File',
+      lastName: 'Json',
+      communityId: jsonCommunity.id,
+    });
+    const jsonMetadata = { width: 640, height: 480, caption: 'River "bend"' };
+    const jsonFile = await files.create({
+      filename: 'json-parity.png',
+      originalName: 'json-parity.png',
+      path: 'contract/json-parity.png',
+      url: 'https://example.test/json-parity.png',
+      mimeType: 'image/png',
+      size: 3,
+      communityId: jsonCommunity.id,
+      uploadedBy: jsonUploader.id,
+      metadata: jsonMetadata,
+      culturalRestrictions: {},
+    });
+
+    // Storage oracle read straight from the table: the stored text and which
+    // JSON type it is, bypassing every repository and column decoder.
+    const rawJson = async (fileId: string) => {
+      const query = isPg
+        ? sql`SELECT jsonb_typeof(metadata) AS metadata_kind,
+                    jsonb_typeof(cultural_restrictions) AS restrictions_kind,
+                    metadata::text AS metadata_text,
+                    cultural_restrictions::text AS restrictions_text
+               FROM files WHERE id = ${fileId}`
+        : sql`SELECT CASE WHEN json_valid(metadata) THEN json_type(metadata) END AS metadata_kind,
+                    CASE WHEN json_valid(cultural_restrictions) THEN json_type(cultural_restrictions) END AS restrictions_kind,
+                    metadata AS metadata_text,
+                    cultural_restrictions AS restrictions_text
+               FROM files WHERE id = ${fileId}`;
+      const result = isPg
+        ? await (database as any).execute(query)
+        : await (database as any).all(query);
+      const rows: any[] = Array.isArray(result) ? result : result.rows;
+      assert.equal(rows.length, 1, `files row ${fileId} must exist`);
+      return rows[0] as {
+        metadata_kind: string | null;
+        restrictions_kind: string | null;
+        metadata_text: string | null;
+        restrictions_text: string | null;
+      };
+    };
+
+    // A row V1 wrote: JSON.stringify() output before the insert. SQLite
+    // holds that JSON text; PostgreSQL holds it as a jsonb string scalar.
+    const insertLegacy = async (
+      metadataText: string | null,
+      restrictionsText: string | null
+    ) => {
+      const fileId = randomUUID();
+      const path = `contract/legacy/${fileId}.png`;
+      if (isPg) {
+        const jsonText = (text: string | null) =>
+          text === null ? sql`NULL` : sql`to_jsonb(${text}::text)`;
+        await (database as any).execute(sql`
+          INSERT INTO files (id, filename, original_name, path, url, mime_type, size,
+                             community_id, uploaded_by, metadata, cultural_restrictions,
+                             created_at, updated_at)
+          VALUES (${fileId}, 'legacy.png', 'legacy.png', ${path},
+                  ${`https://example.test/${path}`}, 'image/png', 3,
+                  ${jsonCommunity.id}, ${jsonUploader.id},
+                  ${jsonText(metadataText)}, ${jsonText(restrictionsText)},
+                  now(), now())
+        `);
+      } else {
+        const now = Date.now();
+        await (database as any).run(sql`
+          INSERT INTO files (id, filename, original_name, path, url, mime_type, size,
+                             community_id, uploaded_by, metadata, cultural_restrictions,
+                             is_active, created_at, updated_at)
+          VALUES (${fileId}, 'legacy.png', 'legacy.png', ${path},
+                  ${`https://example.test/${path}`}, 'image/png', 3,
+                  ${jsonCommunity.id}, ${jsonUploader.id},
+                  ${metadataText}, ${restrictionsText}, 1, ${now}, ${now})
+        `);
+      }
+      return { fileId, path };
+    };
+
+    // getFile reads only; it never touches the upload directory.
+    const unusedUploadDir = join(tmpdir(), 'tsapi-file-json-contract-unused');
+    const { FileService } = await import('../src/services/file.service.js');
+    const service = new FileService(
+      unusedUploadDir,
+      {
+        uploadDir: unusedUploadDir,
+        maxFileSizes: { image: 1, audio: 1, video: 1 },
+        allowedImageTypes: [],
+        allowedAudioTypes: [],
+        allowedVideoTypes: [],
+        enableMetadataExtraction: false,
+        streamingThreshold: 1,
+        enableAuditLogging: false,
+      },
+      files as any
+    );
+
+    const stored = await rawJson(jsonFile.id);
+    assert.equal(
+      stored.metadata_kind,
+      'object',
+      `${backendName}: files.metadata must hold the JSON object, not a JSON string`
+    );
+    assert.equal(
+      stored.restrictions_kind,
+      'object',
+      `${backendName}: files.cultural_restrictions must hold the JSON object, not a JSON string`
+    );
+    assert.deepEqual(
+      JSON.parse(stored.metadata_text!),
+      jsonMetadata,
+      `${backendName}: the stored metadata must equal what was written`
+    );
+    assert.deepEqual(JSON.parse(stored.restrictions_text!), {});
+    if (!isPg) {
+      // Single-encoded: the column text is the object's JSON itself.
+      assert.equal(
+        stored.metadata_text,
+        JSON.stringify(jsonMetadata),
+        'SQLite must hold the JSON text, not a JSON string of it'
+      );
+    }
+    const reread = await files.findById(jsonFile.id, jsonCommunity.id);
+    assert.deepEqual(
+      reread?.metadata,
+      jsonMetadata,
+      `${backendName}: the repository must return the metadata object`
+    );
+    assert.deepEqual(reread?.culturalRestrictions, {});
+
+    // A legacy row with metadata and an empty restriction is served, and the
+    // service returns the objects on both backends.
+    const legacyMetadata = { width: 320, height: 200 };
+    const legacy = await insertLegacy(
+      JSON.stringify(legacyMetadata),
+      JSON.stringify({})
+    );
+    const legacyBefore = await rawJson(legacy.fileId);
+    assert.equal(
+      legacyBefore.metadata_kind,
+      isPg ? 'string' : 'object',
+      `${backendName}: fixture — V1 stored a jsonb string scalar on PostgreSQL and JSON text on SQLite`
+    );
+    const legacyServed = await service.getFile(
+      legacy.fileId,
+      jsonUploader.id,
+      jsonCommunity.id
+    );
+    assert.deepEqual(
+      legacyServed.metadata,
+      legacyMetadata,
+      `${backendName}: a legacy row must read back as the object through the service`
+    );
+    assert.deepEqual(legacyServed.culturalRestrictions, {});
+    assert.deepEqual(
+      await rawJson(legacy.fileId),
+      legacyBefore,
+      `${backendName}: a read must never rewrite stored evidence`
+    );
+
+    // A legacy non-empty restriction has no implicit audience: still held,
+    // for the uploader too, and absent from the community list.
+    const held = await insertLegacy(
+      JSON.stringify({ width: 1 }),
+      JSON.stringify({ elderOnly: true })
+    );
+    await assert.rejects(
+      service.getFile(held.fileId, jsonUploader.id, jsonCommunity.id),
+      /File not found/
+    );
+    const jsonList = await files.findByCommunity(jsonCommunity.id, {
+      orderBy: 'filename',
+      orderDirection: 'asc',
+    });
+    assert.equal(
+      jsonList.meta.total,
+      2,
+      `${backendName}: held files are not listed`
+    );
+    assert.deepEqual(
+      jsonList.data.find((row) => row.id === legacy.fileId)?.metadata,
+      legacyMetadata,
+      `${backendName}: the list decodes a legacy row like getFile does`
+    );
+
+    // A restriction that cannot be decoded is unknown metadata: fail closed,
+    // whatever the backend hands the reader.
+    const undecodable = await insertLegacy(null, 'not json');
+    await assert.rejects(
+      service.getFile(undecodable.fileId, jsonUploader.id, jsonCommunity.id)
+    );
+    assert.equal(
+      (
+        await files.validateFileAccess(
+          [undecodable.path],
+          jsonUploader.id,
+          jsonCommunity.id
+        )
+      ).valid,
+      false,
+      `${backendName}: an undecodable restriction must never validate file access`
     );
   }
 

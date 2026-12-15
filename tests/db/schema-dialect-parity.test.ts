@@ -3804,7 +3804,8 @@ function rlsEnabled(
 //
 // D27. POSTGRESQL `jsonb` REORDERS AND DEDUPLICATES OBJECT KEYS; SQLITE
 //     `text({ mode: 'json' })` KEEPS THEM AS WRITTEN (Round 22, §R22.13;
-//     engine-level). This affects the 9 `PgJsonb <=> SQLiteTextJson` columns
+//     engine-level). This affects the 11 `PgJsonb <=> SQLiteTextJson` columns
+//     (9 until #192 slice 2 made the two `files` JSON columns that pair)
 //     whenever an object is read back and re-serialised (e.g. in exports or
 //     hashes): PostgreSQL may emit keys in a different order (and drop
 //     duplicates) while SQLite preserves the written order. Recorded as a
@@ -5714,8 +5715,11 @@ const THEMES_COORDINATE_COLUMNS = new Set<string>([
 // is exactly what the comparator builds (`${pgSig} <=> ${liteSig}`, spaces
 // around `<=>`); the column part is the SQL column name (the same identity the
 // drift key uses), NOT the JS property name. Covers ALL 302 columns — the eight
-// allowed pairs AND the three unlisted column-conditional pairs — so it is
-// total.
+// allowed pairs AND the two unlisted column-conditional pairs — so it is
+// total. (#192 slice 2 moved files.metadata and files.cultural_restrictions
+// from the unlisted `PgJsonb <=> SQLiteText` pair to the allowed
+// `PgJsonb <=> SQLiteTextJson` one: a reviewable edit here, no other column
+// moved.)
 //
 // WIDTH CONTRACT (the truth this pin freezes per column):
 //   - PostgreSQL `integer` is INT32 (max 2,147,483,647); PostgreSQL `bigint` is
@@ -5860,6 +5864,8 @@ const EXPECTED_TYPE_PAIR_MEMBERSHIP: string[] = [
   'PgInteger <=> SQLiteInteger|users.community_id',
   'PgInteger <=> SQLiteInteger|users.sign_in_count',
   'PgJsonb <=> SQLiteTextJson|auditEntries.resource_ids',
+  'PgJsonb <=> SQLiteTextJson|files.cultural_restrictions',
+  'PgJsonb <=> SQLiteTextJson|files.metadata',
   'PgJsonb <=> SQLiteTextJson|importManifests.mappings',
   'PgJsonb <=> SQLiteTextJson|importManifests.normalized_rows',
   'PgJsonb <=> SQLiteTextJson|importManifests.result_summary',
@@ -5868,8 +5874,6 @@ const EXPECTED_TYPE_PAIR_MEMBERSHIP: string[] = [
   'PgJsonb <=> SQLiteTextJson|places.media_urls',
   'PgJsonb <=> SQLiteTextJson|stories.media_urls',
   'PgJsonb <=> SQLiteTextJson|stories.tags',
-  'PgJsonb <=> SQLiteText|files.cultural_restrictions',
-  'PgJsonb <=> SQLiteText|files.metadata',
   'PgNumericNumber:numeric(10,6) <=> SQLiteReal|themes.center_lat',
   'PgNumericNumber:numeric(10,6) <=> SQLiteReal|themes.center_long',
   'PgNumericNumber:numeric(10,6) <=> SQLiteReal|themes.ne_boundary_lat',
@@ -6382,9 +6386,11 @@ const ALLOWED_TYPE_SIGNATURE_PAIRS = new Set<string>([
 ]);
 
 // The type-signature pairs that occur today and are NOT in the allowed list —
-// i.e. the known, deliberately-unlisted drift (the `files.*` jsonb-vs-text
-// columns). Derived from the comparator: the pairs of the real drifts whose
-// surface is `typeSig` and whose pair is absent from the allowed list.
+// i.e. the known, deliberately-unlisted drift. Derived from the comparator:
+// the pairs of the real drifts whose surface is `typeSig` and whose pair is
+// absent from the allowed list. (`PgJsonb <=> SQLiteText`, the two `files.*`
+// columns, left this set in #192 slice 2: the SQLite columns became
+// `text({ mode: 'json' })`, an ALLOWED pair, so they are no longer drift.)
 function observedUnlistedTypeSigPairs(): string[] {
   const out = new Set<string>();
   for (const d of collectRealDrifts()) {
@@ -6399,24 +6405,11 @@ function observedUnlistedTypeSigPairs(): string[] {
 }
 
 const KNOWN_DIFFERENCES: KnownDifference[] = [
-  {
-    id: 'files.metadata.typeSig',
-    reason:
-      'Option B (decided 2026-12-02): make the SQLite column sqliteText({ mode: "json" }), stop the V1 pre-encode in src/services/file.service.ts:199-201, and run a one-off PostgreSQL jsonb normalisation. V1 pre-encodes on BOTH dialects, so PostgreSQL stores a jsonb STRING today; mode:"json" changes NO DDL. Until that lands the drift remains: pg jsonb vs sqlite text — but the APP-VISIBLE VALUE IS THE SAME on both sides (a JSON STRING, because V1 pre-encodes before the dialect-specific storage step; the repository decodes it back at src/repositories/file.repository.ts:243-249). The difference is the COLUMN TYPE and the storage encoding, not the value the app receives. Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText); the matcher values are unchanged.',
-    issue: '#192',
-    match: (d) =>
-      d.key === 'files.metadata.typeSig' &&
-      /pg=PgJsonb sqlite=SQLiteText$/.test(d.line),
-  },
-  {
-    id: 'files.cultural_restrictions.typeSig',
-    reason:
-      'Same Option B decision and shape as files.metadata: pg jsonb vs sqlite text until the SQLite column becomes sqliteText({ mode: "json" }) and the one-off PostgreSQL jsonb normalisation runs. mode:"json" changes no DDL. As with files.metadata, V1 pre-encodes on BOTH dialects, so the app-visible value is a JSON STRING on both sides; the difference is the column type and the storage encoding. Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText); the matcher values are unchanged.',
-    issue: '#192',
-    match: (d) =>
-      d.key === 'files.cultural_restrictions.typeSig' &&
-      /pg=PgJsonb sqlite=SQLiteText$/.test(d.line),
-  },
+  // `files.metadata.typeSig` and `files.cultural_restrictions.typeSig`
+  // (pg jsonb vs sqlite plain text) were retired by #192 slice 2: the SQLite
+  // columns are `text({ mode: 'json' })`, the allowed `PgJsonb <=>
+  // SQLiteTextJson` pair. The list is shrink-only, so a fixed drift's entry
+  // is removed, never kept.
   {
     id: 'files.created_at.default',
     reason:
@@ -6665,11 +6658,10 @@ describe('schema dialect parity (#192)', () => {
       (p) => !seenPairs.has(p)
     );
     // No allowed pair may go stale (the list is shrink-only), and the unlisted
-    // set must be exactly the three column-conditional pairs that are no longer
+    // set must be exactly the two column-conditional pairs that are no longer
     // globally allowed. Every unlisted pair must be FULLY covered by an
     // exact-key KNOWN_DIFFERENCES entry (asserted below).
     const EXPECTED_UNLISTED = [
-      'PgJsonb <=> SQLiteText',
       'PgNumericNumber:numeric(10,6) <=> SQLiteReal',
       'PgUUID <=> SQLiteText',
     ];
@@ -6838,19 +6830,20 @@ describe('schema dialect parity (#192)', () => {
     });
     // Fail with the full deterministic report.
     if (unmatched.length || staleAll.length) throw new Error(report);
-    // Pin the counts the brief requires (41 schema + 1 registry, 0/0). The 41 =
-    // the previous 30 + the 5 UUID + 6 themes typeSig drifts now reported and
-    // allowlisted by their exact-key entries.
+    // Pin the counts the brief requires (39 schema + 1 registry, 0/0). The 39 =
+    // the 41 these lines held before #192 slice 2 MINUS the two `files.*`
+    // jsonb-vs-text typeSig drifts that slice retired (their exact-key entries
+    // are gone from KNOWN_DIFFERENCES; the list is shrink-only).
     expect({
       schemaLines,
       registryLines,
       allowedTypeSigLines,
       allowlistedLines,
     }).toEqual({
-      schemaLines: 41,
+      schemaLines: 39,
       registryLines: 1,
       allowedTypeSigLines: 0,
-      allowlistedLines: 41,
+      allowlistedLines: 39,
     });
   });
 
@@ -8060,7 +8053,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     for (const key of THEMES_INDEX_KEYS) {
       expect(stale).toContain(`themes.indexes::${key}`);
     }
-    expect(stale).toContain('files.metadata.typeSig');
+    expect(stale).toContain('files.created_at.default');
     // The 21 timestamp keys are each named too.
     for (const key of TIMESTAMP_DEFAULT_KEYS) {
       expect(stale).toContain(`timestamp.default.sql-vs-app::${key}`);
@@ -9965,8 +9958,8 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     expect(changedVerdicts).toBe(0);
     expect(splitViolations).toEqual([]);
     // And the comparator's set surfaces (unique/index/check) are unchanged:
-    // the live drift count stays 41 (asserted by the main gate).
-    expect(collectRealDrifts().length).toBe(41);
+    // the live drift count stays 39 (asserted by the main gate).
+    expect(collectRealDrifts().length).toBe(39);
   });
 
   it('B.2: the 9 real partial-index predicates render EXACTLY the pinned readable strings and compare EQUAL', () => {
@@ -10795,7 +10788,7 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
     }
     expect(checksSeen).toBe(30);
     expect(partialSeen).toBe(9);
-    expect(collectRealDrifts().length).toBe(41);
+    expect(collectRealDrifts().length).toBe(39);
     // (e) 0 NESTED SQL chunks live: the FLATTENING therefore moves no live
     // identity. (The canonicalisation's rule 3 — dropping an empty text node
     // that is not the first — DOES change 10 live identities; see (f).)
@@ -15385,7 +15378,7 @@ describe('schema dialect parity round-25 case-variant duplicate names on SQLite 
     expect(offenders).toEqual([]);
     expect(liveDuplicateTableNameOffenders()).toEqual([]);
     expect(liveDuplicateIndexNameOffenders()).toEqual([]);
-    expect(collectRealDrifts().length).toBe(41);
+    expect(collectRealDrifts().length).toBe(39);
     expect(renderFailures).toEqual([]);
     // The membership pins build on the same guard: a sqlite case variant
     // makes BOTH throw, naming the spellings and the dialect.
@@ -15682,7 +15675,7 @@ describe('schema dialect parity round-25 equal DDL texts with different meanings
     renderFailures.length = 0;
   });
 
-  it('R25.11: LIVE — no live column carries a non-finite default (41 drift lines, 0 named failures); one spliced into the live `themes` pair is fatal through R19.7', () => {
+  it('R25.11: LIVE — no live column carries a non-finite default (39 drift lines, 0 named failures); one spliced into the live `themes` pair is fatal through R19.7', () => {
     // No `src/**` edit: the two LIVE `center_lat` columns of `themes` (pg
     // `numeric(10,6)`, sqlite `real`) are given a `NaN` default in place and
     // restored in `finally` — the in-place technique of R25.2.
@@ -15696,10 +15689,10 @@ describe('schema dialect parity round-25 equal DDL texts with different meanings
     expect(pgCol).toBeDefined();
     expect(liteCol).toBeDefined();
     const saved = [pgCol.default, liteCol.default];
-    // The live run: 41 schema drift lines, nothing failed to render.
+    // The live run: 39 schema drift lines, nothing failed to render.
     renderFailures.length = 0;
     const before = collectRealDrifts().map((d) => d.line);
-    expect(before).toHaveLength(41);
+    expect(before).toHaveLength(39);
     expect(renderFailures).toEqual([]);
     try {
       pgCol.default = NaN;
@@ -15731,7 +15724,7 @@ describe('schema dialect parity round-25 equal DDL texts with different meanings
       liteCol.default = saved[1];
       renderFailures.length = 0;
     }
-    // After the restore the live drift list is byte-identical (41 lines) and
+    // After the restore the live drift list is byte-identical (39 lines) and
     // nothing fails.
     expect(collectRealDrifts().map((d) => d.line)).toEqual(before);
     expect(renderFailures).toEqual([]);
@@ -16486,10 +16479,10 @@ describe('schema dialect parity round-25 number literal defaults beyond the pg n
       undefined,
       undefined,
     ]);
-    // (2) The live run: 41 schema drift lines, nothing failed to render.
+    // (2) The live run: 39 schema drift lines, nothing failed to render.
     renderFailures.length = 0;
     const before = collectRealDrifts().map((d) => d.line);
-    expect(before).toHaveLength(41);
+    expect(before).toHaveLength(39);
     expect(renderFailures).toEqual([]);
     // (3) No `src/**` edit: the two LIVE `center_lat` columns of `themes` (pg
     // `numeric(10,6)`, sqlite `real`) are given a `1.23456789` default in
@@ -16536,7 +16529,7 @@ describe('schema dialect parity round-25 number literal defaults beyond the pg n
       liteCol.default = saved[1];
       renderFailures.length = 0;
     }
-    // After the restore the live drift list is byte-identical (41 lines) and
+    // After the restore the live drift list is byte-identical (39 lines) and
     // nothing fails.
     expect(collectRealDrifts().map((d) => d.line)).toEqual(before);
     expect(renderFailures).toEqual([]);
@@ -17110,7 +17103,7 @@ describe('schema dialect parity round-25 non-integer number literal defaults on 
   it('R25.13: LIVE — 41 drift lines, 0 named failures; `1.5` spliced into the live integer pair (`stories.community_id`) is fatal through R19.7', () => {
     renderFailures.length = 0;
     const before = collectRealDrifts().map((d) => d.line);
-    expect(before).toHaveLength(41);
+    expect(before).toHaveLength(39);
     expect(renderFailures).toEqual([]);
     // No `src/**` edit: the two LIVE `community_id` columns of `stories`
     // (pg `integer`, sqlite `integer`) are given a `1.5` default in place
@@ -17379,10 +17372,10 @@ describe('schema dialect parity round-26 defaults (#192)', () => {
     expect(liteCol).toBeDefined();
     const saved = [pgCol.default, liteCol.default];
     expect(saved).toEqual([undefined, undefined]);
-    // The live run: 41 schema drift lines, nothing failed to render.
+    // The live run: 39 schema drift lines, nothing failed to render.
     renderFailures.length = 0;
     const before = collectRealDrifts().map((d) => d.line);
-    expect(before).toHaveLength(41);
+    expect(before).toHaveLength(39);
     expect(renderFailures).toEqual([]);
     const prefix = 'users.last_login_at';
     const beforeColumn = before.filter((line) => line.includes(` ${prefix}.`));
@@ -17441,7 +17434,7 @@ describe('schema dialect parity round-26 defaults (#192)', () => {
       liteCol.default = saved[1];
       renderFailures.length = 0;
     }
-    // After the restore the live drift list is byte-identical (41 lines) and
+    // After the restore the live drift list is byte-identical (39 lines) and
     // nothing fails.
     expect(collectRealDrifts().map((d) => d.line)).toEqual(before);
     expect(renderFailures).toEqual([]);
@@ -18174,7 +18167,7 @@ describe('schema dialect parity round-26 defaults (#192)', () => {
     renderFailures.length = 0;
   });
 
-  it("R26.2: LIVE — the 19 sqlite rowid aliases carry no real default (41 drift lines, 0 named failures); sol's `.default(7)` on the live `community_map_configs` pair is fatal through R19.7", () => {
+  it("R26.2: LIVE — the 19 sqlite rowid aliases carry no real default (39 drift lines, 0 named failures); sol's `.default(7)` on the live `community_map_configs` pair is fatal through R19.7", () => {
     // (1) WHICH live sqlite columns are rowid aliases: the four keys of D3
     // (no autoIncrement) and the fifteen `id` keys of D5 — and no other.
     const plain: string[] = [];
@@ -18214,10 +18207,10 @@ describe('schema dialect parity round-26 defaults (#192)', () => {
       'users.id',
     ]);
     expect(withDefault).toEqual([]);
-    // (2) The live run: 41 schema drift lines, nothing failed to render.
+    // (2) The live run: 39 schema drift lines, nothing failed to render.
     renderFailures.length = 0;
     const before = collectRealDrifts().map((d) => d.line);
-    expect(before).toHaveLength(41);
+    expect(before).toHaveLength(39);
     expect(renderFailures).toEqual([]);
     // (3) No `src/**` edit: the two LIVE `community_id` declarations of
     // `community_map_configs` (pg `integer` primary key, sqlite `integer`
@@ -18276,7 +18269,7 @@ describe('schema dialect parity round-26 defaults (#192)', () => {
       liteCol.default = saved[1];
       renderFailures.length = 0;
     }
-    // After the restore the live drift list is byte-identical (41 lines) and
+    // After the restore the live drift list is byte-identical (39 lines) and
     // nothing fails.
     expect(collectRealDrifts().map((d) => d.line)).toEqual(before);
     expect(renderFailures).toEqual([]);
@@ -18642,7 +18635,7 @@ describe('schema dialect parity round-26 defaults (#192)', () => {
     renderFailures.length = 0;
   });
 
-  it("R26.3: LIVE — no live pg integer-type or scaled column has a SQL default (41 drift lines, 0 named failures); sol's `.default(sql`(1.5)`)` on the live `stories.community_id` pair is fatal through R19.7", () => {
+  it("R26.3: LIVE — no live pg integer-type or scaled column has a SQL default (39 drift lines, 0 named failures); sol's `.default(sql`(1.5)`)` on the live `stories.community_id` pair is fatal through R19.7", () => {
     // (1) WHICH live pg columns the SQL-template guards protect, and that
     // none of them carries a SQL default.
     const guarded: string[] = [];
@@ -18660,10 +18653,10 @@ describe('schema dialect parity round-26 defaults (#192)', () => {
     expect(
       guarded.filter((key) => THEMES_COORDINATE_COLUMNS.has(`${key}.typeSig`))
     ).toHaveLength(THEMES_COORDINATE_COLUMNS.size);
-    // (2) The live run: 41 schema drift lines, nothing failed to render.
+    // (2) The live run: 39 schema drift lines, nothing failed to render.
     renderFailures.length = 0;
     const before = collectRealDrifts().map((d) => d.line);
-    expect(before).toHaveLength(41);
+    expect(before).toHaveLength(39);
     expect(renderFailures).toEqual([]);
     // (3) No `src/**` edit: the two LIVE `community_id` columns of `stories`
     // (pg `integer`, sqlite `integer`, neither a primary key) are given
@@ -19323,7 +19316,7 @@ describe('schema dialect parity round-26 SQLite index names as drizzle-kit emits
     expect(liveForeignTargetOffenders()).toEqual([]);
     expect(liveAppGeneratorBehaviourOffenders()).toEqual([]);
     expect(liveNullsOrderingOffenders()).toHaveLength(32);
-    expect(collectRealDrifts()).toHaveLength(41);
+    expect(collectRealDrifts()).toHaveLength(39);
     expect(renderFailures).toEqual([]);
     // IN PLACE (no `src/**` edit; everything restored in `finally`; the
     // technique of R25.9): the two reviewers' counterexamples, on LIVE
@@ -19719,7 +19712,7 @@ describe('schema dialect parity round-26 SQLite index names as drizzle-kit emits
     expect(renderFailures).toEqual([]);
     // (2) The live assertions. There is NO clear of the array anywhere below:
     // nothing in this control repairs what the hook failed to do.
-    expect(collectRealDrifts()).toHaveLength(41);
+    expect(collectRealDrifts()).toHaveLength(39);
     expect(renderFailures).toEqual([]);
     expect(printed()).toEqual([]);
     expect(liveDuplicateTableNameOffenders()).toEqual([]);
@@ -20040,7 +20033,7 @@ describe('schema dialect parity round-26 PostgreSQL identifier limit (#192)', ()
     expect(columnOffenders).toEqual([]);
     expect(liveDuplicateTableNameOffenders()).toEqual([]);
     expect(liveDuplicateIndexNameOffenders()).toEqual([]);
-    expect(collectRealDrifts()).toHaveLength(41);
+    expect(collectRealDrifts()).toHaveLength(39);
     expect(renderFailures).toEqual([]);
   });
 });

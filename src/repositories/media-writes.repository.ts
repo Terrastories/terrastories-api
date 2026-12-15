@@ -388,11 +388,10 @@ export class MediaWritesRepository {
     const now = input.now ?? new Date();
     const nowMs = now.getTime();
     const isPg = dialectOf(this.connection) === 'postgresql';
-    const metadataValue = isPg
-      ? input.metadata
-      : input.metadata
-        ? JSON.stringify(input.metadata)
-        : null;
+    // files.metadata is a JSON-mode column on both dialects (#192 slice 2):
+    // pass the object and let Drizzle encode it, as the jsonb column always
+    // did. JSON.stringify() here would store a JSON *string*.
+    const metadataValue = input.metadata;
     const communityId = input.actor.communityId;
     const targetUserId = input.userPhotoTargetUserId;
 
@@ -406,6 +405,8 @@ export class MediaWritesRepository {
     });
 
     if (this.hasD1Batch()) {
+      // A raw SQL parameter bypasses the column encoder, so the batch path
+      // binds the JSON text itself.
       const metadataSql =
         input.metadata !== null ? JSON.stringify(input.metadata) : null;
       const fileUrl = `/v2/media/${input.fileId}`;

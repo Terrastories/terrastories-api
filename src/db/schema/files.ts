@@ -45,8 +45,15 @@ export const filesPg = pgTable(
     checksum: pgText('checksum'),
     communityId: pgInteger('community_id').references(() => communitiesPg.id),
     uploadedBy: pgInteger('uploaded_by').references(() => usersPg.id),
-    metadata: pgJsonb('metadata'), // { width, height, duration, etc. }
-    culturalRestrictions: pgJsonb('cultural_restrictions'),
+    // #192 slice 2: both dialects are JSON-mode columns. Writers pass
+    // OBJECTS, never `JSON.stringify` output — the pre-#192 V1 encoding,
+    // which PostgreSQL kept as a jsonb STRING scalar and which this column
+    // would store as a string too. `metadata` is free-form: V1 file metadata
+    // ({ width, height, ... }) and V2 upload metadata both live here.
+    metadata: pgJsonb('metadata').$type<Record<string, unknown>>(),
+    culturalRestrictions: pgJsonb(
+      'cultural_restrictions'
+    ).$type<CulturalRestrictions>(),
     isActive: pgBoolean('is_active').default(true).notNull(),
     createdAt: timestamp('created_at', { precision: 3 }).notNull(),
     updatedAt: timestamp('updated_at', { precision: 3 }).notNull(),
@@ -101,8 +108,17 @@ export const filesSqlite = sqliteTable(
     checksum: sqliteText('checksum'),
     communityId: integer('community_id').references(() => communitiesSqlite.id),
     uploadedBy: integer('uploaded_by').references(() => usersSqlite.id),
-    metadata: sqliteText('metadata'), // JSON string for SQLite
-    culturalRestrictions: sqliteText('cultural_restrictions'),
+    // `mode: 'json'` changes NO DDL: the column stays plain `text` holding
+    // JSON text, which Drizzle now stringifies on write and parses on read,
+    // like the jsonb pair above. Rows V1 stored are the same JSON text, so
+    // no SQLite/D1 migration is needed. A value that still decodes to a JSON
+    // string is decoded again on read (`parseJsonColumn`).
+    metadata: sqliteText('metadata', { mode: 'json' }).$type<
+      Record<string, unknown>
+    >(),
+    culturalRestrictions: sqliteText('cultural_restrictions', {
+      mode: 'json',
+    }).$type<CulturalRestrictions>(),
     isActive: integer('is_active', { mode: 'boolean' }).default(true).notNull(),
     createdAt: integer('created_at', { mode: 'timestamp_ms' })
       .notNull()

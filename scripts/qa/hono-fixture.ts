@@ -40,6 +40,7 @@ import { createHonoApp } from '../../src/hono-app.js';
 import { HonoFoundationRepository } from '../../src/repositories/hono-foundation.repository.js';
 import { toBase64Url, toHex } from '../../src/shared/auth-crypto.js';
 import { dialectOf, tablesFor } from '../../src/db/dialect.js';
+import type { CulturalRestrictions } from '../../src/db/schema/files.js';
 import {
   communityMediaPg,
   communityMediaSqlite,
@@ -757,9 +758,12 @@ export async function createFixture(
     // foreign+restricted or foreign+unrestricted; each withheld file fails
     // exactly one gate.
     const mediaBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    // files.cultural_restrictions is a JSON column on every backend (#192
+    // slice 2): the restriction is the object itself, never JSON.stringify()
+    // output.
     const brandingFile = async (
       ownerCommunityId: number,
-      culturalRestrictions: string | null
+      culturalRestrictions: CulturalRestrictions | null
     ) => {
       const id = crypto.randomUUID();
       const path = `communities/${ownerCommunityId}/${id}.png`;
@@ -791,10 +795,9 @@ export async function createFixture(
     // CulturalRestrictionsSchema-shaped, clearly non-empty metadata: the
     // gates below prove the cultural-restriction condition itself, not the
     // empty-'{}' edge.
-    const restrictedFileId = await brandingFile(
-      communityId,
-      JSON.stringify({ accessLevel: 'family' })
-    );
+    const restrictedFileId = await brandingFile(communityId, {
+      accessLevel: 'family',
+    });
     // Foreign AND unrestricted, in the public foreign community: publicly
     // servable there (its Explore surface and its own users get 200), so a
     // 404 for community personas is community scoping, not restrictions.
@@ -809,7 +812,7 @@ export async function createFixture(
     // keeping this file off every Explore surface).
     const superAdminRestrictedFileId = await brandingFile(
       fixtures.systemCommunity.id,
-      JSON.stringify({ accessLevel: 'family' })
+      { accessLevel: 'family' }
     );
     const sponsorLogoFileId = crypto.randomUUID();
     const sponsorLogoPath = `communities/${communityId}/${sponsorLogoFileId}.png`;

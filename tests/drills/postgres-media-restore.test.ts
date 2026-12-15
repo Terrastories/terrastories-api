@@ -9,6 +9,10 @@
  * database, ALLOW_POSTGRES_TEST_RESET=true and pg_dump/pg_restore on PATH
  * (the restore-drills CI job provides all three); otherwise skipped, or
  * failed when DRILL_REQUIRE_POSTGRES=true.
+ *
+ * The drill never resets the DRILL_POSTGRES_URL database itself: it derives
+ * its own source and restore databases from it, so it can run concurrently
+ * with postgres-restore.test.ts, which resets the base database.
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -141,9 +145,11 @@ describe.skipIf(Boolean(reason))(
     const liveUploads = path.join(root, 'uploads');
     const backups = path.join(root, 'backups');
     let sourceUrl!: URL;
-    let sourceName = '';
+    let mediaSourceName = '';
     let restoreName = '';
     let toolEnv: NodeJS.ProcessEnv = {};
+    /** Connected to the DRILL_POSTGRES_URL database: creates/drops the drill's own databases. */
+    let admin!: ReturnType<typeof createPostgresClient>;
     let source!: ReturnType<typeof createPostgresClient>;
     let restored: ReturnType<typeof createPostgresClient> | undefined;
     let ids!: DrillIds;
@@ -153,6 +159,19 @@ describe.skipIf(Boolean(reason))(
 
     const runScript = (args: string[]) =>
       spawnSync('bash', [SCRIPT, ...args], { encoding: 'utf8' });
+
+    /** Environment for a real backup.sh run against the drill's source database. */
+    const backupEnv = (dir: string): NodeJS.ProcessEnv => ({
+      ...process.env,
+      BACKUP_DIR: dir,
+      UPLOADS_DIR: liveUploads,
+      POSTGRES_HOST: sourceUrl.hostname,
+      POSTGRES_PORT: sourceUrl.port || '5432',
+      POSTGRES_USER: decodeURIComponent(sourceUrl.username),
+      POSTGRES_DB: mediaSourceName,
+      POSTGRES_PASSWORD: decodeURIComponent(sourceUrl.password),
+      BACKUP_RETENTION_DAYS: '7',
+    });
 
     /** Extract the archive under root/<label>; returns the backup dir inside. */
     function extractTo(label: string): string {
@@ -168,15 +187,25 @@ describe.skipIf(Boolean(reason))(
     }
 
     beforeAll(async () => {
-      sourceUrl = new URL(url!);
-      sourceName = sourceUrl.pathname.replace(/^\//, '');
-      restoreName = `${sourceName}_media_drill`;
+      const baseUrl = new URL(url!);
+      const baseName = baseUrl.pathname.replace(/^\//, '');
+      mediaSourceName = `${baseName}_media_src`;
+      restoreName = `${baseName}_media_drill`;
+      expect(mediaSourceName.length).toBeLessThan(64);
       expect(restoreName.length).toBeLessThan(64);
       toolEnv = {
         ...process.env,
-        PGPASSWORD: decodeURIComponent(sourceUrl.password),
+        PGPASSWORD: decodeURIComponent(baseUrl.password),
       };
       for (const d of [liveUploads, backups]) mkdirSync(d, { recursive: true });
+
+      // Own source database: resetting the shared DRILL_POSTGRES_URL database
+      // races postgres-restore.test.ts, which resets it concurrently.
+      admin = createPostgresClient(baseUrl.toString(), { max: 1 });
+      await admin.unsafe(`DROP DATABASE IF EXISTS "${mediaSourceName}"`);
+      await admin.unsafe(`CREATE DATABASE "${mediaSourceName}"`);
+      sourceUrl = new URL(baseUrl.toString());
+      sourceUrl.pathname = `/${mediaSourceName}`;
 
       source = createPostgresClient(sourceUrl.toString(), { max: 2 });
       await source.unsafe('DROP SCHEMA IF EXISTS drizzle CASCADE');
@@ -214,11 +243,17 @@ describe.skipIf(Boolean(reason))(
       expect(upload.status).toBe(201);
       mediaId = ((await upload.json()) as { data: { id: string } }).data.id;
 
-      // Secret/env strays inside the uploads tree: never archived.
+      // Secret/env strays inside the uploads tree: never archived
+      // (including forms the old filter missed: prod.env.local, uppercase).
       writeFileSync(path.join(liveUploads, '.env.production'), SECRET_SENTINEL);
       writeFileSync(path.join(liveUploads, '.envrc'), SECRET_SENTINEL);
+      writeFileSync(path.join(liveUploads, 'prod.env.local'), SECRET_SENTINEL);
       writeFileSync(
         path.join(liveUploads, `communities/${ids.alpha}/tls.key`),
+        SECRET_SENTINEL
+      );
+      writeFileSync(
+        path.join(liveUploads, `communities/${ids.alpha}/TLS.KEY`),
         SECRET_SENTINEL
       );
       writeFileSync(path.join(liveUploads, 'api-secret.txt'), SECRET_SENTINEL);
@@ -243,17 +278,7 @@ describe.skipIf(Boolean(reason))(
       const started = Date.now();
       const run = spawnSync('bash', [SCRIPT], {
         encoding: 'utf8',
-        env: {
-          ...process.env,
-          BACKUP_DIR: backups,
-          UPLOADS_DIR: liveUploads,
-          POSTGRES_HOST: sourceUrl.hostname,
-          POSTGRES_PORT: sourceUrl.port || '5432',
-          POSTGRES_USER: decodeURIComponent(sourceUrl.username),
-          POSTGRES_DB: sourceName,
-          POSTGRES_PASSWORD: decodeURIComponent(sourceUrl.password),
-          BACKUP_RETENTION_DAYS: '7',
-        },
+        env: backupEnv(backups),
       });
       backupMs = Date.now() - started;
       expect(run.status, run.stdout + run.stderr).toBe(0);
@@ -264,10 +289,13 @@ describe.skipIf(Boolean(reason))(
 
     afterAll(async () => {
       await restored?.end();
-      if (source) {
-        await source.unsafe(`DROP DATABASE IF EXISTS "${restoreName}"`);
-        await source.end();
+      await source?.end();
+      if (admin) {
+        await admin.unsafe(`DROP DATABASE IF EXISTS "${restoreName}"`);
+        await admin.unsafe(`DROP DATABASE IF EXISTS "${mediaSourceName}"`);
+        await admin.end();
       }
+      rmSync(root, { recursive: true, force: true });
     }, 120_000);
 
     it('archive holds dump, uploads and manifest, without secret/env files', () => {
@@ -296,10 +324,12 @@ describe.skipIf(Boolean(reason))(
           l.endsWith(`uploads/communities/${ids.alpha}/story.png`)
         )
       ).toBe(true);
-      expect(listing.join('\n')).not.toContain('.env');
-      expect(listing.join('\n')).not.toContain('.envrc');
-      expect(listing.join('\n')).not.toContain('tls.key');
-      expect(listing.join('\n')).not.toContain('api-secret');
+      const listingLower = listing.join('\n').toLowerCase();
+      expect(listingLower).not.toContain('.env');
+      expect(listingLower).not.toContain('.envrc');
+      expect(listingLower).not.toContain('prod.env.local');
+      expect(listingLower).not.toContain('tls.key');
+      expect(listingLower).not.toContain('api-secret');
 
       const extracted = extractTo('verify');
       const verify = runScript(['--verify', extracted]);
@@ -334,8 +364,33 @@ describe.skipIf(Boolean(reason))(
       const info = JSON.parse(
         readFileSync(path.join(extracted, 'backup_info.json'), 'utf8')
       ) as { uploads_files: number; manifest_sha256: string };
-      expect(info.uploads_files).toBeGreaterThanOrEqual(3);
+      expect(info.uploads_files).toBe(
+        entries.filter((e) => e.path.startsWith('uploads/')).length
+      );
       expect(info.manifest_sha256).toBe(sha256(Buffer.from(manifest)));
+    }, 120_000);
+
+    it('fails the backup when the dump references media missing from uploads', () => {
+      const referenced = path.join(
+        liveUploads,
+        `communities/${ids.alpha}/story.png`
+      );
+      rmSync(referenced);
+      try {
+        const dir = path.join(root, 'coherence-backups');
+        mkdirSync(dir, { recursive: true });
+        const run = spawnSync('bash', [SCRIPT], {
+          encoding: 'utf8',
+          env: backupEnv(dir),
+        });
+        expect(run.status).not.toBe(0);
+        expect(run.stdout + run.stderr).toContain('not in the backup uploads');
+        expect(readdirSync(dir).filter((f) => f.endsWith('.tar.gz'))).toEqual(
+          []
+        );
+      } finally {
+        writeFileSync(referenced, PNG_A);
+      }
     }, 120_000);
 
     it('after wiping uploads, restores dump + media byte-identical through the app', async () => {
@@ -351,8 +406,8 @@ describe.skipIf(Boolean(reason))(
       const verify = runScript(['--verify', extracted]);
       expect(verify.status, verify.stdout + verify.stderr).toBe(0);
 
-      await source.unsafe(`DROP DATABASE IF EXISTS "${restoreName}"`);
-      await source.unsafe(`CREATE DATABASE "${restoreName}"`);
+      await admin.unsafe(`DROP DATABASE IF EXISTS "${restoreName}"`);
+      await admin.unsafe(`CREATE DATABASE "${restoreName}"`);
       const targetUrl = new URL(sourceUrl.toString());
       targetUrl.pathname = `/${restoreName}`;
       const dumpFile = path.join(extracted, 'database.dump');
@@ -405,13 +460,17 @@ describe.skipIf(Boolean(reason))(
       // Sovereignty survives the restore: the other community's media stays hidden.
       expect((await get(`/v2/media/${FILE_IDS.betaStory}`)).status).toBe(404);
 
-      writeDrillReport('postgres-media', {
-        backup:
-          'scripts/backup.sh archive (pg_dump custom + uploads + manifest)',
-        schema: migrationVersion('postgresql'),
-        archive: archiveName,
-        timingsMs: { backup: backupMs, restore: Date.now() - started },
-      });
+      writeDrillReport(
+        'postgres-media',
+        {
+          backup:
+            'scripts/backup.sh archive (pg_dump custom + uploads + manifest)',
+          schema: migrationVersion('postgresql'),
+          archive: archiveName,
+          timingsMs: { backup: backupMs, restore: Date.now() - started },
+        },
+        [decodeURIComponent(sourceUrl.password)]
+      );
     }, 180_000);
 
     it('verification rejects a tampered uploads file', () => {
@@ -426,6 +485,30 @@ describe.skipIf(Boolean(reason))(
       const verify = runScript(['--verify', extracted]);
       expect(verify.status).not.toBe(0);
       expect(verify.stderr).toContain('sha256 mismatch');
+    }, 120_000);
+
+    it('verification rejects a truncated manifest, a missing file and an unlisted file', () => {
+      const truncated = extractTo('truncated');
+      const manifestPath = path.join(truncated, 'manifest.tsv');
+      const [firstLine] = readFileSync(manifestPath, 'utf8').trim().split('\n');
+      writeFileSync(manifestPath, `${firstLine}\n`);
+      const truncatedVerify = runScript(['--verify', truncated]);
+      expect(truncatedVerify.status).not.toBe(0);
+      expect(truncatedVerify.stderr).toContain('manifest_sha256 mismatch');
+
+      const missing = extractTo('missingfile');
+      rmSync(
+        path.join(missing, `uploads/communities/${ids.alpha}/media/${mediaId}`)
+      );
+      const missingVerify = runScript(['--verify', missing]);
+      expect(missingVerify.status).not.toBe(0);
+      expect(missingVerify.stderr).toContain('missing on disk');
+
+      const unlisted = extractTo('unlisted');
+      writeFileSync(path.join(unlisted, 'uploads', 'extra.txt'), 'extra');
+      const unlistedVerify = runScript(['--verify', unlisted]);
+      expect(unlistedVerify.status).not.toBe(0);
+      expect(unlistedVerify.stderr).toContain('not listed in manifest');
     }, 120_000);
   }
 );

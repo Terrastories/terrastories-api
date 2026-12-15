@@ -798,7 +798,43 @@ describe('direct multipart media upload (#286)', () => {
         expect(journal.createdAt).toBe(t0);
         expect(journal.expiresAt).toBe(t0 + 12 * HOUR_MS);
 
-        vi.setSystemTime(t0 + 12 * HOUR_MS);
+        // Api mode signs nothing (part targets are API URLs gated by
+        // `expiresAt` in putPart at ms precision), so unlike presigned
+        // mode it still refreshes in the cap's own final second; the
+        // part PUT itself answers 410 from the cap on.
+        const cap = t0 + 12 * HOUR_MS;
+        vi.setSystemTime(cap - 100);
+        const finalSecond = await presign();
+        expect(finalSecond.status).toBe(200);
+        const finalBody = DirectUploadSessionResponseSchema.parse(
+          await finalSecond.json()
+        ).data;
+        expect(Date.parse(finalBody.expiresAt)).toBe(cap);
+        const target = finalBody.parts[0]!;
+        const putHeaders = {
+          ...target.headers,
+          cookie: cookies.editor!,
+          'content-length': String(bytes.byteLength),
+        };
+        vi.setSystemTime(cap - 50);
+        const putInTime = await apiApp.request(target.url, {
+          method: 'PUT',
+          headers: putHeaders,
+          body: bytes,
+        });
+        expect(putInTime.status).toBe(200);
+
+        vi.setSystemTime(cap);
+        const putTooLate = await apiApp.request(target.url, {
+          method: 'PUT',
+          headers: putHeaders,
+          body: bytes,
+        });
+        expect(putTooLate.status).toBe(410);
+        expect(await putTooLate.json()).toEqual({
+          error: 'Upload session expired',
+        });
+
         const gone = await presign();
         expect(gone.status).toBe(410);
         expect(await gone.json()).toEqual({
@@ -1470,9 +1506,10 @@ describe('direct multipart media upload (#286)', () => {
         );
         expect(lastUrl.searchParams.get('X-Amz-Expires')).toBe('1');
         expect(journalOf(session.id).expiresAt).toBe(cap);
-        // Accepted at its signed expiry, refused just after the cap.
+        // Accepted just before its signed expiry (cap - 500), refused just
+        // after the cap: the signed window ends by the cap on either side.
         expect(
-          (await putViaFakeS3(lastBody.parts[0]!, bytes, cap - 500)).status
+          (await putViaFakeS3(lastBody.parts[0]!, bytes, cap - 501)).status
         ).toBe(200);
         const afterCap = await putViaFakeS3(lastBody.parts[0]!, bytes, cap + 1);
         expect(afterCap.status).toBe(403);

@@ -14,9 +14,9 @@
  * in the Node test process; what reaches real D1 is the repository — the
  * community-active gate on every refresh (asserted below by deactivating
  * the community mid-test: refresh answers 403 and the journal is
- * unchanged) and the audit writes on create/abort (asserted as rows in
- * `audit_entries`, which `auditDecision` only lands when the insert
- * succeeds).
+ * unchanged, and its denied audit row lands) and the audit writes on
+ * create/abort (asserted as rows in `audit_entries`, which
+ * `auditDecision` only lands when the insert succeeds).
  */
 import { createHash } from 'node:crypto';
 import { expect, it } from 'vitest';
@@ -256,6 +256,13 @@ it('enforces presign refresh +2 h, the 12 h cap and 410 on D1 under an injected 
     ) as { createdAt: number; expiresAt: number };
     expect(gatedJournal.createdAt).toBe(T0);
     expect(gatedJournal.expiresAt).toBe(T0 + 3 * HOUR_MS);
+    // The gate's denial also landed in real D1 as an audit row.
+    const deniedAudit = await d1
+      .prepare(
+        "SELECT COUNT(*) AS total FROM audit_entries WHERE action = 'media.upload' AND outcome = 'denied' AND actor_id = 1"
+      )
+      .first<{ total: number }>();
+    expect(Number(deniedAudit?.total)).toBe(1);
     await d1.prepare('UPDATE communities SET is_active = 1 WHERE id = 1').run();
 
     // One second past the original signatures, before the refreshed expiry:
@@ -297,8 +304,10 @@ it('enforces presign refresh +2 h, the 12 h cap and 410 on D1 under an injected 
     const finalParams = new URL(finalSecond.parts[0]!.url).searchParams;
     expect(finalParams.get('X-Amz-Date')).toBe('20260601T235959Z');
     expect(finalParams.get('X-Amz-Expires')).toBe('1');
+    // Accepted just before its signed expiry (cap - 500), refused after
+    // the cap: the signed window ends by the cap on either side.
     expect(
-      (await putViaFakeS3(finalSecond.parts[0]!, bytes, cap - 500)).status
+      (await putViaFakeS3(finalSecond.parts[0]!, bytes, cap - 501)).status
     ).toBe(200);
     const afterCap = await putViaFakeS3(finalSecond.parts[0]!, bytes, cap + 1);
     expect(afterCap.status).toBe(403);

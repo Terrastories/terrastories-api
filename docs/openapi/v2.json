@@ -13699,7 +13699,7 @@
       "post": {
         "operationId": "post_v2_media_uploads_By_id_parts_presign",
         "summary": "Re-issue part targets and extend the session expiry",
-        "description": "Re-issue part targets and extend the session expiry (2 h from now, never beyond a 12 h absolute lifetime; `410` after it). Uploader only",
+        "description": "Re-issue part targets and extend the session expiry (2 h from now, never beyond a 12 h absolute lifetime; presigned URLs never outlive that cap — they cover only whole seconds ending by it, counted from the truncated signing second, so presign returns `410` when no such second remains, and after it). Uploader only",
         "tags": ["media"],
         "security": [
           {

@@ -71,6 +71,7 @@ import {
   type StagedFileVerificationRecord,
 } from '../repositories/imports.repository.js';
 import { MediaWritesRepository } from '../repositories/media-writes.repository.js';
+import { storedCulturalRestrictionsPresent } from '../repositories/public-visibility.js';
 import { authorizeCommunityWriteCaller } from './community-writes.service.js';
 import {
   FORBIDDEN_BODY,
@@ -2386,7 +2387,12 @@ export class ImportsService {
         if (
           !row ||
           row.isActive ||
-          row.culturalRestrictions !== null ||
+          // SQL-level presence when the repository supplied it: a stored
+          // JSON null decodes to JS null, like SQL NULL.
+          storedCulturalRestrictionsPresent(
+            row.hasStoredCulturalRestrictions,
+            row.culturalRestrictions
+          ) ||
           row.checksum === null
         ) {
           stagedInvalid = true;

@@ -2152,7 +2152,9 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
     // whatever the backend hands the reader.
     const undecodable = await insertLegacy(null, 'not json');
     await assert.rejects(
-      service.getFile(undecodable.fileId, jsonUploader.id, jsonCommunity.id)
+      service.getFile(undecodable.fileId, jsonUploader.id, jsonCommunity.id),
+      /File not found/,
+      `${backendName}: an undecodable restriction must read as File not found on every backend`
     );
     assert.equal(
       (
@@ -2164,6 +2166,53 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
       ).valid,
       false,
       `${backendName}: an undecodable restriction must never validate file access`
+    );
+
+    // A stored JSON null is not SQL NULL: on SQLite/D1 the text 'null'
+    // decodes through the JSON-mode column to the JS value null, and on
+    // PostgreSQL the legacy shape is a jsonb string scalar carrying 'null'.
+    // Either way it is a stored restriction value and must stay held —
+    // a JS-level `!== null` check cannot tell it from an absent restriction.
+    const jsonNull = await insertLegacy(JSON.stringify({ width: 1 }), 'null');
+    await assert.rejects(
+      service.getFile(jsonNull.fileId, jsonUploader.id, jsonCommunity.id),
+      /File not found/,
+      `${backendName}: a JSON null restriction must stay held in getFile`
+    );
+    assert.equal(
+      (
+        await files.validateFileAccess(
+          [jsonNull.path],
+          jsonUploader.id,
+          jsonCommunity.id
+        )
+      ).valid,
+      false,
+      `${backendName}: a JSON null restriction must never validate file access`
+    );
+
+    // An array restriction is `typeof 'object'`; path validation must fail
+    // closed on it instead of reading `elderOnly` off it as unrestricted.
+    const arrayRestriction = await insertLegacy(null, '[]');
+    await assert.rejects(
+      service.getFile(
+        arrayRestriction.fileId,
+        jsonUploader.id,
+        jsonCommunity.id
+      ),
+      /File not found/,
+      `${backendName}: an array restriction must stay held in getFile`
+    );
+    assert.equal(
+      (
+        await files.validateFileAccess(
+          [arrayRestriction.path],
+          jsonUploader.id,
+          jsonCommunity.id
+        )
+      ).valid,
+      false,
+      `${backendName}: an array restriction must never validate file access`
     );
   }
 

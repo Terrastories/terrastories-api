@@ -31,9 +31,14 @@ import { migrate as migrateSqlite } from 'drizzle-orm/better-sqlite3/migrator';
 import { drizzle as drizzlePostgres } from 'drizzle-orm/postgres-js';
 import { migrate as migratePostgres } from 'drizzle-orm/postgres-js/migrator';
 import { createPostgresClient, type Database } from '../../src/db/index.js';
+import { eq } from 'drizzle-orm';
+import { tablesFor } from '../../src/db/dialect.js';
 import type { CulturalRestrictions } from '../../src/db/schema/files.js';
 import { CommunityRepository } from '../../src/repositories/community.repository.js';
 import { FileRepository } from '../../src/repositories/file.repository.js';
+import type { FoundationUser } from '../../src/repositories/hono-foundation.repository.js';
+import { ImportsRepository } from '../../src/repositories/imports.repository.js';
+import { MediaWritesRepository } from '../../src/repositories/media-writes.repository.js';
 import { UserRepository } from '../../src/repositories/user.repository.js';
 import { FileService } from '../../src/services/file.service.js';
 import type { FileUploadConfig } from '../../src/shared/config/types.js';
@@ -382,6 +387,187 @@ function registerSuite(
     ).toMatchObject({ valid: false });
   });
 
+  it('keeps a stored JSON null restriction held everywhere SQL NULL is unrestricted', async () => {
+    // Regression (#192 review): the SQLite/D1 text 'null' decodes, through
+    // the JSON-mode column, to the JS value null — the same value SQL NULL
+    // gives. On PostgreSQL the legacy shape is a jsonb string scalar whose
+    // text is 'null'. Both are a *stored* restriction value, not the
+    // absence of one, so every gate that admits SQL NULL must hold it: the
+    // file service, path validation, media resolution/deletion, staged
+    // import verification, and the community list.
+    const jsonNull = await backend.insertRaw({
+      communityId: ids.community,
+      uploadedBy: ids.uploader,
+      metadataText: JSON.stringify({ width: 1, height: 1 }),
+      restrictionsText: 'null',
+    });
+    const stored = await backend.stored(jsonNull.id);
+    expect(stored.restrictionsKind).toBe(
+      dialect === 'postgresql' ? 'string' : 'null'
+    );
+    if (dialect === 'sqlite') {
+      expect(stored.restrictionsText).toBe('null');
+    }
+
+    for (const userId of [ids.uploader, ids.other]) {
+      await expect(
+        service.getFile(jsonNull.id, userId, ids.community)
+      ).rejects.toThrow('File not found');
+      expect(
+        await repository.validateFileAccess(
+          [jsonNull.path],
+          userId,
+          ids.community
+        )
+      ).toMatchObject({ valid: false });
+    }
+    const listed = await service.listFiles(ids.community, ids.uploader);
+    expect(listed.data.map((file) => file.id)).not.toContain(jsonNull.id);
+    expect(
+      (await repository.findByCommunity(ids.community, {})).data.map(
+        (file) => file.id
+      )
+    ).not.toContain(jsonNull.id);
+
+    const staged = await new ImportsRepository(backend.db).findStagedFilesByIds(
+      ids.community,
+      [jsonNull.id]
+    );
+    expect(staged.get(jsonNull.id)?.hasStoredCulturalRestrictions).toBe(true);
+    // Fetch-by-path carries the same SQL-level distinction.
+    expect(
+      (await repository.findByPath(jsonNull.path, ids.community))
+        ?.hasStoredCulturalRestrictions
+    ).toBe(true);
+
+    const mediaWrites = new MediaWritesRepository(backend.db);
+    const editorActor: FoundationUser = {
+      id: ids.uploader,
+      email: 'files-json-uploader@example.test',
+      username: null,
+      displayName: null,
+      passwordHash: 'test-password-hash',
+      role: 'editor',
+      communityId: ids.community,
+    };
+    expect(
+      await mediaWrites.deleteUnreferencedFile(jsonNull.id, editorActor)
+    ).toMatchObject({ status: 'not_found' });
+    // The held row is untouched by the refused deletion.
+    expect((await backend.stored(jsonNull.id)).restrictionsText).toBe(
+      stored.restrictionsText
+    );
+
+    // Control: a SQL NULL restriction is unrestricted on the same paths.
+    const sqlNull = await backend.insertRaw({
+      communityId: ids.community,
+      uploadedBy: ids.uploader,
+      metadataText: null,
+      restrictionsText: null,
+    });
+    expect(
+      (await service.getFile(sqlNull.id, ids.other, ids.community)).id
+    ).toBe(sqlNull.id);
+    expect(
+      await repository.validateFileAccess(
+        [sqlNull.path],
+        ids.other,
+        ids.community
+      )
+    ).toMatchObject({ valid: true });
+    const stagedNull = await new ImportsRepository(
+      backend.db
+    ).findStagedFilesByIds(ids.community, [sqlNull.id]);
+    expect(stagedNull.get(sqlNull.id)?.hasStoredCulturalRestrictions).toBe(
+      false
+    );
+    expect(
+      (await repository.findByPath(sqlNull.path, ids.community))
+        ?.hasStoredCulturalRestrictions
+    ).toBe(false);
+    expect(
+      await mediaWrites.deleteUnreferencedFile(sqlNull.id, editorActor)
+    ).toMatchObject({ status: 'deleted' });
+    expect(await repository.findById(sqlNull.id, ids.community)).toBeNull();
+
+    // resolveAuthorizedMedia: a static-map reference makes an unrestricted
+    // file resolvable, so the JSON-null row must be refused by the
+    // restriction gate itself, not by the later association checks.
+    const viewerActor: FoundationUser = {
+      ...editorActor,
+      id: ids.other,
+      email: 'files-json-other@example.test',
+      role: 'viewer',
+    };
+    const mapConfigs = tablesFor(backend.db).communityMapConfigs;
+    const mapDb = backend.db as any;
+    await mapDb.insert(mapConfigs).values({
+      communityId: ids.community,
+      staticMapFileId: jsonNull.id,
+    });
+    expect(
+      await mediaWrites.resolveAuthorizedMedia(jsonNull.id, viewerActor)
+    ).toBeNull();
+    const resolvable = await backend.insertRaw({
+      communityId: ids.community,
+      uploadedBy: ids.uploader,
+      metadataText: null,
+      restrictionsText: null,
+    });
+    await mapDb
+      .update(mapConfigs)
+      .set({ staticMapFileId: resolvable.id })
+      .where(eq(mapConfigs.communityId, ids.community));
+    expect(
+      (await mediaWrites.resolveAuthorizedMedia(resolvable.id, viewerActor))?.id
+    ).toBe(resolvable.id);
+  });
+
+  it('fails closed on an array restriction in path validation', async () => {
+    // An array is `typeof 'object'`, so path validation must reject it
+    // explicitly instead of reading `elderOnly` off it as unrestricted.
+    const legacy = await backend.insertRaw({
+      communityId: ids.community,
+      uploadedBy: ids.uploader,
+      metadataText: null,
+      restrictionsText: '[]',
+    });
+    await expect(
+      service.getFile(legacy.id, ids.uploader, ids.community)
+    ).rejects.toThrow('File not found');
+    expect(
+      await repository.validateFileAccess(
+        [legacy.path],
+        ids.uploader,
+        ids.community
+      )
+    ).toMatchObject({ valid: false });
+  });
+
+  it.skipIf(dialect !== 'sqlite')(
+    'fails closed as File not found on SQLite text that is not JSON',
+    async () => {
+      for (const restrictionsText of ['not json', '']) {
+        const corrupt = await backend.insertRaw({
+          communityId: ids.community,
+          uploadedBy: ids.uploader,
+          metadataText: null,
+          restrictionsText,
+        });
+        await expect(
+          service.getFile(corrupt.id, ids.uploader, ids.community)
+        ).rejects.toThrow('File not found');
+        expect(
+          await repository.validateFileAccess(
+            [corrupt.path],
+            ids.uploader,
+            ids.community
+          )
+        ).toMatchObject({ valid: false });
+      }
+    }
+  );
+
   it.skipIf(dialect !== 'postgresql')(
     'fails closed on a PostgreSQL restriction whose text is not JSON',
     async () => {
@@ -432,6 +618,13 @@ function registerSuite(
       const read = await service.getFile(legacy.id, ids.other, ids.community);
       expect(read.metadata).toEqual(legacyMetadata);
       expect(read.culturalRestrictions).toEqual({});
+      // The SQL-level list gate admits the double-encoded empty object
+      // too, as it does the PostgreSQL string-scalar form.
+      const listed = await service.listFiles(ids.community, ids.other);
+      expect(listed.data.find((file) => file.id === legacy.id)).toMatchObject({
+        metadata: legacyMetadata,
+        culturalRestrictions: {},
+      });
     }
   );
 }

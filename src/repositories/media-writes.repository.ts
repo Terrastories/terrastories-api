@@ -22,10 +22,12 @@ import {
 } from '../shared/schemas/media-v2.js';
 import {
   activeUnrestrictedFileCondition,
+  culturalRestrictionsPresence,
   ownCommunityViewerForRole,
   readablePlaceConditionForViewer,
   readableSpeakerConditionForViewer,
   storyConditionForViewer,
+  storedCulturalRestrictionsPresent,
 } from './public-visibility.js';
 import { readRuleOutcome, type ReadRuleViewer } from '../policy/read-rules.js';
 import { communityFromPhysical } from '../policy/canonical-state.js';
@@ -307,6 +309,7 @@ export class MediaWritesRepository {
         metadata: files.metadata,
         isActive: files.isActive,
         culturalRestrictions: files.culturalRestrictions,
+        hasStoredCulturalRestrictions: culturalRestrictionsPresence(files),
         createdAt: files.createdAt,
       })
       .from(files)
@@ -315,7 +318,10 @@ export class MediaWritesRepository {
     if (
       !file ||
       !file.isActive ||
-      file.culturalRestrictions !== null ||
+      storedCulturalRestrictionsPresent(
+        file.hasStoredCulturalRestrictions,
+        file.culturalRestrictions
+      ) ||
       file.communityId !== input.actor.communityId ||
       file.uploadedBy !== input.actor.id ||
       (file.storageKey ?? file.path) !== input.storageKey ||
@@ -1085,6 +1091,9 @@ export class MediaWritesRepository {
         metadata: this.tables.files.metadata,
         isActive: this.tables.files.isActive,
         culturalRestrictions: this.tables.files.culturalRestrictions,
+        hasStoredCulturalRestrictions: culturalRestrictionsPresence(
+          this.tables.files
+        ),
         createdAt: this.tables.files.createdAt,
       })
       .from(this.tables.files)
@@ -1092,10 +1101,15 @@ export class MediaWritesRepository {
       .limit(1);
 
     const fileRow = fileRows[0];
+    // SQL NULL is the only unrestricted shape: a stored JSON null decodes
+    // to JS null too, so presence comes from the SQL-level flag.
     if (
       !fileRow ||
       !fileRow.isActive ||
-      fileRow.culturalRestrictions !== null
+      storedCulturalRestrictionsPresent(
+        fileRow.hasStoredCulturalRestrictions,
+        fileRow.culturalRestrictions
+      )
     ) {
       return null;
     }
@@ -1457,13 +1471,23 @@ export class MediaWritesRepository {
         uploadedBy: this.tables.files.uploadedBy,
         isActive: this.tables.files.isActive,
         culturalRestrictions: this.tables.files.culturalRestrictions,
+        hasStoredCulturalRestrictions: culturalRestrictionsPresence(
+          this.tables.files
+        ),
       })
       .from(this.tables.files)
       .where(eq(this.tables.files.id, fileId))
       .limit(1);
 
     const file = fileRows[0];
-    if (!file || !file.isActive || file.culturalRestrictions !== null) {
+    if (
+      !file ||
+      !file.isActive ||
+      storedCulturalRestrictionsPresent(
+        file.hasStoredCulturalRestrictions,
+        file.culturalRestrictions
+      )
+    ) {
       return { status: 'not_found' };
     }
 
@@ -1644,6 +1668,9 @@ export class MediaWritesRepository {
             id: this.tables.files.id,
             isActive: this.tables.files.isActive,
             culturalRestrictions: this.tables.files.culturalRestrictions,
+            hasStoredCulturalRestrictions: culturalRestrictionsPresence(
+              this.tables.files
+            ),
           })
           .from(this.tables.files)
           .where(
@@ -1659,7 +1686,10 @@ export class MediaWritesRepository {
         if (
           !current ||
           !current.isActive ||
-          current.culturalRestrictions !== null
+          storedCulturalRestrictionsPresent(
+            current.hasStoredCulturalRestrictions,
+            current.culturalRestrictions
+          )
         ) {
           return { status: 'not_found' };
         }
@@ -1698,6 +1728,9 @@ export class MediaWritesRepository {
           id: this.tables.files.id,
           isActive: this.tables.files.isActive,
           culturalRestrictions: this.tables.files.culturalRestrictions,
+          hasStoredCulturalRestrictions: culturalRestrictionsPresence(
+            this.tables.files
+          ),
         })
         .from(this.tables.files)
         .where(
@@ -1713,7 +1746,10 @@ export class MediaWritesRepository {
       if (
         !current ||
         !current.isActive ||
-        current.culturalRestrictions !== null
+        storedCulturalRestrictionsPresent(
+          current.hasStoredCulturalRestrictions,
+          current.culturalRestrictions
+        )
       ) {
         return { status: 'not_found' };
       }
@@ -2188,6 +2224,9 @@ export class MediaWritesRepository {
           metadata: this.tables.files.metadata,
           isActive: this.tables.files.isActive,
           culturalRestrictions: this.tables.files.culturalRestrictions,
+          hasStoredCulturalRestrictions: culturalRestrictionsPresence(
+            this.tables.files
+          ),
           createdAt: this.tables.files.createdAt,
         })
         .from(this.tables.files)
@@ -2207,10 +2246,18 @@ export class MediaWritesRepository {
       metadata: unknown;
       isActive: boolean;
       culturalRestrictions: unknown;
+      hasStoredCulturalRestrictions: unknown;
       createdAt: Date | number | string;
     }>;
     const row = rows[0];
-    if (!row || !row.isActive || row.culturalRestrictions !== null) {
+    if (
+      !row ||
+      !row.isActive ||
+      storedCulturalRestrictionsPresent(
+        row.hasStoredCulturalRestrictions,
+        row.culturalRestrictions
+      )
+    ) {
       return null;
     }
     // §6.7 null-community check: a null-community attachment may only

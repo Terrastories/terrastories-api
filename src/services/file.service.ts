@@ -33,6 +33,7 @@ import {
 } from '../db/schema/files.js';
 import type { FileUploadConfig } from '../shared/config/types.js';
 import { parseJsonColumn } from '../shared/utils/canonical-json.js';
+import { storedCulturalRestrictionsPresent } from '../repositories/public-visibility.js';
 
 /**
  * File validation result
@@ -323,9 +324,14 @@ export class FileService {
 
     // Legacy cultural restrictions have no implicit V2 audience. Unknown
     // metadata remains held until community disposition, including for admins.
+    // Presence is the SQL-level flag from the repository when it supplied
+    // one: a stored JSON null decodes to JS null, like SQL NULL, and must
+    // stay held rather than read as "no restriction".
     if (
-      file.culturalRestrictions !== null &&
-      file.culturalRestrictions !== undefined
+      storedCulturalRestrictionsPresent(
+        file.hasStoredCulturalRestrictions,
+        file.culturalRestrictions
+      )
     ) {
       try {
         const restrictions: unknown = parseJsonColumn(

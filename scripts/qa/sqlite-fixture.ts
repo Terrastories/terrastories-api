@@ -153,6 +153,9 @@ export async function createFixture({ baseUrl }: { baseUrl?: string } = {}) {
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
       'base64'
     );
+    // Held and unknown legacy restrictions. The column is JSON-mode (#192
+    // slice 2), so the object is what gets stored — the same JSON text the
+    // V1 writer produced by pre-encoding it.
     const mediaRows = [
       {
         id: '11111111-1111-4111-8111-111111111111',
@@ -161,12 +164,12 @@ export async function createFixture({ baseUrl }: { baseUrl?: string } = {}) {
       {
         id: '22222222-2222-4222-8222-222222222222',
         communityId: fixtures.communities[0].id,
-        culturalRestrictions: JSON.stringify({ elderOnly: true }),
+        culturalRestrictions: { elderOnly: true },
       },
       {
         id: '33333333-3333-4333-8333-333333333333',
         communityId: fixtures.communities[0].id,
-        culturalRestrictions: JSON.stringify({ unknown: true }),
+        culturalRestrictions: { unknown: true },
       },
       {
         id: '44444444-4444-4444-8444-444444444444',

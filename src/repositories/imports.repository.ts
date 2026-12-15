@@ -85,6 +85,10 @@ import {
   type FileByteCleanup,
 } from '../services/media-cleanup.service.js';
 import { validateContentFreeAuditEntry } from '../shared/utils/audit-entry.js';
+import {
+  culturalRestrictionsPresence,
+  storedCulturalRestrictionsPresent,
+} from './public-visibility.js';
 
 const D1_FILE_LOOKUP_CHUNK = 80;
 const D1_ENTITY_LOOKUP_CHUNK = 80;
@@ -209,6 +213,13 @@ export interface StagedFileVerificationRecord {
   byteSize: number;
   isActive: boolean;
   culturalRestrictions: unknown;
+  /**
+   * SQL-level presence of a stored restrictions value. Optional only so
+   * test doubles that predate it keep compiling; the repository always
+   * sets it. A stored JSON null decodes to JS null, like SQL NULL, so the
+   * decoded field alone cannot gate staged-file reuse.
+   */
+  hasStoredCulturalRestrictions?: boolean;
 }
 
 export interface StagedFileInsertInput {
@@ -715,6 +726,9 @@ export class ImportsRepository {
           size: this.tables.files.size,
           isActive: this.tables.files.isActive,
           culturalRestrictions: this.tables.files.culturalRestrictions,
+          hasStoredCulturalRestrictions: culturalRestrictionsPresence(
+            this.tables.files
+          ),
         })
         .from(this.tables.files)
         .where(
@@ -732,6 +746,7 @@ export class ImportsRepository {
         size: number;
         isActive: boolean | number;
         culturalRestrictions: unknown;
+        hasStoredCulturalRestrictions: unknown;
       }>) {
         map.set(row.id, {
           id: row.id,
@@ -740,6 +755,10 @@ export class ImportsRepository {
           byteSize: Number(row.byteSize ?? row.size),
           isActive: row.isActive === true || row.isActive === 1,
           culturalRestrictions: row.culturalRestrictions ?? null,
+          hasStoredCulturalRestrictions: storedCulturalRestrictionsPresent(
+            row.hasStoredCulturalRestrictions,
+            row.culturalRestrictions
+          ),
         });
       }
     }
@@ -3712,7 +3731,7 @@ export class ImportsRepository {
             string,
             {
               isActive: boolean;
-              culturalRestrictions: unknown;
+              hasStoredCulturalRestrictions: boolean;
               uploadedBy: number | null;
             }
           >();
@@ -3723,6 +3742,9 @@ export class ImportsRepository {
                 id: this.tables.files.id,
                 isActive: this.tables.files.isActive,
                 culturalRestrictions: this.tables.files.culturalRestrictions,
+                hasStoredCulturalRestrictions: culturalRestrictionsPresence(
+                  this.tables.files
+                ),
                 uploadedBy: this.tables.files.uploadedBy,
               })
               .from(this.tables.files)
@@ -3738,18 +3760,23 @@ export class ImportsRepository {
               id: string;
               isActive: boolean;
               culturalRestrictions: unknown;
+              hasStoredCulturalRestrictions: unknown;
               uploadedBy: number | null;
             }>) {
               lockedFiles.set(r.id, {
                 isActive: Boolean(r.isActive),
-                culturalRestrictions: r.culturalRestrictions ?? null,
+                hasStoredCulturalRestrictions:
+                  storedCulturalRestrictionsPresent(
+                    r.hasStoredCulturalRestrictions,
+                    r.culturalRestrictions
+                  ),
                 uploadedBy: r.uploadedBy === null ? null : Number(r.uploadedBy),
               });
             }
           }
           for (const id of stagedMediaIds) {
             const f = lockedFiles.get(id);
-            if (!f || f.isActive || f.culturalRestrictions !== null) {
+            if (!f || f.isActive || f.hasStoredCulturalRestrictions) {
               return { status: 'failed_reference' };
             }
           }
@@ -3761,7 +3788,7 @@ export class ImportsRepository {
           };
           for (const id of refs.existingFileIds) {
             const f = lockedFiles.get(id);
-            if (!f || !f.isActive || f.culturalRestrictions !== null) {
+            if (!f || !f.isActive || f.hasStoredCulturalRestrictions) {
               return { status: 'failed_reference' };
             }
             // Revalidate reuse inside the atomic write unit under files FOR
@@ -4326,7 +4353,7 @@ export class ImportsRepository {
             string,
             {
               isActive: boolean;
-              culturalRestrictions: unknown;
+              hasStoredCulturalRestrictions: boolean;
               uploadedBy: number | null;
             }
           >();
@@ -4337,6 +4364,9 @@ export class ImportsRepository {
                 id: this.tables.files.id,
                 isActive: this.tables.files.isActive,
                 culturalRestrictions: this.tables.files.culturalRestrictions,
+                hasStoredCulturalRestrictions: culturalRestrictionsPresence(
+                  this.tables.files
+                ),
                 uploadedBy: this.tables.files.uploadedBy,
               })
               .from(this.tables.files)
@@ -4350,25 +4380,30 @@ export class ImportsRepository {
               id: string;
               isActive: boolean | number;
               culturalRestrictions: unknown;
+              hasStoredCulturalRestrictions: unknown;
               uploadedBy: number | null;
             }>;
             for (const r of rows) {
               foundFiles.set(r.id, {
                 isActive: r.isActive === true || r.isActive === 1,
-                culturalRestrictions: r.culturalRestrictions ?? null,
+                hasStoredCulturalRestrictions:
+                  storedCulturalRestrictionsPresent(
+                    r.hasStoredCulturalRestrictions,
+                    r.culturalRestrictions
+                  ),
                 uploadedBy: r.uploadedBy === null ? null : Number(r.uploadedBy),
               });
             }
           }
           for (const id of stagedMediaIds) {
             const f = foundFiles.get(id);
-            if (!f || f.isActive || f.culturalRestrictions !== null) {
+            if (!f || f.isActive || f.hasStoredCulturalRestrictions) {
               return { status: 'failed_reference' };
             }
           }
           for (const id of refs.existingFileIds) {
             const f = foundFiles.get(id);
-            if (!f || !f.isActive || f.culturalRestrictions !== null) {
+            if (!f || !f.isActive || f.hasStoredCulturalRestrictions) {
               return { status: 'failed_reference' };
             }
             const reuseOk = this.authorizeExistingFileReuseSqlite(tx, {

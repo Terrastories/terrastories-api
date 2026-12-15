@@ -19,7 +19,7 @@ const previousReleaseFixture = path.join(
   rootDir,
   'tests/fixtures/db/postgres-previous-release.sql'
 );
-const snapshotPath = path.join(migrationsFolder, 'meta/0020_snapshot.json');
+const snapshotPath = path.join(migrationsFolder, 'meta/0021_snapshot.json');
 
 const canonicalUniqueConstraints = [
   'communities_slug_unique',
@@ -739,6 +739,239 @@ async function verifyAuthThrottleClaimKindUpgrade(
   assert.equal(Number(claimRows[0].community_id), 1);
 }
 
+type FilesJsonRow = {
+  id: string;
+  metadataKind: string | null;
+  restrictionsKind: string | null;
+  metadataText: string | null;
+  restrictionsText: string | null;
+  updatedAt: string;
+};
+
+/**
+ * 0021_files_jsonb_normalise (#192 slice 2): V1 pre-encoded
+ * files.metadata / files.cultural_restrictions with JSON.stringify(), which
+ * the jsonb columns kept as STRING scalars. The migration turns a string
+ * that encodes a JSON object into that object, leaves every other stored
+ * value exactly as it was, and running it again changes nothing.
+ */
+async function verifyFilesJsonbNormalise(
+  client: ReturnType<typeof postgres>
+): Promise<void> {
+  await resetDatabase(client);
+  const through0020 = await createPostgresMigrationsFolderThrough(
+    '0020_users_email_nullable'
+  );
+  try {
+    await migrate(drizzle(client), { migrationsFolder: through0020 });
+  } finally {
+    await rm(through0020, { recursive: true, force: true });
+  }
+
+  await client`
+    INSERT INTO communities (id, name, slug, created_at, updated_at)
+    VALUES (1, 'Files JSON PG Comm', 'files-json-pg-comm', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+  `;
+
+  // A jsonb STRING scalar carrying `text`: what a pre-encoded insert stored.
+  const jsonString = (text: string) => client`to_jsonb(${text}::text)`;
+  // The JSON VALUE itself (postgres.js sends a jsonb parameter's text as
+  // written): what every writer stores since #192 slice 2.
+  const jsonValue = (value: unknown) => client`${JSON.stringify(value)}::jsonb`;
+  const sqlNull = () => client`NULL`;
+  // A column value of the fixture: any of the fragments above.
+  type JsonFragment = ReturnType<typeof sqlNull>;
+  const stamp = '2026-01-01T00:00:00.000Z';
+  const insertFile = (
+    id: string,
+    metadata: JsonFragment,
+    restrictions: JsonFragment
+  ) => client`
+    INSERT INTO files
+      (id, filename, original_name, path, url, mime_type, size, community_id,
+       created_at, updated_at, metadata, cultural_restrictions)
+    VALUES
+      (${id}, ${id}, ${id}, ${`uploads/${id}`}, ${`/v2/media/${id}`},
+       'image/png', 1, 1, ${stamp}, ${stamp}, ${metadata}, ${restrictions})
+  `;
+
+  const v1 = 'a0000000-0000-4000-8000-000000000001';
+  const v1Empty = 'a0000000-0000-4000-8000-000000000002';
+  const doubleEncoded = 'a0000000-0000-4000-8000-000000000003';
+  const object = 'a0000000-0000-4000-8000-000000000004';
+  const notJson = 'a0000000-0000-4000-8000-000000000005';
+  const scalar = 'a0000000-0000-4000-8000-000000000006';
+  const jsonNull = 'a0000000-0000-4000-8000-000000000007';
+  const array = 'a0000000-0000-4000-8000-000000000008';
+  const emptyText = 'a0000000-0000-4000-8000-000000000009';
+  const notJsonEscape = 'a0000000-0000-4000-8000-00000000000a';
+  const notJsonNumber = 'a0000000-0000-4000-8000-00000000000b';
+  const v1Metadata = { width: 640, height: 480 };
+  const v1Restrictions = { elderOnly: true };
+
+  // What V1 wrote: JSON.stringify() of an object, in one or both columns.
+  await insertFile(
+    v1,
+    jsonString(JSON.stringify(v1Metadata)),
+    jsonString(JSON.stringify(v1Restrictions))
+  );
+  await insertFile(v1Empty, sqlNull(), jsonString(JSON.stringify({})));
+  // A string whose text is itself a JSON string (encoded twice).
+  await insertFile(
+    doubleEncoded,
+    jsonString(JSON.stringify(JSON.stringify({ width: 1 }))),
+    sqlNull()
+  );
+  // Already jsonb values: must not be rewritten.
+  await insertFile(object, jsonValue({ width: 10 }), jsonValue({}));
+  // Strings that cannot become an object: must be left exactly as stored.
+  await insertFile(notJson, jsonString('not json {'), jsonString('not json'));
+  // Valid-looking JSON that PostgreSQL 13 refuses with two more data
+  // exceptions: U+0000 (22P05) and a number beyond numeric (22003).
+  await insertFile(
+    notJsonEscape,
+    jsonString(`"${String.fromCharCode(92)}u0000"`),
+    sqlNull()
+  );
+  await insertFile(notJsonNumber, jsonString('1e999999'), sqlNull());
+  await insertFile(scalar, jsonString('42'), sqlNull());
+  await insertFile(jsonNull, sqlNull(), jsonString('null'));
+  await insertFile(array, jsonString('[1,2]'), sqlNull());
+  await insertFile(emptyText, jsonString(''), sqlNull());
+
+  const snapshot = async (): Promise<FilesJsonRow[]> => {
+    const rows = await client<
+      {
+        id: string;
+        metadata_kind: string | null;
+        restrictions_kind: string | null;
+        metadata_text: string | null;
+        restrictions_text: string | null;
+        updated_at: string;
+      }[]
+    >`
+      SELECT id,
+             jsonb_typeof(metadata) AS metadata_kind,
+             jsonb_typeof(cultural_restrictions) AS restrictions_kind,
+             metadata::text AS metadata_text,
+             cultural_restrictions::text AS restrictions_text,
+             updated_at::text AS updated_at
+        FROM files
+       ORDER BY id
+    `;
+    return rows.map((row) => ({
+      id: String(row.id),
+      metadataKind: row.metadata_kind,
+      restrictionsKind: row.restrictions_kind,
+      metadataText: row.metadata_text,
+      restrictionsText: row.restrictions_text,
+      updatedAt: row.updated_at,
+    }));
+  };
+  const before = await snapshot();
+  assert.equal(before.length, 11, 'the fixture must seed eleven files rows');
+  const row = (rows: FilesJsonRow[], id: string): FilesJsonRow => {
+    const found = rows.find((candidate) => candidate.id === id);
+    assert.ok(found, `files row ${id} must exist`);
+    return found;
+  };
+  // The fixture is the V1 shape before the migration runs.
+  for (const id of [
+    v1,
+    doubleEncoded,
+    notJson,
+    notJsonEscape,
+    notJsonNumber,
+    scalar,
+    array,
+    emptyText,
+  ]) {
+    assert.equal(
+      row(before, id).metadataKind,
+      'string',
+      `${id}: metadata must start as a jsonb string scalar`
+    );
+  }
+  assert.equal(row(before, jsonNull).metadataKind, null);
+  assert.equal(row(before, jsonNull).restrictionsKind, 'string');
+  assert.equal(row(before, v1).restrictionsKind, 'string');
+  assert.equal(row(before, v1Empty).restrictionsKind, 'string');
+  assert.equal(row(before, object).metadataKind, 'object');
+  assert.equal(row(before, object).restrictionsKind, 'object');
+  assert.equal(row(before, v1Empty).metadataKind, null);
+
+  await migrate(drizzle(client), { migrationsFolder });
+
+  const after = await snapshot();
+  const converted = row(after, v1);
+  assert.equal(converted.metadataKind, 'object');
+  assert.equal(converted.restrictionsKind, 'object');
+  assert.deepEqual(
+    JSON.parse(converted.metadataText!),
+    v1Metadata,
+    'a string encoding a JSON object becomes that object'
+  );
+  assert.deepEqual(JSON.parse(converted.restrictionsText!), v1Restrictions);
+  assert.equal(
+    row(after, v1Empty).restrictionsKind,
+    'object',
+    'an empty restriction decodes to the empty object, not to SQL NULL'
+  );
+  assert.deepEqual(
+    JSON.parse(row(after, v1Empty).restrictionsText!),
+    {},
+    'an empty restriction decodes to the empty object'
+  );
+  assert.equal(row(after, doubleEncoded).metadataKind, 'object');
+  assert.deepEqual(
+    JSON.parse(row(after, doubleEncoded).metadataText!),
+    { width: 1 },
+    'every layer of string encoding is removed in one run'
+  );
+  // Nothing else moves: not the objects, not SQL NULL, not a string that
+  // is not JSON (each of the three data exceptions) or does not encode an
+  // object.
+  for (const id of [
+    object,
+    notJson,
+    notJsonEscape,
+    notJsonNumber,
+    scalar,
+    jsonNull,
+    array,
+    emptyText,
+  ]) {
+    assert.deepEqual(
+      row(after, id),
+      row(before, id),
+      `${id} must be unchanged`
+    );
+  }
+  assert.equal(
+    row(after, v1Empty).metadataKind,
+    null,
+    'an SQL NULL metadata stays SQL NULL'
+  );
+  assert.deepEqual(
+    after.map((candidate) => candidate.updatedAt),
+    before.map((candidate) => candidate.updatedAt),
+    'the migration must not touch updated_at'
+  );
+
+  // A second run is a no-op: apply 0021 once more by hand, exactly as an
+  // operator would after a V1 writer was stopped late.
+  const sql = await readFile(
+    path.join(migrationsFolder, '0021_files_jsonb_normalise.sql'),
+    'utf8'
+  );
+  await client.unsafe(sql);
+  assert.deepEqual(
+    await snapshot(),
+    after,
+    'running the normalisation again must change nothing'
+  );
+}
+
 async function main(): Promise<void> {
   const databaseUrl = process.env.DATABASE_URL;
   assert.ok(databaseUrl, 'DATABASE_URL is required');
@@ -765,6 +998,8 @@ async function main(): Promise<void> {
     await verifySlice10SessionBackfill(client);
     console.log('  7/7 auth_throttle claim kind upgrade');
     await verifyAuthThrottleClaimKindUpgrade(client);
+    console.log('  8/8 #192 slice 2 files JSON normalisation (0021)');
+    await verifyFilesJsonbNormalise(client);
     console.log('✅ PostgreSQL migration regression gate passed');
   } finally {
     await client.end();

@@ -21,6 +21,7 @@ import {
   sqliteTable,
   integer,
   text as sqliteText,
+  customType as sqliteCustomType,
   index as sqliteIndex,
   uniqueIndex,
 } from 'drizzle-orm/sqlite-core';
@@ -28,6 +29,47 @@ import { createInsertSchema, createSelectSchema } from 'drizzle-zod';
 import { z } from 'zod';
 import { communitiesPg, communitiesSqlite } from './communities.js';
 import { usersPg, usersSqlite } from './users.js';
+
+/**
+ * Tolerant SQLite JSON text column (#192 slice 2, Greptile P1 review).
+ *
+ * `sqliteText({ mode: 'json' })` JSON.parses the driver value inside
+ * Drizzle's row mapping, so ANY SQLite/D1 read of a row whose legacy text
+ * is not valid JSON (e.g. `'not json'`) throws a SyntaxError before the
+ * tolerant `parseJsonColumn` helper ever runs — breaking community exports
+ * and every other file read for that row. This custom type keeps the same
+ * DDL (`text`, so drizzle-kit produces no SQLite migration) but decodes
+ * leniently: `fromDriver` parses
+ * when it can and returns the raw string when it cannot, leaving the
+ * decision to `parseJsonColumn` and the gates that use it.
+ *
+ * `toDriver` stores objects as single-encoded JSON text, exactly like
+ * JSON mode. A value that is already a string (a legacy code path that
+ * pre-encoded with JSON.stringify before #192) is stored as-is instead of
+ * being double-encoded; on read it decodes one layer here and the helper
+ * decodes any remaining layer, as before.
+ */
+const sqliteTolerantJsonText = sqliteCustomType<{
+  data: unknown;
+  driverData: string;
+}>({
+  dataType() {
+    return 'text';
+  },
+  toDriver(value: unknown): string {
+    return typeof value === 'string' ? value : JSON.stringify(value);
+  },
+  fromDriver(value: string): unknown {
+    if (typeof value !== 'string') {
+      return value;
+    }
+    try {
+      return JSON.parse(value);
+    } catch {
+      return value;
+    }
+  },
+});
 
 // PostgreSQL table for production
 export const filesPg = pgTable(
@@ -45,8 +87,15 @@ export const filesPg = pgTable(
     checksum: pgText('checksum'),
     communityId: pgInteger('community_id').references(() => communitiesPg.id),
     uploadedBy: pgInteger('uploaded_by').references(() => usersPg.id),
-    metadata: pgJsonb('metadata'), // { width, height, duration, etc. }
-    culturalRestrictions: pgJsonb('cultural_restrictions'),
+    // #192 slice 2: both dialects are JSON-mode columns. Writers pass
+    // OBJECTS, never `JSON.stringify` output — the pre-#192 V1 encoding,
+    // which PostgreSQL kept as a jsonb STRING scalar and which this column
+    // would store as a string too. `metadata` is free-form: V1 file metadata
+    // ({ width, height, ... }) and V2 upload metadata both live here.
+    metadata: pgJsonb('metadata').$type<Record<string, unknown>>(),
+    culturalRestrictions: pgJsonb(
+      'cultural_restrictions'
+    ).$type<CulturalRestrictions>(),
     isActive: pgBoolean('is_active').default(true).notNull(),
     createdAt: timestamp('created_at', { precision: 3 }).notNull(),
     updatedAt: timestamp('updated_at', { precision: 3 }).notNull(),
@@ -101,8 +150,18 @@ export const filesSqlite = sqliteTable(
     checksum: sqliteText('checksum'),
     communityId: integer('community_id').references(() => communitiesSqlite.id),
     uploadedBy: integer('uploaded_by').references(() => usersSqlite.id),
-    metadata: sqliteText('metadata'), // JSON string for SQLite
-    culturalRestrictions: sqliteText('cultural_restrictions'),
+    // The tolerant custom JSON text type above changes NO DDL: the column
+    // stays plain `text` holding JSON text, stringified on write and parsed
+    // on read like the jsonb pair above — except non-JSON legacy text comes
+    // back as the raw string instead of throwing in the driver mapping, so
+    // no SQLite/D1 migration is needed and no read breaks. A value that
+    // still decodes to a JSON string is decoded again on read
+    // (`parseJsonColumn`).
+    metadata:
+      sqliteTolerantJsonText('metadata').$type<Record<string, unknown>>(),
+    culturalRestrictions: sqliteTolerantJsonText(
+      'cultural_restrictions'
+    ).$type<CulturalRestrictions>(),
     isActive: integer('is_active', { mode: 'boolean' }).default(true).notNull(),
     createdAt: integer('created_at', { mode: 'timestamp_ms' })
       .notNull()

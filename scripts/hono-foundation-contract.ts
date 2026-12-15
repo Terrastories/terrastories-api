@@ -466,9 +466,9 @@ export async function runHonoFoundationContract(
       beforeDenied,
       'forbidden requests never touch stored bytes'
     );
-    await updateFile({
-      culturalRestrictions: dialectOf(database) === 'postgresql' ? {} : '{}',
-    });
+    // #192 slice 2: files.cultural_restrictions is JSON-mode on both
+    // dialects, so the empty object needs no dialect-specific spelling.
+    await updateFile({ culturalRestrictions: {} });
     await status(readMedia(replacement), 404);
     await updateFile({ culturalRestrictions: sql`NULL` });
     // #186: the composite (community_id, file_id) tenant FK makes a cross-tenant

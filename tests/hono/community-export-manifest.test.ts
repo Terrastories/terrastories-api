@@ -344,7 +344,7 @@ describe('Slice 13a deterministic community export manifest builder', () => {
           checksum: 'a'.repeat(64),
           communityId: 1,
           uploadedBy: 10,
-          culturalRestrictions: JSON.stringify({ accessLevel: 'family' }),
+          culturalRestrictions: { accessLevel: 'family' },
           createdAt: t0,
           updatedAt: t1,
         },

@@ -32,6 +32,8 @@ import {
   CulturalRestrictionsSchema,
 } from '../db/schema/files.js';
 import type { FileUploadConfig } from '../shared/config/types.js';
+import { parseJsonColumn } from '../shared/utils/canonical-json.js';
+import { storedCulturalRestrictionsPresent } from '../repositories/public-visibility.js';
 
 /**
  * File validation result
@@ -186,7 +188,11 @@ export class FileService {
         );
       }
 
-      // 11. Save file record to database
+      // 11. Save file record to database. metadata and culturalRestrictions
+      // are JSON-mode columns on both dialects (#192 slice 2): pass the
+      // objects. JSON.stringify() output is stored as a JSON *string* (a
+      // jsonb string scalar on PostgreSQL), which is the V1 encoding this
+      // removes.
       const fileRecord = await this.fileRepository.create({
         filename,
         originalName: file.filename,
@@ -196,10 +202,8 @@ export class FileService {
         size: fileSize,
         communityId: options.communityId,
         uploadedBy: options.uploadedBy,
-        metadata: metadata ? JSON.stringify(metadata) : undefined,
-        culturalRestrictions: options.culturalRestrictions
-          ? JSON.stringify(options.culturalRestrictions)
-          : undefined,
+        metadata,
+        culturalRestrictions: options.culturalRestrictions,
         isActive: true,
       });
 
@@ -216,17 +220,17 @@ export class FileService {
         });
       }
 
-      // Parse cultural restrictions from database record
+      // Read cultural restrictions back from the database record. A stored
+      // value may still be a JSON string (a legacy row, or a repository that
+      // has not decoded it), so every read goes through parseJsonColumn. A
+      // value that does not decode to an object is not returned.
       let parsedCulturalRestrictions: CulturalRestrictions | undefined;
       if (fileRecord.culturalRestrictions) {
-        try {
-          parsedCulturalRestrictions =
-            typeof fileRecord.culturalRestrictions === 'string'
-              ? JSON.parse(fileRecord.culturalRestrictions)
-              : fileRecord.culturalRestrictions;
-        } catch {
-          // If parsing fails, ignore and return undefined
-          parsedCulturalRestrictions = undefined;
+        const decoded: unknown = parseJsonColumn(
+          fileRecord.culturalRestrictions
+        );
+        if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+          parsedCulturalRestrictions = decoded as CulturalRestrictions;
         }
       }
 
@@ -320,15 +324,19 @@ export class FileService {
 
     // Legacy cultural restrictions have no implicit V2 audience. Unknown
     // metadata remains held until community disposition, including for admins.
+    // Presence is the SQL-level flag from the repository when it supplied
+    // one: a stored JSON null decodes to JS null, like SQL NULL, and must
+    // stay held rather than read as "no restriction".
     if (
-      file.culturalRestrictions !== null &&
-      file.culturalRestrictions !== undefined
+      storedCulturalRestrictionsPresent(
+        file.hasStoredCulturalRestrictions,
+        file.culturalRestrictions
+      )
     ) {
       try {
-        const restrictions: unknown =
-          typeof file.culturalRestrictions === 'string'
-            ? JSON.parse(file.culturalRestrictions)
-            : file.culturalRestrictions;
+        const restrictions: unknown = parseJsonColumn(
+          file.culturalRestrictions
+        );
         if (
           !restrictions ||
           typeof restrictions !== 'object' ||
@@ -342,22 +350,22 @@ export class FileService {
       }
     }
 
-    // Parse metadata
+    // Decode metadata and cultural restrictions. Both columns are JSON-mode
+    // on every dialect, but a legacy row may still decode to a JSON string:
+    // parseJsonColumn decodes one more layer and passes an already-decoded
+    // value through, on every backend.
     let metadata: FileMetadata | undefined;
     if (file.metadata) {
       metadata =
-        typeof file.metadata === 'string'
-          ? JSON.parse(file.metadata)
-          : file.metadata;
+        (parseJsonColumn(file.metadata) as FileMetadata | null) ?? undefined;
     }
 
-    // Parse cultural restrictions
     let culturalRestrictions: CulturalRestrictions | undefined;
     if (file.culturalRestrictions) {
       culturalRestrictions =
-        typeof file.culturalRestrictions === 'string'
-          ? JSON.parse(file.culturalRestrictions)
-          : file.culturalRestrictions;
+        (parseJsonColumn(
+          file.culturalRestrictions
+        ) as CulturalRestrictions | null) ?? undefined;
     }
 
     // Audit log successful access
@@ -490,22 +498,22 @@ export class FileService {
         communityId,
       });
 
-      // Transform to FileUploadResult format
+      // Transform to FileUploadResult format (see getFile: the same
+      // parseJsonColumn decode, so both dialects and legacy rows agree).
       const transformedData = result.data.map((file) => {
         let metadata: FileMetadata | undefined;
         if (file.metadata) {
           metadata =
-            typeof file.metadata === 'string'
-              ? JSON.parse(file.metadata)
-              : file.metadata;
+            (parseJsonColumn(file.metadata) as FileMetadata | null) ??
+            undefined;
         }
 
         let culturalRestrictions: CulturalRestrictions | undefined;
         if (file.culturalRestrictions) {
           culturalRestrictions =
-            typeof file.culturalRestrictions === 'string'
-              ? JSON.parse(file.culturalRestrictions)
-              : file.culturalRestrictions;
+            (parseJsonColumn(
+              file.culturalRestrictions
+            ) as CulturalRestrictions | null) ?? undefined;
         }
 
         return {

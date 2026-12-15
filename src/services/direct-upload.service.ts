@@ -444,22 +444,33 @@ export class DirectUploadService {
     const gate = await this.media.uploadGate(actor);
     if (gate) return gate;
     const now = this.now();
+    const nowMs = now.getTime();
     const hardStop =
       session.createdAt + DIRECT_UPLOAD_MAX_LIFETIME_SECONDS * 1000;
-    if (hardStop <= now.getTime()) return { status: 410, body: EXPIRED_BODY };
+    if (hardStop <= nowMs) return { status: 410, body: EXPIRED_BODY };
     try {
-      session.expiresAt = Math.min(
-        now.getTime() + DIRECT_UPLOAD_TTL_SECONDS * 1000,
+      const expiresAt = Math.min(
+        nowMs + DIRECT_UPLOAD_TTL_SECONDS * 1000,
         hardStop
       );
+      // SigV4 stamps whole seconds, so a presigned URL issued in the last
+      // second before the cap would otherwise live past it (a minimum 1 s
+      // TTL starting at the truncated second). Sign only whole seconds
+      // that end by the capped expiry, rounded down from the signer start;
+      // when none fits, no URL may be issued. Api mode signs nothing (its
+      // targets are gated by `expiresAt` in `putPart` at ms precision), so
+      // the whole-second floor does not apply to it.
+      const ttlSeconds =
+        session.mode === 'presigned'
+          ? Math.floor((expiresAt - Math.floor(nowMs / 1000) * 1000) / 1000)
+          : Math.max(1, Math.floor((expiresAt - nowMs) / 1000));
+      if (ttlSeconds < 1) return { status: 410, body: EXPIRED_BODY };
+      session.expiresAt = expiresAt;
       await adapter.update(session);
       const parts = await adapter.partTargets(session, {
         origin,
         now,
-        ttlSeconds: Math.max(
-          1,
-          Math.floor((session.expiresAt - now.getTime()) / 1000)
-        ),
+        ttlSeconds,
       });
       const partCount = Math.ceil(session.byteSize / session.partSize);
       const type = validateDeclaredMediaType({

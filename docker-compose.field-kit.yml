@@ -68,6 +68,10 @@ services:
           cpus: '0.25'
           memory: 128M
     restart: unless-stopped
+    # Past the app's 10s SIGTERM drain deadline (src/hono-server.ts), so
+    # `docker compose stop` cannot SIGKILL a draining request at the
+    # Docker-default 10s grace (docs/OPERATIONS-GOVERNANCE.md #142).
+    stop_grace_period: 20s
     # Field kit specific volumes
     volumes:
       - field_kit_data:/app/data

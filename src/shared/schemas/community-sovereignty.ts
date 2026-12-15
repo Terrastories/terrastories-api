@@ -222,6 +222,37 @@ export const ErasureRecordSummarySchema = z
 
 export type ErasureRecordSummary = z.infer<typeof ErasureRecordSummarySchema>;
 
+/**
+ * Full stored erasure record served by `GET /v2/admin/erasures`: the summary
+ * plus the requesting actor (redacted to null past the dispute window) and
+ * any archive custody. Single source for the store schema in
+ * src/services/erasure-record-store.ts, which re-exports it.
+ */
+export const ErasureRecordViewSchema = ErasureRecordSummarySchema.extend({
+  requestingActorId: z.number().int().positive().nullable(),
+  archiveCustody: z
+    .object({
+      custodianType: z.enum(['community', 'steward']),
+      custodianUserId: z.number().int().positive().nullable(),
+      retentionUntil: z.string().datetime(),
+      destructionAttestationRef: z.string().nullable(),
+    })
+    .strict()
+    .nullable()
+    .optional(),
+}).strict();
+export type ErasureRecordView = z.infer<typeof ErasureRecordViewSchema>;
+
+/** GET /v2/admin/erasures 200 body. */
+export const AdminErasuresListResponseSchema = z
+  .object({
+    data: z.array(ErasureRecordViewSchema),
+  })
+  .strict();
+export type AdminErasuresListResponse = z.infer<
+  typeof AdminErasuresListResponseSchema
+>;
+
 export const CommunityErasureResponseSchema = z
   .object({
     data: z

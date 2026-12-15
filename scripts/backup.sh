@@ -22,16 +22,26 @@
 # volume is a separate mount and is never read here.
 #
 # Coherence: pg_dump snapshots the database before the uploads copy, so the
-# staged uploads are checked against the plain dump's active
-# files.storage_key values; a referenced key missing from the archive fails
-# the backup (media deleted between snapshot and copy, a wrong/empty uploads
-# mount, or a referenced file the secret filter excluded).
+# staged uploads are checked against the active files.storage_key values in
+# the archived custom-format dump itself (read back with pg_restore): a
+# referenced key missing from the archive fails the backup (media deleted
+# between snapshot and copy, a wrong/empty uploads mount, or a referenced
+# file the secret filter excluded). Checking the archived dump — not the
+# loose plain dump, which is a different pg_dump snapshot — means the check
+# always describes the database that will actually be restored.
 #
-# Restore: extract the archive, verify it with `--verify <dir>` (manifest
-# entries, sizes and sha256, the manifest_sha256/uploads_files recorded in
-# backup_info.json, and no duplicate or unlisted files), pg_restore
-# database.dump, then point HONO_STORAGE_ROOT at <dir>/uploads (and run the
-# post-restore credential purge before serving; OPERATIONS-GOVERNANCE 6.5).
+# Restore: extract the archive, prepare it with `--prepare-restore <dir>`
+# (manifest verification, then chown the restored uploads to the app user
+# and set private modes), verify it with `--verify <dir>` (manifest entries,
+# sizes and sha256, the manifest_sha256/uploads_files recorded in
+# backup_info.json, no duplicate or unlisted files, and the app user can
+# read the restored uploads), pg_restore database.dump, then point
+# HONO_STORAGE_ROOT at <dir>/uploads (and run the post-restore credential
+# purge before serving; OPERATIONS-GOVERNANCE 6.5). The app user is
+# BACKUP_APP_USER if set, else the existing UPLOADS_DIR owner if there is
+# one, else terrastories; BACKUP_APP_GROUP optionally pins the group.
+# BACKUP_RESTORE_DRY_RUN=1 makes --prepare-restore print the chown/chmod
+# commands it would run without changing anything (for unprivileged checks).
 # =============================================================================
 
 # Enable strict error handling
@@ -49,6 +59,8 @@ DB_USER="${POSTGRES_USER:-terrastories}"
 RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-7}"
 UPLOADS_DIR="${UPLOADS_DIR:-${HONO_STORAGE_ROOT:-/app/uploads}}"
 UPLOADS_DIR="${UPLOADS_DIR%/}"
+# Restored-uploads owner for --verify/--prepare-restore: BACKUP_APP_USER /
+# BACKUP_APP_GROUP when set (see resolve_app_user / resolve_app_group).
 
 BACKUP_DATE=$(date +"%Y%m%d_%H%M%S")
 BACKUP_NAME="terrastories_backup_${BACKUP_DATE}"
@@ -197,13 +209,171 @@ verify_manifest_dir() {
     return 0
 }
 
-# Dump/uploads coherence: every active files.storage_key in the plain dump
-# snapshot must have its bytes in the staged uploads tree. Keys are read
-# from the dump (not the live database), so media deleted between the dump
-# and the copy still fails the backup. Returns non-zero naming the key.
+# App user for restored uploads (--verify / --prepare-restore only; the
+# backup flow itself never touches ownership): BACKUP_APP_USER when set,
+# else the owner of the existing uploads root (a live volume is owned by
+# the app user; root ownership means a fresh root-created tree, so fall
+# through), else the production default terrastories. A numeric value is
+# accepted as a uid.
+resolve_app_user() {
+    if [ -n "${BACKUP_APP_USER:-}" ]; then
+        printf '%s\n' "$BACKUP_APP_USER"
+        return 0
+    fi
+    if [ -d "$UPLOADS_DIR" ]; then
+        local owner owner_uid
+        owner=$(stat -c %U "$UPLOADS_DIR" 2>/dev/null || true)
+        if [ -n "$owner" ] && [ "$owner" != "?" ] && [ "$owner" != "root" ]; then
+            printf '%s\n' "$owner"
+            return 0
+        fi
+        owner_uid=$(stat -c %u "$UPLOADS_DIR" 2>/dev/null || true)
+        if [ -n "$owner_uid" ] && [ "$owner_uid" != "0" ]; then
+            printf '%s\n' "$owner_uid"
+            return 0
+        fi
+    fi
+    printf '%s\n' "terrastories"
+}
+
+# App group for the chown in --prepare-restore: BACKUP_APP_GROUP when set,
+# else the existing uploads root's group (root groups are skipped, leaving
+# a user-only chown), else empty (user-only chown).
+resolve_app_group() {
+    if [ -n "${BACKUP_APP_GROUP:-}" ]; then
+        printf '%s\n' "$BACKUP_APP_GROUP"
+        return 0
+    fi
+    if [ -d "$UPLOADS_DIR" ]; then
+        local group
+        group=$(stat -c %G "$UPLOADS_DIR" 2>/dev/null || true)
+        if [ -n "$group" ] && [ "$group" != "?" ] && [ "$group" != "root" ]; then
+            printf '%s\n' "$group"
+            return 0
+        fi
+    fi
+    printf '\n'
+}
+
+# True when the app user (uid + group ids) has permission bit $2 (4=read,
+# 1=execute) on path $1, by owner/group/other class. Logically evaluated
+# from stat so it proves the user boundary whoever runs the check (root
+# can read anything itself, which would hide a root-owned 0700 restore).
+app_user_permission_ok() {
+    local path="$1" bit="$2" app_uid="$3" app_gids="$4"
+    local fuid fgid fmode
+    read -r fuid fgid fmode <<< "$(stat -c '%u %g %a' "$path" 2>/dev/null)" || return 1
+    while [ "${#fmode}" -lt 3 ]; do fmode="0$fmode"; done
+    local owner_digit="${fmode: -3:1}" group_digit="${fmode: -2:1}" other_digit="${fmode: -1:1}" digit gid
+    local -a gid_list=()
+    read -r -a gid_list <<< "$app_gids"
+    if [ "$fuid" = "$app_uid" ]; then
+        digit="$owner_digit"
+    else
+        digit="$other_digit"
+        for gid in "${gid_list[@]}"; do
+            if [ "$fgid" = "$gid" ]; then
+                digit="$group_digit"
+                break
+            fi
+        done
+    fi
+    [ $((digit & bit)) -ne 0 ]
+}
+
+# Verify the app user can traverse every restored uploads directory and
+# read every restored uploads file in an extracted backup directory.
+# Returns non-zero naming the offending path and changes nothing.
+verify_app_user_can_read() {
+    local dir="${1%/}"
+    local uploads="$dir/uploads"
+    if [ ! -d "$uploads" ]; then
+        echo "ERROR: no uploads directory in $dir" >&2
+        return 1
+    fi
+    local app_user app_uid app_gids
+    app_user=$(resolve_app_user)
+    if [ -z "$app_user" ]; then
+        echo "ERROR: cannot resolve app user for $dir (set BACKUP_APP_USER)" >&2
+        return 1
+    fi
+    case "$app_user" in
+        *[!0-9]*)
+            if ! app_uid=$(id -u "$app_user" 2>/dev/null); then
+                echo "ERROR: cannot resolve app user '$app_user' (set BACKUP_APP_USER to the user that runs the app)" >&2
+                return 1
+            fi
+            app_gids=$(id -G "$app_user" 2>/dev/null || id -g "$app_user" 2>/dev/null || printf '%s' "$app_uid")
+            ;;
+        *)
+            app_uid="$app_user"
+            app_gids="$app_uid"
+            ;;
+    esac
+    local path
+    while IFS= read -r -d '' path; do
+        if ! app_user_permission_ok "$path" 1 "$app_uid" "$app_gids"; then
+            echo "ERROR: app user $app_user cannot traverse restored directory $path" >&2
+            return 1
+        fi
+    done < <(find "$uploads" -type d -print0)
+    while IFS= read -r -d '' path; do
+        if ! app_user_permission_ok "$path" 4 "$app_uid" "$app_gids"; then
+            echo "ERROR: app user $app_user cannot read restored file $path" >&2
+            return 1
+        fi
+    done < <(find "$uploads" -type f -print0)
+    return 0
+}
+
+# Prepare an extracted backup for serving: verify its manifest, hand the
+# uploads tree to the app user with private modes (directories 0700, files
+# 0600 — the app user is the owner, so owner bits are all it needs), then
+# prove the app user can read it. Archive trees are created by the backup
+# job (root, umask 077), so without this step the app user cannot traverse
+# or read restored media even though the manifest verifies.
+# BACKUP_RESTORE_DRY_RUN=1 prints the commands instead of running them and
+# skips the readability proof (the tree is unchanged by design).
+prepare_restore_uploads() {
+    local dir="${1%/}"
+    local uploads="$dir/uploads"
+    if ! verify_manifest_dir "$dir"; then
+        return 1
+    fi
+    local app_user app_group owner_spec
+    app_user=$(resolve_app_user)
+    app_group=$(resolve_app_group)
+    if [ -n "$app_group" ]; then
+        owner_spec="$app_user:$app_group"
+    else
+        owner_spec="$app_user"
+    fi
+    if [ "${BACKUP_RESTORE_DRY_RUN:-}" = "1" ]; then
+        printf 'DRY-RUN: chown -R %s %s\n' "$owner_spec" "$uploads"
+        printf 'DRY-RUN: find %s -type d -exec chmod 0700 {} +\n' "$uploads"
+        printf 'DRY-RUN: find %s -type f -exec chmod 0600 {} +\n' "$uploads"
+        echo "Dry run only: no ownership or mode changes made; app-user readability check skipped"
+        return 0
+    fi
+    mkdir -p "$uploads"
+    printf '+ chown -R %s %s\n' "$owner_spec" "$uploads"
+    chown -R "$owner_spec" "$uploads"
+    printf '+ find %s -type d -exec chmod 0700 {} +\n' "$uploads"
+    find "$uploads" -type d -exec chmod 0700 {} +
+    printf '+ find %s -type f -exec chmod 0600 {} +\n' "$uploads"
+    find "$uploads" -type f -exec chmod 0600 {} +
+    verify_app_user_can_read "$dir"
+}
+
+# Dump/uploads coherence: every active files.storage_key in the archived
+# database dump must have its bytes in the staged uploads tree. Keys are
+# read back from the archived custom-format dump itself (pg_restore plain
+# output, not the live database and not the loose plain dump that was a
+# separate snapshot), so media deleted between the pg_dump snapshot and
+# the uploads copy still fails the backup. Returns non-zero naming the key.
 check_dump_uploads_coherence() {
-    local keys_file="$1"
-    gzip -dc "${BACKUP_PATH}.gz" | awk '
+    local keys_file="$1" dump_file="$2"
+    if ! pg_restore --no-owner --no-privileges --file=- "$dump_file" | awk '
         BEGIN { FS = "\t" }
         /^COPY public\.files \(/ {
             found = 1
@@ -224,7 +394,10 @@ check_dump_uploads_coherence() {
             if ($key_idx != "\\N" && $key_idx != "") print $key_idx
         }
         END { if (!done || key_idx == 0 || active_idx == 0) exit 1 }
-    ' > "$keys_file"
+    ' > "$keys_file"; then
+        echo "ERROR: cannot read public.files rows from archived database dump $dump_file" >&2
+        return 1
+    fi
     local key
     while IFS= read -r key; do
         [ -n "$key" ] || continue
@@ -241,23 +414,44 @@ check_dump_uploads_coherence() {
     done < "$keys_file"
 }
 
-# Restore-time verification mode: `backup.sh --verify <extracted-dir>`.
-if [ "${1:-}" = "--verify" ]; then
+# Restore-time modes: `backup.sh --verify <extracted-dir>` proves the
+# manifest and that the app user can read the restored uploads;
+# `backup.sh --prepare-restore <extracted-dir>` first verifies the
+# manifest, then hands the uploads to the app user (see
+# prepare_restore_uploads) before the same readability proof. Neither
+# mode may clean up staged backup paths, so the ERR trap is dropped.
+if [ "${1:-}" = "--verify" ] || [ "${1:-}" = "--prepare-restore" ]; then
+    trap - ERR
     if [ "$#" -ne 2 ]; then
-        echo "ERROR: usage: backup.sh --verify <extracted-backup-dir>" >&2
+        echo "ERROR: usage: backup.sh [--verify <extracted-backup-dir> | --prepare-restore <extracted-backup-dir>]" >&2
         exit 1
     fi
     VERIFY_DIR="${2:-}"
-    if [ -z "$VERIFY_DIR" ] || ! verify_manifest_dir "$VERIFY_DIR"; then
-        echo "ERROR: manifest verification failed for ${VERIFY_DIR:-<missing directory>}" >&2
-        trap - ERR
+    if [ -z "$VERIFY_DIR" ]; then
+        echo "ERROR: manifest verification failed for <missing directory>" >&2
+        exit 1
+    fi
+    if [ "$1" = "--prepare-restore" ]; then
+        if ! prepare_restore_uploads "$VERIFY_DIR"; then
+            echo "ERROR: restore preparation failed for $VERIFY_DIR" >&2
+            exit 1
+        fi
+        echo "Restore preparation passed for $VERIFY_DIR"
+        exit 0
+    fi
+    if ! verify_manifest_dir "$VERIFY_DIR"; then
+        echo "ERROR: manifest verification failed for $VERIFY_DIR" >&2
+        exit 1
+    fi
+    if ! verify_app_user_can_read "$VERIFY_DIR"; then
+        echo "ERROR: app-user readability verification failed for $VERIFY_DIR (run backup.sh --prepare-restore $VERIFY_DIR to hand the restored uploads to the app user)" >&2
         exit 1
     fi
     echo "Manifest verification passed for $VERIFY_DIR"
     exit 0
 fi
 if [ -n "${1:-}" ]; then
-    echo "ERROR: unknown argument: $1 (usage: backup.sh [--verify <extracted-backup-dir>])" >&2
+    echo "ERROR: unknown argument: $1 (usage: backup.sh [--verify <extracted-backup-dir> | --prepare-restore <extracted-backup-dir>])" >&2
     exit 1
 fi
 
@@ -320,6 +514,15 @@ if ! gzip "$BACKUP_PATH"; then
     exit 1
 fi
 
+# Test/drill injection point (unset in production): when
+# BACKUP_AFTER_DUMP_HOOK names an executable, it runs after both dumps are
+# taken and before any uploads are copied, so drills can remove media in
+# exactly the snapshot-to-copy window the coherence check guards.
+if [ -n "${BACKUP_AFTER_DUMP_HOOK:-}" ]; then
+    echo "Running after-dump hook..."
+    "$BACKUP_AFTER_DUMP_HOOK"
+fi
+
 # Stage the combined archive: dump copy, uploads tree, manifest, metadata.
 echo "Staging backup archive with uploads..."
 mkdir -p "$WORK_PATH/uploads"
@@ -339,10 +542,10 @@ while IFS= read -r f; do
 done < "$LIST_FILE"
 rm -f "$LIST_FILE"
 
-# The dump snapshot may reference media that is no longer (or not yet) in
+# The archived dump may reference media that is no longer (or not yet) in
 # the uploads tree; fail instead of committing an archive that verifies
 # against itself but cannot serve the restored database.
-check_dump_uploads_coherence "$KEYS_FILE"
+check_dump_uploads_coherence "$KEYS_FILE" "$WORK_PATH/database.dump"
 rm -f "$KEYS_FILE"
 
 # Manifest: one sha256/size/path line per archived payload file (the

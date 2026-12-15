@@ -4,8 +4,10 @@
  * Runs the real scripts/backup.sh (pg_dump + uploads + manifest archive)
  * against a migrated, seeded PostgreSQL database and uploads tree, wipes
  * the live uploads, pg_restores the dumped database into a fresh database,
- * verifies the manifest, and reads the media back byte-identical through
- * the app. Runs only with DRILL_POSTGRES_URL naming a dedicated *test*
+ * verifies the manifest and the app-user boundary (--prepare-restore hands
+ * the uploads to the app user; --verify proves it can read them), and reads
+ * the media back byte-identical through the app. Runs only with
+ * DRILL_POSTGRES_URL naming a dedicated *test*
  * database, ALLOW_POSTGRES_TEST_RESET=true and pg_dump/pg_restore on PATH
  * (the restore-drills CI job provides all three); otherwise skipped, or
  * failed when DRILL_REQUIRE_POSTGRES=true.
@@ -17,6 +19,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -62,6 +65,13 @@ const UPLOAD_BYTES = Uint8Array.from([...PNG_A, 7, 7]);
 const SECRET_SENTINEL = 'drill-secret-sentinel-do-not-archive';
 const sha256 = (bytes: Uint8Array | Buffer) =>
   createHash('sha256').update(bytes).digest('hex');
+
+/** The user running the drill: the app-user stand-in for verify/prepare. */
+const currentUser =
+  spawnSync('id', ['-un'], { encoding: 'utf8' }).stdout.trim() ||
+  String(process.getuid?.() ?? '');
+const nobodyExists =
+  spawnSync('id', ['nobody'], { encoding: 'utf8' }).status === 0;
 
 const url = process.env.DRILL_POSTGRES_URL;
 
@@ -157,8 +167,15 @@ describe.skipIf(Boolean(reason))(
     let archiveName = '';
     let backupMs = 0;
 
-    const runScript = (args: string[]) =>
-      spawnSync('bash', [SCRIPT, ...args], { encoding: 'utf8' });
+    const runScript = (args: string[], env: NodeJS.ProcessEnv = {}) =>
+      spawnSync('bash', [SCRIPT, ...args], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          BACKUP_APP_USER: currentUser,
+          ...env,
+        },
+      });
 
     /** Environment for a real backup.sh run against the drill's source database. */
     const backupEnv = (dir: string): NodeJS.ProcessEnv => ({
@@ -370,28 +387,63 @@ describe.skipIf(Boolean(reason))(
       expect(info.manifest_sha256).toBe(sha256(Buffer.from(manifest)));
     }, 120_000);
 
-    it('fails the backup when the dump references media missing from uploads', () => {
+    it('fails the backup when media is deleted between dump and uploads copy', () => {
       const referenced = path.join(
         liveUploads,
         `communities/${ids.alpha}/story.png`
       );
-      rmSync(referenced);
+      // Injection point: BACKUP_AFTER_DUMP_HOOK runs after both pg_dumps
+      // snapshot the database and before any uploads are copied, exactly
+      // the window in which a delete must fail the backup (the archived
+      // dump still references the key; the copy no longer has the bytes).
+      const hook = path.join(root, 'delete-media-after-dump.sh');
+      writeFileSync(hook, `#!/bin/sh\nrm -f "${referenced}"\n`);
+      chmodSync(hook, 0o755);
       try {
         const dir = path.join(root, 'coherence-backups');
         mkdirSync(dir, { recursive: true });
         const run = spawnSync('bash', [SCRIPT], {
           encoding: 'utf8',
-          env: backupEnv(dir),
+          env: { ...backupEnv(dir), BACKUP_AFTER_DUMP_HOOK: hook },
         });
         expect(run.status).not.toBe(0);
         expect(run.stdout + run.stderr).toContain('not in the backup uploads');
-        expect(readdirSync(dir).filter((f) => f.endsWith('.tar.gz'))).toEqual(
-          []
-        );
+        expect(readdirSync(dir)).toEqual([]);
       } finally {
         writeFileSync(referenced, PNG_A);
       }
     }, 120_000);
+
+    it.skipIf(!nobodyExists)(
+      'verify rejects uploads the app user cannot read; prepare dry-run prints the ownership fix',
+      () => {
+        const extracted = extractTo('permcheck');
+        // Files are owned by the drill user with no group/other access,
+        // so a different app user (nobody) cannot traverse/read them —
+        // the root-owned 0700 restore shape, simulated unprivileged.
+        const denied = runScript(['--verify', extracted], {
+          BACKUP_APP_USER: 'nobody',
+        });
+        expect(denied.status).not.toBe(0);
+        expect(denied.stderr).toMatch(/cannot (traverse|read)/);
+        expect(denied.stderr).toContain('--prepare-restore');
+
+        // Unprivileged runs cannot chown to terrastories (which may not
+        // even exist here): dry-run must print the exact chown/chmod
+        // commands and modes the real restore would apply.
+        const dry = runScript(['--prepare-restore', extracted], {
+          BACKUP_APP_USER: 'terrastories',
+          BACKUP_RESTORE_DRY_RUN: '1',
+          UPLOADS_DIR: path.join(root, 'no-live-uploads'),
+        });
+        expect(dry.status, dry.stdout + dry.stderr).toBe(0);
+        expect(dry.stdout).toContain('DRY-RUN: chown -R terrastories ');
+        expect(dry.stdout).toContain('chmod 0700');
+        expect(dry.stdout).toContain('chmod 0600');
+        expect(dry.stdout).toContain('no ownership or mode changes made');
+      },
+      120_000
+    );
 
     it('after wiping uploads, restores dump + media byte-identical through the app', async () => {
       const started = Date.now();
@@ -403,6 +455,24 @@ describe.skipIf(Boolean(reason))(
       ).toBe(false);
 
       const extracted = extractTo('restore');
+      // Hand the restored uploads to the app user (here the drill user,
+      // the only owner an unprivileged run can chown to) with private
+      // modes, then prove manifest + app-user readability.
+      const prepare = runScript(['--prepare-restore', extracted], {
+        UPLOADS_DIR: path.join(root, 'no-live-uploads'),
+      });
+      expect(prepare.status, prepare.stdout + prepare.stderr).toBe(0);
+      expect(prepare.stdout).toContain(`chown -R ${currentUser} `);
+      const restoredFile = path.join(
+        extracted,
+        `uploads/communities/${ids.alpha}/story.png`
+      );
+      expect(statSync(restoredFile).uid).toBe(process.getuid?.());
+      expect(statSync(restoredFile).mode & 0o777).toBe(0o600);
+      expect(
+        statSync(path.join(extracted, `uploads/communities/${ids.alpha}`))
+          .mode & 0o777
+      ).toBe(0o700);
       const verify = runScript(['--verify', extracted]);
       expect(verify.status, verify.stdout + verify.stderr).toBe(0);
 

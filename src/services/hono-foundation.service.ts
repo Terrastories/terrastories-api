@@ -165,6 +165,13 @@ export interface FoundationStorage {
    */
   getSystemObject?(key: string): Promise<Uint8Array | null>;
   putSystemObject?(key: string, bytes: Uint8Array): Promise<void>;
+  /**
+   * Cheap readiness probe for adapters backed by a required local resource
+   * (the Node media root): resolves only when that resource exists and is
+   * writable, rejects otherwise. Optional: adapters without a local root
+   * (R2 on Workers) omit it, and `/ready` keeps its database-only behaviour.
+   */
+  readinessProbe?: () => Promise<void>;
 }
 
 import { parseV2Role } from '../shared/authorization/sovereignty-policy.js';

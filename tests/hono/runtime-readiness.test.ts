@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -24,6 +26,8 @@ import {
 } from '../../src/node-shutdown.js';
 import { withDeadline } from '../../src/shared/deadline.js';
 import { HonoFoundationRepository } from '../../src/repositories/hono-foundation.repository.js';
+import { createLocalStorage } from '../../src/node-storage.js';
+import type { FoundationStorage } from '../../src/services/hono-foundation.service.js';
 
 const storage = { read: async () => null };
 
@@ -101,6 +105,111 @@ describe('readiness', () => {
     expect(res.status).toBe(503);
     expect(Date.now() - started).toBeLessThan(2000);
     expect((await app.request('/health')).status).toBe(200);
+  });
+});
+
+describe('readiness: storage probe', () => {
+  const tmpRoot = () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-storage-ready-'));
+    const root = path.join(dir, 'uploads');
+    mkdirSync(root, { recursive: true });
+    return { dir, root };
+  };
+  const appWithStorage = (
+    storageImpl: FoundationStorage,
+    readinessTimeoutMs?: number,
+    isWorkers?: boolean
+  ) => {
+    const { db } = migratedDb();
+    return createHonoApp({
+      repository: new HonoFoundationRepository(db),
+      storage: storageImpl,
+      readinessTimeoutMs,
+      isWorkers,
+    });
+  };
+
+  it('returns 503 when the media root is missing and 200 after it is recreated', async () => {
+    const { dir, root } = tmpRoot();
+    try {
+      const app = appWithStorage(await createLocalStorage(root));
+      expect((await app.request('/ready')).status).toBe(200);
+      // The probe file is removed: nothing user-visible is left behind.
+      expect(readdirSync(root)).toEqual([]);
+      rmSync(root, { recursive: true, force: true });
+      const res = await app.request('/ready');
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ error: 'Service unavailable' });
+      expect((await app.request('/health')).status).toBe(200);
+      mkdirSync(root, { recursive: true });
+      expect((await app.request('/ready')).status).toBe(200);
+      expect(readdirSync(root)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Root bypasses permission bits, so a chmod-based outage cannot be staged.
+  it.skipIf(typeof process.geteuid === 'function' && process.geteuid() === 0)(
+    'returns 503 when the media root is unwritable and 200 after permissions are restored',
+    async () => {
+      const { dir, root } = tmpRoot();
+      try {
+        const app = appWithStorage(await createLocalStorage(root));
+        expect((await app.request('/ready')).status).toBe(200);
+        chmodSync(root, 0o500);
+        try {
+          expect((await app.request('/ready')).status).toBe(503);
+        } finally {
+          chmodSync(root, 0o700);
+        }
+        expect((await app.request('/ready')).status).toBe(200);
+        expect(readdirSync(root)).toEqual([]);
+      } finally {
+        chmodSync(root, 0o700);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it('returns 503 when the storage probe rejects', async () => {
+    const probe = vi.fn(async () => {
+      throw new Error('storage unavailable');
+    });
+    const app = appWithStorage({
+      read: async () => null,
+      readinessProbe: probe,
+    });
+    const res = await app.request('/ready');
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(503);
+    expect((await app.request('/health')).status).toBe(200);
+  });
+
+  it('returns 503 within the deadline when the storage probe never settles', async () => {
+    const probe = vi.fn(() => new Promise<void>(() => {}));
+    const app = appWithStorage(
+      { read: async () => null, readinessProbe: probe },
+      100
+    );
+    const started = Date.now();
+    const res = await app.request('/ready');
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(503);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('does not run the storage probe on Workers', async () => {
+    const probe = vi.fn(async () => {
+      throw new Error('storage unavailable');
+    });
+    const app = appWithStorage(
+      { read: async () => null, readinessProbe: probe },
+      undefined,
+      true
+    );
+    expect((await app.request('/ready')).status).toBe(200);
+    expect(probe).not.toHaveBeenCalled();
   });
 });
 
@@ -446,6 +555,22 @@ describe('Node server process', () => {
     sqlite.close();
     return file;
   };
+
+  it('answers 503 on /ready while the media root is missing and 200 after recreation', async () => {
+    const port = await freePort();
+    const dbFile = migratedDbFile();
+    const uploads = path.join(path.dirname(dbFile), 'uploads');
+    start(baseEnv(dbFile, port));
+    await waitReady(port);
+
+    rmSync(uploads, { recursive: true, force: true });
+    const res = await fetch(`http://127.0.0.1:${port}/ready`);
+    expect(res.status).toBe(503);
+    expect((await fetch(`http://127.0.0.1:${port}/health`)).status).toBe(200);
+
+    mkdirSync(uploads, { recursive: true });
+    expect((await fetch(`http://127.0.0.1:${port}/ready`)).status).toBe(200);
+  }, 120_000);
 
   it('drains an in-flight request on SIGTERM, refuses new connections, exits 0', async () => {
     const port = await freePort();

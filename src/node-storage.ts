@@ -352,5 +352,23 @@ export async function createLocalStorage(
     getSystemObject: (key) => readSystemObject(key),
 
     putSystemObject: (key, bytes) => writeSystemObject(key, bytes),
+
+    async readinessProbe() {
+      // The root must already exist: creating it here would mask an
+      // unmounted volume as healthy. A one-byte temp file proves the root
+      // is writable now; it is never a valid storage key and is removed
+      // before returning, so no user-visible bytes are ever written.
+      const info = await stat(root);
+      if (!info.isDirectory())
+        throw new Error('Storage root is not a directory');
+      const probePath = path.join(root, `.readiness-probe-${randomUUID()}`);
+      const handle = await openFile(probePath, 'wx', 0o600);
+      try {
+        await handle.write(new Uint8Array(1));
+      } finally {
+        await handle.close().catch(() => {});
+        await unlink(probePath).catch(() => {});
+      }
+    },
   };
 }

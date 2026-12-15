@@ -331,6 +331,91 @@ describe('session replay and request lifecycle', () => {
       expect(report.pass).toBe(revoked);
     }
   });
+  it('replays a transformed saved cookie without disturbing the original', async () => {
+    const sent: string[] = [];
+    const report = await runJourneys({
+      contract: 'canonical-v2',
+      routes: [
+        { method: 'POST', path: '/login' },
+        { method: 'GET', path: '/me' },
+      ],
+      journeys: [
+        {
+          persona: 'viewer',
+          steps: [
+            { name: 'login', method: 'POST', path: '/login', expected: 200 },
+            {
+              name: 'me saves the cookie',
+              method: 'GET',
+              path: '/me',
+              expected: 200,
+              saveCookieAs: 'good',
+            },
+            {
+              name: 'me with a tampered cookie',
+              method: 'GET',
+              path: '/me',
+              expected: 401,
+              useSavedCookie: 'good',
+              transformSavedCookie: (cookie) =>
+                cookie.replace(/.$/, (last) => (last === 'e' ? 'x' : 'e')),
+            },
+            {
+              name: 'me with the original cookie still works',
+              method: 'GET',
+              path: '/me',
+              expected: 200,
+              useSavedCookie: 'good',
+            },
+          ],
+        },
+      ],
+      handler: async (request) => {
+        if (new URL(request.url).pathname === '/login')
+          return new Response('{}', {
+            headers: { 'set-cookie': 'sessionId=valid-signed-cookie; Path=/' },
+          });
+        const cookie = request.headers.get('cookie') ?? '';
+        sent.push(cookie);
+        return new Response('{}', {
+          status: cookie === 'sessionId=valid-signed-cookie' ? 200 : 401,
+        });
+      },
+    });
+    expect(sent).toEqual([
+      'sessionId=valid-signed-cookie',
+      'sessionId=valid-signed-cookix',
+      'sessionId=valid-signed-cookie',
+    ]);
+    expect(report.pass).toBe(true);
+  });
+  it('rejects a cookie transform without a saved cookie before sending', async () => {
+    let calls = 0;
+    const report = await runJourneys({
+      contract: 'canonical-v2',
+      routes: [{ method: 'GET', path: '/me' }],
+      journeys: [
+        {
+          persona: 'viewer',
+          steps: [
+            {
+              name: 'transform without replay',
+              method: 'GET',
+              path: '/me',
+              expected: 401,
+              transformSavedCookie: (cookie) => `${cookie}x`,
+            },
+          ],
+        },
+      ],
+      handler: async () => {
+        calls++;
+        return new Response('{}', { status: 401 });
+      },
+    });
+    expect(calls).toBe(0);
+    expect(report.pass).toBe(false);
+  });
   it('clears the tracked session cookie when Set-Cookie empties it', async () => {
     const sent: (string | null)[] = [];
     const report = await runJourneys({

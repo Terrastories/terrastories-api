@@ -43,6 +43,7 @@ import {
 } from '../helpers/fake-r2-s3.js';
 
 const MIB = 1024 * 1024;
+const HOUR_MS = 60 * 60 * 1000;
 const API = 'https://api.example.test';
 const CLIENT = 'https://app.example.test';
 const KEY = makeDerivedKey();
@@ -1022,6 +1023,30 @@ describe('direct multipart media upload (#286)', () => {
       ).toHaveLength(mediaObjectsBefore);
     });
 
+    /** SigV4 `X-Amz-Date` for an instant, as the presigner formats it. */
+    const amzDateOf = (ms: number) =>
+      new Date(ms).toISOString().replace(/[:-]|\.\d{3}/g, '');
+
+    /** Replay a presigned part PUT against the fake S3 endpoint at `now`. */
+    const putViaFakeS3 = (
+      target: { url: string; headers: Record<string, string> },
+      body: Uint8Array,
+      now: number
+    ) =>
+      handleFakeR2PartRequest(
+        bucket,
+        { ...s3Config, now: () => now },
+        {
+          method: 'PUT',
+          url: new URL(target.url),
+          header: (name) =>
+            name === 'content-length'
+              ? String(body.byteLength)
+              : (target.headers[name] ?? ''),
+          body,
+        }
+      );
+
     const uploadAllParts = async (
       app: typeof apiApp,
       bytes: Uint8Array,
@@ -1149,36 +1174,167 @@ describe('direct multipart media upload (#286)', () => {
       });
     });
 
-    it('re-issues part targets within the session lifetime and refuses other users', async () => {
-      const bytes = sparseMp4(17 * MIB);
-      const { json } = await createSession(r2App, cookies.editor!, bytes);
-      const session = DirectUploadSessionResponseSchema.parse(json).data;
-      const again = await post(
-        r2App,
-        `/v2/media/uploads/${session.id}/parts/presign`,
-        cookies.editor!
-      );
-      expect(again.status).toBe(200);
-      const reissued = DirectUploadSessionResponseSchema.parse(
-        await again.json()
-      ).data;
-      expect(reissued.parts).toHaveLength(session.parts.length);
-      expect(Date.parse(reissued.expiresAt)).toBeGreaterThanOrEqual(
-        Date.parse(session.expiresAt)
-      );
-      expect(
-        (
-          await post(
+    it('re-issues part targets at now + 2 h under an injected clock and refuses other users', async () => {
+      // The app's direct-upload service reads `new Date()`; faking only Date
+      // injects the clock without disturbing timers or the fake S3 server.
+      const t0 = Date.now();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(t0);
+      try {
+        const bytes = sparseMp4(1024);
+        const { res, json } = await createSession(
+          r2App,
+          cookies.editor!,
+          bytes
+        );
+        expect(res.status).toBe(201);
+        const session = DirectUploadSessionResponseSchema.parse(json).data;
+        expect(Date.parse(session.expiresAt)).toBe(t0 + 2 * HOUR_MS);
+        const original = new URL(session.parts[0]!.url);
+        expect(original.searchParams.get('X-Amz-Date')).toBe(amzDateOf(t0));
+        expect(original.searchParams.get('X-Amz-Expires')).toBe('7200');
+
+        vi.setSystemTime(t0 + HOUR_MS);
+        const again = await post(
+          r2App,
+          `/v2/media/uploads/${session.id}/parts/presign`,
+          cookies.editor!
+        );
+        expect(again.status).toBe(200);
+        const reissued = DirectUploadSessionResponseSchema.parse(
+          await again.json()
+        ).data;
+        expect(reissued.parts).toHaveLength(session.parts.length);
+        // Registry contract: expiry is exactly refresh time + 2 h.
+        expect(Date.parse(reissued.expiresAt)).toBe(t0 + 3 * HOUR_MS);
+        const refreshed = new URL(reissued.parts[0]!.url);
+        expect(refreshed.searchParams.get('X-Amz-Date')).toBe(
+          amzDateOf(t0 + HOUR_MS)
+        );
+        expect(refreshed.searchParams.get('X-Amz-Expires')).toBe('7200');
+        expect(reissued.parts[0]!.url).not.toBe(session.parts[0]!.url);
+        // The extended expiry is the persisted journal, not just the reply.
+        const stored = JSON.parse(
+          new TextDecoder().decode(
+            bucket.objects.get(
+              `communities/${ids.own}/.multipart/${session.id}.json`
+            )!
+          )
+        ) as { createdAt: number; expiresAt: number };
+        expect(stored.createdAt).toBe(t0);
+        expect(stored.expiresAt).toBe(t0 + 3 * HOUR_MS);
+
+        expect(
+          (
+            await post(
+              r2App,
+              `/v2/media/uploads/${session.id}/parts/presign`,
+              cookies.editor2!
+            )
+          ).status
+        ).toBe(404);
+        await r2App.request(`${API}/v2/media/uploads/${session.id}`, {
+          method: 'DELETE',
+          headers: { cookie: cookies.editor! },
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('refuses a superseded part URL after its expiry while the reissued URL works', async () => {
+      const t0 = Date.now();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(t0);
+      try {
+        const bytes = sparseMp4(1024);
+        const { json } = await createSession(r2App, cookies.editor!, bytes);
+        const session = DirectUploadSessionResponseSchema.parse(json).data;
+        const superseded = session.parts[0]!;
+
+        vi.setSystemTime(t0 + HOUR_MS);
+        const again = await post(
+          r2App,
+          `/v2/media/uploads/${session.id}/parts/presign`,
+          cookies.editor!
+        );
+        expect(again.status).toBe(200);
+        const reissued = DirectUploadSessionResponseSchema.parse(
+          await again.json()
+        ).data;
+
+        // One second past the original 2 h signatures, before the refreshed
+        // expiry at t0 + 3 h: only the reissued URL may be accepted.
+        const checkAt = t0 + 2 * HOUR_MS + 1000;
+        const expired = await putViaFakeS3(superseded, bytes, checkAt);
+        expect(expired.status).toBe(403);
+        expect(expired.body).toContain('<Code>AccessDenied</Code>');
+        expect(expired.body).toContain(
+          '<Message>Request has expired</Message>'
+        );
+        expect(
+          (await putViaFakeS3(reissued.parts[0]!, bytes, checkAt)).status
+        ).toBe(200);
+        await r2App.request(`${API}/v2/media/uploads/${session.id}`, {
+          method: 'DELETE',
+          headers: { cookie: cookies.editor! },
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('caps refresh at creation + 12 h and answers 410 at the absolute lifetime', async () => {
+      const t0 = Date.now();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(t0);
+      try {
+        const bytes = sparseMp4(1024);
+        const { json } = await createSession(r2App, cookies.editor!, bytes);
+        const session = DirectUploadSessionResponseSchema.parse(json).data;
+        const presign = () =>
+          post(
             r2App,
             `/v2/media/uploads/${session.id}/parts/presign`,
-            cookies.editor2!
-          )
-        ).status
-      ).toBe(404);
-      await r2App.request(`${API}/v2/media/uploads/${session.id}`, {
-        method: 'DELETE',
-        headers: { cookie: cookies.editor! },
-      });
+            cookies.editor!
+          );
+
+        // At t0 + 11 h, now + 2 h would pass the 12 h absolute lifetime.
+        vi.setSystemTime(t0 + 11 * HOUR_MS);
+        const capped = await presign();
+        expect(capped.status).toBe(200);
+        const cappedBody = DirectUploadSessionResponseSchema.parse(
+          await capped.json()
+        ).data;
+        expect(Date.parse(cappedBody.expiresAt)).toBe(t0 + 12 * HOUR_MS);
+        expect(
+          new URL(cappedBody.parts[0]!.url).searchParams.get('X-Amz-Expires')
+        ).toBe('3600');
+
+        // One minute before the hard stop the session still refreshes, with
+        // only the remaining minute signed into the part URL.
+        vi.setSystemTime(t0 + 12 * HOUR_MS - 60_000);
+        const lastMinute = await presign();
+        expect(lastMinute.status).toBe(200);
+        const lastBody = DirectUploadSessionResponseSchema.parse(
+          await lastMinute.json()
+        ).data;
+        expect(Date.parse(lastBody.expiresAt)).toBe(t0 + 12 * HOUR_MS);
+        expect(
+          new URL(lastBody.parts[0]!.url).searchParams.get('X-Amz-Expires')
+        ).toBe('60');
+
+        vi.setSystemTime(t0 + 12 * HOUR_MS);
+        const gone = await presign();
+        expect(gone.status).toBe(410);
+        expect(await gone.json()).toEqual({ error: 'Upload session expired' });
+        await r2App.request(`${API}/v2/media/uploads/${session.id}`, {
+          method: 'DELETE',
+          headers: { cookie: cookies.editor! },
+        });
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('answers 501 when R2 S3 credentials are not configured', async () => {

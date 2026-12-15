@@ -154,58 +154,77 @@ describe('dotenv loading outside Node', () => {
     });
   });
 
-  it('does not throw (or warn) when the dotenv module is missing', () => {
-    inTempWorkDir((dir) => {
-      fs.writeFileSync(path.join(dir, '.env'), 'PORT=3100\nHOST=127.0.0.1\n');
-      fs.writeFileSync(
-        path.join(dir, '.env.development'),
-        'PORT=3200\nLOG_LEVEL=warn\n'
-      );
+  for (const missingCode of ['MODULE_NOT_FOUND', 'ERR_MODULE_NOT_FOUND']) {
+    it(`does not throw (or warn) when the dotenv module is missing (${missingCode})`, () => {
+      inTempWorkDir((dir) => {
+        fs.writeFileSync(path.join(dir, '.env'), 'PORT=3100\nHOST=127.0.0.1\n');
+        fs.writeFileSync(
+          path.join(dir, '.env.development'),
+          'PORT=3200\nLOG_LEVEL=warn\n'
+        );
 
-      const error = new Error("Cannot find module 'dotenv'") as Error & {
-        code?: string;
-      };
-      error.code = 'MODULE_NOT_FOUND';
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      const restore = stubDotenvRequireError(error);
-      let config: ReturnType<typeof loadConfig>;
-      try {
-        config = loadConfig(true, false);
-        // Missing dotenv is the documented silent no-op.
-        expect(warn).not.toHaveBeenCalled();
-      } finally {
-        restore();
-        warn.mockRestore();
-      }
+        const error = new Error("Cannot find module 'dotenv'") as Error & {
+          code?: string;
+        };
+        error.code = missingCode;
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const restore = stubDotenvRequireError(error);
+        let config: ReturnType<typeof loadConfig>;
+        try {
+          config = loadConfig(true, false);
+          // Missing dotenv is the documented silent no-op.
+          expect(warn).not.toHaveBeenCalled();
+        } finally {
+          restore();
+          warn.mockRestore();
+        }
 
-      expect(config.server.port).toBe(3000);
-      expect(config.server.host).toBe('0.0.0.0');
-      expect(config.logging.level).toBe('debug');
+        expect(config.server.port).toBe(3000);
+        expect(config.server.host).toBe('0.0.0.0');
+        expect(config.logging.level).toBe('debug');
+      });
     });
-  });
+  }
 
-  it('warns once (and still no-ops) when a present dotenv fails to load', () => {
-    inTempWorkDir((dir) => {
+  it('warns once (and still no-ops) when a present dotenv fails to load', async () => {
+    const previousCwd = process.cwd();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsapi-dotenv-'));
+    process.chdir(dir);
+    try {
       fs.writeFileSync(path.join(dir, '.env'), 'PORT=3100\nHOST=127.0.0.1\n');
 
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      const restore = stubDotenvRequireError(
-        new Error('dotenv exploded while loading')
-      );
+      // Raw load errors can carry local paths; the warning must stay
+      // content-free and never echo the message back to the log.
+      const sentinel = '/home/operator/secret-path/dotenv exploded';
+      const restore = stubDotenvRequireError(new Error(sentinel));
       try {
+        // Fresh module instance so the process-global warn-once flag
+        // starts unset regardless of test order in this file.
+        vi.resetModules();
+        const fresh = await import('../../src/shared/config/index.js');
         // A broken install must be visible in development, not hidden by
         // the missing-module no-op, but must not crash configuration.
-        expect(loadConfig(true, false).server.port).toBe(3000);
-        expect(loadConfig(true, false).server.port).toBe(3000);
+        expect(fresh.loadConfig(true, false).server.port).toBe(3000);
+        expect(fresh.loadConfig(true, false).server.port).toBe(3000);
         expect(warn).toHaveBeenCalledTimes(1);
         expect(warn).toHaveBeenCalledWith(
-          expect.stringContaining('dotenv could not be loaded')
+          expect.stringContaining('env file loader could not be loaded')
+        );
+        expect(warn).not.toHaveBeenCalledWith(
+          expect.stringContaining(sentinel)
+        );
+        expect(warn).not.toHaveBeenCalledWith(
+          expect.stringContaining('/home/operator')
         );
       } finally {
         restore();
         warn.mockRestore();
       }
-    });
+    } finally {
+      process.chdir(previousCwd);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('returns without loading when getBuiltinModule throws', () => {
@@ -360,7 +379,9 @@ describe('drizzle.config.ts env loading', () => {
       dialect: 'postgresql',
       url: dotenvDatabaseUrl,
     });
-  });
+    // Spawns tsx (120s spawn timeout in runNodeScriptRaw); the outer
+    // per-test timeout must exceed it or vitest's 60s default fires first.
+  }, 180000);
 
   it('ignores DOTENV_OVERRIDE / DOTENV_CONFIG_OVERRIDE in the shell', () => {
     const result = probeDatabaseUrl({
@@ -372,7 +393,7 @@ describe('drizzle.config.ts env loading', () => {
       dialect: 'postgresql',
       url: 'postgresql://shell/shelldb',
     });
-  });
+  }, 180000);
 
   it('keeps an explicitly empty shell DATABASE_URL instead of filling it', () => {
     // Empty-but-present shell values are kept (only `undefined` is
@@ -380,13 +401,13 @@ describe('drizzle.config.ts env loading', () => {
     // with dotenv.config(); a filled value would report postgresql.
     const result = probeDatabaseUrl({ DATABASE_URL: '' });
     expect(result).toEqual({ dialect: 'sqlite', url: './data.db' });
-  });
+  }, 180000);
 
   it('throws on a non-ENOENT read error instead of silently continuing', () => {
     const result = runDrizzleProbe({}, true);
     expect(result.status, describeSpawnResult(result)).not.toBe(0);
     expect(`${result.stdout}\n${result.stderr}`).toContain('EISDIR');
-  });
+  }, 180000);
 });
 
 describe('tests/setup.ts env loading', () => {
@@ -475,5 +496,7 @@ describe('tests/setup.ts env loading', () => {
     } finally {
       fs.rmSync(probeDir, { recursive: true, force: true });
     }
-  });
+    // Nested vitest spawn allows 120s (runNodeScriptRaw); the outer
+    // per-test timeout must exceed it.
+  }, 180000);
 });

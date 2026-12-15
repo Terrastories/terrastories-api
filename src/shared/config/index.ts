@@ -53,10 +53,11 @@ function detectEnvironment(): Environment {
  * statement) so a static import cannot pull the Node-only dotenv package
  * (fs/path/os) into the Cloudflare Workers bundle built from src/worker.ts.
  *
- * A runtime counts as Node only when `process.versions.node` is present:
- * with `nodejs_compat` enabled, workerd can expose `getBuiltinModule` and
- * `createRequire` without being Node, and that must still be the no-op
- * path rather than a failed `require('dotenv')`.
+ * A runtime counts as Node only when `process.versions.node` is present.
+ * That guard alone is not sufficient under `nodejs_compat`: workerd (v1)
+ * reports a Node version and exposes `getBuiltinModule`, yet
+ * `createRequire(import.meta.url)` throws there; the catch below turns
+ * that into the same no-op instead of a failed `require('dotenv')`.
  */
 function getNodeRequire(): NodeJS.Require | null {
   if (
@@ -128,10 +129,20 @@ function loadEnvironmentFile(
     if (code !== 'MODULE_NOT_FOUND' && code !== 'ERR_MODULE_NOT_FOUND') {
       if (!hasWarnedDotenvLoadFailure) {
         hasWarnedDotenvLoadFailure = true;
-        const message = error instanceof Error ? error.message : String(error);
+        // Never interpolate `error.message`: load failures can carry
+        // local filesystem paths. A well-formed error code is safe to
+        // log and is enough to diagnose a broken install.
+        const safeCode =
+          typeof code === 'string' && /^[A-Za-z0-9_.-]+$/.test(code)
+            ? code
+            : null;
+        // Generic wording: this try block loads both dotenv and
+        // node:fs, so either failure lands here.
         // eslint-disable-next-line no-console -- operator channel; content-free
         console.warn(
-          `dotenv could not be loaded (${message}); continuing without .env files`
+          safeCode
+            ? `env file loader could not be loaded (${safeCode}); continuing without .env files`
+            : 'env file loader could not be loaded; continuing without .env files'
         );
       }
     }

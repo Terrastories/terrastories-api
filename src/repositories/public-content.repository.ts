@@ -962,13 +962,13 @@ export class PublicContentRepository {
 
   async listPlaces(
     slug: string,
-    pagination: PublicPaginationQuery
+    query: CommunityPlacesQuery
   ): Promise<PublicPlacesPageResult | null> {
     const community = await this.explore.publicCommunityBySlug(slug);
     if (!community) {
       return null;
     }
-    return this.listPlacesInCommunity(community, pagination, ANON_PUBLIC);
+    return this.listPlacesInCommunity(community, query, ANON_PUBLIC);
   }
 
   async listPlacesInCommunity(

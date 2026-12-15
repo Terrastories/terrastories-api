@@ -16224,7 +16224,7 @@
       "get": {
         "operationId": "get_v2_public_communities_By_slug_places",
         "summary": "List public places associated with ≥1 publicly readable story",
-        "description": "List public places associated with ≥1 publicly readable story (`with readable stories`; story-less and unreadable-story-only places excluded)",
+        "description": "List public places associated with ≥1 publicly readable story (`with readable stories`; story-less and unreadable-story-only places excluded); supports portable lat/lng bbox/near filtering with `limit`/`offset` totals",
         "tags": ["public"],
         "security": [],
         "x-registry-caller": "Anonymous, other-community, `super_admin`, any caller (anonymous §6.4a column)",

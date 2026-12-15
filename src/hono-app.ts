@@ -197,7 +197,10 @@ export interface FoundationOptions {
   mapboxAccessToken?: string;
   /** Offline mode ignores Mapbox/Protomaps external provider credentials. */
   offlineMode?: boolean;
-  /** Deadline for the /ready database probe (default 3000 ms). */
+  /**
+   * Deadline for the /ready probes — database, plus storage where the
+   * adapter provides one (Node local storage; default 3000 ms).
+   */
   readinessTimeoutMs?: number;
   /**
    * Register work that may outlive its request (e.g. past the /ready
@@ -404,10 +407,13 @@ export function createHonoApp(options: FoundationOptions) {
   app.notFound((c) => c.json({ error: 'Not found' }, 404));
   app.get('/health', (c) => c.json({ status: 'ok' }));
   app.get('/ready', async (c) => {
-    await withDeadline(
-      options.repository.readiness(),
-      options.readinessTimeoutMs ?? 3000
-    );
+    const probes: Promise<unknown>[] = [options.repository.readiness()];
+    // Node local storage also probes its media root. Workers adapters omit
+    // the probe, and `isWorkers` keeps Workers /ready database-only anyway.
+    // Both probes share the one readiness deadline.
+    if (!options.isWorkers && options.storage.readinessProbe)
+      probes.push(options.storage.readinessProbe());
+    await withDeadline(Promise.all(probes), options.readinessTimeoutMs ?? 3000);
     return c.json({ status: 'ready' });
   });
   app.post(

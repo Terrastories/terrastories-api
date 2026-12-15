@@ -12034,7 +12034,8 @@ export async function createFixture(
             expected: 401,
             useSavedCookie: 'qaAuthorityEditorCookie',
             transformSavedCookie: (cookie) =>
-              cookie.replace(/.$/, (last) => (last === 'A' ? 'B' : 'A')),
+              // Keep the token well-formed (lowercase hex) so the saved-session lookup, not the format check, refuses it.
+              cookie.replace(/.$/, (last) => (last === '0' ? '1' : '0')),
           },
           {
             name: 'untampered editor cookie still works after the tamper attempt',

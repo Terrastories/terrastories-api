@@ -290,12 +290,15 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   'POST /v2/imports/preview': {
     request: ImportPreviewRequestSchema,
     requestContentTypes: ['multipart/form-data'],
-    // The CSV part is binary, so without an encoding the OpenAPI default
-    // (`application/octet-stream`) would be sent — and rejected by the
-    // imports service with 400 'Unsupported CSV Content-Type'. Declare
-    // every content type the service accepts for the part.
+    // The CSV and media parts are binary, so without an encoding the
+    // OpenAPI default (`application/octet-stream`) would be sent — and
+    // rejected by the imports service (400 'Unsupported CSV Content-Type'
+    // for `file`; `validateMediaHeaderBytes` rejects unlisted media types
+    // for `media`). Declare every content type the service accepts for
+    // each part, derived from the same shared constants the server uses.
     requestEncoding: {
       file: { contentType: [...ALLOWED_CSV_MIME_TYPES].join(', ') },
+      media: { contentType: Object.keys(MEDIA_MIME_RULES).join(', ') },
     },
     response: ImportManifestDetailResponseSchema,
   },

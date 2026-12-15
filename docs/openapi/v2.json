@@ -12605,6 +12605,9 @@
               "encoding": {
                 "file": {
                   "contentType": "text/csv, application/csv, application/vnd.ms-excel, text/plain"
+                },
+                "media": {
+                  "contentType": "image/jpeg, image/png, image/webp, image/gif, image/tiff, image/heic, application/pdf, application/vnd.openxmlformats-officedocument.wordprocessingml.document, audio/aac, audio/mpeg, audio/wav, audio/ogg, audio/mp4, audio/webm, audio/flac, video/mp4, video/webm, video/ogg, video/quicktime"
                 }
               }
             }

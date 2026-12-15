@@ -1663,8 +1663,21 @@ describe('V2 OpenAPI runtime contract', () => {
       .filter(Boolean);
     expect(declaredFileTypes).toEqual([...ALLOWED_CSV_MIME_TYPES]);
     expect(declaredFileTypes).not.toContain('application/octet-stream');
+    // The `media` parts are validated the same way (`validateMediaHeaderBytes`
+    // against `MEDIA_MIME_RULES`), so their encoding must declare the media
+    // types the service accepts too, not the `application/octet-stream`
+    // default a generator would otherwise emit for a binary part.
+    const declaredMediaTypes = (
+      previewContent.encoding?.['media']?.contentType ?? ''
+    )
+      .split(',')
+      .map((type) => type.trim())
+      .filter(Boolean);
+    expect(declaredMediaTypes).toEqual(Object.keys(MEDIA_MIME_RULES));
+    expect(declaredMediaTypes).not.toContain('application/octet-stream');
     expect(previewContent.encoding).toEqual({
       file: { contentType: [...ALLOWED_CSV_MIME_TYPES].join(', ') },
+      media: { contentType: Object.keys(MEDIA_MIME_RULES).join(', ') },
     });
     const previewSchema = previewContent.schema as {
       properties: Record<string, unknown>;
@@ -1711,8 +1724,11 @@ describe('V2 OpenAPI runtime contract', () => {
     ).toBe(false);
     // The plain-string sample above only exercises the JSON-schema shape;
     // send a real multipart preview whose `file` part carries the first
-    // declared encoding type, so a defaulted `application/octet-stream`
-    // declaration would fail here with 400 'Unsupported CSV Content-Type'.
+    // declared encoding type and whose `media` part carries one of the
+    // declared media encoding types, so a defaulted
+    // `application/octet-stream` declaration would fail here with 400
+    // ('Unsupported CSV Content-Type'; 'Unsupported media Content-Type'
+    // from `validateMediaHeaderBytes` on Node).
     const { app, login } = await setup();
     const cookie = await login();
     const form = new FormData();
@@ -1721,12 +1737,29 @@ describe('V2 OpenAPI runtime contract', () => {
     form.set('mappings', previewSample.mappings);
     form.set(
       'file',
-      new File(['name,region\nContract Place,North\n'], 'places.csv', {
-        type: declaredFileTypes[0]!,
-      })
+      new File(
+        ['name,photo\nContract Place,contract-pic.png\n'],
+        'places.csv',
+        {
+          type: declaredFileTypes[0]!,
+        }
+      )
     );
     const sent = form.get('file') as File;
     expect(sent.type).toBe(declaredFileTypes[0]);
+    const mediaType = 'image/png';
+    expect(declaredMediaTypes).toContain(mediaType);
+    const pngBytes = Uint8Array.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+    ]);
+    form.append(
+      'media',
+      new File([pngBytes], 'contract-pic.png', { type: mediaType })
+    );
+    const sentMedia = form.get('media') as File;
+    expect(sentMedia.type).toBe(mediaType);
     const previewRes = await app.request(`${ORIGIN}/v2/imports/preview`, {
       method: 'POST',
       headers: { cookie, 'x-forwarded-for': '198.51.100.20' },

@@ -1,32 +1,16 @@
 import { beforeAll, afterAll, beforeEach, expect } from 'vitest';
 import * as fs from 'node:fs';
 import * as dotenv from 'dotenv';
+import { loadEnvFile } from '../src/shared/config/env-file.js';
 import { testDb } from './helpers/database.js';
 
-// Load test environment variables by reading and parsing `.env.test`
-// directly, mirroring `loadEnvironmentFile` in
-// src/shared/config/index.ts, instead of `dotenv.config({ path })`:
-// config() merges DOTENV_*/DOTENV_CONFIG_* shell variables into its
-// options, so a shell DOTENV_OVERRIDE could replace values (and a
-// DOTENV_PATH could fight the pinned path). Here the path is fixed,
-// shell values win, DOTENV_* keys from the file never reach
-// process.env, and a missing file is skipped.
-function loadEnvFile(filePath: string): void {
-  let content: string;
-  try {
-    content = fs.readFileSync(filePath, 'utf8');
-  } catch (error) {
-    if ((error as { code?: unknown })?.code === 'ENOENT') return;
-    throw error;
-  }
-  const parsed = dotenv.parse(content);
-  for (const [key, value] of Object.entries(parsed)) {
-    if (key.startsWith('DOTENV_')) continue;
-    if (process.env[key] === undefined) process.env[key] = value;
-  }
-}
-
-loadEnvFile('.env.test');
+// Load `.env.test` by reading and parsing the fixed path directly (see
+// `loadEnvFile` in src/shared/config/env-file.ts) instead of
+// `dotenv.config({ path })`: in the installed dotenv 18.0.10 an explicit
+// `path` already wins over shell DOTENV_PATH, but config() still merges
+// shell DOTENV_OVERRIDE/DOTENV_CONFIG_OVERRIDE into its options, so a
+// shell override could replace explicit values.
+loadEnvFile('.env.test', fs.readFileSync, dotenv.parse, process.env);
 
 // Global test setup
 beforeAll(async () => {

@@ -1,7 +1,9 @@
 /**
  * #192 slice 2 — files.metadata and files.cultural_restrictions are JSON
- * columns on every backend: jsonb on PostgreSQL, `text({ mode: 'json' })` on
- * SQLite/D1 (a plain TEXT column holding JSON text — no DDL changed).
+ * columns on every backend: jsonb on PostgreSQL, a tolerant custom `text`
+ * type on SQLite/D1 (a plain TEXT column holding JSON text — no DDL changed;
+ * see the Greptile P1 note in src/db/schema/files.ts on why `mode: 'json'`
+ * cannot be used here).
  *
  * A writer passes the OBJECT and storage holds the JSON value itself: a jsonb
  * object on PostgreSQL, single-encoded JSON text on SQLite. V1 pre-encoded
@@ -28,6 +30,7 @@ import type { MultipartFile } from '@fastify/multipart';
 import type postgres from 'postgres';
 import { drizzle as drizzleSqlite } from 'drizzle-orm/better-sqlite3';
 import { migrate as migrateSqlite } from 'drizzle-orm/better-sqlite3/migrator';
+import { drizzle as drizzleD1 } from 'drizzle-orm/d1';
 import { drizzle as drizzlePostgres } from 'drizzle-orm/postgres-js';
 import { migrate as migratePostgres } from 'drizzle-orm/postgres-js/migrator';
 import { createPostgresClient, type Database } from '../../src/db/index.js';
@@ -35,6 +38,8 @@ import { eq } from 'drizzle-orm';
 import { tablesFor } from '../../src/db/dialect.js';
 import type { CulturalRestrictions } from '../../src/db/schema/files.js';
 import { CommunityRepository } from '../../src/repositories/community.repository.js';
+import { CommunityExportRepository } from '../../src/repositories/community-export.repository.js';
+import { buildCommunityExportManifest } from '../../src/services/community-export-manifest.js';
 import { FileRepository } from '../../src/repositories/file.repository.js';
 import type { FoundationUser } from '../../src/repositories/hono-foundation.repository.js';
 import { ImportsRepository } from '../../src/repositories/imports.repository.js';
@@ -551,9 +556,19 @@ function registerSuite(
         const corrupt = await backend.insertRaw({
           communityId: ids.community,
           uploadedBy: ids.uploader,
-          metadataText: null,
+          metadataText: 'not json',
           restrictionsText,
         });
+        // Greptile P1 (#192 review): the driver mapping must not throw on
+        // text that is not JSON. The repository returns the row carrying
+        // the raw strings, so the tolerant helper (not the driver) decides
+        // what each gate does with them.
+        const found = await repository.findById(corrupt.id, ids.community);
+        expect(found?.metadata).toBe('not json');
+        expect(found?.culturalRestrictions).toBe(restrictionsText);
+        expect(
+          (await repository.findByPath(corrupt.path, ids.community))?.metadata
+        ).toBe('not json');
         await expect(
           service.getFile(corrupt.id, ids.uploader, ids.community)
         ).rejects.toThrow('File not found');
@@ -565,6 +580,109 @@ function registerSuite(
           )
         ).toMatchObject({ valid: false });
       }
+    }
+  );
+
+  it.skipIf(dialect !== 'sqlite')(
+    'serves non-JSON metadata through the service and preserves raw evidence in the community export',
+    async () => {
+      // A corrupt restriction still fails closed (above), but a file whose
+      // only corrupt column is metadata reads through the service without
+      // a driver throw, and neither shape breaks the community export:
+      // the raw text is the row's evidence and must survive into the
+      // manifest verbatim.
+      const metadataOnly = await backend.insertRaw({
+        communityId: ids.community,
+        uploadedBy: ids.uploader,
+        metadataText: 'not json',
+        restrictionsText: null,
+      });
+      const read = await service.getFile(
+        metadataOnly.id,
+        ids.other,
+        ids.community
+      );
+      expect(read.id).toBe(metadataOnly.id);
+      expect(read.metadata).toBe('not json');
+
+      const bothCorrupt = await backend.insertRaw({
+        communityId: ids.community,
+        uploadedBy: ids.uploader,
+        metadataText: 'not json',
+        restrictionsText: 'not json',
+      });
+      const found = await repository.findById(bothCorrupt.id, ids.community);
+      expect(found?.metadata).toBe('not json');
+      expect(found?.culturalRestrictions).toBe('not json');
+      await expect(
+        service.getFile(bothCorrupt.id, ids.other, ids.community)
+      ).rejects.toThrow('File not found');
+
+      const snapshot = await new CommunityExportRepository(
+        backend.db
+      ).readCommunityExportSnapshot(ids.community);
+      expect(snapshot).not.toBeNull();
+      const verifiedFiles = snapshot!.files.map((file) => ({
+        id: file.id,
+        storageKey: file.storageKey,
+        archivePath: `media/${file.id}`,
+        byteSize: file.byteSize,
+        checksum: '0'.repeat(64),
+      }));
+      const built = await buildCommunityExportManifest(
+        snapshot!,
+        verifiedFiles,
+        {
+          checksum: '0'.repeat(64),
+          byteSize: 0,
+          fileCount: verifiedFiles.length,
+        }
+      );
+      const exported = built.manifest.files.find(
+        (file) => file.id === bothCorrupt.id
+      );
+      expect(exported?.metadata).toBe('not json');
+      expect(exported?.culturalRestrictions).toBe('not json');
+      expect(built.jsonText).toContain('"not json"');
+      const exportedMetadataOnly = built.manifest.files.find(
+        (file) => file.id === metadataOnly.id
+      );
+      expect(exportedMetadataOnly?.metadata).toBe('not json');
+      expect(exportedMetadataOnly?.culturalRestrictions).toBeNull();
+    }
+  );
+
+  it.skipIf(dialect !== 'sqlite')(
+    'does not double-encode a pre-stringified string value on write',
+    async () => {
+      // Legacy code paths wrote JSON.stringify(value) through the typed
+      // insert. The column's toDriver must store that string as-is (the
+      // JSON text itself), not JSON.stringify it again into a JSON string.
+      const legacyMetadata = { width: 9, height: 9 };
+      const created = await repository.create({
+        filename: 'legacy-string.png',
+        originalName: 'legacy-string.png',
+        path: `legacy-string/${randomUUID()}.png`,
+        url: 'https://example.test/legacy-string.png',
+        mimeType: 'image/png',
+        size: 3,
+        communityId: ids.community,
+        uploadedBy: ids.uploader,
+        metadata: JSON.stringify(legacyMetadata) as unknown as Record<
+          string,
+          unknown
+        >,
+        culturalRestrictions: JSON.stringify(
+          {}
+        ) as unknown as CulturalRestrictions,
+        isActive: true,
+      });
+      const stored = await backend.stored(created.id);
+      expect(stored.metadataText).toBe(JSON.stringify(legacyMetadata));
+      expect(stored.metadataKind).toBe('object');
+      expect(
+        (await repository.findById(created.id, ids.community))?.metadata
+      ).toEqual(legacyMetadata);
     }
   );
 
@@ -638,6 +756,123 @@ describe('files JSON columns (#192 slice 2, SQLite)', () => {
   });
   afterAll(() => sqlite.close());
   registerSuite('sqlite', async () => sqliteBackend(sqlite, db));
+});
+
+describe('files JSON columns (#192 slice 2, D1 driver)', () => {
+  // The same sqlite-core schema drives drizzle-orm/d1 on Workers. Its
+  // driver mapping parses result rows through the column's
+  // mapFromDriverValue, so a non-JSON legacy text must survive there too:
+  // the repository returns the raw string and the export snapshot (the
+  // D1 `db.batch` path) carries it into the manifest evidence.
+  it('returns raw non-JSON text through the D1 repository and export snapshot without throwing', async () => {
+    const d1Sqlite = new Sqlite(':memory:');
+    d1Sqlite.pragma('foreign_keys = ON');
+    try {
+      const seedDb = drizzleSqlite(d1Sqlite) as unknown as Database;
+      migrateSqlite(seedDb as never, {
+        migrationsFolder: 'src/db/migrations',
+      });
+      const communityId = (
+        await new CommunityRepository(seedDb).create({
+          name: 'Files JSON D1 Community',
+        })
+      ).id;
+      const uploaderId = (
+        await new UserRepository(seedDb).create({
+          email: 'files-json-d1-uploader@example.test',
+          passwordHash: 'test-password-hash',
+          firstName: 'Json',
+          lastName: 'D1',
+          communityId,
+        })
+      ).id;
+      const fileId = randomUUID();
+      const path = `legacy/${fileId}.png`;
+      const now = Date.now();
+      d1Sqlite
+        .prepare(
+          `INSERT INTO files (${insertColumns}, is_active, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+        )
+        .run(
+          fileId,
+          path,
+          path,
+          path,
+          `https://example.test/${path}`,
+          'image/png',
+          3,
+          communityId,
+          uploaderId,
+          'not json',
+          'not json',
+          now,
+          now
+        );
+
+      // A D1Database-shaped client over better-sqlite3, driven through the
+      // real drizzle-orm/d1 driver (the harness in
+      // tests/hono/media-attachments.test.ts).
+      const client = {
+        prepare(query: string) {
+          let params: unknown[] = [];
+          const stmt = {
+            bind(...vals: unknown[]) {
+              params = vals;
+              return stmt;
+            },
+            all: async () => ({
+              results: d1Sqlite.prepare(query).all(...params),
+              success: true,
+              meta: {},
+            }),
+            raw: async () =>
+              d1Sqlite
+                .prepare(query)
+                .raw(true)
+                .all(...params),
+            first: async () => d1Sqlite.prepare(query).get(...params) ?? null,
+            run: async () => {
+              const info = d1Sqlite.prepare(query).run(...params);
+              return { success: true, meta: { changes: info.changes } };
+            },
+            _exec() {
+              const prepared = d1Sqlite.prepare(query);
+              if (prepared.reader) {
+                return { results: prepared.all(...params) };
+              }
+              const info = prepared.run(...params);
+              return {
+                results: [],
+                success: true,
+                meta: { changes: info.changes },
+              };
+            },
+          };
+          return stmt;
+        },
+        async batch(stmts: Array<{ _exec: () => unknown }>) {
+          return d1Sqlite.transaction(() => stmts.map((s) => s._exec()))();
+        },
+      };
+      const d1Db = drizzleD1(client as unknown as D1Database);
+
+      const found = await new FileRepository(
+        d1Db as unknown as Database
+      ).findById(fileId, communityId);
+      expect(found?.metadata).toBe('not json');
+      expect(found?.culturalRestrictions).toBe('not json');
+
+      const snapshot = await new CommunityExportRepository(
+        d1Db
+      ).readCommunityExportSnapshot(communityId);
+      const exported = snapshot?.files.find((file) => file.id === fileId);
+      expect(exported?.metadata).toBe('not json');
+      expect(exported?.culturalRestrictions).toBe('not json');
+    } finally {
+      d1Sqlite.close();
+    }
+  });
 });
 
 describe.skipIf(pgDecision.status !== 'ready')(

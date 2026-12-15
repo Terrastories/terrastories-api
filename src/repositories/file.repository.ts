@@ -61,11 +61,13 @@ export type FileWithRestrictionPresence = File & {
 };
 
 /**
- * A SQLite/D1 JSON-mode column whose text is not JSON throws inside
- * Drizzle's decode, before any reader can fail closed on the value. That
- * is a corrupt stored restriction, not a database outage: report it as
- * "no such file" so security gates answer exactly as they do for the
- * PostgreSQL shape migration 0021 leaves stored.
+ * Defence in depth: the files JSON columns are tolerant custom types whose
+ * driver mapping returns non-JSON text as the raw string (see
+ * src/db/schema/files.ts), so a corrupt stored value no longer throws here
+ * and the tolerant helper decides. If a driver mapping ever does throw a
+ * JSON decode error, that is a corrupt stored restriction, not a database
+ * outage: report it as "no such file" so security gates fail closed exactly
+ * as they do for the PostgreSQL shape migration 0021 leaves stored.
  */
 function isJsonDecodeError(error: unknown): boolean {
   const seen = new Set<unknown>();

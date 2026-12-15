@@ -345,13 +345,18 @@ export function buildOpenApiDocument(): Json {
       required: true,
       schema: { type: 'string' },
     }));
-    if (params.length) operation['parameters'] = params;
+    const parameters = [...params, ...(mapped?.parameters ?? [])];
+    if (parameters.length) operation['parameters'] = parameters;
     if (mapped?.request) {
+      const schema = jsonSchemaOf(mapped.request, 'input');
+      const content: Record<string, Json> = {};
+      for (const contentType of mapped.requestContentTypes ?? [
+        'application/json',
+      ])
+        content[contentType] = { schema };
       operation['requestBody'] = {
         required: !OPTIONAL_BODY.has(key),
-        content: {
-          'application/json': { schema: jsonSchemaOf(mapped.request, 'input') },
-        },
+        content,
       };
     }
     const openApiPath = toOpenApiPath(row.path);

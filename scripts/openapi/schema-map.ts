@@ -1,8 +1,19 @@
 import { z } from 'zod';
-import { MediaUploadResponseSchema } from '../../src/shared/schemas/media-v2.js';
+import {
+  AttachmentListResponseSchema,
+  AttachmentResponseSchema,
+  CreateAttachmentRequestSchema,
+  MAX_METADATA_JSON_LENGTH,
+  MEDIA_MIME_RULES,
+  MediaRawBodySchema,
+  MediaUploadResponseSchema,
+  ReorderAttachmentsRequestSchema,
+} from '../../src/shared/schemas/media-v2.js';
 import {
   CompleteDirectUploadRequestSchema,
   CreateDirectUploadRequestSchema,
+  DirectUploadPartBodySchema,
+  DirectUploadPartResponseSchema,
   DirectUploadSessionResponseSchema,
 } from '../../src/shared/schemas/media-uploads-v2.js';
 import {
@@ -71,6 +82,7 @@ import {
 import {
   ImportManifestDetailResponseSchema,
   ImportManifestListResponseSchema,
+  ImportPreviewRequestSchema,
 } from '../../src/shared/schemas/imports.js';
 import {
   PublicCommunitiesListResponseSchema,
@@ -94,6 +106,13 @@ import {
   ReorderExternalMediaLinksRequestSchema,
   StoryWriteResponseSchema,
 } from '../../src/shared/schemas/story-writes.js';
+import {
+  AdminLoginCodeResponseSchema,
+  AdminPasswordResetRequestSchema,
+  CreateManagedUserRequestSchema,
+  ManagedUserResponseSchema,
+  PatchManagedUserRequestSchema,
+} from '../../src/shared/schemas/users-admin.js';
 
 /**
  * Body schemas per route (#148). Partial on purpose: a route absent here is
@@ -101,9 +120,21 @@ import {
  * a route gains a zod schema; the generated document then changes and
  * `npm run openapi:generate` must be re-run.
  */
+export interface RouteOperationParameter {
+  name: string;
+  in: 'query' | 'header';
+  required: boolean;
+  description?: string;
+  schema: Record<string, unknown>;
+}
+
 export interface RouteSchemas {
   request?: z.ZodType;
   response?: z.ZodType;
+  /** Media types keying `requestBody.content`; defaults to JSON. */
+  requestContentTypes?: readonly string[];
+  /** Query/header parameters beyond the path parameters the generator adds. */
+  parameters?: readonly RouteOperationParameter[];
 }
 
 export const SCHEMA_MAP: Record<string, RouteSchemas> = {
@@ -133,6 +164,31 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   'POST /v2/media/uploads/:id/complete': {
     request: CompleteDirectUploadRequestSchema,
     response: MediaUploadResponseSchema,
+  },
+  // Presign (`POST /v2/media/uploads/:id/parts/presign`) takes no body: it
+  // re-issues the session's part targets, whose session schema is already
+  // documented on the create route above.
+  'PUT /v2/media/uploads/:id/parts/:partNumber': {
+    request: DirectUploadPartBodySchema,
+    requestContentTypes: ['application/octet-stream'],
+    response: DirectUploadPartResponseSchema,
+    parameters: [
+      {
+        name: 'Content-Length',
+        in: 'header',
+        required: true,
+        description: 'Exact part size from the part target',
+        schema: { type: 'integer', minimum: 1 },
+      },
+      {
+        name: 'x-amz-checksum-sha256',
+        in: 'header',
+        required: true,
+        description:
+          'Base64-encoded part SHA-256, exactly as given in the part target headers',
+        schema: { type: 'string' },
+      },
+    ],
   },
   'POST /v2/auth/recovery-codes': {
     request: RecoveryCodesRequestSchema,
@@ -225,7 +281,13 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   'GET /v2/imports': { response: ImportManifestListResponseSchema },
   'GET /v2/imports/:id': { response: ImportManifestDetailResponseSchema },
   'DELETE /v2/imports/:id': { response: ImportManifestDetailResponseSchema },
-  'POST /v2/imports/preview': { response: ImportManifestDetailResponseSchema },
+  'POST /v2/imports/preview': {
+    request: ImportPreviewRequestSchema,
+    requestContentTypes: ['multipart/form-data'],
+    response: ImportManifestDetailResponseSchema,
+  },
+  // Commit (`POST /v2/imports/:id/commit`) takes no body: it acts on the
+  // previewed manifest id only, and answers the detail schema above.
   'POST /v2/community/export': {
     request: CreateCommunityExportRequestSchema,
     response: CreateCommunityExportResponseSchema,
@@ -267,5 +329,91 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   },
   'GET /v2/admin/audit-entries': {
     response: AdminAuditEntryListResponseSchema,
+  },
+  'POST /v2/users': {
+    request: CreateManagedUserRequestSchema,
+    response: ManagedUserResponseSchema,
+  },
+  'PATCH /v2/users/:id': {
+    request: PatchManagedUserRequestSchema,
+    response: ManagedUserResponseSchema,
+  },
+  // Password reset answers 204 with no content (see generate.ts).
+  'POST /v2/users/:id/password-reset': {
+    request: AdminPasswordResetRequestSchema,
+  },
+  // Login-code issue takes no body: the code is server-side entropy.
+  'POST /v2/users/:id/login-codes': {
+    response: AdminLoginCodeResponseSchema,
+  },
+  'POST /v2/attachments': {
+    request: CreateAttachmentRequestSchema,
+    response: AttachmentResponseSchema,
+  },
+  'PATCH /v2/attachments/reorder': {
+    request: ReorderAttachmentsRequestSchema,
+    response: AttachmentListResponseSchema,
+  },
+  // Raw-body upload: `Content-Type` is the declared media type the service
+  // sniffs against, so the content types are the supported types themselves.
+  'POST /v2/media': {
+    request: MediaRawBodySchema,
+    requestContentTypes: Object.keys(MEDIA_MIME_RULES),
+    // No response mapping here: MediaUploadResponseSchema is already
+    // documented inline on the direct-upload complete route (S3 owns the
+    // remaining success-response schemas).
+    parameters: [
+      {
+        name: 'filename',
+        in: 'query',
+        required: true,
+        description:
+          'Original filename; its extension must match the declared Content-Type',
+        schema: { type: 'string', minLength: 1 },
+      },
+      {
+        name: 'role',
+        in: 'query',
+        required: false,
+        description:
+          "Only 'user_photo' may bind on this route; other roles use POST /v2/attachments",
+        schema: { type: 'string' },
+      },
+      {
+        name: 'ownerType',
+        in: 'query',
+        required: false,
+        description: "Only 'user' (together with role=user_photo)",
+        schema: { type: 'string' },
+      },
+      {
+        name: 'ownerId',
+        in: 'query',
+        required: false,
+        schema: { type: 'string', pattern: '^[0-9]+$' },
+      },
+      {
+        name: 'metadata',
+        in: 'query',
+        required: false,
+        description: 'JSON string of file metadata',
+        schema: { type: 'string', maxLength: MAX_METADATA_JSON_LENGTH },
+      },
+      {
+        name: 'x-content-sha256',
+        in: 'header',
+        required: true,
+        description: '64-character hex SHA-256 of the raw body bytes',
+        schema: { type: 'string', pattern: '^[0-9a-fA-F]{64}$' },
+      },
+      {
+        name: 'Content-Length',
+        in: 'header',
+        required: false,
+        description:
+          'Required on Workers (411 without it); on Node the streamed length is checked instead',
+        schema: { type: 'integer', minimum: 0 },
+      },
+    ],
   },
 };

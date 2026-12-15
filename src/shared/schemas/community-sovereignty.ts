@@ -7,7 +7,7 @@
  */
 
 import { z } from 'zod';
-import { isDerivedKeyOrBcryptHash } from '../auth-policy.js';
+import { DerivedKeyWireSchema } from './auth.js';
 import { MAX_DATABASE_ID } from '../types/public.js';
 import {
   ARCHIVE_CUSTODY_STATUSES,
@@ -19,9 +19,7 @@ import {
 } from '../sovereignty-policy.js';
 import { V2_COMMUNITY_ROLES } from '../authorization/sovereignty-policy.js';
 
-export const StepUpDerivedKeySchema = z
-  .string()
-  .refine(isDerivedKeyOrBcryptHash, { message: 'Invalid derived key' });
+export const StepUpDerivedKeySchema = DerivedKeyWireSchema;
 
 export const SovereigntyCommunitySlugLocatorSchema = z
   .string()

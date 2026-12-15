@@ -22,6 +22,7 @@
  */
 
 import { ZodError, ZodIssue } from 'zod';
+import { loadEnvFile } from './env-file.js';
 import { EnvironmentSchemas, EnvironmentSchema } from './schema.js';
 import type { AppConfig, Environment } from './types.js';
 
@@ -36,6 +37,7 @@ export function isDevelopmentEnvironment(): boolean {
 }
 
 let configInstance: AppConfig | null = null;
+let hasWarnedDotenvLoadFailure = false;
 
 function detectEnvironment(): Environment {
   const result = parseEnvironment();
@@ -50,19 +52,34 @@ function detectEnvironment(): Environment {
  * dotenv and node:fs are loaded this way (at call time, with no import
  * statement) so a static import cannot pull the Node-only dotenv package
  * (fs/path/os) into the Cloudflare Workers bundle built from src/worker.ts.
+ *
+ * A runtime counts as Node only when `process.versions.node` is present.
+ * That guard alone is not sufficient under `nodejs_compat`: workerd (v1)
+ * reports a Node version and exposes `getBuiltinModule`, yet
+ * `createRequire(import.meta.url)` throws there; the catch below turns
+ * that into the same no-op instead of a failed `require('dotenv')`.
  */
 function getNodeRequire(): NodeJS.Require | null {
   if (
     typeof process === 'undefined' ||
+    typeof process.versions?.node !== 'string' ||
+    process.versions.node === '' ||
     typeof process.getBuiltinModule !== 'function'
   ) {
     return null;
   }
-  const moduleBuiltin = process.getBuiltinModule('module');
-  if (!moduleBuiltin || typeof moduleBuiltin.createRequire !== 'function') {
+  try {
+    const moduleBuiltin = process.getBuiltinModule('module');
+    if (!moduleBuiltin || typeof moduleBuiltin.createRequire !== 'function') {
+      return null;
+    }
+    return moduleBuiltin.createRequire(import.meta.url);
+  } catch {
+    // workerd with nodejs_compat reports a Node version and exposes
+    // createRequire, but createRequire(import.meta.url) throws there
+    // (ERR_INVALID_ARG_VALUE): that is the no-op path, not an error.
     return null;
   }
-  return moduleBuiltin.createRequire(import.meta.url);
 }
 
 /**
@@ -73,22 +90,14 @@ function getNodeRequire(): NodeJS.Require | null {
  * 2. Environment-specific .env.{environment} fills missing values
  * 3. Base .env fills any remaining missing values
  *
- * This loader is a no-op outside Node (e.g. Cloudflare Workers): there is
- * no filesystem to read and process.env is left untouched.
- *
- * Files are read and parsed directly instead of calling
- * `dotenv.config()` / `dotenv.configDotenv()`: those entry points read
- * their options from `DOTENV_*` variables in the environment — including
- * values an earlier file injected into `process.env` — so pinning options
- * on the call cannot fully isolate them (e.g. dotenv 17.2.2 re-reads
- * `DOTENV_CONFIG_DEBUG` / `DOTENV_CONFIG_QUIET` from the target env after
- * populating it). `dotenv.parse()` is pure by contrast: verified in
- * dotenv 17.2.2 (`lib/main.js`) and 18.0.10 (`dist/index.cjs`) it reads
- * nothing from `process.env`; 18's optional `fast` parse option is taken
- * only from an explicit argument, omitted here so the default parser
- * always runs. `DOTENV_*` keys found in a file are never copied into
- * `process.env`, so they cannot steer loading. A missing file (`ENOENT`)
- * is skipped; any other read error is thrown.
+ * This loader is a no-op outside Node (e.g. Cloudflare Workers) and when
+ * the dotenv package is missing: there is no filesystem to read (or no
+ * parser) and process.env is left untouched. A dotenv package that is
+ * present but fails to load for another reason (e.g. a broken install in
+ * development) warns once per process and then behaves the same way, so
+ * the failure is visible without crashing configuration. Files are read
+ * and parsed by `loadEnvFile` (`./env-file.ts`), which never lets
+ * `DOTENV_*` shell variables steer what loads.
  *
  * @param {Environment} environment - The target environment
  * @param {boolean} skipEnvFiles - Skip .env loading (useful for testing)
@@ -106,29 +115,48 @@ function loadEnvironmentFile(
   if (!nodeRequire) {
     return;
   }
-  const dotenv = nodeRequire('dotenv') as typeof import('dotenv');
-  const fs = nodeRequire('node:fs') as typeof import('node:fs');
+  let dotenv: typeof import('dotenv');
+  let fs: typeof import('node:fs');
+  try {
+    dotenv = nodeRequire('dotenv') as typeof import('dotenv');
+    fs = nodeRequire('node:fs') as typeof import('node:fs');
+  } catch (error) {
+    // A missing dotenv package is the documented no-op: leave
+    // process.env untouched and let configuration fall back to it. Any
+    // other failure while loading a present package is a broken install
+    // in development or an exotic runtime: warn once, then no-op.
+    const code = (error as { code?: unknown })?.code;
+    if (code !== 'MODULE_NOT_FOUND' && code !== 'ERR_MODULE_NOT_FOUND') {
+      if (!hasWarnedDotenvLoadFailure) {
+        hasWarnedDotenvLoadFailure = true;
+        // Never interpolate `error.message`: load failures can carry
+        // local filesystem paths. A well-formed error code is safe to
+        // log and is enough to diagnose a broken install.
+        const safeCode =
+          typeof code === 'string' && /^[A-Za-z0-9_.-]+$/.test(code)
+            ? code
+            : null;
+        // Generic wording: this try block loads both dotenv and
+        // node:fs, so either failure lands here.
+        // eslint-disable-next-line no-console -- operator channel; content-free
+        console.warn(
+          safeCode
+            ? `env file loader could not be loaded (${safeCode}); continuing without .env files`
+            : 'env file loader could not be loaded; continuing without .env files'
+        );
+      }
+    }
+    return;
+  }
 
   // Explicit process.env values must win over dotenv files so CI/runtime
   // configuration cannot be silently replaced by local development defaults:
-  // a key is set only when still undefined, so the runtime wins first,
-  // then .env.{environment}, then .env.
+  // loadEnvFile sets a key only when still undefined, so the runtime wins
+  // first, then .env.{environment}, then .env.
   const runtimeEnvironment = process.env.NODE_ENV;
   try {
     for (const envFile of [`.env.${environment}`, '.env']) {
-      let content: string;
-      try {
-        content = fs.readFileSync(envFile, 'utf8');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
-        throw error;
-      }
-      const parsed = dotenv.parse(content);
-      for (const [key, value] of Object.entries(parsed)) {
-        // dotenv control keys from a file never reach process.env.
-        if (key.startsWith('DOTENV_')) continue;
-        if (process.env[key] === undefined) process.env[key] = value;
-      }
+      loadEnvFile(envFile, fs.readFileSync, dotenv.parse, process.env);
     }
   } finally {
     // Runtime mode is an operator opt-in. Files may fill configuration

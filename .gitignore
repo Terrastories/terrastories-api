@@ -146,6 +146,9 @@ sqlite::memory:
 .worktrees/
 .claude/work-sessions/
 
+# Leftover dotenv-hardening probe dirs (a hard-killed test run cannot clean up)
+.dotenv-setup-probe-*/
+
 # Temporary test and debug files
 test_*.js
 test_*.ts

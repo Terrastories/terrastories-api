@@ -6,10 +6,8 @@
  * tokens (those travel strictly via the HttpOnly `ts_session` cookie).
  */
 import { z } from 'zod';
-import {
-  RECOVERY_CODE_COUNT,
-  isDerivedKeyOrBcryptHash,
-} from '../auth-policy.js';
+import { RECOVERY_CODE_COUNT } from '../auth-policy.js';
+import { DerivedKeyWireSchema } from './auth.js';
 import { VerifierMaterialSchema } from './users-admin.js';
 
 /**
@@ -21,10 +19,7 @@ import { VerifierMaterialSchema } from './users-admin.js';
  */
 export const RecoveryCodesRequestSchema = z
   .object({
-    currentDerivedKey: z
-      .string()
-      .refine(isDerivedKeyOrBcryptHash, { message: 'Invalid derived key' })
-      .optional(),
+    currentDerivedKey: DerivedKeyWireSchema.optional(),
   })
   .strict();
 

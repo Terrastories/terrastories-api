@@ -11995,6 +11995,283 @@ export async function createFixture(
         ],
       },
       {
+        // Authority changes on every backend (#137 S6, SPEC-V2 §6.8, §7):
+        // demote the self-service editor to viewer, deactivate that account,
+        // and move it to another community. Each change must revoke the live
+        // session (401 on the old cookie) and a fresh login must carry the
+        // new authority; a tampered copy of the live cookie is also 401
+        // while the original still works. This journey runs after
+        // user_disable (and the user-management lists), the last journeys
+        // that need the editor in its original role and community, and no
+        // later journey reads this account. A community move has no Hono
+        // user-management route (communityId is not a PATCH field), so its
+        // step updates users.community_id through the fixture's own db
+        // handle — the same handle on SQLite, PostgreSQL and D1 — which
+        // fires the identical users_revoke_sessions trigger on each backend.
+        persona: 'authority_change',
+        steps: [
+          {
+            name: 'editor logs in before the authority changes',
+            method: 'POST',
+            path: '/v2/auth/login',
+            expected: 200,
+            headers: {
+              'x-forwarded-for': '203.0.113.186',
+              'cf-connecting-ip': '203.0.113.186',
+            },
+            body: loginBody(selfServiceCredentials.editor.email),
+            check: ssOwn('editor'),
+          },
+          {
+            name: 'editor session is live before the authority changes',
+            method: 'GET',
+            path: '/v2/auth/me',
+            expected: 200,
+            saveCookieAs: 'qaAuthorityEditorCookie',
+            check: ssMe('editor'),
+          },
+          {
+            name: 'tampered editor cookie is refused',
+            method: 'GET',
+            path: '/v2/auth/me',
+            expected: 401,
+            useSavedCookie: 'qaAuthorityEditorCookie',
+            transformSavedCookie: (cookie) =>
+              // Keep the token well-formed (lowercase hex) so the saved-session lookup, not the format check, refuses it.
+              cookie.replace(/.$/, (last) => (last === '0' ? '1' : '0')),
+          },
+          {
+            name: 'untampered editor cookie still works after the tamper attempt',
+            method: 'GET',
+            path: '/v2/auth/me',
+            expected: 200,
+            useSavedCookie: 'qaAuthorityEditorCookie',
+            check: ssMe('editor'),
+          },
+          {
+            name: 'admin logs in to change the editor authority',
+            method: 'POST',
+            path: '/v2/auth/login',
+            expected: 200,
+            headers: {
+              cookie: 'ts_session=',
+              'x-forwarded-for': '203.0.113.187',
+              'cf-connecting-ip': '203.0.113.187',
+            },
+            body: loginBody(selfServiceCredentials.admin.email),
+            check: ssOwn('admin'),
+          },
+          {
+            name: 'admin reads the editor before demoting it',
+            method: 'GET',
+            path: `/v2/users/${selfServiceIds.editor}`,
+            expected: 200,
+            saveCookieAs: 'qaAuthorityAdminCookie',
+            check: (body) => {
+              const data = (body as { data?: Record<string, unknown> })?.data;
+              return (
+                !!data &&
+                data.id === selfServiceIds.editor &&
+                data.role === 'editor' &&
+                data.status === 'active'
+              );
+            },
+          },
+          {
+            name: 'admin demotes the editor to viewer',
+            method: 'PATCH',
+            path: `/v2/users/${selfServiceIds.editor}`,
+            expected: 200,
+            useSavedCookie: 'qaAuthorityAdminCookie',
+            body: { role: 'viewer' },
+            check: (body) => {
+              const data = (body as { data?: Record<string, unknown> })?.data;
+              return (
+                !!data &&
+                data.id === selfServiceIds.editor &&
+                data.role === 'viewer' &&
+                data.status === 'active'
+              );
+            },
+          },
+          {
+            name: 'demoted editor old cookie is revoked',
+            method: 'GET',
+            path: '/v2/auth/me',
+            expected: 401,
+            useSavedCookie: 'qaAuthorityEditorCookie',
+          },
+          {
+            name: 'demoted editor fresh login carries the viewer role',
+            method: 'POST',
+            path: '/v2/auth/login',
+            expected: 200,
+            headers: {
+              cookie: 'ts_session=',
+              'x-forwarded-for': '203.0.113.188',
+              'cf-connecting-ip': '203.0.113.188',
+            },
+            body: loginBody(selfServiceCredentials.editor.email),
+            check: ownUser(
+              selfServiceCredentials.editor.email,
+              'viewer',
+              liveSessionCookie,
+              selfServiceCommunity.id
+            ),
+          },
+          {
+            name: 'demoted viewer session is live in the same community',
+            method: 'GET',
+            path: '/v2/auth/me',
+            expected: 200,
+            saveCookieAs: 'qaAuthorityViewerCookie',
+            check: ownMeUser(
+              selfServiceCredentials.editor.email,
+              'viewer',
+              liveSessionCookie,
+              selfServiceCommunity.id
+            ),
+          },
+          {
+            name: 'admin deactivates the demoted viewer',
+            method: 'PATCH',
+            path: `/v2/users/${selfServiceIds.editor}`,
+            expected: 200,
+            useSavedCookie: 'qaAuthorityAdminCookie',
+            body: { status: 'disabled' },
+            check: (body) => {
+              const data = (body as { data?: Record<string, unknown> })?.data;
+              return (
+                !!data &&
+                data.id === selfServiceIds.editor &&
+                data.role === 'viewer' &&
+                data.status === 'disabled'
+              );
+            },
+          },
+          {
+            name: 'deactivated viewer old cookie is revoked',
+            method: 'GET',
+            path: '/v2/auth/me',
+            expected: 401,
+            useSavedCookie: 'qaAuthorityViewerCookie',
+          },
+          {
+            name: 'deactivated viewer fresh login is refused',
+            method: 'POST',
+            path: '/v2/auth/login',
+            expected: 401,
+            headers: {
+              cookie: 'ts_session=',
+              'x-forwarded-for': '203.0.113.189',
+              'cf-connecting-ip': '203.0.113.189',
+            },
+            body: loginBody(selfServiceCredentials.editor.email),
+            check: invalidCredentials,
+            checkHeaders: hasNoSessionCookie,
+          },
+          {
+            name: 'admin re-enables the demoted viewer',
+            method: 'PATCH',
+            path: `/v2/users/${selfServiceIds.editor}`,
+            expected: 200,
+            useSavedCookie: 'qaAuthorityAdminCookie',
+            body: { status: 'active' },
+            check: (body) => {
+              const data = (body as { data?: Record<string, unknown> })?.data;
+              return (
+                !!data &&
+                data.id === selfServiceIds.editor &&
+                data.role === 'viewer' &&
+                data.status === 'active'
+              );
+            },
+          },
+          {
+            name: 'pre-disable viewer cookie stays revoked after re-enable',
+            method: 'GET',
+            path: '/v2/auth/me',
+            expected: 401,
+            useSavedCookie: 'qaAuthorityViewerCookie',
+          },
+          {
+            name: 're-enabled viewer fresh login works as viewer',
+            method: 'POST',
+            path: '/v2/auth/login',
+            expected: 200,
+            headers: {
+              cookie: 'ts_session=',
+              'x-forwarded-for': '203.0.113.190',
+              'cf-connecting-ip': '203.0.113.190',
+            },
+            body: loginBody(selfServiceCredentials.editor.email),
+            check: ownUser(
+              selfServiceCredentials.editor.email,
+              'viewer',
+              liveSessionCookie,
+              selfServiceCommunity.id
+            ),
+          },
+          {
+            name: 're-enabled viewer session is live before the move',
+            method: 'GET',
+            path: '/v2/auth/me',
+            expected: 200,
+            saveCookieAs: 'qaAuthorityPreMoveCookie',
+            check: ownMeUser(
+              selfServiceCredentials.editor.email,
+              'viewer',
+              liveSessionCookie,
+              selfServiceCommunity.id
+            ),
+          },
+          {
+            name: 'moved viewer old cookie is revoked after the community change',
+            method: 'GET',
+            path: '/v2/auth/me',
+            expected: 401,
+            useSavedCookie: 'qaAuthorityPreMoveCookie',
+            prepare: async () => {
+              await db
+                .update(users)
+                .set({ communityId: userCommunity.id })
+                .where(eq(users.id, selfServiceIds.editor));
+            },
+          },
+          {
+            name: 'moved viewer fresh login carries the new community',
+            method: 'POST',
+            path: '/v2/auth/login',
+            expected: 200,
+            headers: {
+              cookie: 'ts_session=',
+              'x-forwarded-for': '203.0.113.191',
+              'cf-connecting-ip': '203.0.113.191',
+            },
+            body: loginBody(selfServiceCredentials.editor.email),
+            check: ownUser(
+              selfServiceCredentials.editor.email,
+              'viewer',
+              liveSessionCookie,
+              userCommunity.id
+            ),
+          },
+          {
+            name: 'moved viewer session is live in the new community',
+            method: 'GET',
+            path: '/v2/auth/me',
+            expected: 200,
+            check: ownMeUser(
+              selfServiceCredentials.editor.email,
+              'viewer',
+              liveSessionCookie,
+              userCommunity.id
+            ),
+          },
+          ssLogout,
+        ],
+      },
+      {
         // Slice 14 system administration lifecycle (#188, SPEC-V2 §6.2, §6.8, §7):
         // super_admin lists operational communities, provisions empty hosted
         // community, issues & reissues ClaimToken, verifies claim_pending and

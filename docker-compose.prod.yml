@@ -76,6 +76,10 @@ services:
       retries: 3
       start_period: 30s
     restart: unless-stopped
+    # Past the app's 10s SIGTERM drain deadline (src/hono-server.ts), so
+    # `docker compose stop` cannot SIGKILL a draining request at the
+    # Docker-default 10s grace (docs/OPERATIONS-GOVERNANCE.md #142).
+    stop_grace_period: 20s
     # Apply the PostgreSQL migration history (fails closed without its journal),
     # then start the V2 Hono server. Legacy Fastify (dist/server.js) is not started.
     command:

@@ -50,19 +50,30 @@ function detectEnvironment(): Environment {
  * dotenv and node:fs are loaded this way (at call time, with no import
  * statement) so a static import cannot pull the Node-only dotenv package
  * (fs/path/os) into the Cloudflare Workers bundle built from src/worker.ts.
+ *
+ * A runtime counts as Node only when `process.versions.node` is present:
+ * with `nodejs_compat` enabled, workerd can expose `getBuiltinModule` and
+ * `createRequire` without being Node, and that must still be the no-op
+ * path rather than a failed `require('dotenv')`.
  */
 function getNodeRequire(): NodeJS.Require | null {
   if (
     typeof process === 'undefined' ||
+    typeof process.versions?.node !== 'string' ||
+    process.versions.node === '' ||
     typeof process.getBuiltinModule !== 'function'
   ) {
     return null;
   }
-  const moduleBuiltin = process.getBuiltinModule('module');
-  if (!moduleBuiltin || typeof moduleBuiltin.createRequire !== 'function') {
+  try {
+    const moduleBuiltin = process.getBuiltinModule('module');
+    if (!moduleBuiltin || typeof moduleBuiltin.createRequire !== 'function') {
+      return null;
+    }
+    return moduleBuiltin.createRequire(import.meta.url);
+  } catch {
     return null;
   }
-  return moduleBuiltin.createRequire(import.meta.url);
 }
 
 /**
@@ -73,8 +84,9 @@ function getNodeRequire(): NodeJS.Require | null {
  * 2. Environment-specific .env.{environment} fills missing values
  * 3. Base .env fills any remaining missing values
  *
- * This loader is a no-op outside Node (e.g. Cloudflare Workers): there is
- * no filesystem to read and process.env is left untouched.
+ * This loader is a no-op outside Node (e.g. Cloudflare Workers) and when
+ * the dotenv package cannot be loaded: there is no filesystem to read (or
+ * no parser) and process.env is left untouched.
  *
  * Files are read and parsed directly instead of calling
  * `dotenv.config()` / `dotenv.configDotenv()`: those entry points read
@@ -106,8 +118,17 @@ function loadEnvironmentFile(
   if (!nodeRequire) {
     return;
   }
-  const dotenv = nodeRequire('dotenv') as typeof import('dotenv');
-  const fs = nodeRequire('node:fs') as typeof import('node:fs');
+  let dotenv: typeof import('dotenv');
+  let fs: typeof import('node:fs');
+  try {
+    dotenv = nodeRequire('dotenv') as typeof import('dotenv');
+    fs = nodeRequire('node:fs') as typeof import('node:fs');
+  } catch {
+    // A missing dotenv package (or a runtime that has createRequire but
+    // cannot load Node modules) is the documented no-op: leave
+    // process.env untouched and let configuration fall back to it.
+    return;
+  }
 
   // Explicit process.env values must win over dotenv files so CI/runtime
   // configuration cannot be silently replaced by local development defaults:

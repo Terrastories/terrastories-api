@@ -3804,11 +3804,16 @@ function rlsEnabled(
 //
 // D27. POSTGRESQL `jsonb` REORDERS AND DEDUPLICATES OBJECT KEYS; SQLITE
 //     `text({ mode: 'json' })` KEEPS THEM AS WRITTEN (Round 22, §R22.13;
-//     engine-level). This affects the 9 `PgJsonb <=> SQLiteTextJson` columns
-//     whenever an object is read back and re-serialised (e.g. in exports or
-//     hashes): PostgreSQL may emit keys in a different order (and drop
-//     duplicates) while SQLite preserves the written order. Recorded as a
-//     deferral, not fixed in this slice; do not change any matcher or pin.
+//     engine-level). This affects the 11 JSON columns paired with pg
+//     `jsonb` — the 9 `PgJsonb <=> SQLiteTextJson` columns plus the two
+//     `files` columns, which #192 slice 2 first made that pair and the
+//     Greptile P1 review fix then moved to the tolerant
+//     `PgJsonb <=> SQLiteCustomColumn` pair (same `text` DDL, same
+//     written-order preservation) — whenever an object is read back and
+//     re-serialised (e.g. in exports or hashes): PostgreSQL may emit keys
+//     in a different order (and drop duplicates) while SQLite preserves
+//     the written order. Recorded as a deferral, not fixed in this slice;
+//     do not change any matcher or pin.
 //
 // D28. THE DDL-DEFAULT COMPARISON IS A MIRROR, NOT THE TOOL (Round 25, §1 /
 //     R25.1–R25.3). `pgKitDefaultDdl` / `sqliteKitDefaultDdl` re-implement
@@ -5688,6 +5693,19 @@ const THEMES_COORDINATE_COLUMNS = new Set<string>([
   'themes.ne_boundary_long.typeSig',
 ]);
 
+// Exactly the two `files` JSON columns whose pg type is `jsonb` and sqlite
+// type is the tolerant custom `text` type (#192 slice 2 as revised by the
+// Greptile P1 review fix). The pair `PgJsonb <=> SQLiteCustomColumn` is
+// justified ONLY here: the custom type's DDL is plain `text` (drizzle-kit
+// generate emits no SQLite migration), but its driver mapping returns
+// non-JSON legacy text as the raw string instead of throwing inside the
+// mapping like `text({ mode: 'json' })` did. An EXACT set — a NEW column
+// adopting the pair FAILS the gate.
+const FILES_TOLERANT_JSON_COLUMNS = new Set<string>([
+  'files.metadata.typeSig',
+  'files.cultural_restrictions.typeSig',
+]);
+
 // ---------------------------------------------------------------------------
 // TOTAL type-pair MEMBERSHIP pin (one entry per real column, 302 total)
 // ---------------------------------------------------------------------------
@@ -5715,7 +5733,13 @@ const THEMES_COORDINATE_COLUMNS = new Set<string>([
 // around `<=>`); the column part is the SQL column name (the same identity the
 // drift key uses), NOT the JS property name. Covers ALL 302 columns — the eight
 // allowed pairs AND the three unlisted column-conditional pairs — so it is
-// total.
+// total. (#192 slice 2 moved files.metadata and files.cultural_restrictions
+// from the unlisted `PgJsonb <=> SQLiteText` pair to the allowed
+// `PgJsonb <=> SQLiteTextJson` one; the Greptile P1 review fix then moved
+// the same two columns from `SQLiteTextJson` to the unlisted
+// `PgJsonb <=> SQLiteCustomColumn` pair — a tolerant custom `text` type
+// with identical DDL whose driver mapping cannot throw on non-JSON legacy
+// text. Both moves were reviewable edits here, no other column moved.)
 //
 // WIDTH CONTRACT (the truth this pin freezes per column):
 //   - PostgreSQL `integer` is INT32 (max 2,147,483,647); PostgreSQL `bigint` is
@@ -5859,6 +5883,8 @@ const EXPECTED_TYPE_PAIR_MEMBERSHIP: string[] = [
   'PgInteger <=> SQLiteInteger|storySpeakers.story_id',
   'PgInteger <=> SQLiteInteger|users.community_id',
   'PgInteger <=> SQLiteInteger|users.sign_in_count',
+  'PgJsonb <=> SQLiteCustomColumn|files.cultural_restrictions',
+  'PgJsonb <=> SQLiteCustomColumn|files.metadata',
   'PgJsonb <=> SQLiteTextJson|auditEntries.resource_ids',
   'PgJsonb <=> SQLiteTextJson|importManifests.mappings',
   'PgJsonb <=> SQLiteTextJson|importManifests.normalized_rows',
@@ -5868,8 +5894,6 @@ const EXPECTED_TYPE_PAIR_MEMBERSHIP: string[] = [
   'PgJsonb <=> SQLiteTextJson|places.media_urls',
   'PgJsonb <=> SQLiteTextJson|stories.media_urls',
   'PgJsonb <=> SQLiteTextJson|stories.tags',
-  'PgJsonb <=> SQLiteText|files.cultural_restrictions',
-  'PgJsonb <=> SQLiteText|files.metadata',
   'PgNumericNumber:numeric(10,6) <=> SQLiteReal|themes.center_lat',
   'PgNumericNumber:numeric(10,6) <=> SQLiteReal|themes.center_long',
   'PgNumericNumber:numeric(10,6) <=> SQLiteReal|themes.ne_boundary_lat',
@@ -6363,13 +6387,15 @@ function diffDefaultGenerators(
 // longer occurs -> FAIL (the list can only shrink). Enumerated explicitly:
 // never a prefix or pattern. Derived from the runtime inventory (302 columns).
 //
-// COLUMN-CONDITIONAL pairs are deliberately NOT here. Two pairs are justified
+// COLUMN-CONDITIONAL pairs are deliberately NOT here. Three pairs are justified
 // ONLY for specific columns and live as exact-key KNOWN_DIFFERENCES entries
 // instead (so a NEW column adopting them FAILS the gate):
 //   - `PgUUID <=> SQLiteText` — only the five UUID columns.
 //   - `PgNumericNumber:numeric(10,6) <=> SQLiteReal` — only the six themes
 //     coordinate columns (ThemesRepository.roundCoordinate() rounds every write
 //     to 6 decimals; PlacesRepository has no such helper).
+//   - `PgJsonb <=> SQLiteCustomColumn` — only the two `files` JSON columns
+//     (tolerant custom `text` type; see `files.tolerant-json.typeSig`).
 const ALLOWED_TYPE_SIGNATURE_PAIRS = new Set<string>([
   'PgBigInt53 <=> SQLiteInteger',
   'PgBoolean <=> SQLiteBoolean',
@@ -6382,9 +6408,14 @@ const ALLOWED_TYPE_SIGNATURE_PAIRS = new Set<string>([
 ]);
 
 // The type-signature pairs that occur today and are NOT in the allowed list —
-// i.e. the known, deliberately-unlisted drift (the `files.*` jsonb-vs-text
-// columns). Derived from the comparator: the pairs of the real drifts whose
-// surface is `typeSig` and whose pair is absent from the allowed list.
+// i.e. the known, deliberately-unlisted drift. Derived from the comparator:
+// the pairs of the real drifts whose surface is `typeSig` and whose pair is
+// absent from the allowed list. (`PgJsonb <=> SQLiteText`, the two `files.*`
+// columns, left this set in #192 slice 2 when the columns became
+// `text({ mode: 'json' })`; the Greptile P1 review fix then moved them to
+// the tolerant custom type, so they are drift again under the new pair
+// `PgJsonb <=> SQLiteCustomColumn`, covered by the exact-key
+// `files.tolerant-json.typeSig` entry below.)
 function observedUnlistedTypeSigPairs(): string[] {
   const out = new Set<string>();
   for (const d of collectRealDrifts()) {
@@ -6400,23 +6431,20 @@ function observedUnlistedTypeSigPairs(): string[] {
 
 const KNOWN_DIFFERENCES: KnownDifference[] = [
   {
-    id: 'files.metadata.typeSig',
+    id: 'files.tolerant-json.typeSig',
     reason:
-      'Option B (decided 2026-12-02): make the SQLite column sqliteText({ mode: "json" }), stop the V1 pre-encode in src/services/file.service.ts:199-201, and run a one-off PostgreSQL jsonb normalisation. V1 pre-encodes on BOTH dialects, so PostgreSQL stores a jsonb STRING today; mode:"json" changes NO DDL. Until that lands the drift remains: pg jsonb vs sqlite text — but the APP-VISIBLE VALUE IS THE SAME on both sides (a JSON STRING, because V1 pre-encodes before the dialect-specific storage step; the repository decodes it back at src/repositories/file.repository.ts:243-249). The difference is the COLUMN TYPE and the storage encoding, not the value the app receives. Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText); the matcher values are unchanged.',
+      "COLUMN-conditional pair PgJsonb <=> SQLiteCustomColumn, justified ONLY for the two `files` JSON columns listed in `keys`. #192 slice 2 first made them the allowed `PgJsonb <=> SQLiteTextJson` pair, but `text({ mode: 'json' })` JSON.parses inside Drizzle's driver mapping, so any SQLite/D1 read of a row whose legacy text is not valid JSON threw before application code could tolerate it (Greptile P1 on the #192 review; community exports included). The SQLite columns are now a tolerant custom `text` type (src/db/schema/files.ts): identical `text` DDL — drizzle-kit generate still emits no SQLite migration — whose `fromDriver` returns the raw string on parse failure. An EXACT key set (not a `PgJsonb <=> SQLiteCustomColumn` global allowlist entry): a NEW column adopting this pair is UNMATCHED and FAILS the gate. The value regex pins the direction (pg=PgJsonb sqlite=SQLiteCustomColumn).",
     issue: '#192',
+    keys: FILES_TOLERANT_JSON_COLUMNS,
     match: (d) =>
-      d.key === 'files.metadata.typeSig' &&
-      /pg=PgJsonb sqlite=SQLiteText$/.test(d.line),
+      FILES_TOLERANT_JSON_COLUMNS.has(d.key) &&
+      /pg=PgJsonb sqlite=SQLiteCustomColumn$/.test(d.line),
   },
-  {
-    id: 'files.cultural_restrictions.typeSig',
-    reason:
-      'Same Option B decision and shape as files.metadata: pg jsonb vs sqlite text until the SQLite column becomes sqliteText({ mode: "json" }) and the one-off PostgreSQL jsonb normalisation runs. mode:"json" changes no DDL. As with files.metadata, V1 pre-encodes on BOTH dialects, so the app-visible value is a JSON STRING on both sides; the difference is the column type and the storage encoding. Pinned to the exact signature pair (pg=PgJsonb sqlite=SQLiteText); the matcher values are unchanged.',
-    issue: '#192',
-    match: (d) =>
-      d.key === 'files.cultural_restrictions.typeSig' &&
-      /pg=PgJsonb sqlite=SQLiteText$/.test(d.line),
-  },
+  // `files.metadata.typeSig` and `files.cultural_restrictions.typeSig`
+  // were previously retired by #192 slice 2 (allowed `PgJsonb <=>
+  // SQLiteTextJson` pair) and are now covered by
+  // `files.tolerant-json.typeSig` above. The list is shrink-only, so a
+  // fixed drift's entry is removed, never kept.
   {
     id: 'files.created_at.default',
     reason:
@@ -6669,7 +6697,7 @@ describe('schema dialect parity (#192)', () => {
     // globally allowed. Every unlisted pair must be FULLY covered by an
     // exact-key KNOWN_DIFFERENCES entry (asserted below).
     const EXPECTED_UNLISTED = [
-      'PgJsonb <=> SQLiteText',
+      'PgJsonb <=> SQLiteCustomColumn',
       'PgNumericNumber:numeric(10,6) <=> SQLiteReal',
       'PgUUID <=> SQLiteText',
     ];
@@ -6839,8 +6867,12 @@ describe('schema dialect parity (#192)', () => {
     // Fail with the full deterministic report.
     if (unmatched.length || staleAll.length) throw new Error(report);
     // Pin the counts the brief requires (41 schema + 1 registry, 0/0). The 41 =
-    // the previous 30 + the 5 UUID + 6 themes typeSig drifts now reported and
-    // allowlisted by their exact-key entries.
+    // the 39 these lines held after #192 slice 2 retired the two `files.*`
+    // jsonb-vs-text typeSig drifts PLUS the same two drifts back under the
+    // tolerant custom pair (`PgJsonb <=> SQLiteCustomColumn`, exact-key entry
+    // `files.tolerant-json.typeSig`): the custom type changes this gate's
+    // typeSig rendering while its DDL stays plain `text` (drizzle-kit
+    // generate emits no SQLite migration).
     expect({
       schemaLines,
       registryLines,
@@ -6856,7 +6888,7 @@ describe('schema dialect parity (#192)', () => {
 
   it('every unlisted typeSig pair is FULLY covered by an exact-key entry (key membership checked)', () => {
     // A pair that is unlisted AND not fully covered is a FAILURE — that is the
-    // whole point of moving the two column-conditional pairs out of the global
+    // whole point of moving the column-conditional pairs out of the global
     // allowlist. For each unlisted pair, EVERY drift carrying that pair must be
     // matched by a KNOWN_DIFFERENCES entry.
     //
@@ -8060,7 +8092,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     for (const key of THEMES_INDEX_KEYS) {
       expect(stale).toContain(`themes.indexes::${key}`);
     }
-    expect(stale).toContain('files.metadata.typeSig');
+    expect(stale).toContain('files.created_at.default');
     // The 21 timestamp keys are each named too.
     for (const key of TIMESTAMP_DEFAULT_KEYS) {
       expect(stale).toContain(`timestamp.default.sql-vs-app::${key}`);

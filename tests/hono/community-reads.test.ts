@@ -225,7 +225,7 @@ beforeAll(async () => {
   await createFile('privStaticMap', ids.priv);
   await createFile('privStoryMedia', ids.priv);
   await createFile('privRestrictedMedia', ids.priv, {
-    culturalRestrictions: JSON.stringify({ restricted: true }),
+    culturalRestrictions: { accessLevel: 'family' },
   });
   await createFile('privPlacePhoto', ids.priv);
   await createFile('privPlaceAudio', ids.priv, { mimeType: 'audio/mpeg' });

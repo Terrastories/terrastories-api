@@ -314,6 +314,46 @@ export function activeUnrestrictedFileCondition(
 }
 
 /**
+ * SQL-level presence of a stored `cultural_restrictions` value, for gates
+ * that must tell a stored JSON `null` from SQL NULL (#192 review).
+ *
+ * Both JSON columns decode a stored JSON null to the JS value `null` —
+ * SQLite/D1 text `'null'` through the JSON-mode column, a PostgreSQL
+ * jsonb `null` likewise — which is indistinguishable in JS from SQL NULL.
+ * A JS `!== null` check therefore released rows a stored `'null'` was
+ * meant to hold, while the SQL `isNull()` gates above still held them.
+ * Selecting this CASE alongside the decoded column preserves the
+ * distinction: it is 1 exactly when the column is not SQL NULL, on every
+ * backend (SQLite/D1 and PostgreSQL both return the integer 1/0 here).
+ */
+export function culturalRestrictionsPresence(
+  files: DialectTables['files']
+): SQL<number> {
+  return sql`case when ${files.culturalRestrictions} is not null then 1 else 0 end`;
+}
+
+/**
+ * Whether a row carries a stored cultural-restrictions value: the
+ * SQL-level presence flag when the query selected one, or — for callers
+ * and test doubles that only supply the decoded value — any decoded
+ * value other than null/undefined. SQL NULL (flag 0, decoded null) is the
+ * only unrestricted shape; a stored JSON null (flag 1, decoded null) is
+ * held.
+ */
+export function storedCulturalRestrictionsPresent(
+  presenceFlag: unknown,
+  decodedValue: unknown
+): boolean {
+  return (
+    presenceFlag === true ||
+    presenceFlag === 1 ||
+    presenceFlag === 1n ||
+    presenceFlag === '1' ||
+    (decodedValue !== null && decodedValue !== undefined)
+  );
+}
+
+/**
  * Role-parameterised place predicate matching SPEC-V2 §6.4a + #162:
  * - When `story-less === 'visible'` (`own-editor`, `own-admin`): every
  *   same-community unrestricted place.

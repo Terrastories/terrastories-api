@@ -19,6 +19,7 @@
 import {
   eq,
   and,
+  getTableColumns,
   like,
   desc,
   asc,
@@ -43,6 +44,55 @@ import {
   type DialectTables,
 } from '../db/dialect.js';
 import type { Database } from '../db/index.js';
+import { parseJsonColumn } from '../shared/utils/canonical-json.js';
+import {
+  culturalRestrictionsPresence,
+  storedCulturalRestrictionsPresent,
+} from './public-visibility.js';
+
+/**
+ * A file row plus whether a cultural-restrictions value is stored at all
+ * (SQL-level), which the decoded column alone cannot say: a stored JSON
+ * null decodes to JS `null`, exactly like SQL NULL. See
+ * `culturalRestrictionsPresence` in public-visibility.ts.
+ */
+export type FileWithRestrictionPresence = File & {
+  hasStoredCulturalRestrictions: boolean;
+};
+
+/**
+ * Defence in depth: the files JSON columns are tolerant custom types whose
+ * driver mapping returns non-JSON text as the raw string (see
+ * src/db/schema/files.ts), so a corrupt stored value no longer throws here
+ * and the tolerant helper decides. If a driver mapping ever does throw a
+ * JSON decode error, that is a corrupt stored restriction, not a database
+ * outage: report it as "no such file" so security gates fail closed exactly
+ * as they do for the PostgreSQL shape migration 0021 leaves stored.
+ */
+function isJsonDecodeError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current && typeof current === 'object' && !seen.has(current)) {
+    seen.add(current);
+    if (current instanceof SyntaxError) return true;
+    const { message, cause, name } = current as {
+      message?: unknown;
+      cause?: unknown;
+      name?: unknown;
+    };
+    if (name === 'SyntaxError') return true;
+    if (
+      typeof message === 'string' &&
+      /not valid JSON|invalid JSON|Failed to parse JSON|JSON\.parse|Unexpected (token|end of JSON input)/i.test(
+        message
+      )
+    ) {
+      return true;
+    }
+    current = cause;
+  }
+  return false;
+}
 
 /**
  * Options for listing files with filtering and pagination
@@ -149,7 +199,10 @@ export class FileRepository {
   /**
    * Find file by ID with community scoping
    */
-  async findById(id: string, communityId?: number): Promise<File | null> {
+  async findById(
+    id: string,
+    communityId?: number
+  ): Promise<FileWithRestrictionPresence | null> {
     const filesTable = this.tables.files;
 
     try {
@@ -161,15 +214,27 @@ export class FileRepository {
       }
 
       const result = await (this.db as any)
-        .select()
+        .select({
+          ...getTableColumns(filesTable),
+          hasStoredCulturalRestrictions:
+            culturalRestrictionsPresence(filesTable),
+        })
         .from(filesTable)
         .where(and(...conditions))
         .limit(1);
 
       const [file] = result;
+      if (!file) return null;
 
-      return (file as File) || null;
+      return {
+        ...(file as File),
+        hasStoredCulturalRestrictions: storedCulturalRestrictionsPresent(
+          file.hasStoredCulturalRestrictions,
+          file.culturalRestrictions
+        ),
+      } as FileWithRestrictionPresence;
     } catch (error) {
+      if (isJsonDecodeError(error)) return null;
       throw new Error(`Failed to find file: ${error}`);
     }
   }
@@ -240,14 +305,18 @@ export class FileRepository {
         isNull(filesTable.culturalRestrictions),
         sql`${filesTable.culturalRestrictions} = ${'{}'}`,
       ];
-      // The existing PostgreSQL adapter stores string inputs as JSONB strings.
-      // Its decoded "{}" value is the same empty metadata parsed by getFile;
-      // accept that historical representation without rewriting stored evidence.
-      if (this.dialect === 'postgresql') {
-        unrestrictedMetadata.push(
-          sql`${filesTable.culturalRestrictions} = ${JSON.stringify('{}')}`
-        );
-      }
+      // A row the V1 file service wrote holds its pre-encoded value on
+      // PostgreSQL as a jsonb STRING whose text is "{}": the same empty
+      // metadata, until migration 0021_files_jsonb_normalise converts it
+      // (and afterwards for anything a still-running V1 writer adds).
+      // On SQLite/D1 the same pre-encoding is the double-encoded text
+      // '"{}"', which getFile likewise decodes to the empty object — the
+      // list gate admits it too, instead of excluding a file getFile serves.
+      // The bound text is therefore the same on both dialects. Stored
+      // evidence is never rewritten by a read.
+      unrestrictedMetadata.push(
+        sql`${filesTable.culturalRestrictions} = ${JSON.stringify('{}')}`
+      );
       conditions.push(or(...unrestrictedMetadata)!);
 
       // Build ORDER BY clause
@@ -579,7 +648,12 @@ export class FileRepository {
 
       for (const filePath of filePaths) {
         const [file] = await (this.db as any)
-          .select()
+          .select({
+            culturalRestrictions: filesTable.culturalRestrictions,
+            hasStoredCulturalRestrictions:
+              culturalRestrictionsPresence(filesTable),
+            uploadedBy: filesTable.uploadedBy,
+          })
           .from(filesTable)
           .where(
             and(
@@ -597,14 +671,38 @@ export class FileRepository {
           };
         }
 
-        // Check cultural restrictions
-        if (file.culturalRestrictions) {
-          const restrictions =
-            typeof file.culturalRestrictions === 'string'
-              ? JSON.parse(file.culturalRestrictions)
-              : file.culturalRestrictions;
+        // Check cultural restrictions. The column is JSON-mode on both
+        // dialects, but a legacy row may still decode to a JSON string;
+        // parseJsonColumn hands back the raw string when its text is not
+        // JSON. An undecodable restriction is unknown metadata: fail closed
+        // through the handler below, never treat it as unrestricted. The
+        // SQL-level presence flag tells a stored JSON null (decoded null,
+        // flag 1) from SQL NULL (decoded null, flag 0); an array is an
+        // object to `typeof` but is not a restrictions object, so it fails
+        // closed here too instead of slipping through the elderOnly check.
+        if (
+          storedCulturalRestrictionsPresent(
+            file.hasStoredCulturalRestrictions,
+            file.culturalRestrictions
+          )
+        ) {
+          const restrictions: unknown = parseJsonColumn(
+            file.culturalRestrictions
+          );
+          if (
+            restrictions === null ||
+            typeof restrictions !== 'object' ||
+            Array.isArray(restrictions)
+          ) {
+            throw new Error(
+              `Undecodable cultural restrictions for media file: ${filePath}`
+            );
+          }
 
-          if (restrictions.elderOnly && userId !== file.uploadedBy) {
+          if (
+            (restrictions as CulturalRestrictions).elderOnly &&
+            userId !== file.uploadedBy
+          ) {
             return {
               valid: false,
               reason: `Insufficient permissions to access elder-only media file: ${filePath}`,
@@ -664,7 +762,10 @@ export class FileRepository {
   /**
    * Find file by path
    */
-  async findByPath(path: string, communityId?: number): Promise<File | null> {
+  async findByPath(
+    path: string,
+    communityId?: number
+  ): Promise<FileWithRestrictionPresence | null> {
     const filesTable = this.tables.files;
 
     try {
@@ -675,14 +776,27 @@ export class FileRepository {
       }
 
       const result = await (this.db as any)
-        .select()
+        .select({
+          ...getTableColumns(filesTable),
+          hasStoredCulturalRestrictions:
+            culturalRestrictionsPresence(filesTable),
+        })
         .from(filesTable)
         .where(and(...conditions))
         .limit(1);
 
       const [file] = result;
-      return (file as File) || null;
+      if (!file) return null;
+
+      return {
+        ...(file as File),
+        hasStoredCulturalRestrictions: storedCulturalRestrictionsPresent(
+          file.hasStoredCulturalRestrictions,
+          file.culturalRestrictions
+        ),
+      } as FileWithRestrictionPresence;
     } catch (error) {
+      if (isJsonDecodeError(error)) return null;
       throw new Error(`Failed to find file by path: ${error}`);
     }
   }

@@ -8,6 +8,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { eq, asc, and, like } from 'drizzle-orm';
 import { tablesFor } from '../../src/db/dialect.js';
+import type { CulturalRestrictions } from '../../src/db/schema/files.js';
 import {
   argon2Seed,
   makeDerivedKey,
@@ -244,7 +245,10 @@ beforeAll(async () => {
     id: string,
     communityId: number,
     uploadedBy: number,
-    opts: { isActive?: boolean; culturalRestrictions?: string | null } = {}
+    opts: {
+      isActive?: boolean;
+      culturalRestrictions?: CulturalRestrictions | null;
+    } = {}
   ) => {
     await db.insert(tables.files).values({
       id,
@@ -267,7 +271,7 @@ beforeAll(async () => {
 
   await insertFile(fileIds.ownActive, ids.own!, ids.uAdmin!);
   await insertFile(fileIds.ownRestricted, ids.own!, ids.uAdmin!, {
-    culturalRestrictions: 'RESTRICTED_PROTOCOL',
+    culturalRestrictions: { accessLevel: 'family' },
   });
   await insertFile(fileIds.ownInactive, ids.own!, ids.uAdmin!, {
     isActive: false,

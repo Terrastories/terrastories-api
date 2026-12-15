@@ -38,7 +38,9 @@ describe('FileRepository legacy list policy', () => {
         size: 123,
         communityId: tenant,
         uploadedBy: tenant === communityId ? user.id : otherUser.id,
-        culturalRestrictions: JSON.stringify(elderOnly ? { elderOnly } : {}),
+        // #192 slice 2: the column is JSON-mode, so the repository takes (and
+        // returns) the object itself on every backend — no JSON.stringify.
+        culturalRestrictions: elderOnly ? { elderOnly } : {},
       });
 
     const elder = await createFile('elder.mp3', communityId, true);
@@ -54,10 +56,10 @@ describe('FileRepository legacy list policy', () => {
       });
       expect(result.data.map((file) => file.id)).toEqual([ordinary.id]);
       expect(result.meta.total).toBe(1);
-      expect(result.data[0].culturalRestrictions).toBe('{}');
+      expect(result.data[0].culturalRestrictions).toEqual({});
       expect(
         (await repository.findById(elder.id, communityId))?.culturalRestrictions
-      ).toBe(JSON.stringify({ elderOnly: true }));
+      ).toEqual({ elderOnly: true });
     }
   });
 });

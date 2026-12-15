@@ -2480,6 +2480,7 @@
     },
     "public.login_codes": {
       "name": "login_codes",
+      "schema": "",
       "columns": {
         "id": {
           "name": "id",
@@ -2641,10 +2642,13 @@
           "name": "login_codes_recovery_no_expiry_check",
           "value": "\"login_codes\".\"purpose\" <> 'recovery' OR \"login_codes\".\"expires_at\" IS NULL"
         }
-      }
+      },
+      "policies": {},
+      "isRLSEnabled": false
     },
     "public.claim_tokens": {
       "name": "claim_tokens",
+      "schema": "",
       "columns": {
         "id": {
           "name": "id",
@@ -2773,7 +2777,9 @@
           "name": "claim_tokens_consumed_check",
           "value": "(\"claim_tokens\".\"consumed_by\" IS NULL) OR (\"claim_tokens\".\"consumed_at\" IS NOT NULL)"
         }
-      }
+      },
+      "policies": {},
+      "isRLSEnabled": false
     }
   },
   "enums": {},

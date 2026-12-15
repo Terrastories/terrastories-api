@@ -498,6 +498,83 @@ describe('Slice 13a community export endpoints', () => {
     expect(disabledManifest.stories[0]!.privacyLevel).toBe('editors');
   });
 
+  it('exports a file whose legacy JSON columns hold raw non-JSON text, preserving it as evidence', async () => {
+    // Greptile P1 (#192 review): with `text({ mode: 'json' })` Drizzle
+    // JSON.parsed these columns inside the driver mapping, so a legacy
+    // `'not json'` value threw on every SQLite/D1 read — community export
+    // included. The tolerant custom type must let the export complete and
+    // carry the raw text into the manifest verbatim.
+    const env = await setupEnv();
+    const corruptId = '44444444-4444-4444-8444-444444444444';
+    const corruptKey = `communities/1/${corruptId}.png`;
+    const corruptBytes = new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4]);
+    const corruptChecksum = createHash('sha256')
+      .update(corruptBytes)
+      .digest('hex');
+    env.sqlite
+      .prepare(
+        `INSERT INTO files (id, filename, original_name, path, storage_key,
+           url, mime_type, size, byte_size, checksum, community_id,
+           uploaded_by, metadata, cultural_restrictions, is_active,
+           created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+      )
+      .run(
+        corruptId,
+        `${corruptId}.png`,
+        'corrupt.png',
+        corruptKey,
+        corruptKey,
+        `/v2/media/${corruptId}`,
+        'image/png',
+        corruptBytes.byteLength,
+        corruptBytes.byteLength,
+        corruptChecksum,
+        1,
+        1,
+        'not json',
+        'not json',
+        T0.getTime(),
+        T0.getTime()
+      );
+    env.testStorage.objects.set(corruptKey, corruptBytes);
+
+    const cookie = await env.loginAs('admin1@c1.test');
+    const res = await env.app.request(`${API_ORIGIN}/v2/community/export`, {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(res.status).toBe(201);
+    const body = CreateCommunityExportResponseSchema.parse(await res.json());
+
+    const manifestRes = await env.app.request(
+      `${API_ORIGIN}${body.data.artifacts.manifest.downloadPath}`,
+      { headers: { cookie } }
+    );
+    expect(manifestRes.status).toBe(200);
+    const manifest = (await manifestRes.json()) as {
+      files: Array<{
+        id: string;
+        metadata: unknown;
+        culturalRestrictions: unknown;
+      }>;
+    };
+    const exported = manifest.files.find((file) => file.id === corruptId);
+    expect(exported?.metadata).toBe('not json');
+    expect(exported?.culturalRestrictions).toBe('not json');
+
+    const zipRes = await env.app.request(
+      `${API_ORIGIN}${body.data.artifacts.mediaZip.downloadPath}`,
+      { headers: { cookie } }
+    );
+    expect(zipRes.status).toBe(200);
+    const entries = parseDeterministicZip(
+      new Uint8Array(await zipRes.arrayBuffer())
+    );
+    expect(entries.map((entry) => entry.path)).toContain(`media/${corruptId}`);
+  });
+
   it('rejects unauthenticated, non-admin, super_admin, and malformed requests cleanly', async () => {
     const env = await setupEnv();
     const adminCookie = await env.loginAs('admin1@c1.test');

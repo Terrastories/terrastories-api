@@ -1,9 +1,12 @@
 /**
  * Zod wire schemas for the V2 auth surface (SPEC-V2 §6.2, §6.8, §7; route
  * registry §1): prelogin, login, own-profile read/patch and password change.
- * These request schemas were moved verbatim out of `src/hono-app.ts` so the
- * generated OpenAPI document (scripts/openapi/schema-map.ts) and the runtime
- * share one source of truth.
+ * These schemas live here so the generated OpenAPI document
+ * (scripts/openapi/schema-map.ts) and the runtime share one source of truth.
+ * Most inputs accept exactly what the former inline `src/hono-app.ts`
+ * schemas accepted; the one deliberate exception is `params` (below),
+ * whose runtime acceptance is the permissive record `main` used, with the
+ * strict three-field shape carried as OpenAPI metadata only.
  *
  * Responses never carry credential hashes, verifier material, or raw session
  * tokens (those travel strictly via the HttpOnly `ts_session` cookie).
@@ -37,20 +40,37 @@ export const DerivedKeyWireSchema = z.union([
 ]);
 
 /**
- * The Argon2id parameters object every new verifier write carries. The three
- * fields are required positive integers; the canonical policy values are
- * still enforced by the handlers/services (`isCanonicalArgon2idParams`), so
- * a below-policy object keeps its existing rejection (uniform 401 on login,
- * 400 "Password does not meet requirements" on password change) while a
- * structurally malformed one fails the wire schema with the other 400s.
+ * The Argon2id parameters object every new verifier write carries.
+ *
+ * Runtime acceptance is deliberately the permissive record `main` used
+ * (`z.record(z.string(), z.unknown())`): any object passes the wire schema
+ * and only then does `isCanonicalArgon2idParams` decide, checking exactly
+ * the three canonical policy values and ignoring extra keys (writers
+ * destructure just those three). That preserves the original results for
+ * every consumer of this schema — login `upgrade`, password change, and
+ * the shared `VerifierMaterialSchema` routes (recovery redeem, bootstrap,
+ * claim, admin user create and password reset): canonical-plus-extra
+ * succeeds, while missing/non-integer/below-policy params reach the
+ * canonical check (uniform 401 on login, 400 "Password does not meet
+ * requirements" on password/redeem/reset, and an ignored `upgrade` on a
+ * plain Argon2id login). A strict runtime object would silently change
+ * all of those answers, so the strict three-field shape is carried as
+ * schema metadata for the generated OpenAPI document only.
  */
-export const Argon2idParamsWireSchema = z
-  .object({
-    memoryKiB: z.number().int().positive(),
-    iterations: z.number().int().positive(),
-    parallelism: z.number().int().positive(),
-  })
-  .strict();
+export const Argon2idParamsWireSchema = z.record(z.string(), z.unknown()).meta({
+  description:
+    'Canonical Argon2id parameters: memoryKiB, iterations and parallelism (positive integers, no other fields). Documented shape only; the runtime accepts any object and the canonical-policy check decides.',
+  type: 'object',
+  // Drop the record's `propertyNames` from the emitted document.
+  propertyNames: undefined,
+  properties: {
+    memoryKiB: { type: 'integer', exclusiveMinimum: 0 },
+    iterations: { type: 'integer', exclusiveMinimum: 0 },
+    parallelism: { type: 'integer', exclusiveMinimum: 0 },
+  },
+  required: ['memoryKiB', 'iterations', 'parallelism'],
+  additionalProperties: false,
+});
 export type Argon2idParamsWire = z.infer<typeof Argon2idParamsWireSchema>;
 
 /** POST /v2/auth/prelogin request body. */

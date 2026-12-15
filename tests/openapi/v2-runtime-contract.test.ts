@@ -13,6 +13,7 @@ import {
   type FoundationStorage,
 } from '../../src/services/hono-foundation.service.js';
 import { DirectUploadSessionResponseSchema } from '../../src/shared/schemas/media-uploads-v2.js';
+import { VerifierMaterialSchema } from '../../src/shared/schemas/users-admin.js';
 import Sqlite from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
@@ -368,16 +369,6 @@ describe('V2 OpenAPI runtime contract', () => {
         { identifier: 'contract_admin', derivedKey: 'zz' },
         'malformed derivedKey',
       ],
-      [
-        'POST',
-        '/v2/auth/login',
-        {
-          identifier: 'contract_admin',
-          derivedKey: validKey,
-          upgrade: { ...verifier, params: {} },
-        },
-        'empty upgrade params',
-      ],
       ['PATCH', '/v2/auth/me', {}, 'empty patch'],
       [
         'PATCH',
@@ -396,6 +387,51 @@ describe('V2 OpenAPI runtime contract', () => {
         '/v2/auth/password',
         { currentDerivedKey: 'zz', ...verifier },
         'malformed currentDerivedKey',
+      ],
+    ];
+    for (const [method, template, sample, label] of invalid) {
+      const op = operationFor(method, template) as unknown as {
+        requestBody?: {
+          content: Record<string, { schema?: unknown }>;
+        };
+      };
+      const emitted = op.requestBody?.content['application/json']?.schema;
+      expect(
+        z.fromJSONSchema(inlineRefs(emitted) as never).safeParse(sample)
+          .success,
+        `${method} ${template} emitted: ${label}`
+      ).toBe(false);
+      const mapped = SCHEMA_MAP[`${method} ${template}`]?.request;
+      expect(mapped, `${method} ${template}`).toBeDefined();
+      expect(mapped!.safeParse(sample).success, label).toBe(false);
+    }
+    // `params` is the one deliberate documented/runtime split (see
+    // Argon2idParamsWireSchema): the emitted document carries the strict
+    // canonical three-field shape, while the runtime schema accepts any
+    // object and lets `isCanonicalArgon2idParams` decide, exactly as on
+    // `main` before #148. These samples are therefore rejected by the
+    // emitted schema and accepted by the mapped (runtime) one; their live
+    // original results are asserted in the next test.
+    const documentedOnly: Array<[string, string, unknown, string]> = [
+      [
+        'POST',
+        '/v2/auth/login',
+        {
+          identifier: 'contract_admin',
+          derivedKey: validKey,
+          upgrade: { ...verifier, params: {} },
+        },
+        'empty upgrade params',
+      ],
+      [
+        'POST',
+        '/v2/auth/login',
+        {
+          identifier: 'contract_admin',
+          derivedKey: validKey,
+          upgrade: { ...verifier, params: { ...verifier.params, extra: 1 } },
+        },
+        'extra upgrade params key',
       ],
       [
         'POST',
@@ -422,8 +458,41 @@ describe('V2 OpenAPI runtime contract', () => {
         },
         'redeem empty params',
       ],
+      [
+        'POST',
+        '/v2/auth/recovery/redeem',
+        {
+          code: 'contract-recovery-code',
+          password: { ...verifier, params: { ...verifier.params, extra: 1 } },
+        },
+        'redeem extra params key',
+      ],
+      [
+        'POST',
+        '/v2/bootstrap',
+        {
+          community: { name: 'Contract Bootstrap' },
+          admin: {
+            username: 'contract_boot',
+            email: 'boot@contract.test',
+            password: { ...verifier, params: {} },
+          },
+        },
+        'bootstrap empty params',
+      ],
+      [
+        'POST',
+        '/v2/bootstrap/claim',
+        {
+          token: 'contract-claim-token',
+          username: 'contract_claim',
+          email: 'claim@contract.test',
+          password: { ...verifier, params: { ...verifier.params, extra: 1 } },
+        },
+        'claim extra params key',
+      ],
     ];
-    for (const [method, template, sample, label] of invalid) {
+    for (const [method, template, sample, label] of documentedOnly) {
       const op = operationFor(method, template) as unknown as {
         requestBody?: {
           content: Record<string, { schema?: unknown }>;
@@ -437,8 +506,21 @@ describe('V2 OpenAPI runtime contract', () => {
       ).toBe(false);
       const mapped = SCHEMA_MAP[`${method} ${template}`]?.request;
       expect(mapped, `${method} ${template}`).toBeDefined();
-      expect(mapped!.safeParse(sample).success, label).toBe(false);
+      expect(mapped!.safeParse(sample).success, label).toBe(true);
     }
+    // The same runtime schema backs POST /v2/users and the admin password
+    // reset, which have no schema-map entry of their own.
+    expect(
+      VerifierMaterialSchema.safeParse({ ...verifier, params: {} }).success,
+      'verifier material empty params runtime'
+    ).toBe(true);
+    expect(
+      VerifierMaterialSchema.safeParse({
+        ...verifier,
+        params: { ...verifier.params, extra: 1 },
+      }).success,
+      'verifier material extra params key runtime'
+    ).toBe(true);
     // The bcrypt wire shape passes both the login schemas.
     const loginSample = { identifier: 'contract_admin', derivedKey: bcryptKey };
     const loginEmitted = (
@@ -456,7 +538,9 @@ describe('V2 OpenAPI runtime contract', () => {
         .success,
       'bcrypt derivedKey mapped'
     ).toBe(true);
-    // The live routes reject the same malformed bodies with a documented 400.
+    // The live route rejects the same malformed body with a documented 400.
+    // (`params` bodies are covered live by the next test: they keep their
+    // original, non-400-on-the-wire results.)
     const { call, login } = await setup();
     const cookie = await login();
     await check(
@@ -465,15 +549,180 @@ describe('V2 OpenAPI runtime contract', () => {
       '/v2/auth/me',
       400
     );
-    await check(
-      await call('POST', '/v2/auth/password', {
+  });
+
+  it('params keep their original runtime acceptance: extra keys succeed, empty hits the canonical check', async () => {
+    const canonical = JSON.parse(ARGON2ID_PARAMS_JSON) as Record<
+      string,
+      unknown
+    >;
+    const material = (params: Record<string, unknown>) => ({
+      algorithm: ARGON2ID_ALGORITHM,
+      salt: makeVerifierSalt(),
+      params,
+      derivedKey: makeDerivedKey(),
+    });
+    const errorOf = async (res: Response): Promise<string> =>
+      ((await res.clone().json()) as { error: string }).error;
+    // Password change: `params: {}` is the requirements 400 (not the wire
+    // schema's "Invalid request"), and canonical-plus-extra succeeds.
+    {
+      const { call, login, derivedKey } = await setup();
+      const cookie = await login();
+      const empty = await call('POST', '/v2/auth/password', {
         cookie,
-        body: { currentDerivedKey: makeDerivedKey(), ...verifier, params: {} },
-      }),
-      'POST',
-      '/v2/auth/password',
-      400
-    );
+        body: { currentDerivedKey: derivedKey, ...material({}) },
+      });
+      expect(await errorOf(empty)).toBe('Password does not meet requirements');
+      await check(empty, 'POST', '/v2/auth/password', 400);
+      await check(
+        await call('POST', '/v2/auth/password', {
+          cookie,
+          body: {
+            currentDerivedKey: derivedKey,
+            ...material({ ...canonical, extra: 1 }),
+          },
+        }),
+        'POST',
+        '/v2/auth/password',
+        200
+      );
+    }
+    // An Argon2id login ignores `upgrade` entirely, so an empty upgrade
+    // params still logs in with the correct key.
+    {
+      const { call, derivedKey } = await setup();
+      await check(
+        await call('POST', '/v2/auth/login', {
+          body: {
+            identifier: 'contract_admin',
+            derivedKey,
+            upgrade: material({}),
+          },
+        }),
+        'POST',
+        '/v2/auth/login',
+        200
+      );
+    }
+    // A wrapped-bcrypt login reaches the service: empty upgrade params is
+    // the uniform 401 (throttle/audit path, not a wire 400), and
+    // canonical-plus-extra upgrades the account atomically.
+    {
+      const { call, db, community } = await setup();
+      const bcryptKey = `$2b$12$${'A'.repeat(53)}`;
+      await db.insert(usersSqlite).values({
+        email: 'wrapped@contract.test',
+        username: 'contract_wrapped',
+        emailNormalized: normalizeSearchText('wrapped@contract.test'),
+        usernameNormalized: normalizeSearchText('contract_wrapped'),
+        firstName: 'Wrapped',
+        lastName: 'Contract',
+        passwordHash: 'wrapped-seed-legacy-anchor',
+        passwordAlgorithm: RAILS_BCRYPT_ALGORITHM,
+        passwordSalt: bcryptKey.slice(7, 29),
+        passwordParams: JSON.stringify({ cost: 12 }),
+        passwordVerifier: sha256Of(new TextEncoder().encode(bcryptKey)),
+        role: 'member',
+        communityId: community!.id,
+        isActive: true,
+      });
+      const rejected = await call('POST', '/v2/auth/login', {
+        body: {
+          identifier: 'contract_wrapped',
+          derivedKey: bcryptKey,
+          upgrade: material({}),
+        },
+      });
+      expect(await errorOf(rejected)).toBe('Invalid credentials');
+      await check(rejected, 'POST', '/v2/auth/login', 401);
+      const upgradedKey = makeDerivedKey();
+      await check(
+        await call('POST', '/v2/auth/login', {
+          body: {
+            identifier: 'contract_wrapped',
+            derivedKey: bcryptKey,
+            upgrade: {
+              ...material({ ...canonical, extra: 1 }),
+              derivedKey: upgradedKey,
+            },
+          },
+        }),
+        'POST',
+        '/v2/auth/login',
+        200
+      );
+      const rows = await db.select().from(usersSqlite);
+      const row = rows.find((user) => user.username === 'contract_wrapped');
+      expect(row?.passwordAlgorithm).toBe(ARGON2ID_ALGORITHM);
+      expect(JSON.parse(row?.passwordParams ?? '{}')).toEqual(canonical);
+      await check(
+        await call('POST', '/v2/auth/login', {
+          body: { identifier: 'contract_wrapped', derivedKey: upgradedKey },
+        }),
+        'POST',
+        '/v2/auth/login',
+        200
+      );
+    }
+    // Recovery redeem shares VerifierMaterialSchema: empty params is the
+    // requirements 400 and does not consume the code; canonical-plus-extra
+    // redeems the same code.
+    {
+      const { call, login, derivedKey } = await setup();
+      const cookie = await login();
+      const generated = await call('POST', '/v2/auth/recovery-codes', {
+        cookie,
+        body: { currentDerivedKey: derivedKey },
+      });
+      expect(generated.status).toBe(201);
+      const codes = ((await generated.json()) as { data: { codes: string[] } })
+        .data.codes;
+      const emptyRedeem = await call('POST', '/v2/auth/recovery/redeem', {
+        body: { code: codes[0]!, password: material({}) },
+      });
+      expect(await errorOf(emptyRedeem)).toBe(
+        'Password does not meet requirements'
+      );
+      await check(emptyRedeem, 'POST', '/v2/auth/recovery/redeem', 400);
+      await check(
+        await call('POST', '/v2/auth/recovery/redeem', {
+          body: {
+            code: codes[0]!,
+            password: material({ ...canonical, extra: 1 }),
+          },
+        }),
+        'POST',
+        '/v2/auth/recovery/redeem',
+        200
+      );
+    }
+    // The admin password reset shares the same schema: empty params is the
+    // requirements 400, canonical-plus-extra resets (204).
+    {
+      const { call, login, addMember } = await setup();
+      const cookie = await login();
+      const member = await addMember();
+      const reset = '/v2/users/:id/password-reset';
+      const resetPath = `/v2/users/${member.id}/password-reset`;
+      const emptyReset = await call('POST', resetPath, {
+        cookie,
+        body: material({}),
+      });
+      expect(await errorOf(emptyReset)).toBe(
+        'Password does not meet requirements'
+      );
+      await check(emptyReset, 'POST', reset, 400);
+      await check(
+        await call('POST', resetPath, {
+          cookie,
+          body: material({ ...canonical, extra: 1 }),
+        }),
+        'POST',
+        reset,
+        204
+      );
+    }
   });
 
   it('prelogin bcrypt branch, unknown fake and null-field super_admin validate', async () => {

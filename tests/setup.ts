@@ -1,9 +1,16 @@
 import { beforeAll, afterAll, beforeEach, expect } from 'vitest';
+import * as fs from 'node:fs';
 import * as dotenv from 'dotenv';
+import { loadEnvFile } from '../src/shared/config/env-file.js';
 import { testDb } from './helpers/database.js';
 
-// Load test environment variables
-dotenv.config({ path: '.env.test' });
+// Load `.env.test` by reading and parsing the fixed path directly (see
+// `loadEnvFile` in src/shared/config/env-file.ts) instead of
+// `dotenv.config({ path })`: in the installed dotenv 18.0.10 an explicit
+// `path` already wins over shell DOTENV_PATH, but config() still merges
+// shell DOTENV_OVERRIDE/DOTENV_CONFIG_OVERRIDE into its options, so a
+// shell override could replace explicit values.
+loadEnvFile('.env.test', fs.readFileSync, dotenv.parse, process.env);
 
 // Global test setup
 beforeAll(async () => {

@@ -2139,7 +2139,16 @@
                     "maxLength": 255
                   },
                   "derivedKey": {
-                    "type": "string"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^\\$2[aby]\\$(0[4-9]|1[0-4])\\$[./A-Za-z0-9]{53}$"
+                      }
+                    ]
                   },
                   "upgrade": {
                     "type": "object",
@@ -2156,10 +2165,25 @@
                       },
                       "params": {
                         "type": "object",
-                        "propertyNames": {
-                          "type": "string"
+                        "properties": {
+                          "memoryKiB": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "iterations": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "parallelism": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991
+                          }
                         },
-                        "additionalProperties": {}
+                        "required": ["memoryKiB", "iterations", "parallelism"],
+                        "additionalProperties": false
                       },
                       "derivedKey": {
                         "type": "string",
@@ -2253,8 +2277,8 @@
     "/v2/auth/me": {
       "get": {
         "operationId": "get_v2_auth_me",
-        "summary": "Return own public user profile",
-        "description": "Return own public user profile; on `main` returns `{ id, email, role, communityId, username, displayName }`; Slice 11b-A adds `recoveryCodesConfirmed` (boolean whether the account holds ≥1 unconsumed, unsuperseded `recovery` `LoginCode`), null-community `super_admin`, and disabled-community `own-admin`",
+        "summary": "Return own public user profile { id, email, username, displayName, role, communityId, recoveryCod...",
+        "description": "Return own public user profile `{ id, email, username, displayName, role, communityId, recoveryCodesConfirmed }`; `recoveryCodesConfirmed` is the boolean whether the account holds ≥1 unconsumed, unsuperseded `recovery` `LoginCode`, and `communityId` is null for a null-community `super_admin`",
         "tags": ["auth"],
         "security": [
           {
@@ -2565,36 +2589,134 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object",
-                "properties": {
-                  "displayName": {
-                    "anyOf": [
-                      {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "displayName": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 255
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "username": {
                         "type": "string",
                         "minLength": 1,
-                        "maxLength": 255
+                        "maxLength": 254
                       },
-                      {
-                        "type": "null"
+                      "email": {
+                        "type": "string",
+                        "maxLength": 254,
+                        "format": "email",
+                        "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                      },
+                      "currentDerivedKey": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^[a-f0-9]{64}$"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^\\$2[aby]\\$(0[4-9]|1[0-4])\\$[./A-Za-z0-9]{53}$"
+                          }
+                        ]
                       }
-                    ]
+                    },
+                    "required": ["displayName"],
+                    "additionalProperties": false
                   },
-                  "username": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 254
+                  {
+                    "type": "object",
+                    "properties": {
+                      "displayName": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 255
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "username": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 254
+                      },
+                      "email": {
+                        "type": "string",
+                        "maxLength": 254,
+                        "format": "email",
+                        "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                      },
+                      "currentDerivedKey": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^[a-f0-9]{64}$"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^\\$2[aby]\\$(0[4-9]|1[0-4])\\$[./A-Za-z0-9]{53}$"
+                          }
+                        ]
+                      }
+                    },
+                    "required": ["username"],
+                    "additionalProperties": false
                   },
-                  "email": {
-                    "type": "string",
-                    "maxLength": 254,
-                    "format": "email",
-                    "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
-                  },
-                  "currentDerivedKey": {
-                    "type": "string"
+                  {
+                    "type": "object",
+                    "properties": {
+                      "displayName": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 255
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "username": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 254
+                      },
+                      "email": {
+                        "type": "string",
+                        "maxLength": 254,
+                        "format": "email",
+                        "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                      },
+                      "currentDerivedKey": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^[a-f0-9]{64}$"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^\\$2[aby]\\$(0[4-9]|1[0-4])\\$[./A-Za-z0-9]{53}$"
+                          }
+                        ]
+                      }
+                    },
+                    "required": ["email"],
+                    "additionalProperties": false
                   }
-                },
-                "additionalProperties": false
+                ]
               }
             }
           }
@@ -2787,7 +2909,16 @@
                 "type": "object",
                 "properties": {
                   "currentDerivedKey": {
-                    "type": "string"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^\\$2[aby]\\$(0[4-9]|1[0-4])\\$[./A-Za-z0-9]{53}$"
+                      }
+                    ]
                   },
                   "algorithm": {
                     "type": "string",
@@ -2800,10 +2931,25 @@
                   },
                   "params": {
                     "type": "object",
-                    "propertyNames": {
-                      "type": "string"
+                    "properties": {
+                      "memoryKiB": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "iterations": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "parallelism": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      }
                     },
-                    "additionalProperties": {}
+                    "required": ["memoryKiB", "iterations", "parallelism"],
+                    "additionalProperties": false
                   },
                   "derivedKey": {
                     "type": "string",
@@ -3168,7 +3314,16 @@
                 "type": "object",
                 "properties": {
                   "currentDerivedKey": {
-                    "type": "string"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^\\$2[aby]\\$(0[4-9]|1[0-4])\\$[./A-Za-z0-9]{53}$"
+                      }
+                    ]
                   }
                 },
                 "additionalProperties": false
@@ -3378,10 +3533,25 @@
                       },
                       "params": {
                         "type": "object",
-                        "propertyNames": {
-                          "type": "string"
+                        "properties": {
+                          "memoryKiB": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "iterations": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "parallelism": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991
+                          }
                         },
-                        "additionalProperties": {}
+                        "required": ["memoryKiB", "iterations", "parallelism"],
+                        "additionalProperties": false
                       },
                       "derivedKey": {
                         "type": "string",
@@ -3869,10 +4039,29 @@
                           },
                           "params": {
                             "type": "object",
-                            "propertyNames": {
-                              "type": "string"
+                            "properties": {
+                              "memoryKiB": {
+                                "type": "integer",
+                                "exclusiveMinimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "iterations": {
+                                "type": "integer",
+                                "exclusiveMinimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "parallelism": {
+                                "type": "integer",
+                                "exclusiveMinimum": 0,
+                                "maximum": 9007199254740991
+                              }
                             },
-                            "additionalProperties": {}
+                            "required": [
+                              "memoryKiB",
+                              "iterations",
+                              "parallelism"
+                            ],
+                            "additionalProperties": false
                           },
                           "derivedKey": {
                             "type": "string",
@@ -4206,10 +4395,25 @@
                       },
                       "params": {
                         "type": "object",
-                        "propertyNames": {
-                          "type": "string"
+                        "properties": {
+                          "memoryKiB": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "iterations": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "parallelism": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991
+                          }
                         },
-                        "additionalProperties": {}
+                        "required": ["memoryKiB", "iterations", "parallelism"],
+                        "additionalProperties": false
                       },
                       "derivedKey": {
                         "type": "string",
@@ -5926,7 +6130,16 @@
                     "const": true
                   },
                   "currentDerivedKey": {
-                    "type": "string"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^\\$2[aby]\\$(0[4-9]|1[0-4])\\$[./A-Za-z0-9]{53}$"
+                      }
+                    ]
                   },
                   "communityId": {
                     "type": "integer",
@@ -7810,7 +8023,16 @@
                     "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                   },
                   "currentDerivedKey": {
-                    "type": "string"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^\\$2[aby]\\$(0[4-9]|1[0-4])\\$[./A-Za-z0-9]{53}$"
+                      }
+                    ]
                   }
                 },
                 "additionalProperties": false
@@ -8052,7 +8274,16 @@
                     ]
                   },
                   "currentDerivedKey": {
-                    "type": "string"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^\\$2[aby]\\$(0[4-9]|1[0-4])\\$[./A-Za-z0-9]{53}$"
+                      }
+                    ]
                   }
                 },
                 "required": ["stewardUserId"],
@@ -8483,7 +8714,16 @@
                 "type": "object",
                 "properties": {
                   "currentDerivedKey": {
-                    "type": "string"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^\\$2[aby]\\$(0[4-9]|1[0-4])\\$[./A-Za-z0-9]{53}$"
+                      }
+                    ]
                   },
                   "communityId": {
                     "type": "integer",

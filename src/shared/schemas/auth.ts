@@ -13,9 +13,9 @@
 import { z } from 'zod';
 import {
   ARGON2ID_ALGORITHM,
+  BCRYPT_HASH_PATTERN,
   DERIVED_KEY_PATTERN,
-  RAILS_BCRYPT_ALGORITHM,
-  isDerivedKeyOrBcryptHash,
+  PASSWORD_ALGORITHMS,
 } from '../auth-policy.js';
 import { V2_COMMUNITY_ROLES } from '../authorization/sovereignty-policy.js';
 import { MAX_DATABASE_ID } from '../types/public.js';
@@ -27,11 +27,31 @@ import { MAX_DATABASE_ID } from '../types/public.js';
  * so a shape that does not match the account is an ordinary uniform 401 from
  * the service, never a 400 that would reveal the account's algorithm. A value
  * that is neither shape is malformed input and fails here, before resolution,
- * independently of any account.
+ * independently of any account. The two shapes are spelled as a union of the
+ * policy patterns (exactly `isDerivedKeyOrBcryptHash`) rather than a
+ * refinement, so the generated OpenAPI schema carries the same patterns.
  */
-export const DerivedKeyWireSchema = z
-  .string()
-  .refine(isDerivedKeyOrBcryptHash, { message: 'Invalid derived key' });
+export const DerivedKeyWireSchema = z.union([
+  z.string().regex(DERIVED_KEY_PATTERN),
+  z.string().regex(BCRYPT_HASH_PATTERN),
+]);
+
+/**
+ * The Argon2id parameters object every new verifier write carries. The three
+ * fields are required positive integers; the canonical policy values are
+ * still enforced by the handlers/services (`isCanonicalArgon2idParams`), so
+ * a below-policy object keeps its existing rejection (uniform 401 on login,
+ * 400 "Password does not meet requirements" on password change) while a
+ * structurally malformed one fails the wire schema with the other 400s.
+ */
+export const Argon2idParamsWireSchema = z
+  .object({
+    memoryKiB: z.number().int().positive(),
+    iterations: z.number().int().positive(),
+    parallelism: z.number().int().positive(),
+  })
+  .strict();
+export type Argon2idParamsWire = z.infer<typeof Argon2idParamsWireSchema>;
 
 /** POST /v2/auth/prelogin request body. */
 export const PreloginRequestSchema = z
@@ -47,7 +67,7 @@ export type PreloginRequest = z.infer<typeof PreloginRequestSchema>;
  * a real account and for the deterministic fake alike (same shape either way).
  */
 export const PreloginResponseSchema = z.object({
-  algorithm: z.enum([ARGON2ID_ALGORITHM, RAILS_BCRYPT_ALGORITHM]),
+  algorithm: z.enum(PASSWORD_ALGORITHMS),
   salt: z.string().min(1),
   params: z.union([
     z.object({
@@ -70,7 +90,7 @@ export const LoginRequestSchema = z
       .object({
         algorithm: z.string().min(1).max(64),
         salt: z.string().min(1).max(128),
-        params: z.record(z.string(), z.unknown()),
+        params: Argon2idParamsWireSchema,
         // The upgrade material is always the Argon2id digest; the wrapped
         // bcrypt string is the login's own `derivedKey`, never this field.
         derivedKey: z.string().regex(DERIVED_KEY_PATTERN),
@@ -111,24 +131,39 @@ export const AuthMeResponseSchema = z.object({
 });
 export type AuthMeResponse = z.infer<typeof AuthMeResponseSchema>;
 
-/** PATCH /v2/auth/me request body. */
-export const PatchAuthMeRequestSchema = z
-  .object({
-    displayName: z.string().trim().min(1).max(255).nullable().optional(),
-    // Same bounds as the admin edit (src/shared/schemas/users-admin.ts).
-    username: z.string().trim().min(1).max(254).optional(),
-    email: z.string().trim().email().max(254).optional(),
-    // Step-up: required (checked in the service, uniformly) whenever a login
-    // identifier changes; ignored for a display-name-only patch.
+const patchableDisplayName = z.string().trim().min(1).max(255);
+// Same bounds as the admin edit (src/shared/schemas/users-admin.ts).
+const patchableUsername = z.string().trim().min(1).max(254);
+const patchableEmail = z.string().trim().email().max(254);
+
+/**
+ * PATCH /v2/auth/me request body. Spelled as a union of the three
+ * one-field-required shapes (instead of an all-optional object plus a
+ * refinement) so the generated OpenAPI schema rejects `{}` and a
+ * step-up-only body exactly as the runtime does. `currentDerivedKey` is the
+ * step-up: required (checked in the service, uniformly) whenever a login
+ * identifier changes; ignored for a display-name-only patch.
+ */
+export const PatchAuthMeRequestSchema = z.union([
+  z.strictObject({
+    displayName: patchableDisplayName.nullable(),
+    username: patchableUsername.optional(),
+    email: patchableEmail.optional(),
     currentDerivedKey: DerivedKeyWireSchema.optional(),
-  })
-  .strict()
-  .refine(
-    (value) =>
-      value.displayName !== undefined ||
-      value.username !== undefined ||
-      value.email !== undefined
-  );
+  }),
+  z.strictObject({
+    displayName: patchableDisplayName.nullable().optional(),
+    username: patchableUsername,
+    email: patchableEmail.optional(),
+    currentDerivedKey: DerivedKeyWireSchema.optional(),
+  }),
+  z.strictObject({
+    displayName: patchableDisplayName.nullable().optional(),
+    username: patchableUsername.optional(),
+    email: patchableEmail,
+    currentDerivedKey: DerivedKeyWireSchema.optional(),
+  }),
+]);
 export type PatchAuthMeRequest = z.infer<typeof PatchAuthMeRequestSchema>;
 
 /** POST /v2/auth/password request body. */
@@ -139,7 +174,7 @@ export const PasswordChangeRequestSchema = z
     currentDerivedKey: DerivedKeyWireSchema,
     algorithm: z.literal(ARGON2ID_ALGORITHM),
     salt: z.string().min(1).max(128),
-    params: z.record(z.string(), z.unknown()),
+    params: Argon2idParamsWireSchema,
     derivedKey: z.string().regex(DERIVED_KEY_PATTERN),
   })
   .strict();

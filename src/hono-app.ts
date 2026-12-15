@@ -597,7 +597,7 @@ export function createHonoApp(options: FoundationOptions) {
     const actor = c.get('actor');
     const { displayName, username, email, currentDerivedKey } = parsed.data;
     if (username === undefined && email === undefined) {
-      // Display name only (the refine guarantees it is present): no step-up.
+      // Display name only (the union guarantees one field is present): no step-up.
       const stored = await authService.updateOwnProfile(
         actor,
         displayName ?? null,

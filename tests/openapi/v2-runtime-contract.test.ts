@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   ARGON2ID_ALGORITHM,
   ARGON2ID_PARAMS_JSON,
+  RAILS_BCRYPT_ALGORITHM,
 } from '../../src/shared/auth-policy.js';
 import { createHash } from 'node:crypto';
 import { MediaCleanupCoordinator } from '../../src/services/media-cleanup.service.js';
@@ -200,7 +201,7 @@ describe('V2 OpenAPI runtime contract', () => {
         cookie: `ts_session=${token![1]}`,
       };
     };
-    return { app, call, derivedKey, login, addMember };
+    return { app, call, db, community, derivedKey, login, addMember };
   }
 
   /** Assert the status is documented and a mapped schema accepts the body. */
@@ -347,6 +348,212 @@ describe('V2 OpenAPI runtime contract', () => {
       expect(res204, template).toBeDefined();
       expect(res204?.content, template).toBeUndefined();
     }
+  });
+
+  it('emitted and mapped auth request schemas reject malformed bodies', async () => {
+    const verifier = {
+      algorithm: ARGON2ID_ALGORITHM,
+      salt: makeVerifierSalt(),
+      params: JSON.parse(ARGON2ID_PARAMS_JSON) as Record<string, unknown>,
+      derivedKey: makeDerivedKey(),
+    };
+    const validKey = makeDerivedKey();
+    // A wrapped Rails-bcrypt hash string is a valid derived-key wire shape.
+    const bcryptKey = `$2b$12$${'A'.repeat(53)}`;
+    const invalid: Array<[string, string, unknown, string]> = [
+      ['POST', '/v2/auth/prelogin', {}, 'missing identifier'],
+      [
+        'POST',
+        '/v2/auth/login',
+        { identifier: 'contract_admin', derivedKey: 'zz' },
+        'malformed derivedKey',
+      ],
+      [
+        'POST',
+        '/v2/auth/login',
+        {
+          identifier: 'contract_admin',
+          derivedKey: validKey,
+          upgrade: { ...verifier, params: {} },
+        },
+        'empty upgrade params',
+      ],
+      ['PATCH', '/v2/auth/me', {}, 'empty patch'],
+      [
+        'PATCH',
+        '/v2/auth/me',
+        { currentDerivedKey: validKey },
+        'step-up-only patch',
+      ],
+      [
+        'PATCH',
+        '/v2/auth/me',
+        { displayName: 'Contract Renamed', currentDerivedKey: 'zz' },
+        'malformed step-up key',
+      ],
+      [
+        'POST',
+        '/v2/auth/password',
+        { currentDerivedKey: 'zz', ...verifier },
+        'malformed currentDerivedKey',
+      ],
+      [
+        'POST',
+        '/v2/auth/password',
+        { currentDerivedKey: validKey, ...verifier, params: {} },
+        'empty params',
+      ],
+      [
+        'POST',
+        '/v2/auth/password',
+        {
+          currentDerivedKey: validKey,
+          ...verifier,
+          params: { ...verifier.params, extra: 1 },
+        },
+        'extra params key',
+      ],
+      [
+        'POST',
+        '/v2/auth/recovery/redeem',
+        {
+          code: 'contract-recovery-code',
+          password: { ...verifier, params: {} },
+        },
+        'redeem empty params',
+      ],
+    ];
+    for (const [method, template, sample, label] of invalid) {
+      const op = operationFor(method, template) as unknown as {
+        requestBody?: {
+          content: Record<string, { schema?: unknown }>;
+        };
+      };
+      const emitted = op.requestBody?.content['application/json']?.schema;
+      expect(
+        z.fromJSONSchema(inlineRefs(emitted) as never).safeParse(sample)
+          .success,
+        `${method} ${template} emitted: ${label}`
+      ).toBe(false);
+      const mapped = SCHEMA_MAP[`${method} ${template}`]?.request;
+      expect(mapped, `${method} ${template}`).toBeDefined();
+      expect(mapped!.safeParse(sample).success, label).toBe(false);
+    }
+    // The bcrypt wire shape passes both the login schemas.
+    const loginSample = { identifier: 'contract_admin', derivedKey: bcryptKey };
+    const loginEmitted = (
+      operationFor('POST', '/v2/auth/login') as unknown as {
+        requestBody?: { content: Record<string, { schema?: unknown }> };
+      }
+    ).requestBody?.content['application/json']?.schema;
+    expect(
+      z.fromJSONSchema(inlineRefs(loginEmitted) as never).safeParse(loginSample)
+        .success,
+      'bcrypt derivedKey emitted'
+    ).toBe(true);
+    expect(
+      SCHEMA_MAP['POST /v2/auth/login']!.request!.safeParse(loginSample)
+        .success,
+      'bcrypt derivedKey mapped'
+    ).toBe(true);
+    // The live routes reject the same malformed bodies with a documented 400.
+    const { call, login } = await setup();
+    const cookie = await login();
+    await check(
+      await call('PATCH', '/v2/auth/me', { cookie, body: {} }),
+      'PATCH',
+      '/v2/auth/me',
+      400
+    );
+    await check(
+      await call('POST', '/v2/auth/password', {
+        cookie,
+        body: { currentDerivedKey: makeDerivedKey(), ...verifier, params: {} },
+      }),
+      'POST',
+      '/v2/auth/password',
+      400
+    );
+  });
+
+  it('prelogin bcrypt branch, unknown fake and null-field super_admin validate', async () => {
+    const { call, db, community, addMember } = await setup();
+    // A migrated wrapped-bcrypt account: prelogin serves its stored shape.
+    await db.insert(usersSqlite).values({
+      email: 'wrapped@contract.test',
+      username: 'contract_wrapped',
+      emailNormalized: normalizeSearchText('wrapped@contract.test'),
+      usernameNormalized: normalizeSearchText('contract_wrapped'),
+      firstName: 'Wrapped',
+      lastName: 'Contract',
+      // Prelogin reads only algorithm/salt/params; the legacy hash anchor
+      // is never inspected on this path.
+      passwordHash: 'wrapped-seed-legacy-anchor',
+      passwordAlgorithm: RAILS_BCRYPT_ALGORITHM,
+      passwordSalt: 'abcdefghijklmnopqrstuv',
+      passwordParams: JSON.stringify({ cost: 12 }),
+      passwordVerifier: 'a'.repeat(64),
+      role: 'member',
+      communityId: community!.id,
+      isActive: true,
+    });
+    const bcryptPrelogin = await call('POST', '/v2/auth/prelogin', {
+      body: { identifier: 'contract_wrapped' },
+    });
+    await check(bcryptPrelogin.clone(), 'POST', '/v2/auth/prelogin', 200);
+    expect(await bcryptPrelogin.json()).toMatchObject({
+      algorithm: RAILS_BCRYPT_ALGORITHM,
+      params: { cost: 12 },
+    });
+    // An unknown identifier gets the deterministic Argon2id-shaped fake.
+    await check(
+      await call('POST', '/v2/auth/prelogin', {
+        body: { identifier: 'nobody@contract.test' },
+      }),
+      'POST',
+      '/v2/auth/prelogin',
+      200
+    );
+    // A member-role profile validates against the same /me schema.
+    const member = await addMember();
+    await check(
+      await call('GET', '/v2/auth/me', { cookie: member.cookie }),
+      'GET',
+      '/v2/auth/me',
+      200
+    );
+    // A null-community super_admin with null email/displayName: login and
+    // /me bodies carry the nulls the schema allows.
+    const rootKey = makeDerivedKey();
+    await db.insert(usersSqlite).values({
+      email: null,
+      username: 'contract_root',
+      usernameNormalized: normalizeSearchText('contract_root'),
+      firstName: 'Root',
+      lastName: 'Contract',
+      ...(await argon2Seed(rootKey)),
+      role: 'super_admin',
+      communityId: null,
+      isActive: true,
+    });
+    const rootLogin = await call('POST', '/v2/auth/login', {
+      body: { identifier: 'contract_root', derivedKey: rootKey },
+    });
+    await check(rootLogin.clone(), 'POST', '/v2/auth/login', 200);
+    expect(await rootLogin.json()).toMatchObject({
+      user: { role: 'super_admin', communityId: null, email: null },
+    });
+    const rootToken = /ts_session=([^;]+)/.exec(
+      rootLogin.headers.get('set-cookie') ?? ''
+    );
+    await check(
+      await call('GET', '/v2/auth/me', {
+        cookie: `ts_session=${rootToken![1]}`,
+      }),
+      'GET',
+      '/v2/auth/me',
+      200
+    );
   });
 
   it('prelogin, me, patch, logout and revoke answer as documented', async () => {

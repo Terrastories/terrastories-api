@@ -13,6 +13,15 @@ import {
   type FoundationStorage,
 } from '../../src/services/hono-foundation.service.js';
 import { DirectUploadSessionResponseSchema } from '../../src/shared/schemas/media-uploads-v2.js';
+import {
+  ALLOWED_UPLOAD_FIELDS,
+  MEDIA_MIME_RULES,
+  MediaUploadResponseSchema,
+} from '../../src/shared/schemas/media-v2.js';
+import {
+  ALLOWED_CSV_MIME_TYPES,
+  ImportManifestDetailResponseSchema,
+} from '../../src/shared/schemas/imports.js';
 import { VerifierMaterialSchema } from '../../src/shared/schemas/users-admin.js';
 import Sqlite from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -1074,7 +1083,24 @@ describe('V2 OpenAPI runtime contract', () => {
       body: bytes,
     });
     expect(put.status).toBe(200);
+    await check(
+      put.clone(),
+      'PUT',
+      '/v2/media/uploads/:id/parts/:partNumber',
+      200
+    );
     const etag = put.headers.get('etag')!.replace(/"/g, '');
+    // Presign takes no body and re-issues the create route's session schema
+    // (not duplicated onto this operation; see schema-map.ts).
+    const presigned = await call(
+      'POST',
+      `/v2/media/uploads/${session.id}/parts/presign`,
+      { cookie }
+    );
+    expect(presigned.status).toBe(200);
+    expect(
+      DirectUploadSessionResponseSchema.parse(await presigned.json()).data.id
+    ).toBe(session.id);
     const t = '/v2/media/uploads/:id/complete';
     const done = await call(
       'POST',
@@ -1308,6 +1334,555 @@ describe('V2 OpenAPI runtime contract', () => {
     const mounted = new Set(mountedRouteKeys());
     for (const key of OPTIONAL_BODY)
       expect(mounted.has(key), `${key} is not mounted`).toBe(true);
+  });
+
+  // #148 S2: mutations that take no body at all (`src/routes/*.hono.ts`
+  // handlers above): logout/revoke (S1), the DELETEs, login-code issue,
+  // import commit and part presign (both act on the path id only). Every
+  // other mutation must document a request schema — that count is the
+  // "17 missing" gap from the audit and must stay 0.
+  const BODYLESS_MUTATIONS = new Set([
+    'POST /v2/auth/logout',
+    'POST /v2/auth/revoke',
+    'POST /v2/imports/{id}/commit',
+    'POST /v2/users/{id}/login-codes',
+    'POST /v2/media/uploads/{id}/parts/presign',
+    'DELETE /v2/admin/communities/{id}',
+    'DELETE /v2/attachments/{id}',
+    'DELETE /v2/imports/{id}',
+    'DELETE /v2/media/{id}',
+    'DELETE /v2/media/uploads/{id}',
+    'DELETE /v2/places/{id}',
+    'DELETE /v2/speakers/{id}',
+    'DELETE /v2/stories/{id}',
+    'DELETE /v2/stories/{id}/external-links/{linkId}',
+    'DELETE /v2/users/{id}/sessions/{handle}',
+  ]);
+
+  it('every mutation that takes a body documents a request schema', () => {
+    const missing: string[] = [];
+    for (const [template, methods] of Object.entries(doc.paths)) {
+      for (const [method, op] of Object.entries(methods)) {
+        if (method === 'get') continue;
+        const label = `${method.toUpperCase()} ${template}`;
+        const requestBody = (
+          op as unknown as {
+            requestBody?: {
+              content: Record<string, { schema?: unknown }>;
+            };
+          }
+        ).requestBody;
+        if (BODYLESS_MUTATIONS.has(label)) {
+          expect(requestBody, `${label} takes no body`).toBeUndefined();
+          continue;
+        }
+        const schemas = Object.values(requestBody?.content ?? {}).filter(
+          (entry) => entry.schema !== undefined
+        );
+        if (schemas.length === 0) missing.push(label);
+        const mappedKey = `${method.toUpperCase()} ${template.replace(/\{([^}]+)\}/g, ':$1')}`;
+        expect(
+          SCHEMA_MAP[mappedKey]?.request,
+          `${label} mapped request schema`
+        ).toBeDefined();
+      }
+    }
+    expect(missing, 'mutations without a request schema').toEqual([]);
+  });
+
+  it('S2 JSON mutations: emitted and mapped schemas agree on samples', () => {
+    const verifier = {
+      algorithm: ARGON2ID_ALGORITHM,
+      salt: makeVerifierSalt(),
+      params: JSON.parse(ARGON2ID_PARAMS_JSON) as Record<string, unknown>,
+      derivedKey: makeDerivedKey(),
+    };
+    const fileId = '11111111-1111-4111-8111-111111111111';
+    const valid: Array<[string, string, unknown]> = [
+      [
+        'POST',
+        '/v2/users',
+        {
+          username: 'contract_new',
+          email: 'new@contract.test',
+          role: 'member',
+          password: verifier,
+        },
+      ],
+      [
+        'PATCH',
+        '/v2/users/:id',
+        { displayName: 'Contract Renamed', role: 'editor' },
+      ],
+      ['POST', '/v2/users/:id/password-reset', verifier],
+      [
+        'POST',
+        '/v2/attachments',
+        { fileId, ownerType: 'story', ownerId: 1, role: 'story_media' },
+      ],
+      [
+        'PATCH',
+        '/v2/attachments/reorder',
+        {
+          ownerType: 'story',
+          ownerId: 1,
+          role: 'story_media',
+          attachmentIds: [2, 1],
+        },
+      ],
+    ];
+    for (const [method, template, sample] of valid) {
+      const label = `${method} ${template}`;
+      const op = operationFor(method, template) as unknown as {
+        requestBody?: {
+          required: boolean;
+          content: Record<string, { schema?: unknown }>;
+        };
+      };
+      const emitted = op.requestBody?.content['application/json']?.schema;
+      expect(emitted, `${label} request schema`).toBeDefined();
+      expect(op.requestBody?.required, label).toBe(true);
+      const parsed = z
+        .fromJSONSchema(inlineRefs(emitted) as never)
+        .safeParse(sample);
+      expect(
+        parsed.success ? 'valid' : JSON.stringify(parsed.error.issues),
+        `${label} emitted request schema`
+      ).toBe('valid');
+      expect(SCHEMA_MAP[label]!.request!.safeParse(sample).success, label).toBe(
+        true
+      );
+    }
+    const invalid: Array<[string, string, unknown, string]> = [
+      ['POST', '/v2/users', {}, 'missing required fields'],
+      [
+        'POST',
+        '/v2/users',
+        { username: 'contract_new', email: 'not-an-email', role: 'member' },
+        'malformed email',
+      ],
+      [
+        'POST',
+        '/v2/users',
+        {
+          username: 'contract_new',
+          email: 'n@contract.test',
+          role: 'super_admin',
+        },
+        'role outside the managed enum',
+      ],
+      [
+        'POST',
+        '/v2/users',
+        {
+          username: 'contract_new',
+          email: 'n@contract.test',
+          role: 'member',
+          extra: 1,
+        },
+        'unrecognized field',
+      ],
+      [
+        'PATCH',
+        '/v2/users/:id',
+        { role: 'elder' },
+        'role outside the managed enum',
+      ],
+      [
+        'POST',
+        '/v2/users/:id/password-reset',
+        { ...verifier, derivedKey: 'zz' },
+        'malformed derivedKey',
+      ],
+      ['POST', '/v2/attachments', {}, 'missing required fields'],
+      [
+        'POST',
+        '/v2/attachments',
+        {
+          fileId: 'not-a-uuid',
+          ownerType: 'story',
+          ownerId: 1,
+          role: 'story_media',
+        },
+        'malformed fileId',
+      ],
+      [
+        'POST',
+        '/v2/attachments',
+        {
+          fileId,
+          ownerType: 'story',
+          ownerId: 1,
+          role: 'story_media',
+          ordinal: -1,
+        },
+        'negative ordinal',
+      ],
+      [
+        'PATCH',
+        '/v2/attachments/reorder',
+        {
+          ownerType: 'story',
+          ownerId: 1,
+          role: 'story_media',
+          attachmentIds: [],
+        },
+        'empty attachmentIds',
+      ],
+    ];
+    for (const [method, template, sample, label] of invalid) {
+      const op = operationFor(method, template) as unknown as {
+        requestBody?: { content: Record<string, { schema?: unknown }> };
+      };
+      const emitted = op.requestBody?.content['application/json']?.schema;
+      expect(
+        z.fromJSONSchema(inlineRefs(emitted) as never).safeParse(sample)
+          .success,
+        `${method} ${template} emitted: ${label}`
+      ).toBe(false);
+      expect(
+        SCHEMA_MAP[`${method} ${template}`]!.request!.safeParse(sample).success,
+        `${method} ${template} mapped: ${label}`
+      ).toBe(false);
+    }
+    // Refinement-only rules the JSON Schema conversion drops (the same
+    // split the existing patch schemas carry): runtime rejects, emitted
+    // accepts. Asserted here so the divergence stays explicit, not silent.
+    const refinementOnly: Array<[string, string, unknown, string]> = [
+      ['PATCH', '/v2/users/:id', {}, 'empty patch'],
+      [
+        'POST',
+        '/v2/attachments',
+        { fileId, ownerType: 'place', ownerId: 1, role: 'story_media' },
+        'role/ownerType mismatch',
+      ],
+      [
+        'PATCH',
+        '/v2/attachments/reorder',
+        {
+          ownerType: 'story',
+          ownerId: 1,
+          role: 'story_media',
+          attachmentIds: [1, 1],
+        },
+        'duplicate attachmentIds',
+      ],
+    ];
+    for (const [method, template, sample, label] of refinementOnly) {
+      const op = operationFor(method, template) as unknown as {
+        requestBody?: { content: Record<string, { schema?: unknown }> };
+      };
+      const emitted = op.requestBody?.content['application/json']?.schema;
+      expect(
+        z.fromJSONSchema(inlineRefs(emitted) as never).safeParse(sample)
+          .success,
+        `${method} ${template} emitted: ${label}`
+      ).toBe(true);
+      expect(
+        SCHEMA_MAP[`${method} ${template}`]!.request!.safeParse(sample).success,
+        `${method} ${template} mapped: ${label}`
+      ).toBe(false);
+    }
+  });
+
+  it('binary and multipart bodies declare content types and parameters', async () => {
+    const requestOf = (method: string, template: string) =>
+      operationFor(method, template) as unknown as {
+        parameters?: Array<{
+          name: string;
+          in: string;
+          required: boolean;
+        }>;
+        requestBody?: {
+          required: boolean;
+          content: Record<
+            string,
+            {
+              schema?: unknown;
+              encoding?: Record<string, { contentType?: string }>;
+            }
+          >;
+        };
+      };
+    // POST /v2/media: the Content-Type header *is* the declared media type
+    // the runtime sniffs against, so the documented content types are the
+    // supported media types themselves (an `application/octet-stream`
+    // declaration would be rejected by the service), not a generic binary.
+    const media = requestOf('POST', '/v2/media');
+    expect(Object.keys(media.requestBody!.content).sort()).toEqual(
+      Object.keys(MEDIA_MIME_RULES).sort()
+    );
+    for (const entry of Object.values(media.requestBody!.content))
+      expect(entry.schema).toEqual({ type: 'string', format: 'binary' });
+    const mediaQuery = (media.parameters ?? [])
+      .filter((p) => p.in === 'query')
+      .map((p) => p.name);
+    expect(new Set(mediaQuery)).toEqual(ALLOWED_UPLOAD_FIELDS);
+    expect(
+      media.parameters?.find((p) => p.in === 'query' && p.name === 'filename')
+        ?.required
+    ).toBe(true);
+    expect(
+      media.parameters?.find(
+        (p) => p.in === 'header' && p.name === 'x-content-sha256'
+      )?.required
+    ).toBe(true);
+    // PUT one direct-upload part: opaque part bytes, digest + exact length.
+    const part = requestOf('PUT', '/v2/media/uploads/:id/parts/:partNumber');
+    expect(Object.keys(part.requestBody!.content)).toEqual([
+      'application/octet-stream',
+    ]);
+    expect(Object.values(part.requestBody!.content)[0]?.schema).toEqual({
+      type: 'string',
+      format: 'binary',
+    });
+    expect(
+      part.parameters?.find(
+        (p) => p.in === 'header' && p.name === 'x-amz-checksum-sha256'
+      )?.required
+    ).toBe(true);
+    expect(
+      part.parameters?.find(
+        (p) => p.in === 'header' && p.name === 'Content-Length'
+      )?.required
+    ).toBe(true);
+    // POST /v2/imports/preview: multipart form with the CSV `file` part.
+    // The part is binary, so the OpenAPI default would send it as
+    // `application/octet-stream` — which the server rejects. The emitted
+    // encoding must declare every content type the service accepts.
+    const preview = requestOf('POST', '/v2/imports/preview');
+    expect(Object.keys(preview.requestBody!.content)).toEqual([
+      'multipart/form-data',
+    ]);
+    const previewContent = preview.requestBody!.content['multipart/form-data']!;
+    const declaredFileTypes = (
+      previewContent.encoding?.['file']?.contentType ?? ''
+    )
+      .split(',')
+      .map((type) => type.trim())
+      .filter(Boolean);
+    expect(declaredFileTypes).toEqual([...ALLOWED_CSV_MIME_TYPES]);
+    expect(declaredFileTypes).not.toContain('application/octet-stream');
+    // The `media` parts are validated the same way (`validateMediaHeaderBytes`
+    // against `MEDIA_MIME_RULES`), so their encoding must declare the media
+    // types the service accepts too, not the `application/octet-stream`
+    // default a generator would otherwise emit for a binary part.
+    const declaredMediaTypes = (
+      previewContent.encoding?.['media']?.contentType ?? ''
+    )
+      .split(',')
+      .map((type) => type.trim())
+      .filter(Boolean);
+    expect(declaredMediaTypes).toEqual(Object.keys(MEDIA_MIME_RULES));
+    expect(declaredMediaTypes).not.toContain('application/octet-stream');
+    expect(previewContent.encoding).toEqual({
+      file: { contentType: [...ALLOWED_CSV_MIME_TYPES].join(', ') },
+      media: { contentType: Object.keys(MEDIA_MIME_RULES).join(', ') },
+    });
+    const previewSchema = previewContent.schema as {
+      properties: Record<string, unknown>;
+      required?: string[];
+    };
+    expect(Object.keys(previewSchema.properties).sort()).toEqual(
+      [
+        'audienceMapping',
+        'duplicateStrategy',
+        'file',
+        'kind',
+        'mappings',
+        'media',
+        'mediaFileIds',
+      ].sort()
+    );
+    expect([...(previewSchema.required ?? [])].sort()).toEqual([
+      'file',
+      'kind',
+    ]);
+    const previewSample = {
+      kind: 'places',
+      file: 'places.csv',
+      duplicateStrategy: 'skip',
+      mappings: '{"name":"name"}',
+    };
+    expect(
+      z
+        .fromJSONSchema(inlineRefs(previewSchema) as never)
+        .safeParse(previewSample).success,
+      'preview emitted sample'
+    ).toBe(true);
+    expect(
+      SCHEMA_MAP['POST /v2/imports/preview']!.request!.safeParse(previewSample)
+        .success,
+      'preview mapped sample'
+    ).toBe(true);
+    expect(
+      SCHEMA_MAP['POST /v2/imports/preview']!.request!.safeParse({
+        kind: 'bogus',
+        file: 'places.csv',
+      }).success,
+      'preview mapped invalid kind'
+    ).toBe(false);
+    // The plain-string sample above only exercises the JSON-schema shape;
+    // send a real multipart preview whose `file` part carries the first
+    // declared encoding type and whose `media` part carries one of the
+    // declared media encoding types, so a defaulted
+    // `application/octet-stream` declaration would fail here with 400
+    // ('Unsupported CSV Content-Type'; 'Unsupported media Content-Type'
+    // from `validateMediaHeaderBytes` on Node).
+    const { app, login } = await setup();
+    const cookie = await login();
+    const form = new FormData();
+    form.set('kind', previewSample.kind);
+    form.set('duplicateStrategy', previewSample.duplicateStrategy);
+    form.set('mappings', previewSample.mappings);
+    form.set(
+      'file',
+      new File(
+        ['name,photo\nContract Place,contract-pic.png\n'],
+        'places.csv',
+        {
+          type: declaredFileTypes[0]!,
+        }
+      )
+    );
+    const sent = form.get('file') as File;
+    expect(sent.type).toBe(declaredFileTypes[0]);
+    const mediaType = 'image/png';
+    expect(declaredMediaTypes).toContain(mediaType);
+    const pngBytes = Uint8Array.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+    ]);
+    form.append(
+      'media',
+      new File([pngBytes], 'contract-pic.png', { type: mediaType })
+    );
+    const sentMedia = form.get('media') as File;
+    expect(sentMedia.type).toBe(mediaType);
+    const previewRes = await app.request(`${ORIGIN}/v2/imports/preview`, {
+      method: 'POST',
+      headers: { cookie, 'x-forwarded-for': '198.51.100.20' },
+      body: form,
+    });
+    await check(previewRes.clone(), 'POST', '/v2/imports/preview', 201);
+  });
+
+  it('user create, patch and login-code answer as documented', async () => {
+    const { call, login } = await setup();
+    const cookie = await login();
+    const created = await call('POST', '/v2/users', {
+      cookie,
+      body: {
+        username: 'contract_new',
+        email: 'new@contract.test',
+        role: 'member',
+      },
+    });
+    await check(created.clone(), 'POST', '/v2/users', 201);
+    const id = ((await created.json()) as { data: { id: number } }).data.id;
+    await check(
+      await call('PATCH', `/v2/users/${id}`, {
+        cookie,
+        body: { displayName: 'Contract New' },
+      }),
+      'PATCH',
+      '/v2/users/:id',
+      200
+    );
+    await check(
+      await call('POST', `/v2/users/${id}/login-codes`, { cookie }),
+      'POST',
+      '/v2/users/:id/login-codes',
+      201
+    );
+  });
+
+  it('media upload, attachments and import commit answer as documented', async () => {
+    const { app, call, login } = await setup();
+    const cookie = await login();
+    const bytes = new Uint8Array(1024);
+    bytes.set(
+      [0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d],
+      0
+    );
+    const uploaded = await app.request(`${ORIGIN}/v2/media?filename=clip.mp4`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'content-type': 'video/mp4',
+        'content-length': String(bytes.byteLength),
+        'x-content-sha256': sha256Of(bytes),
+      },
+      body: bytes,
+    });
+    // The 201 body is the MediaUploadResponse shape documented on the
+    // direct-upload complete route (schema-map.ts), validated here against
+    // the runtime schema rather than a duplicate inline copy.
+    expect(uploaded.status).toBe(201);
+    const fileId = MediaUploadResponseSchema.parse(await uploaded.json()).data
+      .id;
+    const story = await call('POST', '/v2/stories', {
+      cookie,
+      body: { title: 'Contract Story' },
+    });
+    await check(story.clone(), 'POST', '/v2/stories', 201);
+    const storyId = ((await story.json()) as { data: { id: number } }).data.id;
+    const attachment = await call('POST', '/v2/attachments', {
+      cookie,
+      body: {
+        fileId,
+        ownerType: 'story',
+        ownerId: storyId,
+        role: 'story_media',
+      },
+    });
+    await check(attachment.clone(), 'POST', '/v2/attachments', 201);
+    const attachmentId = ((await attachment.json()) as { data: { id: number } })
+      .data.id;
+    await check(
+      await call('PATCH', '/v2/attachments/reorder', {
+        cookie,
+        body: {
+          ownerType: 'story',
+          ownerId: storyId,
+          role: 'story_media',
+          attachmentIds: [attachmentId],
+        },
+      }),
+      'PATCH',
+      '/v2/attachments/reorder',
+      200
+    );
+    const form = new FormData();
+    form.set('kind', 'places');
+    form.set(
+      'file',
+      new File(['name,region\nContract Place,North\n'], 'places.csv', {
+        type: 'text/csv',
+      })
+    );
+    const preview = await app.request(`${ORIGIN}/v2/imports/preview`, {
+      method: 'POST',
+      headers: { cookie, 'x-forwarded-for': '198.51.100.20' },
+      body: form,
+    });
+    await check(preview.clone(), 'POST', '/v2/imports/preview', 201);
+    const manifest = (await preview.json()) as {
+      data: { id: number | string };
+    };
+    // Commit takes no body and answers the preview's detail schema,
+    // validated here against the runtime schema (see schema-map.ts).
+    const committed = await call(
+      'POST',
+      `/v2/imports/${manifest.data.id}/commit`,
+      { cookie }
+    );
+    expect(committed.status).toBe(200);
+    expect(
+      ImportManifestDetailResponseSchema.parse(await committed.json()).data
+        .status
+    ).toBe('committed');
   });
 
   it('security flags and statuses hold for every operation anonymously', async () => {

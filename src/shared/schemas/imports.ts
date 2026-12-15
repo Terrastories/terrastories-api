@@ -190,6 +190,55 @@ export const HeaderMappingsSchema = z.record(
 );
 export type HeaderMappings = z.infer<typeof HeaderMappingsSchema>;
 
+/**
+ * Documenting schema of the `POST /v2/imports/preview` multipart form (#148
+ * S2). The service streams the parts and validates each text field with the
+ * schemas above (`ImportKindSchema`, `DuplicateStrategySchema`, and the
+ * JSON-string fields via `HeaderMappingsSchema` / `AudienceMappingSchema` /
+ * `ImportStagedMediaIdsSchema` after `JSON.parse`), because file parts are
+ * streams that are never materialised as JS strings. This schema mirrors
+ * that wire form for the generated OpenAPI document: `file` is the one CSV
+ * part, `media` repeats for Node multipart media parts (Workers requires
+ * staged `mediaFileIds` instead, #282), and the JSON fields stay strings.
+ */
+export const ImportPreviewRequestSchema = z
+  .object({
+    kind: ImportKindSchema,
+    file: z.string().meta({
+      format: 'binary',
+      description:
+        'The CSV file to import (.csv extension; text/csv and related CSV content types)',
+    }),
+    mappings: z
+      .string()
+      .meta({
+        description:
+          'JSON string of field-to-column header mappings (HeaderMappingsSchema); omit for auto-mapping',
+      })
+      .optional(),
+    audienceMapping: z
+      .string()
+      .meta({
+        description:
+          'Stories imports only: JSON string mapping raw audience values to public, community or editors (AudienceMappingSchema)',
+      })
+      .optional(),
+    duplicateStrategy: DuplicateStrategySchema.optional(),
+    mediaFileIds: z
+      .string()
+      .meta({
+        description:
+          'JSON string: array of media file ids staged via POST /v2/media or the direct-upload flow (ImportStagedMediaIdsSchema)',
+      })
+      .optional(),
+    media: z
+      .array(z.string().meta({ format: 'binary' }))
+      .max(MAX_IMPORT_MEDIA_FILES)
+      .optional(),
+  })
+  .strict();
+export type ImportPreviewRequest = z.infer<typeof ImportPreviewRequestSchema>;
+
 export const ImportRowErrorSchema = z
   .object({
     row: z.number().int().positive(),

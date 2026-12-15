@@ -502,6 +502,14 @@ export const ALLOWED_UPLOAD_FIELDS = new Set([
   'metadata',
 ]);
 
+/**
+ * Raw body of `POST /v2/media` (#249): the file bytes themselves. The declared
+ * media type travels in `Content-Type` and the binding in query parameters
+ * (`ALLOWED_UPLOAD_FIELDS` above), so `format: binary` is the whole body
+ * schema; the generated document keys it by the supported media types.
+ */
+export const MediaRawBodySchema = z.string().meta({ format: 'binary' });
+
 export const MediaFileMetadataSchema = z
   .object({
     id: z.string().uuid(),

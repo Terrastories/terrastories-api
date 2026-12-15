@@ -84,6 +84,13 @@ export const DirectUploadSessionResponseSchema = z
   })
   .strict();
 
+/**
+ * Raw body of `PUT /v2/media/uploads/:id/parts/:partNumber` (api mode): one
+ * part's bytes. Its exact length and digest travel in the `Content-Length`
+ * and `x-amz-checksum-sha256` headers the part target dictates.
+ */
+export const DirectUploadPartBodySchema = z.string().meta({ format: 'binary' });
+
 export const DirectUploadPartResponseSchema = z
   .object({
     data: z

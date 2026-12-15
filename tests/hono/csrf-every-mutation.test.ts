@@ -3,33 +3,44 @@
  *
  * The route list is enumerated from `mountedRoutes()` — never hand-listed —
  * so a newly mounted non-GET route is covered automatically. For each such
- * route, with a valid admin session cookie presented (the real forged-request
- * shape):
- *   - a foreign `Origin` is refused by the global Origin/`Sec-Fetch-Site`
- *     guard in `src/hono-app.ts` with 403 and no database write, and
- *   - `Sec-Fetch-Site: cross-site` with no allowed `Origin` is likewise
- *     refused with 403 and no database write.
- * An allowed CORS origin (with `Sec-Fetch-Site: cross-site`) must not be
- * refused by that guard. That sweep runs unauthenticated on purpose: the
- * 401 from the `/v2/*` session gate proves the request passed the guard,
- * without executing handlers whose success would mutate state (logout,
- * revoke, erasure, ...). It also sends a malformed JSON body: the few
- * unsecured mutations then answer their own 400 parse status (secured
- * routes never reach body parsing), which — unlike e.g. bootstrap's
- * fail-closed domain 403 — cannot be confused with the guard's refusal.
+ * route the hostile shapes below are sent with a valid admin session cookie
+ * presented (the real forged-request shape) and must be refused by the
+ * global Origin/`Sec-Fetch-Site` guard in `src/hono-app.ts` with
+ * `403 { error: 'Forbidden' }` and no database write:
  *
- * Attribution: the cookie-bearing refusal sweeps alone cannot prove the
- * *guard* refused on routes whose own logic answers the identical
+ *   - foreign `Origin` (the Origin clause alone),
+ *   - `Sec-Fetch-Site: cross-site` with no `Origin` (the fetch-metadata
+ *     clause alone),
+ *   - foreign `Origin` *and* `Sec-Fetch-Site: cross-site` (the combined
+ *     shape a real forged browser request sends; an XOR-shaped guard
+ *     combination would pass the two single-clause shapes),
+ *   - foreign `Origin` with `Sec-Fetch-Site: same-site` (fetch metadata
+ *     must not whitelist a foreign origin),
+ *   - the configured `publicOrigin` with `Sec-Fetch-Site: cross-site`
+ *     (fetch metadata requires a CORS-allowlisted origin, which the
+ *     API's own origin is not).
+ *
+ * Attribution: the cookie-bearing refusal alone cannot prove the *guard*
+ * refused on routes whose own logic answers the identical
  * `403 { error: 'Forbidden' }` before any body read — the four
  * `/v2/admin/*` mutations (super-admin check in `admin.hono.ts`) and
  * `POST /v2/bootstrap` with no `bootstrapSecret` configured. Each refusal
- * sweep therefore repeats its hostile shape with no cookie and a
- * malformed JSON body (the allowed-origin sweep's shape): past the guard
- * that request can only answer 401 (session gate) or 400/415 (the public
- * mutations, which all parse JSON first), so requiring the guard's 403
- * there attributes the refusal to the guard on every route. The
- * cookie-bearing pass is kept for the no-write and session-still-valid
- * assertions (the real forged-request shape).
+ * sweep therefore repeats its hostile shape with no cookie and a malformed
+ * JSON body: past the guard that request can only answer 401 (session
+ * gate) or 400/415 (the public mutations, which all parse JSON first), so
+ * requiring the guard's 403 there attributes the refusal to the guard on
+ * every route. The cookie-bearing pass is kept for the no-write and
+ * session-still-valid assertions.
+ *
+ * Allowed shapes must pass the guard *and* land exactly where expected:
+ * secured routes answer the session gate's 401 and the five public
+ * mutations answer 400 for the malformed JSON body. That exact-status
+ * assertion (not merely "not the guard's 403") proves the request reached
+ * the gate/body parsing, so a 404 from a stale path substitution or a
+ * future public handler that answers its own 403 before parsing fails
+ * loudly. Allowed sweeps run unauthenticated on purpose: they never
+ * execute handlers whose success would mutate state (logout, revoke,
+ * erasure, ...).
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import Sqlite from 'better-sqlite3';
@@ -59,9 +70,13 @@ const API_ORIGIN = 'https://api.example.test';
 const CLIENT_ORIGIN = 'https://app.example.test';
 const FOREIGN_ORIGIN = 'https://evil.invalid';
 
-// The mounted non-GET routes, taken from the app's own route table.
-const mutations: MountedRoute[] = mountedRoutes().filter(
+// The mounted routes, taken from the app's own route table.
+const allRoutes: MountedRoute[] = mountedRoutes();
+const mutations: MountedRoute[] = allRoutes.filter(
   (route) => route.method !== 'GET'
+);
+const reads: MountedRoute[] = allRoutes.filter(
+  (route) => route.method === 'GET'
 );
 
 let app: ReturnType<typeof createHonoApp>;
@@ -75,6 +90,12 @@ function concretePath(path: string): string {
     .replaceAll(':linkId', '999999')
     .replaceAll(':partNumber', '1')
     .replaceAll(':handle', 'csrf-handle')
+    .replaceAll(':slug', 'csrf-nation')
+    .replaceAll(':placeId', '999999')
+    .replaceAll(':storyId', '999999')
+    .replaceAll(':speakerId', '999999')
+    .replaceAll(':fileId', '999999')
+    .replaceAll(':token', 'unused-token')
     .replaceAll(':id', '999999');
 }
 
@@ -113,11 +134,15 @@ async function requestMutation(
   body = '{}',
   target: ReturnType<typeof createHonoApp> = app
 ): Promise<{ status: number; json: unknown }> {
-  const res = await target.request(`${API_ORIGIN}${concretePath(route.path)}`, {
+  const init: RequestInit = {
     method: route.method,
     headers: { 'content-type': 'application/json', ...headers },
-    body,
-  });
+  };
+  if (route.method !== 'GET' && route.method !== 'HEAD') init.body = body;
+  const res = await target.request(
+    `${API_ORIGIN}${concretePath(route.path)}`,
+    init
+  );
   const text = await res.text();
   let json: unknown = null;
   try {
@@ -134,6 +159,83 @@ function isCsrfRefusal(status: number, json: unknown): boolean {
     status === 403 &&
     JSON.stringify(json) === JSON.stringify({ error: 'Forbidden' })
   );
+}
+
+/**
+ * Sweep one hostile shape over every mutation route: the cookie-bearing
+ * pass (real forged shape, `{}` body) and the attribution pass (no
+ * cookie, malformed JSON) must both get the guard's refusal, with no
+ * database write and the session still valid afterwards.
+ */
+async function sweepRefusals(
+  label: string,
+  headers: Record<string, string>
+): Promise<void> {
+  const before = rowCounts();
+  const changesBefore = totalChanges();
+  const failures: string[] = [];
+  let checked = 0;
+  for (const route of mutations) {
+    checked += 1;
+    const cookiePass = await requestMutation(route, { ...headers, cookie });
+    if (!isCsrfRefusal(cookiePass.status, cookiePass.json)) {
+      failures.push(
+        `${label} cookie ${route.method} ${route.path} -> ${cookiePass.status} ${JSON.stringify(cookiePass.json)}`
+      );
+    }
+    const attribution = await requestMutation(route, headers, '{invalid-json');
+    if (!isCsrfRefusal(attribution.status, attribution.json)) {
+      failures.push(
+        `${label} no-cookie ${route.method} ${route.path} -> ${attribution.status} ${JSON.stringify(attribution.json)}`
+      );
+    }
+  }
+  expect(checked, label).toBe(mutations.length);
+  expect(failures, label).toEqual([]);
+  expect(rowCounts(), label).toEqual(before);
+  expect(totalChanges(), label).toBe(changesBefore);
+  // The forged logout/revoke/etc. attempts must not have ended the session.
+  const me = await app.request(`${API_ORIGIN}/v2/auth/me`, {
+    headers: { cookie },
+  });
+  expect(me.status, label).toBe(200);
+}
+
+/**
+ * Sweep one allowed shape over every mutation route, unauthenticated with
+ * a malformed JSON body (see header). Past the guard a secured route
+ * answers the session gate's 401 and a public mutation answers 400 for
+ * the unparseable body; anything else (a guard refusal under a different
+ * shape, a 404 from a stale path, a handler-side 403) fails.
+ */
+async function sweepAllowed(
+  label: string,
+  headers: Record<string, string>,
+  target: ReturnType<typeof createHonoApp> = app
+): Promise<void> {
+  const before = rowCounts();
+  const changesBefore = totalChanges();
+  const failures: string[] = [];
+  let checked = 0;
+  for (const route of mutations) {
+    checked += 1;
+    const { status, json } = await requestMutation(
+      route,
+      headers,
+      '{invalid-json',
+      target
+    );
+    const expected = route.secured ? 401 : 400;
+    if (status !== expected) {
+      failures.push(
+        `${label} ${route.method} ${route.path} -> ${status} ${JSON.stringify(json)} (expected ${expected})`
+      );
+    }
+  }
+  expect(checked, label).toBe(mutations.length);
+  expect(failures, label).toEqual([]);
+  expect(rowCounts(), label).toEqual(before);
+  expect(totalChanges(), label).toBe(changesBefore);
 }
 
 describe('CSRF guard over every mutation route (#138)', () => {
@@ -201,20 +303,20 @@ describe('CSRF guard over every mutation route (#138)', () => {
     sqlite.close();
   });
 
-  it('enumerates a non-empty set equal to the mounted non-GET routes', () => {
-    const all = mountedRoutes();
+  it('enumerates a non-empty set equal to the mounted routes', () => {
     expect(mutations.length).toBeGreaterThan(0);
-    expect(mutations.length).toBe(
-      all.filter((route) => route.method !== 'GET').length
-    );
-    expect(new Set(mutations.map((route) => route.key)).size).toBe(
-      mutations.length
+    expect(reads.length).toBeGreaterThan(0);
+    expect(allRoutes.length).toBe(mutations.length + reads.length);
+    expect(new Set(allRoutes.map((route) => route.key)).size).toBe(
+      allRoutes.length
     );
     for (const route of mutations) {
       expect(route.method, route.key).not.toBe('GET');
       expect(['POST', 'PUT', 'PATCH', 'DELETE'], route.key).toContain(
         route.method
       );
+    }
+    for (const route of allRoutes) {
       // A path parameter `concretePath` does not know would silently keep a
       // literal `:name` in the URL; fail loudly so it gets substituted.
       expect(
@@ -225,167 +327,89 @@ describe('CSRF guard over every mutation route (#138)', () => {
   });
 
   it('refuses a foreign Origin on every mutation route, with no database write', async () => {
-    const before = rowCounts();
-    const changesBefore = totalChanges();
-    const failures: string[] = [];
-    let checked = 0;
-    for (const route of mutations) {
-      checked += 1;
-      // Foreign Origin only (no Sec-Fetch-Site): the Origin clause alone
-      // must refuse, unmasked by the fetch-metadata clause.
-      const cookiePass = await requestMutation(route, {
-        origin: FOREIGN_ORIGIN,
-        cookie,
-      });
-      if (!isCsrfRefusal(cookiePass.status, cookiePass.json)) {
-        failures.push(
-          `cookie ${route.method} ${route.path} -> ${cookiePass.status} ${JSON.stringify(cookiePass.json)}`
-        );
-      }
-      // Attribution pass (see file header): no cookie, malformed JSON.
-      // Past the guard this can only be a 401 (session gate) or 400/415
-      // (public mutations parse JSON first) — never the guard's 403 — so
-      // a route whose own logic answers `403 Forbidden` (admin routes,
-      // bootstrap without a secret) cannot pass without the guard.
-      const attribution = await requestMutation(
-        route,
-        { origin: FOREIGN_ORIGIN },
-        '{invalid-json'
-      );
-      if (!isCsrfRefusal(attribution.status, attribution.json)) {
-        failures.push(
-          `no-cookie ${route.method} ${route.path} -> ${attribution.status} ${JSON.stringify(attribution.json)}`
-        );
-      }
-    }
-    expect(checked).toBe(mutations.length);
-    expect(failures).toEqual([]);
-    expect(rowCounts()).toEqual(before);
-    expect(totalChanges()).toBe(changesBefore);
-    // The forged logout/revoke/etc. attempts must not have ended the session.
-    const me = await app.request(`${API_ORIGIN}/v2/auth/me`, {
-      headers: { cookie },
-    });
-    expect(me.status).toBe(200);
+    await sweepRefusals('foreign-origin', { origin: FOREIGN_ORIGIN });
   });
 
   it('refuses Sec-Fetch-Site: cross-site without an allowed origin on every mutation route, with no database write', async () => {
-    const before = rowCounts();
-    const changesBefore = totalChanges();
-    const failures: string[] = [];
-    let checked = 0;
-    for (const route of mutations) {
-      checked += 1;
-      // No Origin header at all: the fetch-metadata clause alone must refuse.
-      const cookiePass = await requestMutation(route, {
-        cookie,
-        'sec-fetch-site': 'cross-site',
-      });
-      if (!isCsrfRefusal(cookiePass.status, cookiePass.json)) {
-        failures.push(
-          `cookie ${route.method} ${route.path} -> ${cookiePass.status} ${JSON.stringify(cookiePass.json)}`
-        );
-      }
-      // Attribution pass (see file header): no cookie, malformed JSON.
-      const attribution = await requestMutation(
-        route,
-        { 'sec-fetch-site': 'cross-site' },
-        '{invalid-json'
-      );
-      if (!isCsrfRefusal(attribution.status, attribution.json)) {
-        failures.push(
-          `no-cookie ${route.method} ${route.path} -> ${attribution.status} ${JSON.stringify(attribution.json)}`
-        );
-      }
-    }
-    expect(checked).toBe(mutations.length);
-    expect(failures).toEqual([]);
-    expect(rowCounts()).toEqual(before);
-    expect(totalChanges()).toBe(changesBefore);
-    // The forged attempts must not have ended the session either.
-    const me = await app.request(`${API_ORIGIN}/v2/auth/me`, {
-      headers: { cookie },
+    await sweepRefusals('cross-site-no-origin', {
+      'sec-fetch-site': 'cross-site',
     });
-    expect(me.status).toBe(200);
   });
 
-  it('does not refuse an allowed origin on any mutation route', async () => {
-    const failures: string[] = [];
-    let checked = 0;
-    for (const route of mutations) {
-      checked += 1;
-      // Unauthenticated on purpose (see file header): secured routes answer
-      // 401 from the session gate once past the guard; unsecured routes
-      // answer 400 for the malformed JSON body.
-      const { status, json } = await requestMutation(
-        route,
-        {
-          origin: CLIENT_ORIGIN,
-          'sec-fetch-site': 'cross-site',
-        },
-        '{invalid-json'
-      );
-      if (isCsrfRefusal(status, json)) {
-        failures.push(
-          `${route.method} ${route.path} -> ${status} ${JSON.stringify(json)}`
-        );
-      }
-    }
-    expect(checked).toBe(mutations.length);
-    expect(failures).toEqual([]);
+  it('refuses the combined foreign-Origin + cross-site shape real browsers send', async () => {
+    await sweepRefusals('foreign-origin+cross-site', {
+      origin: FOREIGN_ORIGIN,
+      'sec-fetch-site': 'cross-site',
+    });
   });
 
-  it('does not refuse the configured publicOrigin (same-origin shape) on any mutation route', async () => {
-    const failures: string[] = [];
-    let checked = 0;
-    for (const route of mutations) {
-      checked += 1;
-      // Same-origin browser shape: Origin is the configured `publicOrigin`
-      // itself. Unauthenticated + malformed JSON, as in the CORS sweep, so
-      // passing the guard is proven by 401/400 rather than a mutation.
-      const { status, json } = await requestMutation(
-        route,
-        {
-          origin: API_ORIGIN,
-          'sec-fetch-site': 'same-origin',
-        },
-        '{invalid-json'
-      );
-      if (isCsrfRefusal(status, json)) {
-        failures.push(
-          `${route.method} ${route.path} -> ${status} ${JSON.stringify(json)}`
-        );
-      }
-    }
-    expect(checked).toBe(mutations.length);
-    expect(failures).toEqual([]);
+  it('does not let Sec-Fetch-Site: same-site whitelist a foreign Origin', async () => {
+    await sweepRefusals('foreign-origin+same-site', {
+      origin: FOREIGN_ORIGIN,
+      'sec-fetch-site': 'same-site',
+    });
+  });
+
+  it('refuses cross-site fetch metadata without a CORS-allowlisted origin, even from publicOrigin', async () => {
+    await sweepRefusals('publicOrigin+cross-site', {
+      origin: API_ORIGIN,
+      'sec-fetch-site': 'cross-site',
+    });
+  });
+
+  it('does not refuse a CORS-allowlisted origin with cross-site fetch metadata', async () => {
+    await sweepAllowed('cors-origin+cross-site', {
+      origin: CLIENT_ORIGIN,
+      'sec-fetch-site': 'cross-site',
+    });
+  });
+
+  it('does not refuse the configured publicOrigin (same-origin shape)', async () => {
+    await sweepAllowed('publicOrigin+same-origin', {
+      origin: API_ORIGIN,
+      'sec-fetch-site': 'same-origin',
+    });
   });
 
   it('does not refuse the request-origin fallback when publicOrigin is unconfigured', async () => {
+    // `appWithoutPublicOrigin` has no configured origin, so the guard
+    // falls back to the request URL's origin — `API_ORIGIN` by
+    // construction in `requestMutation`.
+    await sweepAllowed(
+      'fallback-origin+same-origin',
+      {
+        origin: API_ORIGIN,
+        'sec-fetch-site': 'same-origin',
+      },
+      appWithoutPublicOrigin
+    );
+  });
+
+  it('does not refuse header-less non-browser requests', async () => {
+    await sweepAllowed('no-origin-headers', {});
+  });
+
+  it('does not refuse GET routes carrying hostile headers', async () => {
+    // GETs are exempt from the guard. Unauthenticated so secured reads
+    // answer the gate's 401 and public reads answer their own status;
+    // only the guard's refusal shape fails. (A cookie-bearing sweep
+    // cannot assert this: the admin reads answer their own identical
+    // 403 Forbidden to a community admin.)
     const failures: string[] = [];
     let checked = 0;
-    for (const route of mutations) {
+    for (const route of reads) {
       checked += 1;
-      // `appWithoutPublicOrigin` has no configured origin, so the guard
-      // falls back to the request URL's origin — which is `API_ORIGIN` by
-      // construction in `requestMutation`. Same unauthenticated
-      // malformed-body shape as the other allowed sweeps.
-      const { status, json } = await requestMutation(
-        route,
-        {
-          origin: API_ORIGIN,
-          'sec-fetch-site': 'same-origin',
-        },
-        '{invalid-json',
-        appWithoutPublicOrigin
-      );
+      const { status, json } = await requestMutation(route, {
+        origin: FOREIGN_ORIGIN,
+        'sec-fetch-site': 'cross-site',
+      });
       if (isCsrfRefusal(status, json)) {
         failures.push(
-          `${route.method} ${route.path} -> ${status} ${JSON.stringify(json)}`
+          `GET ${route.path} -> ${status} ${JSON.stringify(json)}`
         );
       }
     }
-    expect(checked).toBe(mutations.length);
+    expect(checked).toBe(reads.length);
     expect(failures).toEqual([]);
   });
 });

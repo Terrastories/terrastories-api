@@ -12,6 +12,7 @@ import {
   StorageChecksumMismatchError,
   type FoundationStorage,
 } from '../../src/services/hono-foundation.service.js';
+import type { ErasureRecordStore } from '../../src/services/erasure-record-store.js';
 import { DirectUploadSessionResponseSchema } from '../../src/shared/schemas/media-uploads-v2.js';
 import {
   ALLOWED_UPLOAD_FIELDS,
@@ -91,7 +92,7 @@ describe('V2 OpenAPI runtime contract', () => {
     while (openDbs.length > 0) openDbs.pop()?.close();
   });
 
-  async function setup() {
+  async function setup(opts: { erasureStore?: ErasureRecordStore } = {}) {
     const sqlite = new Sqlite(':memory:');
     sqlite.pragma('foreign_keys = ON');
     openDbs.push(sqlite);
@@ -150,7 +151,10 @@ describe('V2 OpenAPI runtime contract', () => {
       repository: new HonoFoundationRepository(db),
       storage,
       mediaCleanup: new MediaCleanupCoordinator(db, storage),
-      erasureStore: { list: async () => [], write: async () => {} },
+      erasureStore: opts.erasureStore ?? {
+        list: async () => [],
+        write: async () => {},
+      },
       serverSecret: makeServerSecret(),
       secureCookies: false,
       publicOrigin: ORIGIN,
@@ -1090,14 +1094,18 @@ describe('V2 OpenAPI runtime contract', () => {
       200
     );
     const etag = put.headers.get('etag')!.replace(/"/g, '');
-    // Presign takes no body and re-issues the create route's session schema
-    // (not duplicated onto this operation; see schema-map.ts).
+    // Presign takes no body and re-issues the create route's session schema.
     const presigned = await call(
       'POST',
       `/v2/media/uploads/${session.id}/parts/presign`,
       { cookie }
     );
-    expect(presigned.status).toBe(200);
+    await check(
+      presigned.clone(),
+      'POST',
+      '/v2/media/uploads/:id/parts/presign',
+      200
+    );
     expect(
       DirectUploadSessionResponseSchema.parse(await presigned.json()).data.id
     ).toBe(session.id);
@@ -1816,12 +1824,17 @@ describe('V2 OpenAPI runtime contract', () => {
       },
       body: bytes,
     });
-    // The 201 body is the MediaUploadResponse shape documented on the
-    // direct-upload complete route (schema-map.ts), validated here against
-    // the runtime schema rather than a duplicate inline copy.
-    expect(uploaded.status).toBe(201);
+    // The 201 body is the MediaUploadResponse shape documented on this
+    // route (schema-map.ts) as well as on direct-upload complete.
+    await check(uploaded.clone(), 'POST', '/v2/media', 201);
     const fileId = MediaUploadResponseSchema.parse(await uploaded.json()).data
       .id;
+    await check(
+      await call('GET', `/v2/media/${fileId}/metadata`, { cookie }),
+      'GET',
+      '/v2/media/:id/metadata',
+      200
+    );
     const story = await call('POST', '/v2/stories', {
       cookie,
       body: { title: 'Contract Story' },
@@ -1871,18 +1884,236 @@ describe('V2 OpenAPI runtime contract', () => {
     const manifest = (await preview.json()) as {
       data: { id: number | string };
     };
-    // Commit takes no body and answers the preview's detail schema,
-    // validated here against the runtime schema (see schema-map.ts).
+    // Commit takes no body and answers the preview's detail schema.
     const committed = await call(
       'POST',
       `/v2/imports/${manifest.data.id}/commit`,
       { cookie }
     );
-    expect(committed.status).toBe(200);
+    await check(committed.clone(), 'POST', '/v2/imports/:id/commit', 200);
     expect(
       ImportManifestDetailResponseSchema.parse(await committed.json()).data
         .status
     ).toBe('committed');
+  });
+
+  it('health, ready, community reads, users, story associations and Explore answer as documented', async () => {
+    const { call, login } = await setup();
+    await check(await call('GET', '/health'), 'GET', '/health', 200);
+    await check(await call('GET', '/ready'), 'GET', '/ready', 200);
+    const cookie = await login();
+    const me = await call('GET', '/v2/auth/me', { cookie });
+    await check(me.clone(), 'GET', '/v2/auth/me', 200);
+    const adminId = ((await me.json()) as { user: { id: number } }).user.id;
+
+    const placeRes = await call('POST', '/v2/places', {
+      cookie,
+      body: {
+        name: 'Contract Place',
+        region: 'North',
+        latitude: 1.5,
+        longitude: 2.5,
+      },
+    });
+    await check(placeRes.clone(), 'POST', '/v2/places', 201);
+    const placeId = ((await placeRes.json()) as { data: { id: number } }).data
+      .id;
+    await check(
+      await call('GET', '/v2/places', { cookie }),
+      'GET',
+      '/v2/places',
+      200
+    );
+    await check(
+      await call('GET', `/v2/places/${placeId}`, { cookie }),
+      'GET',
+      '/v2/places/:id',
+      200
+    );
+
+    const speakerRes = await call('POST', '/v2/speakers', {
+      cookie,
+      body: { name: 'Contract Speaker' },
+    });
+    await check(speakerRes.clone(), 'POST', '/v2/speakers', 201);
+    const speakerId = ((await speakerRes.json()) as { data: { id: number } })
+      .data.id;
+    await check(
+      await call('GET', '/v2/speakers', { cookie }),
+      'GET',
+      '/v2/speakers',
+      200
+    );
+    await check(
+      await call('GET', `/v2/speakers/${speakerId}`, { cookie }),
+      'GET',
+      '/v2/speakers/:id',
+      200
+    );
+
+    await check(
+      await call('GET', '/v2/users', { cookie }),
+      'GET',
+      '/v2/users',
+      200
+    );
+    await check(
+      await call('GET', `/v2/users/${adminId}`, { cookie }),
+      'GET',
+      '/v2/users/:id',
+      200
+    );
+    await check(
+      await call('GET', `/v2/users/${adminId}/sessions`, { cookie }),
+      'GET',
+      '/v2/users/:id/sessions',
+      200
+    );
+
+    const storyRes = await call('POST', '/v2/stories', {
+      cookie,
+      body: {
+        title: 'Contract Public Story',
+        visibility: 'public',
+        placeIds: [placeId],
+        speakerIds: [speakerId],
+        interviewLocationId: placeId,
+        interviewerId: speakerId,
+      },
+    });
+    await check(storyRes.clone(), 'POST', '/v2/stories', 201);
+    const storyId = ((await storyRes.json()) as { data: { id: number } }).data
+      .id;
+    await check(
+      await call('PUT', `/v2/stories/${storyId}/places`, {
+        cookie,
+        body: { placeIds: [placeId] },
+      }),
+      'PUT',
+      '/v2/stories/:id/places',
+      200
+    );
+    await check(
+      await call('PUT', `/v2/stories/${storyId}/speakers`, {
+        cookie,
+        body: { speakerIds: [speakerId] },
+      }),
+      'PUT',
+      '/v2/stories/:id/speakers',
+      200
+    );
+    const linkIds: number[] = [];
+    for (const url of [
+      'https://example.test/one',
+      'https://example.test/two',
+    ]) {
+      const linkRes = await call(
+        'POST',
+        `/v2/stories/${storyId}/external-links`,
+        { cookie, body: { url } }
+      );
+      await check(
+        linkRes.clone(),
+        'POST',
+        '/v2/stories/:id/external-links',
+        201
+      );
+      linkIds.push(
+        ((await linkRes.json()) as { data: { id: number } }).data.id
+      );
+    }
+    await check(
+      await call('PATCH', `/v2/stories/${storyId}/external-links/reorder`, {
+        cookie,
+        body: { linkIds: [...linkIds].reverse() },
+      }),
+      'PATCH',
+      '/v2/stories/:id/external-links/reorder',
+      200
+    );
+
+    // Explore reads are anonymous public projections of the same story.
+    await check(
+      await call('GET', '/explore/communities'),
+      'GET',
+      '/explore/communities',
+      200
+    );
+    await check(
+      await call('GET', '/explore/communities/contract-alpha'),
+      'GET',
+      '/explore/communities/:slug',
+      200
+    );
+    await check(
+      await call('GET', '/explore/communities/contract-alpha/stories'),
+      'GET',
+      '/explore/communities/:slug/stories',
+      200
+    );
+    await check(
+      await call(
+        'GET',
+        `/explore/communities/contract-alpha/stories/${storyId}`
+      ),
+      'GET',
+      '/explore/communities/:slug/stories/:storyId',
+      200
+    );
+    await check(
+      await call(
+        'GET',
+        `/explore/communities/contract-alpha/places/${placeId}`
+      ),
+      'GET',
+      '/explore/communities/:slug/places/:placeId',
+      200
+    );
+  });
+
+  it('admin erasures answer as documented', async () => {
+    const { call, db, community } = await setup({
+      erasureStore: {
+        list: async () => [
+          {
+            communityId: community!.id,
+            requestId: crypto.randomUUID(),
+            outcome: 'completed' as const,
+            requestedAt: new Date().toISOString(),
+            completedAt: new Date().toISOString(),
+            requestingActorId: 1,
+          },
+        ],
+        write: async () => {},
+      },
+    });
+    const rootKey = makeDerivedKey();
+    await db.insert(usersSqlite).values({
+      email: null,
+      username: 'contract_root',
+      usernameNormalized: normalizeSearchText('contract_root'),
+      firstName: 'Root',
+      lastName: 'Contract',
+      ...(await argon2Seed(rootKey)),
+      role: 'super_admin',
+      communityId: null,
+      isActive: true,
+    });
+    const loginRes = await call('POST', '/v2/auth/login', {
+      body: { identifier: 'contract_root', derivedKey: rootKey },
+    });
+    expect(loginRes.status).toBe(200);
+    const token = /ts_session=([^;]+)/.exec(
+      loginRes.headers.get('set-cookie') ?? ''
+    );
+    await check(
+      await call('GET', '/v2/admin/erasures', {
+        cookie: `ts_session=${token![1]}`,
+      }),
+      'GET',
+      '/v2/admin/erasures',
+      200
+    );
   });
 
   it('security flags and statuses hold for every operation anonymously', async () => {

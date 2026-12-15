@@ -12,6 +12,7 @@ import {
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { open, unlink } from 'node:fs/promises';
 import Sqlite from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
@@ -171,6 +172,45 @@ describe('readiness: storage probe', () => {
       }
     }
   );
+
+  it('returns 503 when removing the fixed probe file fails and 200 with no leftover after recovery', async () => {
+    const { dir, root } = tmpRoot();
+    try {
+      const probePath = path.join(root, '.terrastories-ready-probe');
+      let failRemoval = true;
+      const storageImpl = await createLocalStorage(
+        root,
+        open,
+        async (target) => {
+          if (failRemoval && target === probePath) {
+            throw Object.assign(new Error('operation not permitted'), {
+              code: 'EPERM',
+            });
+          }
+          await unlink(target);
+        }
+      );
+      const app = appWithStorage(storageImpl);
+      await expect(storageImpl.readinessProbe!()).rejects.toThrow(
+        'Storage readiness probe file could not be removed'
+      );
+      // Failed removal leaves exactly the one fixed file behind.
+      expect(readdirSync(root)).toEqual(['.terrastories-ready-probe']);
+      const res = await app.request('/ready');
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ error: 'Service unavailable' });
+      expect((await app.request('/health')).status).toBe(200);
+      // Repeated failures still leave only that same file: no accumulation.
+      expect(readdirSync(root)).toEqual(['.terrastories-ready-probe']);
+
+      failRemoval = false;
+      expect((await app.request('/ready')).status).toBe(200);
+      // Recovery overwrites/removes the leftover fixed file.
+      expect(readdirSync(root)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it('returns 503 when the storage probe rejects', async () => {
     const probe = vi.fn(async () => {

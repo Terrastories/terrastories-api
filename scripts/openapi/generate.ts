@@ -353,7 +353,12 @@ export function buildOpenApiDocument(): Json {
       for (const contentType of mapped.requestContentTypes ?? [
         'application/json',
       ])
-        content[contentType] = { schema };
+        content[contentType] = {
+          schema,
+          ...(mapped.requestEncoding
+            ? { encoding: mapped.requestEncoding }
+            : {}),
+        };
       operation['requestBody'] = {
         required: !OPTIONAL_BODY.has(key),
         content,

@@ -12601,6 +12601,11 @@
                 },
                 "required": ["kind", "file"],
                 "additionalProperties": false
+              },
+              "encoding": {
+                "file": {
+                  "contentType": "text/csv, application/csv, application/vnd.ms-excel, text/plain"
+                }
               }
             }
           }

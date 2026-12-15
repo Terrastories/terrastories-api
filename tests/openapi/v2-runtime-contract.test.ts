@@ -18,7 +18,10 @@ import {
   MEDIA_MIME_RULES,
   MediaUploadResponseSchema,
 } from '../../src/shared/schemas/media-v2.js';
-import { ImportManifestDetailResponseSchema } from '../../src/shared/schemas/imports.js';
+import {
+  ALLOWED_CSV_MIME_TYPES,
+  ImportManifestDetailResponseSchema,
+} from '../../src/shared/schemas/imports.js';
 import { VerifierMaterialSchema } from '../../src/shared/schemas/users-admin.js';
 import Sqlite from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -1582,7 +1585,7 @@ describe('V2 OpenAPI runtime contract', () => {
     }
   });
 
-  it('binary and multipart bodies declare content types and parameters', () => {
+  it('binary and multipart bodies declare content types and parameters', async () => {
     const requestOf = (method: string, template: string) =>
       operationFor(method, template) as unknown as {
         parameters?: Array<{
@@ -1592,7 +1595,13 @@ describe('V2 OpenAPI runtime contract', () => {
         }>;
         requestBody?: {
           required: boolean;
-          content: Record<string, { schema?: unknown }>;
+          content: Record<
+            string,
+            {
+              schema?: unknown;
+              encoding?: Record<string, { contentType?: string }>;
+            }
+          >;
         };
       };
     // POST /v2/media: the Content-Type header *is* the declared media type
@@ -1638,12 +1647,26 @@ describe('V2 OpenAPI runtime contract', () => {
       )?.required
     ).toBe(true);
     // POST /v2/imports/preview: multipart form with the CSV `file` part.
+    // The part is binary, so the OpenAPI default would send it as
+    // `application/octet-stream` — which the server rejects. The emitted
+    // encoding must declare every content type the service accepts.
     const preview = requestOf('POST', '/v2/imports/preview');
     expect(Object.keys(preview.requestBody!.content)).toEqual([
       'multipart/form-data',
     ]);
-    const previewSchema = preview.requestBody!.content['multipart/form-data']!
-      .schema as {
+    const previewContent = preview.requestBody!.content['multipart/form-data']!;
+    const declaredFileTypes = (
+      previewContent.encoding?.['file']?.contentType ?? ''
+    )
+      .split(',')
+      .map((type) => type.trim())
+      .filter(Boolean);
+    expect(declaredFileTypes).toEqual([...ALLOWED_CSV_MIME_TYPES]);
+    expect(declaredFileTypes).not.toContain('application/octet-stream');
+    expect(previewContent.encoding).toEqual({
+      file: { contentType: [...ALLOWED_CSV_MIME_TYPES].join(', ') },
+    });
+    const previewSchema = previewContent.schema as {
       properties: Record<string, unknown>;
       required?: string[];
     };
@@ -1686,6 +1709,30 @@ describe('V2 OpenAPI runtime contract', () => {
       }).success,
       'preview mapped invalid kind'
     ).toBe(false);
+    // The plain-string sample above only exercises the JSON-schema shape;
+    // send a real multipart preview whose `file` part carries the first
+    // declared encoding type, so a defaulted `application/octet-stream`
+    // declaration would fail here with 400 'Unsupported CSV Content-Type'.
+    const { app, login } = await setup();
+    const cookie = await login();
+    const form = new FormData();
+    form.set('kind', previewSample.kind);
+    form.set('duplicateStrategy', previewSample.duplicateStrategy);
+    form.set('mappings', previewSample.mappings);
+    form.set(
+      'file',
+      new File(['name,region\nContract Place,North\n'], 'places.csv', {
+        type: declaredFileTypes[0]!,
+      })
+    );
+    const sent = form.get('file') as File;
+    expect(sent.type).toBe(declaredFileTypes[0]);
+    const previewRes = await app.request(`${ORIGIN}/v2/imports/preview`, {
+      method: 'POST',
+      headers: { cookie, 'x-forwarded-for': '198.51.100.20' },
+      body: form,
+    });
+    await check(previewRes.clone(), 'POST', '/v2/imports/preview', 201);
   });
 
   it('user create, patch and login-code answer as documented', async () => {

@@ -80,6 +80,7 @@ import {
   SpeakerWriteResponseSchema,
 } from '../../src/shared/schemas/community-writes.js';
 import {
+  ALLOWED_CSV_MIME_TYPES,
   ImportManifestDetailResponseSchema,
   ImportManifestListResponseSchema,
   ImportPreviewRequestSchema,
@@ -133,6 +134,11 @@ export interface RouteSchemas {
   response?: z.ZodType;
   /** Media types keying `requestBody.content`; defaults to JSON. */
   requestContentTypes?: readonly string[];
+  /**
+   * Multipart part encodings keyed by property name (OpenAPI Encoding
+   * Object), emitted as `requestBody.content[<type>].encoding`.
+   */
+  requestEncoding?: Record<string, { contentType: string }>;
   /** Query/header parameters beyond the path parameters the generator adds. */
   parameters?: readonly RouteOperationParameter[];
 }
@@ -284,6 +290,13 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   'POST /v2/imports/preview': {
     request: ImportPreviewRequestSchema,
     requestContentTypes: ['multipart/form-data'],
+    // The CSV part is binary, so without an encoding the OpenAPI default
+    // (`application/octet-stream`) would be sent — and rejected by the
+    // imports service with 400 'Unsupported CSV Content-Type'. Declare
+    // every content type the service accepts for the part.
+    requestEncoding: {
+      file: { contentType: [...ALLOWED_CSV_MIME_TYPES].join(', ') },
+    },
     response: ImportManifestDetailResponseSchema,
   },
   // Commit (`POST /v2/imports/:id/commit`) takes no body: it acts on the

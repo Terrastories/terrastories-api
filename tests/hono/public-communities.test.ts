@@ -223,12 +223,12 @@ async function seed() {
   await createFile('alphaLogo2', ids.alpha);
   await createFile('alphaStaticMap', ids.alpha);
   await createFile('alphaRestricted', ids.alpha, {
-    culturalRestrictions: JSON.stringify({ accessLevel: 'family' }),
+    culturalRestrictions: { accessLevel: 'family' },
   });
   await createFile('alphaInactive', ids.alpha, { isActive: false });
   await createFile('betaFallback', ids.beta);
   await createFile('betaRestrictedStatic', ids.beta, {
-    culturalRestrictions: JSON.stringify({ accessLevel: 'family' }),
+    culturalRestrictions: { accessLevel: 'family' },
   });
   await createFile('privDisplay', ids.priv);
 

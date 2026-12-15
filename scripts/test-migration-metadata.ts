@@ -106,7 +106,7 @@ async function main(): Promise<void> {
   );
   await assertSnapshotMetadata(
     'PostgreSQL',
-    'src/db/migrations/postgres/meta/0020_snapshot.json',
+    'src/db/migrations/postgres/meta/0021_snapshot.json',
     'public.users',
     'public.communities',
     'public.community_map_configs'

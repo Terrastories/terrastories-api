@@ -26,6 +26,8 @@ import {
   requireCommunityAccess,
   type AuthenticatedRequest,
 } from '../shared/middleware/auth.middleware.js';
+import { parseJsonColumn } from '../shared/utils/canonical-json.js';
+import { storedCulturalRestrictionsPresent } from '../repositories/public-visibility.js';
 
 // Request validation schemas
 const uploadQuerySchema = z.object({
@@ -354,6 +356,33 @@ export async function fileRoutes(
             error: 'File not found',
             statusCode: 404,
           });
+        }
+
+        // Same gate as FileService.getFile, reached by path: a stored
+        // restriction has no implicit audience. Presence is SQL-level,
+        // because a stored JSON null decodes to JS null like SQL NULL
+        // (#192 review) — only SQL NULL or an empty restrictions object
+        // streams here.
+        if (
+          storedCulturalRestrictionsPresent(
+            ownedFile.hasStoredCulturalRestrictions,
+            ownedFile.culturalRestrictions
+          )
+        ) {
+          const restrictions: unknown = parseJsonColumn(
+            ownedFile.culturalRestrictions
+          );
+          if (
+            restrictions === null ||
+            typeof restrictions !== 'object' ||
+            Array.isArray(restrictions) ||
+            Object.keys(restrictions).length > 0
+          ) {
+            return reply.status(404).send({
+              error: 'File not found',
+              statusCode: 404,
+            });
+          }
         }
 
         // Build full file path

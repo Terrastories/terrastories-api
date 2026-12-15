@@ -3,6 +3,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
+import { sql } from 'drizzle-orm';
 import { filesSqlite, usersSqlite } from '../../src/db/schema/index.js';
 import { FileRepository } from '../../src/repositories/file.repository.js';
 import { loadConfig } from '../../src/shared/config/index.js';
@@ -178,5 +179,62 @@ describe('field-kit file sovereignty', () => {
       statusCode: 404,
     });
     expect(foreignResponse.body).not.toContain('community B protected file');
+
+    // Fetch-by-path applies the same restriction gate as getFile (#192
+    // review): a stored JSON null (the SQLite/D1 text 'null', which the
+    // JSON-mode column decodes to JS null like SQL NULL) stays held even
+    // for the owning community, while an empty restrictions object —
+    // like SQL NULL above — streams.
+    const restrictedCases = [
+      {
+        restrictionsText: 'null',
+        body: 'json null protected file',
+        status: 404,
+      },
+      { restrictionsText: '{}', body: 'empty restriction file', status: 200 },
+    ];
+    for (const restrictedCase of restrictedCases) {
+      const restrictedPath = `community-${communityB.id}/images/${randomUUID()}.txt`;
+      await writeFile(
+        join(uploadDir, restrictedPath),
+        restrictedCase.body,
+        'utf8'
+      );
+      const restrictedId = randomUUID();
+      await db
+        .insert(filesSqlite)
+        .values({
+          id: restrictedId,
+          filename: 'restricted.txt',
+          originalName: 'restricted.txt',
+          path: restrictedPath,
+          url: `/api/v1/files/uploads/${restrictedPath}`,
+          mimeType: 'text/plain',
+          size: Buffer.byteLength(restrictedCase.body),
+          communityId: communityB.id,
+          uploadedBy: communityBUser.id,
+          isActive: true,
+        })
+        .returning();
+      await db.run(sql`
+        UPDATE files
+        SET cultural_restrictions = ${restrictedCase.restrictionsText}
+        WHERE id = ${restrictedId}
+      `);
+
+      const restrictedResponse = await app.inject({
+        method: 'GET',
+        url: `/api/v1/files/uploads/${restrictedPath}`,
+        headers: { cookie: communityBCookie },
+      });
+      expect(restrictedResponse.statusCode, restrictedResponse.body).toBe(
+        restrictedCase.status
+      );
+      if (restrictedCase.status === 200) {
+        expect(restrictedResponse.body).toBe(restrictedCase.body);
+      } else {
+        expect(restrictedResponse.body).not.toContain(restrictedCase.body);
+      }
+    }
   });
 });

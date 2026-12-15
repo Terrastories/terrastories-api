@@ -1604,7 +1604,99 @@
         "x-registry-caller": "Owner change authority per §6.7 (`editor`/`admin` for story/place/speaker; owner or user-mgmt `admin` for `user_photo`; settings `admin` for branding/map; `super_admin` own photo only)",
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "fileId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "ownerType": {
+                          "type": "string",
+                          "enum": [
+                            "story",
+                            "place",
+                            "speaker",
+                            "user",
+                            "community",
+                            "map_config"
+                          ]
+                        },
+                        "ownerId": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "role": {
+                          "type": "string",
+                          "enum": [
+                            "story_media",
+                            "place_photo",
+                            "place_name_audio",
+                            "speaker_photo",
+                            "user_photo",
+                            "community_display_image",
+                            "community_background_image",
+                            "sponsor_logo",
+                            "static_map"
+                          ]
+                        },
+                        "ordinal": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "url": {
+                          "type": "string"
+                        },
+                        "mimeType": {
+                          "type": "string"
+                        },
+                        "byteSize": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "originalName": {
+                          "type": "string"
+                        },
+                        "createdAt": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "fileId",
+                        "ownerType",
+                        "ownerId",
+                        "role",
+                        "ordinal",
+                        "url",
+                        "mimeType",
+                        "byteSize",
+                        "originalName",
+                        "createdAt"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
           },
           "400": {
             "description": "Bad Request",
@@ -1703,6 +1795,60 @@
                 "schema": {
                   "$ref": "#/components/schemas/V2Error"
                 }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "fileId": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  "ownerType": {
+                    "type": "string",
+                    "enum": [
+                      "story",
+                      "place",
+                      "speaker",
+                      "user",
+                      "community",
+                      "map_config"
+                    ]
+                  },
+                  "ownerId": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2147483647
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": [
+                      "story_media",
+                      "place_photo",
+                      "place_name_audio",
+                      "speaker_photo",
+                      "user_photo",
+                      "community_display_image",
+                      "community_background_image",
+                      "sponsor_logo",
+                      "static_map"
+                    ]
+                  },
+                  "ordinal": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 10000
+                  }
+                },
+                "required": ["fileId", "ownerType", "ownerId", "role"],
+                "additionalProperties": false
               }
             }
           }
@@ -1852,7 +1998,102 @@
         "x-registry-caller": "Same as `POST /v2/attachments`",
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "fileId": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          },
+                          "ownerType": {
+                            "type": "string",
+                            "enum": [
+                              "story",
+                              "place",
+                              "speaker",
+                              "user",
+                              "community",
+                              "map_config"
+                            ]
+                          },
+                          "ownerId": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "story_media",
+                              "place_photo",
+                              "place_name_audio",
+                              "speaker_photo",
+                              "user_photo",
+                              "community_display_image",
+                              "community_background_image",
+                              "sponsor_logo",
+                              "static_map"
+                            ]
+                          },
+                          "ordinal": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "url": {
+                            "type": "string"
+                          },
+                          "mimeType": {
+                            "type": "string"
+                          },
+                          "byteSize": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "originalName": {
+                            "type": "string"
+                          },
+                          "createdAt": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "fileId",
+                          "ownerType",
+                          "ownerId",
+                          "role",
+                          "ordinal",
+                          "url",
+                          "mimeType",
+                          "byteSize",
+                          "originalName",
+                          "createdAt"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
           },
           "400": {
             "description": "Bad Request",
@@ -1951,6 +2192,50 @@
                 "schema": {
                   "$ref": "#/components/schemas/V2Error"
                 }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "ownerType": {
+                    "type": "string",
+                    "enum": [
+                      "story",
+                      "place",
+                      "speaker",
+                      "user",
+                      "community",
+                      "map_config"
+                    ]
+                  },
+                  "ownerId": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2147483647
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": ["story_media", "sponsor_logo", "place_photo"]
+                  },
+                  "attachmentIds": {
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 2147483647
+                    }
+                  }
+                },
+                "required": ["ownerType", "ownerId", "role", "attachmentIds"],
+                "additionalProperties": false
               }
             }
           }
@@ -12272,6 +12557,61 @@
               }
             }
           }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": ["places", "speakers", "stories"]
+                  },
+                  "file": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "The CSV file to import (.csv extension; text/csv and related CSV content types)"
+                  },
+                  "mappings": {
+                    "type": "string",
+                    "description": "JSON string of field-to-column header mappings (HeaderMappingsSchema); omit for auto-mapping"
+                  },
+                  "audienceMapping": {
+                    "type": "string",
+                    "description": "Stories imports only: JSON string mapping raw audience values to public, community or editors (AudienceMappingSchema)"
+                  },
+                  "duplicateStrategy": {
+                    "type": "string",
+                    "enum": ["error", "skip"]
+                  },
+                  "mediaFileIds": {
+                    "type": "string",
+                    "description": "JSON string: array of media file ids staged via POST /v2/media or the direct-upload flow (ImportStagedMediaIdsSchema)"
+                  },
+                  "media": {
+                    "maxItems": 100,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "format": "binary"
+                    }
+                  }
+                },
+                "required": ["kind", "file"],
+                "additionalProperties": false
+              },
+              "encoding": {
+                "file": {
+                  "contentType": "text/csv, application/csv, application/vnd.ms-excel, text/plain"
+                },
+                "media": {
+                  "contentType": "image/jpeg, image/png, image/webp, image/gif, image/tiff, image/heic, application/pdf, application/vnd.openxmlformats-officedocument.wordprocessingml.document, audio/aac, audio/mpeg, audio/wav, audio/ogg, audio/mp4, audio/webm, audio/flac, video/mp4, video/webm, video/ogg, video/quicktime"
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -12398,6 +12738,194 @@
                 "schema": {
                   "$ref": "#/components/schemas/V2Error"
                 }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "filename",
+            "in": "query",
+            "required": true,
+            "description": "Original filename; its extension must match the declared Content-Type",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "required": false,
+            "description": "Only 'user_photo' may bind on this route; other roles use POST /v2/attachments",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ownerType",
+            "in": "query",
+            "required": false,
+            "description": "Only 'user' (together with role=user_photo)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ownerId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            }
+          },
+          {
+            "name": "metadata",
+            "in": "query",
+            "required": false,
+            "description": "JSON string of file metadata",
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "name": "x-content-sha256",
+            "in": "header",
+            "required": true,
+            "description": "64-character hex SHA-256 of the raw body bytes",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{64}$"
+            }
+          },
+          {
+            "name": "Content-Length",
+            "in": "header",
+            "required": false,
+            "description": "Required on Workers (411 without it); on Node the streamed length is checked instead",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "image/jpeg": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/png": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/webp": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/gif": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/tiff": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/heic": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "application/pdf": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/aac": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/mpeg": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/wav": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/ogg": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/mp4": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/webm": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "audio/flac": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "video/mp4": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "video/webm": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "video/ogg": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "video/quicktime": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
               }
             }
           }
@@ -13562,7 +14090,33 @@
         "x-registry-caller": "Session owner (the uploader) only; `own-admin` may abort but never send parts",
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "partNumber": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "etag": {
+                          "type": "string"
+                        }
+                      },
+                      "required": ["partNumber", "etag"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
           },
           "400": {
             "description": "Bad Request",
@@ -13691,8 +14245,38 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "Content-Length",
+            "in": "header",
+            "required": true,
+            "description": "Exact part size from the part target",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "x-amz-checksum-sha256",
+            "in": "header",
+            "required": true,
+            "description": "Base64-encoded part SHA-256, exactly as given in the part target headers",
+            "schema": {
+              "type": "string"
+            }
           }
-        ]
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        }
       }
     },
     "/v2/media/uploads/{id}/parts/presign": {
@@ -22698,7 +23282,59 @@
         "x-registry-caller": "`own-admin` (user-management authority)",
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "email": {
+                          "type": ["string", "null"]
+                        },
+                        "username": {
+                          "type": ["string", "null"]
+                        },
+                        "displayName": {
+                          "type": ["string", "null"]
+                        },
+                        "role": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": ["active", "disabled"]
+                        },
+                        "createdAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "email",
+                        "username",
+                        "displayName",
+                        "role",
+                        "status",
+                        "createdAt"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
           },
           "400": {
             "description": "Bad Request",
@@ -22797,6 +23433,87 @@
                 "schema": {
                   "$ref": "#/components/schemas/V2Error"
                 }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "username": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 254
+                  },
+                  "email": {
+                    "type": "string",
+                    "maxLength": 254,
+                    "format": "email",
+                    "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                  },
+                  "displayName": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 255
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": ["viewer", "member", "editor", "admin"]
+                  },
+                  "password": {
+                    "type": "object",
+                    "properties": {
+                      "algorithm": {
+                        "type": "string",
+                        "const": "client-argon2id+sha256"
+                      },
+                      "salt": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "params": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "Canonical Argon2id parameters: memoryKiB, iterations and parallelism (positive integers, no other fields). Documented shape only; the runtime accepts any object and the canonical-policy check decides.",
+                        "properties": {
+                          "memoryKiB": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0
+                          },
+                          "iterations": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0
+                          },
+                          "parallelism": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0
+                          }
+                        },
+                        "required": ["memoryKiB", "iterations", "parallelism"]
+                      },
+                      "derivedKey": {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      }
+                    },
+                    "required": ["algorithm", "salt", "params", "derivedKey"],
+                    "additionalProperties": false
+                  }
+                },
+                "required": ["username", "email", "role"],
+                "additionalProperties": false
               }
             }
           }
@@ -22904,7 +23621,59 @@
         "x-registry-caller": "`own-admin` (user-management authority)",
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "email": {
+                          "type": ["string", "null"]
+                        },
+                        "username": {
+                          "type": ["string", "null"]
+                        },
+                        "displayName": {
+                          "type": ["string", "null"]
+                        },
+                        "role": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": ["active", "disabled"]
+                        },
+                        "createdAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "email",
+                        "username",
+                        "displayName",
+                        "role",
+                        "status",
+                        "createdAt"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
           },
           "400": {
             "description": "Bad Request",
@@ -23016,7 +23785,51 @@
               "type": "string"
             }
           }
-        ]
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "displayName": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 255
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "username": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 254
+                  },
+                  "email": {
+                    "type": "string",
+                    "maxLength": 254,
+                    "format": "email",
+                    "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                  },
+                  "role": {
+                    "type": "string",
+                    "enum": ["viewer", "member", "editor", "admin"]
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": ["active", "disabled"]
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        }
       }
     },
     "/v2/users/{id}/login-codes": {
@@ -23033,7 +23846,38 @@
         "x-registry-caller": "`own-admin` (user-management authority)",
         "responses": {
           "201": {
-            "description": "Created"
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "minLength": 20
+                        },
+                        "purpose": {
+                          "type": "string",
+                          "const": "admin_issued"
+                        },
+                        "expiresAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                        }
+                      },
+                      "required": ["code", "purpose", "expiresAt"],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
           },
           "400": {
             "description": "Bad Request",
@@ -23274,7 +24118,54 @@
               "type": "string"
             }
           }
-        ]
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "algorithm": {
+                    "type": "string",
+                    "const": "client-argon2id+sha256"
+                  },
+                  "salt": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "params": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Canonical Argon2id parameters: memoryKiB, iterations and parallelism (positive integers, no other fields). Documented shape only; the runtime accepts any object and the canonical-policy check decides.",
+                    "properties": {
+                      "memoryKiB": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0
+                      },
+                      "iterations": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0
+                      },
+                      "parallelism": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0
+                      }
+                    },
+                    "required": ["memoryKiB", "iterations", "parallelism"]
+                  },
+                  "derivedKey": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  }
+                },
+                "required": ["algorithm", "salt", "params", "derivedKey"],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
       }
     },
     "/v2/users/{id}/sessions": {

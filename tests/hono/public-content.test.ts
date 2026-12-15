@@ -234,7 +234,7 @@ async function seed() {
     'Restricted Story File Secret',
     'image/png',
     {
-      culturalRestrictions: JSON.stringify({ level: 'secret' }),
+      culturalRestrictions: { accessLevel: 'individual' },
     }
   );
   await createStoredFile(

@@ -748,6 +748,74 @@ describe('direct multipart media upload (#286)', () => {
         );
       }
     });
+
+    it('caps api-mode presign refresh at creation + 12 h and answers 410 after it (#140)', async () => {
+      const t0 = Date.now();
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(t0);
+      try {
+        const bytes = sparseMp4(1024);
+        const { res, json } = await createSession(
+          apiApp,
+          cookies.editor!,
+          bytes
+        );
+        expect(res.status).toBe(201);
+        const session = DirectUploadSessionResponseSchema.parse(json).data;
+        expect(session.mode).toBe('api');
+        expect(Date.parse(session.expiresAt)).toBe(t0 + 2 * HOUR_MS);
+        const presign = () =>
+          post(
+            apiApp,
+            `/v2/media/uploads/${session.id}/parts/presign`,
+            cookies.editor!
+          );
+
+        vi.setSystemTime(t0 + HOUR_MS);
+        const refreshed = await presign();
+        expect(refreshed.status).toBe(200);
+        expect(
+          Date.parse(
+            DirectUploadSessionResponseSchema.parse(await refreshed.json()).data
+              .expiresAt
+          )
+        ).toBe(t0 + 3 * HOUR_MS);
+
+        vi.setSystemTime(t0 + 11 * HOUR_MS);
+        const capped = await presign();
+        expect(capped.status).toBe(200);
+        const cappedBody = DirectUploadSessionResponseSchema.parse(
+          await capped.json()
+        ).data;
+        expect(Date.parse(cappedBody.expiresAt)).toBe(t0 + 12 * HOUR_MS);
+        expect(cappedBody.parts).toHaveLength(1);
+        const journalKey = [...apiStore.store.keys()].find((k) =>
+          k.endsWith(`${session.id}.json`)
+        )!;
+        const journal = JSON.parse(
+          new TextDecoder().decode(apiStore.store.get(journalKey)!)
+        ) as { createdAt: number; expiresAt: number };
+        expect(journal.createdAt).toBe(t0);
+        expect(journal.expiresAt).toBe(t0 + 12 * HOUR_MS);
+
+        vi.setSystemTime(t0 + 12 * HOUR_MS);
+        const gone = await presign();
+        expect(gone.status).toBe(410);
+        expect(await gone.json()).toEqual({
+          error: 'Upload session expired',
+        });
+        const aborted = await apiApp.request(
+          `${API}/v2/media/uploads/${session.id}`,
+          {
+            method: 'DELETE',
+            headers: { cookie: cookies.editor! },
+          }
+        );
+        expect(aborted.status).toBe(204);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe('presigned mode (Workers profile over fake R2 + fake S3)', () => {
@@ -1047,6 +1115,16 @@ describe('direct multipart media upload (#286)', () => {
         }
       );
 
+    /** The persisted session journal for a presigned session. */
+    const journalOf = (sessionId: string) =>
+      JSON.parse(
+        new TextDecoder().decode(
+          bucket.objects.get(
+            `communities/${ids.own}/.multipart/${sessionId}.json`
+          )!
+        )
+      ) as { createdAt: number; expiresAt: number };
+
     const uploadAllParts = async (
       app: typeof apiApp,
       bytes: Uint8Array,
@@ -1181,7 +1259,9 @@ describe('direct multipart media upload (#286)', () => {
       vi.useFakeTimers({ toFake: ['Date'] });
       vi.setSystemTime(t0);
       try {
-        const bytes = sparseMp4(1024);
+        // Two parts (17 MiB at the 16 MiB default), so the length checks
+        // below fail if a refresh ever drops every target after the first.
+        const bytes = sparseMp4(17 * MIB);
         const { res, json } = await createSession(
           r2App,
           cookies.editor!,
@@ -1189,6 +1269,8 @@ describe('direct multipart media upload (#286)', () => {
         );
         expect(res.status).toBe(201);
         const session = DirectUploadSessionResponseSchema.parse(json).data;
+        expect(session.partCount).toBe(2);
+        expect(session.parts).toHaveLength(2);
         expect(Date.parse(session.expiresAt)).toBe(t0 + 2 * HOUR_MS);
         const original = new URL(session.parts[0]!.url);
         expect(original.searchParams.get('X-Amz-Date')).toBe(amzDateOf(t0));
@@ -1205,22 +1287,24 @@ describe('direct multipart media upload (#286)', () => {
           await again.json()
         ).data;
         expect(reissued.parts).toHaveLength(session.parts.length);
-        // Registry contract: expiry is exactly refresh time + 2 h.
+        expect(reissued.partCount).toBe(2);
+        expect(reissued.parts.map((part) => part.partNumber)).toEqual([1, 2]);
+        // Registry contract: expiry is exactly refresh time + 2 h, and
+        // every reissued target (not just the first) is re-signed to it.
         expect(Date.parse(reissued.expiresAt)).toBe(t0 + 3 * HOUR_MS);
-        const refreshed = new URL(reissued.parts[0]!.url);
-        expect(refreshed.searchParams.get('X-Amz-Date')).toBe(
-          amzDateOf(t0 + HOUR_MS)
-        );
-        expect(refreshed.searchParams.get('X-Amz-Expires')).toBe('7200');
-        expect(reissued.parts[0]!.url).not.toBe(session.parts[0]!.url);
+        for (const [index, part] of reissued.parts.entries()) {
+          const refreshed = new URL(part.url);
+          expect(refreshed.searchParams.get('partNumber')).toBe(
+            String(index + 1)
+          );
+          expect(refreshed.searchParams.get('X-Amz-Date')).toBe(
+            amzDateOf(t0 + HOUR_MS)
+          );
+          expect(refreshed.searchParams.get('X-Amz-Expires')).toBe('7200');
+          expect(part.url).not.toBe(session.parts[index]!.url);
+        }
         // The extended expiry is the persisted journal, not just the reply.
-        const stored = JSON.parse(
-          new TextDecoder().decode(
-            bucket.objects.get(
-              `communities/${ids.own}/.multipart/${session.id}.json`
-            )!
-          )
-        ) as { createdAt: number; expiresAt: number };
+        const stored = journalOf(session.id);
         expect(stored.createdAt).toBe(t0);
         expect(stored.expiresAt).toBe(t0 + 3 * HOUR_MS);
 
@@ -1323,15 +1407,159 @@ describe('direct multipart media upload (#286)', () => {
         expect(
           new URL(lastBody.parts[0]!.url).searchParams.get('X-Amz-Expires')
         ).toBe('60');
+        // The capped expiry is the persisted journal, not just the reply.
+        const cappedJournal = journalOf(session.id);
+        expect(cappedJournal.createdAt).toBe(t0);
+        expect(cappedJournal.expiresAt).toBe(t0 + 12 * HOUR_MS);
 
         vi.setSystemTime(t0 + 12 * HOUR_MS);
         const gone = await presign();
         expect(gone.status).toBe(410);
         expect(await gone.json()).toEqual({ error: 'Upload session expired' });
-        await r2App.request(`${API}/v2/media/uploads/${session.id}`, {
-          method: 'DELETE',
-          headers: { cookie: cookies.editor! },
+        // Abort still works at the absolute lifetime.
+        const aborted = await r2App.request(
+          `${API}/v2/media/uploads/${session.id}`,
+          {
+            method: 'DELETE',
+            headers: { cookie: cookies.editor! },
+          }
+        );
+        expect(aborted.status).toBe(204);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('never signs a part URL past the 12 h cap in the final second', async () => {
+      // Creation carries a .500 fraction, so the cap falls mid-second.
+      // SigV4 stamps whole seconds: a naive `max(1, remaining)` TTL would
+      // sign a URL in the last 100 ms that stays usable almost a second
+      // past the cap, after presign already answers 410.
+      const t0 = Date.parse('2026-06-01T12:00:00.500Z');
+      const cap = t0 + 12 * HOUR_MS;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(t0);
+      try {
+        const bytes = sparseMp4(1024);
+        const { res, json } = await createSession(
+          r2App,
+          cookies.editor!,
+          bytes
+        );
+        expect(res.status).toBe(201);
+        const session = DirectUploadSessionResponseSchema.parse(json).data;
+        const presign = () =>
+          post(
+            r2App,
+            `/v2/media/uploads/${session.id}/parts/presign`,
+            cookies.editor!
+          );
+
+        // 600 ms before the cap: one whole signed second still fits before
+        // it (signed 23:59:59, expires 00:00:00.000 <= cap .500).
+        vi.setSystemTime(cap - 600);
+        const lastSecond = await presign();
+        expect(lastSecond.status).toBe(200);
+        const lastBody = DirectUploadSessionResponseSchema.parse(
+          await lastSecond.json()
+        ).data;
+        expect(Date.parse(lastBody.expiresAt)).toBe(cap);
+        const lastUrl = new URL(lastBody.parts[0]!.url);
+        expect(lastUrl.searchParams.get('X-Amz-Date')).toBe(
+          amzDateOf(cap - 600)
+        );
+        expect(lastUrl.searchParams.get('X-Amz-Expires')).toBe('1');
+        expect(journalOf(session.id).expiresAt).toBe(cap);
+        // Accepted at its signed expiry, refused just after the cap.
+        expect(
+          (await putViaFakeS3(lastBody.parts[0]!, bytes, cap - 500)).status
+        ).toBe(200);
+        const afterCap = await putViaFakeS3(lastBody.parts[0]!, bytes, cap + 1);
+        expect(afterCap.status).toBe(403);
+        expect(afterCap.body).toContain(
+          '<Message>Request has expired</Message>'
+        );
+
+        // 100 ms before the cap, in the same UTC second as the cap: no
+        // whole signed second fits before the cap, so no URL may be
+        // issued at all — the session answers 410, not a 1 s signature
+        // that would outlive the cap.
+        vi.setSystemTime(cap - 100);
+        const tooLate = await presign();
+        expect(tooLate.status).toBe(410);
+        expect(await tooLate.json()).toEqual({
+          error: 'Upload session expired',
         });
+        expect(journalOf(session.id).expiresAt).toBe(cap);
+
+        vi.setSystemTime(cap);
+        expect((await presign()).status).toBe(410);
+        const aborted = await r2App.request(
+          `${API}/v2/media/uploads/${session.id}`,
+          {
+            method: 'DELETE',
+            headers: { cookie: cookies.editor! },
+          }
+        );
+        expect(aborted.status).toBe(204);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('accepts completion in the 15 min grace after the capped expiry and refuses it after, under an injected clock', async () => {
+      // SPEC section 6.7: presign answers 410 at the 12 h absolute lifetime, but
+      // completion is accepted for 15 min after the (capped) expiry.
+      const t0 = Date.parse('2026-06-01T12:00:00.000Z');
+      const cap = t0 + 12 * HOUR_MS;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(t0);
+      try {
+        const bytes = sparseMp4(1024);
+        const setup = async () => {
+          const { json } = await createSession(r2App, cookies.editor!, bytes);
+          const session = DirectUploadSessionResponseSchema.parse(json).data;
+          const put = await putViaFakeS3(session.parts[0]!, bytes, t0);
+          expect(put.status).toBe(200);
+          const etag = put.headers!.ETag!.replace(/"/g, '');
+          vi.setSystemTime(t0 + 11 * HOUR_MS);
+          const refreshed = await post(
+            r2App,
+            `/v2/media/uploads/${session.id}/parts/presign`,
+            cookies.editor!
+          );
+          expect(refreshed.status).toBe(200);
+          return { session, etag };
+        };
+
+        const withinGrace = await setup();
+        vi.setSystemTime(cap + 14 * 60 * 1000);
+        const done = await post(
+          r2App,
+          `/v2/media/uploads/${withinGrace.session.id}/complete`,
+          cookies.editor!,
+          { parts: [{ partNumber: 1, etag: withinGrace.etag }] }
+        );
+        expect(done.status).toBe(201);
+
+        vi.setSystemTime(t0);
+        const pastGrace = await setup();
+        vi.setSystemTime(cap + 16 * 60 * 1000);
+        const tooLate = await post(
+          r2App,
+          `/v2/media/uploads/${pastGrace.session.id}/complete`,
+          cookies.editor!,
+          { parts: [{ partNumber: 1, etag: pastGrace.etag }] }
+        );
+        expect(tooLate.status).toBe(410);
+        expect(await tooLate.json()).toEqual({
+          error: 'Upload session expired',
+        });
+        expect(
+          bucket.objects.has(
+            `communities/${ids.own}/.multipart/${pastGrace.session.id}.json`
+          )
+        ).toBe(false);
       } finally {
         vi.useRealTimers();
       }

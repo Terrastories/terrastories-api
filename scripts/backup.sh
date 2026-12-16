@@ -731,8 +731,23 @@ echo "Archive (dump + uploads + manifest): ${BACKUP_NAME}.tar.gz (${ARCHIVE_SIZE
 
 # Clean up old backups based on retention policy (top level only: payload
 # files inside a completed archive are never touched by name).
+# terrastories_backup_* matches files only: a finished backup is never
+# kept as a directory, while an extracted terrastories_backup_<date>/
+# tree may be the live restored media (HONO_STORAGE_ROOT pointing at its
+# uploads/) — tar restores its top directory's backup-date mtime and later
+# uploads only touch directories below it, so it ages from the backup date
+# while being served and must never be deleted here. Directory removal is
+# allowed only for stale .partial-terrastories_backup_* staging leftovers.
+# A stale directory under a finished terrastories_backup_* name (e.g. a
+# crash between the staging rename and the tar) is kept: safer to keep an
+# orphaned copy than to delete a served tree.
 echo "Cleaning up backups older than $RETENTION_DAYS days..."
-find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 \( -name "terrastories_backup_*" -o -name ".partial-terrastories_backup_*" -o -name ".terrastories_backup_*.list" -o -name ".terrastories_backup_*.keys" \) -mtime +"$RETENTION_DAYS" > "$LIST_FILE"
+find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type f -mtime +"$RETENTION_DAYS" \( -name "terrastories_backup_*" -o -name ".partial-terrastories_backup_*" -o -name ".terrastories_backup_*.list" -o -name ".terrastories_backup_*.keys" \) > "$LIST_FILE"
+while IFS= read -r old; do
+    [ -n "$old" ] && rm -f "$old"
+done < "$LIST_FILE"
+rm -f "$LIST_FILE"
+find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d -name ".partial-terrastories_backup_*" -mtime +"$RETENTION_DAYS" > "$LIST_FILE"
 while IFS= read -r old; do
     [ -n "$old" ] && rm -rf "$old"
 done < "$LIST_FILE"

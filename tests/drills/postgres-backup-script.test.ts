@@ -19,11 +19,15 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -151,6 +155,45 @@ function statStubFor(fakeUploads: string): string {
     ].join('\n')
   );
   chmodSync(path.join(dir, 'stat'), 0o755);
+  return dir;
+}
+
+/**
+ * Stub pg_dump/pg_restore so a full backup.sh run (including its
+ * retention pass) can run without PostgreSQL: pg_dump writes synthetic
+ * bytes to its --file target; pg_restore prints an empty but valid
+ * public.files COPY block, which the coherence check accepts (no active
+ * storage keys to require).
+ */
+function pgStubDir(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-pgstub-'));
+  roots.push(dir);
+  writeFileSync(
+    path.join(dir, 'pg_dump'),
+    [
+      '#!/bin/sh',
+      'file=',
+      'for arg in "$@"; do',
+      '  case "$arg" in',
+      '    --file=*) file=${arg#--file=} ;;',
+      '  esac',
+      'done',
+      '[ -n "$file" ] || exit 1',
+      'printf "synthetic dump\\n" > "$file"',
+      '',
+    ].join('\n')
+  );
+  writeFileSync(
+    path.join(dir, 'pg_restore'),
+    [
+      '#!/bin/sh',
+      "printf '%s\\n' 'COPY public.files (id, storage_key, is_active) FROM stdin;'",
+      "printf '%s\\n' '\\.'",
+      '',
+    ].join('\n')
+  );
+  chmodSync(path.join(dir, 'pg_dump'), 0o755);
+  chmodSync(path.join(dir, 'pg_restore'), 0o755);
   return dir;
 }
 
@@ -318,4 +361,93 @@ describe('backup.sh restore traversal boundary (#136 B2)', () => {
       expect(verify.status, verify.stdout + verify.stderr).toBe(0);
     }
   );
+});
+
+describe('backup.sh retention never deletes an extracted restore tree (#136 cold review)', () => {
+  it('old extracted terrastories_backup_* directory survives; old archives and .partial leftovers are removed', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-retention-'));
+    roots.push(root);
+    const backups = path.join(root, 'backups');
+    const uploads = path.join(root, 'uploads');
+    mkdirSync(backups, { recursive: true });
+    mkdirSync(uploads, { recursive: true });
+    writeFileSync(path.join(uploads, 'media.bin'), 'media');
+
+    // 30 days old: past BACKUP_RETENTION_DAYS=7 below.
+    const old = new Date(Date.now() - 30 * 24 * 3600 * 1000);
+    const age = (p: string) => utimesSync(p, old, old);
+
+    // An extracted restore being served (HONO_STORAGE_ROOT pointed at its
+    // uploads/): tar restores the top directory's backup-date mtime and
+    // later uploads only touch directories below it, so it ages from the
+    // backup date. Retention must never remove it.
+    const extracted = path.join(backups, 'terrastories_backup_20000101_000000');
+    mkdirSync(path.join(extracted, 'uploads'), { recursive: true });
+    writeFileSync(
+      path.join(extracted, 'uploads', 'file.bin'),
+      'restored media'
+    );
+    age(path.join(extracted, 'uploads', 'file.bin'));
+    age(path.join(extracted, 'uploads'));
+    age(extracted);
+
+    const oldArchive = path.join(
+      backups,
+      'terrastories_backup_20000101_000000.tar.gz'
+    );
+    writeFileSync(oldArchive, 'old archive');
+    age(oldArchive);
+    const oldPartialFile = path.join(
+      backups,
+      '.partial-terrastories_backup_20000101_000000.tar.gz'
+    );
+    writeFileSync(oldPartialFile, 'partial archive');
+    age(oldPartialFile);
+    const oldPartialDir = path.join(
+      backups,
+      '.partial-terrastories_backup_20000101_000001'
+    );
+    mkdirSync(path.join(oldPartialDir, 'uploads'), { recursive: true });
+    writeFileSync(path.join(oldPartialDir, 'uploads', 'x.bin'), 'x');
+    age(path.join(oldPartialDir, 'uploads', 'x.bin'));
+    age(path.join(oldPartialDir, 'uploads'));
+    age(oldPartialDir);
+    const oldList = path.join(
+      backups,
+      '.terrastories_backup_20000101_000000.list'
+    );
+    writeFileSync(oldList, 'x');
+    age(oldList);
+
+    const stubDir = pgStubDir();
+    const run = runScript([], {
+      BACKUP_DIR: backups,
+      UPLOADS_DIR: uploads,
+      PATH: `${stubDir}:${process.env.PATH ?? ''}`,
+      POSTGRES_PASSWORD: 'synthetic',
+      BACKUP_RETENTION_DAYS: '7',
+    });
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+
+    // The extracted tree in use survives retention, contents intact.
+    expect(existsSync(extracted)).toBe(true);
+    expect(
+      readFileSync(path.join(extracted, 'uploads', 'file.bin'), 'utf8')
+    ).toBe('restored media');
+
+    // Genuinely stale backup artifacts are still removed.
+    expect(existsSync(oldArchive)).toBe(false);
+    expect(existsSync(oldPartialFile)).toBe(false);
+    expect(existsSync(oldPartialDir)).toBe(false);
+    expect(existsSync(oldList)).toBe(false);
+
+    // And the fresh backup was still produced.
+    expect(
+      readdirSync(backups).some(
+        (f) =>
+          /^terrastories_backup_\d{8}_\d{6}\.tar\.gz$/.test(f) &&
+          f !== path.basename(oldArchive)
+      )
+    ).toBe(true);
+  });
 });

@@ -529,7 +529,7 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
     return readFileSync(path.join(extractDir, top, 'backup_info.json'), 'utf8');
   }
 
-  it('dumps the parsed target with DATABASE_SSL as PGSSLMODE and never logs the secret', () => {
+  it('dumps via the password-stripped connection string with DATABASE_SSL as PGSSLMODE and never logs the secret', () => {
     const url = sentinelUrl('postgresql://external.example:5432/extdb');
     const { run, backups, recordFile } = urlModeRun(
       {
@@ -539,14 +539,16 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
     );
     expect(run.status, run.stdout + run.stderr).toBe(0);
     const record = readPgRecord(recordFile);
-    expect(record.args).toContain('--host=external.example');
-    expect(record.args).toContain('--port=5432');
-    expect(record.args).toContain('--username=terrastories');
-    expect(record.args).toContain('--dbname=extdb');
+    // The operator's connection string reaches pg_dump untouched except
+    // for the removed password: libpq parses host/port/user/db itself.
+    expect(record.args).toContain(
+      '--dbname=postgresql://terrastories@external.example:5432/extdb'
+    );
     expect(record.pgsslmode).toBe('require');
     expect(record.pgpassword).toBe(SENTINEL_PASSWORD);
-    // The connection string carries the password: it must never be a
-    // process argument (readable by every local user via ps) ...
+    // The password-bearing form of the connection string must never be
+    // a process argument (readable by every local user via ps): only
+    // the password-stripped string is ...
     expect(record.argv).not.toContain(url);
     expect(record.argv).not.toContain(SENTINEL_PASSWORD);
     // The secret appears only as PGPASSWORD in the recorded environment,
@@ -588,13 +590,13 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
       );
       expect(run.status, run.stdout + run.stderr).toBe(0);
       const record = readPgRecord(recordFile);
-      // No path means no --dbname: libpq uses the user name.
-      expect(record.args.some((arg) => arg.startsWith('--dbname='))).toBe(
-        false
-      );
+      // No path needed: the whole password-stripped string is handed to
+      // libpq, which defaults the dbname to the user name.
+      const cleaned = url.replace(`:${SENTINEL_PASSWORD}@`, '@');
+      expect(record.args).toContain(`--dbname=${cleaned}`);
       expect(record.pgpassword).toBe(SENTINEL_PASSWORD);
       expect(record.argv).not.toContain(SENTINEL_PASSWORD);
-      expect(record.argv).not.toContain('@external.example');
+      expect(record.argv).not.toContain(url);
       expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
       expect(run.stdout + run.stderr).not.toContain('@external.example');
       expect(run.stdout).toContain('Database: terrastories');
@@ -614,10 +616,9 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
     );
     expect(run.status, run.stdout + run.stderr).toBe(0);
     const record = readPgRecord(recordFile);
-    expect(record.args).toContain('--host=external.example');
-    expect(record.args).toContain('--port=5432');
-    expect(record.args).toContain('--username=terrastories');
-    expect(record.args).toContain('--dbname=extdb');
+    expect(record.args).toContain(
+      '--dbname=host=external.example port=5432 user=terrastories dbname=extdb'
+    );
     expect(record.pgpassword).toBe(SENTINEL_PASSWORD);
     expect(record.argv).not.toContain(SENTINEL_PASSWORD);
     expect(record.argv).not.toContain('password=');
@@ -645,8 +646,9 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
     );
     expect(run.status, run.stdout + run.stderr).toBe(0);
     const record = readPgRecord(recordFile);
-    expect(record.args).toContain('--host=external.example');
-    expect(record.args).toContain('--dbname=extdb');
+    expect(record.args).toContain(
+      '--dbname=postgresql://terrastories@external.example:5432/extdb'
+    );
     // Neither the encoded form nor the decoded secret is an argument;
     // pg_dump receives the decoded password only through PGPASSWORD.
     expect(record.argv).not.toContain(encoded);
@@ -654,6 +656,101 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
     expect(record.pgpassword).toBe(rawPassword);
     expect(run.stdout + run.stderr).not.toContain(rawPassword);
     expect(run.stdout + run.stderr).not.toContain(encoded);
+  });
+
+  it('preserves a multi-host URI exactly, minus only the password', () => {
+    // Node's URL parser rejects multi-host authorities, so widen the
+    // single-host sentinel URL's host part by string replacement.
+    const url = sentinelUrl(
+      'postgresql://db1.example:5432/terrastories'
+    ).replace('db1.example:5432', 'db1.example:5432,db2.example:5433');
+    const { run, recordFile } = urlModeRun(
+      {
+        DATABASE_SSL: 'require',
+      },
+      url
+    );
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+    const record = readPgRecord(recordFile);
+    expect(record.args).toContain(
+      '--dbname=postgresql://terrastories@db1.example:5432,db2.example:5433/terrastories'
+    );
+    expect(record.pgpassword).toBe(SENTINEL_PASSWORD);
+    expect(record.argv).not.toContain(url);
+    expect(record.argv).not.toContain(SENTINEL_PASSWORD);
+    expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
+  });
+
+  it('preserves a keyword conninfo host list and target_session_attrs exactly, minus only the password', () => {
+    const keywordUrl = [
+      'host=db1.example,db2.example',
+      'port=5432,5433',
+      'user=terrastories',
+      `password=${SENTINEL_PASSWORD}`,
+      'dbname=extdb',
+      'target_session_attrs=read-write',
+    ].join(' ');
+    const { run, recordFile } = urlModeRun(
+      {
+        DATABASE_SSL: 'require',
+      },
+      keywordUrl
+    );
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+    const record = readPgRecord(recordFile);
+    expect(record.args).toContain(
+      '--dbname=host=db1.example,db2.example port=5432,5433 user=terrastories dbname=extdb target_session_attrs=read-write'
+    );
+    expect(record.pgpassword).toBe(SENTINEL_PASSWORD);
+    expect(record.argv).not.toContain(SENTINEL_PASSWORD);
+    expect(record.argv).not.toContain('password=');
+    expect(record.argv).not.toContain('PGTARGET_SESSION_ATTRS');
+    expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
+  });
+
+  it('refuses a connection-string sslmode that conflicts with DATABASE_SSL, naming only the modes', () => {
+    const keywordUrl = [
+      'host=external.example',
+      'user=terrastories',
+      `password=${SENTINEL_PASSWORD}`,
+      'dbname=extdb',
+      'sslmode=disable',
+    ].join(' ');
+    for (const conn of [
+      sentinelUrl('postgresql://external.example:5432/extdb?sslmode=disable'),
+      keywordUrl,
+    ]) {
+      const { run, backups, recordFile } = urlModeRun(
+        {
+          DATABASE_SSL: 'verify-full',
+        },
+        conn
+      );
+      expect(run.status).not.toBe(0);
+      // Both modes are named so the operator can align them ...
+      expect(run.stderr).toContain('disable');
+      expect(run.stderr).toContain('verify-full');
+      expect(run.stderr).toContain('DATABASE_SSL');
+      // ... but never the connection string or its password, and
+      // pg_dump is never called (no plaintext-TLS backup, no archive).
+      expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
+      expect(run.stdout + run.stderr).not.toContain(conn);
+      expect(existsSync(recordFile)).toBe(false);
+      expect(readdirSync(backups)).toEqual([]);
+    }
+  });
+
+  it('sets PGSSLMODE from DATABASE_SSL when the connection string has no sslmode', () => {
+    const { run, recordFile } = urlModeRun({
+      DATABASE_SSL: 'verify-full',
+    });
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+    const record = readPgRecord(recordFile);
+    expect(record.pgsslmode).toBe('verify-full');
+    expect(record.args).toContain(
+      '--dbname=postgresql://terrastories@external.example:5432/extdb'
+    );
+    expect(record.args.some((arg) => arg.includes('sslmode='))).toBe(false);
   });
 
   it('fails closed before dumping when DATABASE_SSL is missing or invalid', () => {

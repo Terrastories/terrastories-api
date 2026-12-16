@@ -18,11 +18,14 @@
 # Database target: POSTGRES_HOST/DB/USER (+ PGPASSWORD) by default. When
 # BACKUP_DATABASE_URL is set (the production Compose backup service sets
 # it from the same DATABASE_URL_PROD selection the API uses, defaulting
-# to the bundled db), pg_dump dumps that connection string instead and
-# DATABASE_SSL (disable|require|verify-full, required then) maps to
-# PGSSLMODE — so an external-database deployment backs up the database
-# the API actually serves, never a stale bundled one. The string is
-# never logged.
+# to the bundled db), it is parsed once and pg_dump targets its
+# host/port/user/database instead, with DATABASE_SSL
+# (disable|require|verify-full, required then) mapped to PGSSLMODE — so
+# an external-database deployment backs up the database the API actually
+# serves, never a stale bundled one. The connection string is never
+# logged, and its password is handed to pg_dump only in the PGPASSWORD
+# environment, never as a process argument (where every local user could
+# read it from ps).
 #
 # Secret/env files are never copied: uploads files whose name matches
 # (case-insensitively) .env, .env.*, *.env, *.env.*, .envrc, .netrc, *.pem,
@@ -76,13 +79,31 @@ DB_NAME="${POSTGRES_DB:-terrastories}"
 DB_USER="${POSTGRES_USER:-terrastories}"
 # Optional full connection string (used by the production Compose backup
 # service so an external DATABASE_URL_PROD is dumped, not the bundled db):
-# when set, pg_dump connects with it instead of POSTGRES_HOST/DB/USER, the
-# password must be in the string, and DATABASE_SSL (disable|require|
-# verify-full, the same policy the API uses) is required and mapped to
-# PGSSLMODE. The string itself is never logged.
+# when set, it is parsed below and pg_dump connects to its host/port/user/
+# database instead of POSTGRES_HOST/DB/USER, and DATABASE_SSL (disable|
+# require|verify-full, the same policy the API uses) is required and
+# mapped to PGSSLMODE. The string itself is never logged; its password is
+# passed to pg_dump only via PGPASSWORD (see parse_backup_database_url).
 BACKUP_DATABASE_URL="${BACKUP_DATABASE_URL:-}"
+# Keep the password-bearing connection string in this shell only: child
+# processes (pg_dump itself, pg_restore, awk, ...) must not inherit it; the
+# database password reaches pg_dump only as PGPASSWORD.
+export -n BACKUP_DATABASE_URL
 DB_NAME_DISPLAY="$DB_NAME"
 PG_SSL_MODE=""
+# Parsed BACKUP_DATABASE_URL state (see parse_backup_database_url):
+# CONN_ARGS never contains the password and CONN_ENV holds non-secret libpq
+# parameters; the password is exported as PGPASSWORD only for the pg_dump
+# command itself.
+CONN_HOST=""
+CONN_PORT=""
+CONN_USER=""
+CONN_DBNAME=""
+CONN_PASSWORD=""
+CONN_HAS_PASSWORD=0
+CONN_SSLMODE=""
+CONN_ENV=()
+CONN_ARGS=()
 RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-7}"
 UPLOADS_DIR="${UPLOADS_DIR:-${HONO_STORAGE_ROOT:-/app/uploads}}"
 UPLOADS_DIR="${UPLOADS_DIR%/}"
@@ -553,6 +574,8 @@ prepare_restore_uploads() {
 # the uploads copy still fails the backup. Returns non-zero naming the key.
 check_dump_uploads_coherence() {
     local keys_file="$1" dump_file="$2"
+    # pg_restore here only reads the archived dump into stdout (--file=-,
+    # no database target): it opens no connection, so no credentials apply.
     if ! pg_restore --no-owner --no-privileges --file=- "$dump_file" | awk '
         BEGIN { FS = "\t" }
         /^COPY public\.files \(/ {
@@ -594,22 +617,249 @@ check_dump_uploads_coherence() {
     done < "$keys_file"
 }
 
+# Percent-decode a URI component into the variable named by $2. Input is
+# never echoed. '+' is kept literally (userinfo/conninfo, not form data).
+uri_decode_to() {
+    local input="$1" target="$2" out="" hex ch
+    while [[ "$input" == *%* ]]; do
+        out+="${input%%\%*}"
+        input="${input#*\%}"
+        if [[ "$input" =~ ^([0-9A-Fa-f]{2}) ]]; then
+            hex="${BASH_REMATCH[1]}"
+            input="${input:2}"
+            printf -v ch '%b' "\\x${hex}"
+            out+="$ch"
+        else
+            out+="%"
+        fi
+    done
+    printf -v "$target" '%s' "${out}${input}"
+}
+
+# Apply one libpq connection parameter to the parsed state. Only known
+# fields become pg_dump arguments; the password is kept out of every argv
+# and the raw value is never printed. Unknown parameters are forwarded as
+# their PG* environment variable (again never argv).
+apply_conn_param() {
+    local raw_key="$1" value="$2" lower env_name
+    lower=$(printf '%s' "$raw_key" | tr '[:upper:]' '[:lower:]')
+    case "$lower" in
+        host) CONN_HOST="$value" ;;
+        port) CONN_PORT="$value" ;;
+        user) CONN_USER="$value" ;;
+        dbname) CONN_DBNAME="$value" ;;
+        password)
+            CONN_PASSWORD="$value"
+            CONN_HAS_PASSWORD=1
+            ;;
+        sslmode) CONN_SSLMODE="$value" ;;
+        *)
+            case "$lower" in
+                ''|*[!a-z0-9_]*) return 1 ;;
+            esac
+            case "$lower" in
+                application_name) env_name=PGAPPNAME ;;
+                fallback_application_name) env_name=PGFALLBACKAPPNAME ;;
+                *) env_name="PG$(printf '%s' "$lower" | tr '[:lower:]' '[:upper:]')" ;;
+            esac
+            CONN_ENV+=("${env_name}=${value}")
+            ;;
+    esac
+    return 0
+}
+
+# Parse a PostgreSQL URI or keyword=value connection string into password-
+# free pg_dump flags plus per-command environment, keeping the password
+# only in CONN_PASSWORD. Any parse failure is reported without echoing
+# the connection string (it carries a secret).
+parse_backup_database_url() {
+    local raw="$1" rest query="" authority path="" userinfo="" raw_user="" raw_pass=""
+    local has_pass=0 host_port host="" port="" after colons
+    local decoded pair key value remainder
+    CONN_HOST=""
+    CONN_PORT=""
+    CONN_USER=""
+    CONN_DBNAME=""
+    CONN_PASSWORD=""
+    CONN_HAS_PASSWORD=0
+    CONN_SSLMODE=""
+    CONN_ARGS=()
+    CONN_ENV=()
+
+    case "$raw" in
+        postgresql://*|postgres://*)
+            rest="${raw#*://}"
+            case "$rest" in
+                *\?*)
+                    query="${rest#*\?}"
+                    rest="${rest%%\?*}"
+                    ;;
+            esac
+            if [[ "$rest" == */* ]]; then
+                authority="${rest%%/*}"
+                path="${rest#*/}"
+            else
+                authority="$rest"
+            fi
+            if [[ "$authority" == *@* ]]; then
+                userinfo="${authority%@*}"
+                authority="${authority##*@}"
+            fi
+            if [[ "$userinfo" == *:* ]]; then
+                raw_user="${userinfo%%:*}"
+                raw_pass="${userinfo#*:}"
+                has_pass=1
+            else
+                raw_user="$userinfo"
+            fi
+            host_port="$authority"
+            if [[ "$host_port" == \[*\]* ]]; then
+                host="${host_port#\[}"
+                host="${host%\]*}"
+                after="${host_port#*\]}"
+                case "$after" in
+                    '') ;;
+                    :*) port="${after#:}" ;;
+                    *) return 1 ;;
+                esac
+            elif [[ "$host_port" == *:* ]]; then
+                colons="${host_port//[^:]/}"
+                [ "${#colons}" -le 1 ] || return 1
+                host="${host_port%%:*}"
+                port="${host_port#*:}"
+            else
+                host="$host_port"
+            fi
+            uri_decode_to "$host" host
+            uri_decode_to "$raw_user" raw_user
+            if [ "$has_pass" -eq 1 ]; then
+                uri_decode_to "$raw_pass" raw_pass
+                CONN_PASSWORD="$raw_pass"
+                CONN_HAS_PASSWORD=1
+            fi
+            uri_decode_to "${path%%/*}" decoded
+            CONN_HOST="$host"
+            CONN_PORT="$port"
+            CONN_USER="$raw_user"
+            CONN_DBNAME="$decoded"
+            remainder="$query"
+            while [ -n "$remainder" ]; do
+                pair="${remainder%%&*}"
+                if [ "$pair" = "$remainder" ]; then
+                    remainder=""
+                else
+                    remainder="${remainder#*&}"
+                fi
+                [ -n "$pair" ] || continue
+                key="${pair%%=*}"
+                value=""
+                if [ "$key" != "$pair" ]; then
+                    value="${pair#*=}"
+                fi
+                uri_decode_to "$key" key
+                uri_decode_to "$value" value
+                apply_conn_param "$key" "$value" || return 1
+            done
+            ;;
+        *://*) return 1 ;;
+        *=*)
+            # Keyword=value conninfo: single-quoted values and backslash
+            # escapes are supported; values are not percent-decoded.
+            local input="$raw" len="${#raw}" i=0 ch parsed_key parsed_val quote_open
+            while [ "$i" -lt "$len" ]; do
+                while [ "$i" -lt "$len" ]; do
+                    ch="${input:i:1}"
+                    case "$ch" in
+                        [[:space:]]) i=$((i + 1)) ;;
+                        *) break ;;
+                    esac
+                done
+                [ "$i" -lt "$len" ] || break
+                parsed_key=""
+                while [ "$i" -lt "$len" ]; do
+                    ch="${input:i:1}"
+                    case "$ch" in
+                        [[:space:]]|=) break ;;
+                        *) parsed_key+="$ch"; i=$((i + 1)) ;;
+                    esac
+                done
+                while [ "$i" -lt "$len" ] && [ "${input:i:1}" = " " ]; do i=$((i + 1)); done
+                [ "$i" -lt "$len" ] && [ "${input:i:1}" = "=" ] || return 1
+                i=$((i + 1))
+                while [ "$i" -lt "$len" ] && [ "${input:i:1}" = " " ]; do i=$((i + 1)); done
+                [ -n "$parsed_key" ] || return 1
+                parsed_val=""
+                quote_open=0
+                if [ "$i" -lt "$len" ] && [ "${input:i:1}" = "'" ]; then
+                    quote_open=1
+                    i=$((i + 1))
+                fi
+                while [ "$i" -lt "$len" ]; do
+                    ch="${input:i:1}"
+                    if [ "$ch" = "\\" ] && [ $((i + 1)) -lt "$len" ]; then
+                        i=$((i + 1))
+                        parsed_val+="${input:i:1}"
+                        i=$((i + 1))
+                    elif [ "$quote_open" -eq 1 ]; then
+                        if [ "$ch" = "'" ]; then
+                            i=$((i + 1))
+                            quote_open=0
+                            break
+                        fi
+                        parsed_val+="$ch"
+                        i=$((i + 1))
+                    else
+                        case "$ch" in
+                            [[:space:]]) break ;;
+                            *) parsed_val+="$ch"; i=$((i + 1)) ;;
+                        esac
+                    fi
+                done
+                [ "$quote_open" -eq 0 ] || return 1
+                # Keyword values may contain any bytes; quote/backslash
+                # parsing already removed escaping. No percent decoding.
+                apply_conn_param "$parsed_key" "$parsed_val" || return 1
+            done
+            ;;
+        *) return 1 ;;
+    esac
+
+    # Build password-free argument list. Missing dbname leaves libpq's
+    # default (the user name) intact, matching URI keyword semantics.
+    if [ -n "$CONN_HOST" ]; then CONN_ARGS+=(--host="$CONN_HOST"); fi
+    if [ -n "$CONN_PORT" ]; then CONN_ARGS+=(--port="$CONN_PORT"); fi
+    if [ -n "$CONN_USER" ]; then CONN_ARGS+=(--username="$CONN_USER"); fi
+    if [ -n "$CONN_DBNAME" ]; then CONN_ARGS+=(--dbname="$CONN_DBNAME"); fi
+    return 0
+}
+
 # Run one pg_dump (custom or plain). With BACKUP_DATABASE_URL set, the
-# connection string is the target (password in the string, PGSSLMODE from
-# DATABASE_SSL) so the backup dumps the same database the API uses —
-# including an external DATABASE_URL_PROD — instead of always the bundled
-# db. Without it, the legacy POSTGRES_HOST/DB/USER + PGPASSWORD settings.
+# parsed connection targets that database (password-free flags and
+# PGSSLMODE from DATABASE_SSL or the URL query; password only via the
+# PGPASSWORD environment of this one command), so the backup dumps the same
+# database the API uses — including an external DATABASE_URL_PROD — instead
+# of always the bundled db. Without it, the legacy POSTGRES_HOST/DB/USER +
+# PGPASSWORD settings.
 run_pg_dump() {
     local format="$1" file="$2"
     if [ -n "$BACKUP_DATABASE_URL" ]; then
-        PGSSLMODE="$PG_SSL_MODE" pg_dump \
-            --dbname="$BACKUP_DATABASE_URL" \
-            --verbose \
-            --clean \
-            --no-owner \
-            --no-privileges \
-            --format="$format" \
-            --file="$file"
+        (
+            export "PGSSLMODE=${CONN_SSLMODE:-$PG_SSL_MODE}"
+            if [ "$CONN_HAS_PASSWORD" -eq 1 ]; then
+                export "PGPASSWORD=$CONN_PASSWORD"
+            fi
+            if [ "${#CONN_ENV[@]}" -gt 0 ]; then
+                export "${CONN_ENV[@]}"
+            fi
+            exec pg_dump \
+                ${CONN_ARGS[@]+"${CONN_ARGS[@]}"} \
+                --verbose \
+                --clean \
+                --no-owner \
+                --no-privileges \
+                --format="$format" \
+                --file="$file"
+        )
     else
         PGPASSWORD="$POSTGRES_PASSWORD" pg_dump \
             --host="$DB_HOST" \
@@ -691,6 +941,13 @@ if [ -n "$BACKUP_DATABASE_URL" ]; then
             exit 1
             ;;
     esac
+    # Split the string into password-free connection parameters and the
+    # password itself; nothing from it is printed. A parse failure reports
+    # only that the form was unsupported (the string carries a secret).
+    if ! parse_backup_database_url "$BACKUP_DATABASE_URL"; then
+        echo "ERROR: cannot parse BACKUP_DATABASE_URL (expected a postgresql:// URL or key=value connection string)" >&2
+        exit 1
+    fi
     # Display name only, never the connection string itself: for a
     # postgresql:// URI take the first path segment after the authority
     # (scheme://[user[:password]@]host[:port]/<db>...). A URI with no

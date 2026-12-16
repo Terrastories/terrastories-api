@@ -201,8 +201,8 @@ function pgStubDir(): string {
 }
 
 /**
- * Like pgStubDir, but pg_dump appends "PGSSLMODE <argv>" to a record file
- * so a test can prove which target and TLS mode the dump used.
+ * Like pgStubDir, but pg_dump records its environment and every argument
+ * (one ARG= line per argv element) so a test can prove what the dump used.
  */
 function recordingPgStubDir(recordFile: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-pgrecord-'));
@@ -211,7 +211,12 @@ function recordingPgStubDir(recordFile: string): string {
     path.join(dir, 'pg_dump'),
     [
       '#!/bin/sh',
-      `printf 'PGSSLMODE=%s ARGS=%s\\n' "$PGSSLMODE" "$*" >> "${recordFile}"`,
+      `{
+  printf 'PGSSLMODE=%s\\n' "\${PGSSLMODE-}"
+  printf 'PGPASSWORD=%s\\n' "\${PGPASSWORD-<unset>}"
+  printf 'BACKUP_DATABASE_URL_SET=%s\\n' "\${BACKUP_DATABASE_URL:+yes}"
+  for arg in "$@"; do printf 'ARG=%s\\n' "$arg"; done
+} >> "${recordFile}"`,
       'file=',
       'for arg in "$@"; do',
       '  case "$arg" in',
@@ -235,6 +240,28 @@ function recordingPgStubDir(recordFile: string): string {
   chmodSync(path.join(dir, 'pg_dump'), 0o755);
   chmodSync(path.join(dir, 'pg_restore'), 0o755);
   return dir;
+}
+
+/** Split a recording stub's output into argv and the env values it saw. */
+function readPgRecord(recordFile: string) {
+  const lines = readFileSync(recordFile, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '');
+  const args = lines
+    .filter((line) => line.startsWith('ARG='))
+    .map((line) => line.slice('ARG='.length));
+  const envValue = (name: string) => {
+    const line = lines.find((entry) => entry.startsWith(`${name}=`));
+    return line?.slice(name.length + 1);
+  };
+  return {
+    args,
+    argv: args.join(' '),
+    lines,
+    pgpassword: envValue('PGPASSWORD'),
+    pgsslmode: envValue('PGSSLMODE'),
+    backupDatabaseUrlSet: envValue('BACKUP_DATABASE_URL_SET') === 'yes',
+  };
 }
 
 function unnamedOwnerEnv(root: string) {
@@ -502,7 +529,7 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
     return readFileSync(path.join(extractDir, top, 'backup_info.json'), 'utf8');
   }
 
-  it('dumps the connection string with DATABASE_SSL as PGSSLMODE and never logs the secret', () => {
+  it('dumps the parsed target with DATABASE_SSL as PGSSLMODE and never logs the secret', () => {
     const url = sentinelUrl('postgresql://external.example:5432/extdb');
     const { run, backups, recordFile } = urlModeRun(
       {
@@ -511,11 +538,26 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
       url
     );
     expect(run.status, run.stdout + run.stderr).toBe(0);
-    const record = readFileSync(recordFile, 'utf8');
-    expect(record).toContain(`--dbname=${url}`);
-    expect(record).toContain('PGSSLMODE=require');
-    expect(record).not.toContain('--host=');
-    // The connection string carries the password: it must not reach logs.
+    const record = readPgRecord(recordFile);
+    expect(record.args).toContain('--host=external.example');
+    expect(record.args).toContain('--port=5432');
+    expect(record.args).toContain('--username=terrastories');
+    expect(record.args).toContain('--dbname=extdb');
+    expect(record.pgsslmode).toBe('require');
+    expect(record.pgpassword).toBe(SENTINEL_PASSWORD);
+    // The connection string carries the password: it must never be a
+    // process argument (readable by every local user via ps) ...
+    expect(record.argv).not.toContain(url);
+    expect(record.argv).not.toContain(SENTINEL_PASSWORD);
+    // The secret appears only as PGPASSWORD in the recorded environment,
+    // and the raw URL variable is not exported to the child process.
+    expect(record.backupDatabaseUrlSet).toBe(false);
+    expect(
+      record.lines
+        .filter((line) => line.includes(SENTINEL_PASSWORD))
+        .every((line) => line === `PGPASSWORD=${SENTINEL_PASSWORD}`)
+    ).toBe(true);
+    // ... and never reach the logs either.
     expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
     expect(run.stdout).toContain('Database: extdb');
     expect(
@@ -545,8 +587,14 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
         url
       );
       expect(run.status, run.stdout + run.stderr).toBe(0);
-      const record = readFileSync(recordFile, 'utf8');
-      expect(record).toContain(`--dbname=${url}`);
+      const record = readPgRecord(recordFile);
+      // No path means no --dbname: libpq uses the user name.
+      expect(record.args.some((arg) => arg.startsWith('--dbname='))).toBe(
+        false
+      );
+      expect(record.pgpassword).toBe(SENTINEL_PASSWORD);
+      expect(record.argv).not.toContain(SENTINEL_PASSWORD);
+      expect(record.argv).not.toContain('@external.example');
       expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
       expect(run.stdout + run.stderr).not.toContain('@external.example');
       expect(run.stdout).toContain('Database: terrastories');
@@ -565,8 +613,14 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
       SENTINEL_KEYWORD_URL
     );
     expect(run.status, run.stdout + run.stderr).toBe(0);
-    const record = readFileSync(recordFile, 'utf8');
-    expect(record).toContain(`--dbname=${SENTINEL_KEYWORD_URL}`);
+    const record = readPgRecord(recordFile);
+    expect(record.args).toContain('--host=external.example');
+    expect(record.args).toContain('--port=5432');
+    expect(record.args).toContain('--username=terrastories');
+    expect(record.args).toContain('--dbname=extdb');
+    expect(record.pgpassword).toBe(SENTINEL_PASSWORD);
+    expect(record.argv).not.toContain(SENTINEL_PASSWORD);
+    expect(record.argv).not.toContain('password=');
     expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
     expect(run.stdout + run.stderr).not.toContain('@external.example');
     expect(run.stdout).toContain('Database: terrastories');
@@ -574,6 +628,32 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
     expect(info).not.toContain(SENTINEL_PASSWORD);
     expect(info).not.toContain('external.example');
     expect(JSON.parse(info).database).toBe('terrastories');
+  });
+
+  it('keeps a URL-encoded password out of argv and decodes it into PGPASSWORD', () => {
+    const rawPassword = ['p@ss', 'w:rd/'].join('');
+    const url = new URL('postgresql://external.example:5432/extdb');
+    url.username = 'terrastories';
+    url.password = rawPassword;
+    const encoded = encodeURIComponent(rawPassword);
+    expect(encoded).not.toBe(rawPassword);
+    const { run, recordFile } = urlModeRun(
+      {
+        DATABASE_SSL: 'require',
+      },
+      url.toString()
+    );
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+    const record = readPgRecord(recordFile);
+    expect(record.args).toContain('--host=external.example');
+    expect(record.args).toContain('--dbname=extdb');
+    // Neither the encoded form nor the decoded secret is an argument;
+    // pg_dump receives the decoded password only through PGPASSWORD.
+    expect(record.argv).not.toContain(encoded);
+    expect(record.argv).not.toContain(rawPassword);
+    expect(record.pgpassword).toBe(rawPassword);
+    expect(run.stdout + run.stderr).not.toContain(rawPassword);
+    expect(run.stdout + run.stderr).not.toContain(encoded);
   });
 
   it('fails closed before dumping when DATABASE_SSL is missing or invalid', () => {

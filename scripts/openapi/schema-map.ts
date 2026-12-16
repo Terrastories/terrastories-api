@@ -5,6 +5,7 @@ import {
   CreateAttachmentRequestSchema,
   MAX_METADATA_JSON_LENGTH,
   MEDIA_MIME_RULES,
+  MediaMetadataResponseSchema,
   MediaRawBodySchema,
   MediaUploadResponseSchema,
   ReorderAttachmentsRequestSchema,
@@ -57,6 +58,7 @@ import {
   CommunityStoryDetailResponseSchema,
 } from '../../src/shared/schemas/community-reads.js';
 import {
+  AdminErasuresListResponseSchema,
   CancelSovereigntyRequestSchema,
   CancelSovereigntyResponseSchema,
   CommunityErasureRequestSchema,
@@ -67,6 +69,17 @@ import {
   PutCommunityStewardRequestSchema,
   PutCommunityStewardResponseSchema,
 } from '../../src/shared/schemas/community-sovereignty.js';
+import {
+  ExploreCommunitiesListResponseSchema,
+  ExploreCommunityDetailResponseSchema,
+  ExplorePlaceDetailResponseSchema,
+  ExploreStoriesListResponseSchema,
+  ExploreStoryDetailResponseSchema,
+} from '../../src/shared/schemas/explore.js';
+import {
+  HealthResponseSchema,
+  ReadyResponseSchema,
+} from '../../src/shared/schemas/health.js';
 import {
   CreatePlaceRequestSchema,
   CreateSpeakerRequestSchema,
@@ -101,6 +114,7 @@ import {
   CreateExternalMediaLinkRequestSchema,
   CreateStoryRequestSchema,
   ExternalMediaLinkWriteResponseSchema,
+  ExternalMediaLinksListResponseSchema,
   PatchStoryRequestSchema,
   PutStoryPlacesRequestSchema,
   PutStorySpeakersRequestSchema,
@@ -111,14 +125,18 @@ import {
   AdminLoginCodeResponseSchema,
   AdminPasswordResetRequestSchema,
   CreateManagedUserRequestSchema,
+  DeviceSessionListResponseSchema,
+  ManagedUserListResponseSchema,
   ManagedUserResponseSchema,
   PatchManagedUserRequestSchema,
 } from '../../src/shared/schemas/users-admin.js';
 
 /**
- * Body schemas per route (#148). Partial on purpose: a route absent here is
- * still emitted with method, path, auth and status codes. Add an entry when
- * a route gains a zod schema; the generated document then changes and
+ * Body schemas per route (#148). A route absent here is still emitted with
+ * method, path, auth and status codes, but the ratchet in
+ * tests/openapi/v2-contract-drift.test.ts fails when a 2xx JSON operation
+ * has no response schema (binary downloads and 204s excepted). Add an entry
+ * when a route gains a zod schema; the generated document then changes and
  * `npm run openapi:generate` must be re-run.
  */
 export interface RouteOperationParameter {
@@ -144,6 +162,29 @@ export interface RouteSchemas {
 }
 
 export const SCHEMA_MAP: Record<string, RouteSchemas> = {
+  'GET /health': { response: HealthResponseSchema },
+  'GET /ready': { response: ReadyResponseSchema },
+  'GET /explore/communities': {
+    response: ExploreCommunitiesListResponseSchema,
+  },
+  'GET /explore/communities/:slug': {
+    response: ExploreCommunityDetailResponseSchema,
+  },
+  'GET /explore/communities/:slug/stories': {
+    response: ExploreStoriesListResponseSchema,
+  },
+  'GET /explore/communities/:slug/stories/:storyId': {
+    response: ExploreStoryDetailResponseSchema,
+  },
+  'GET /explore/communities/:slug/places/:placeId': {
+    response: ExplorePlaceDetailResponseSchema,
+  },
+  'GET /v2/media/:id/metadata': {
+    response: MediaMetadataResponseSchema,
+  },
+  'GET /v2/admin/erasures': {
+    response: AdminErasuresListResponseSchema,
+  },
   'POST /v2/auth/prelogin': {
     request: PreloginRequestSchema,
     response: PreloginResponseSchema,
@@ -172,8 +213,11 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
     response: MediaUploadResponseSchema,
   },
   // Presign (`POST /v2/media/uploads/:id/parts/presign`) takes no body: it
-  // re-issues the session's part targets, whose session schema is already
-  // documented on the create route above.
+  // re-issues the session's part targets, answered with the same session
+  // schema documented on the create route above.
+  'POST /v2/media/uploads/:id/parts/presign': {
+    response: DirectUploadSessionResponseSchema,
+  },
   'PUT /v2/media/uploads/:id/parts/:partNumber': {
     request: DirectUploadPartBodySchema,
     requestContentTypes: ['application/octet-stream'],
@@ -259,15 +303,29 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
     request: PatchStoryRequestSchema,
     response: StoryWriteResponseSchema,
   },
-  'PUT /v2/stories/:id/places': { request: PutStoryPlacesRequestSchema },
-  'PUT /v2/stories/:id/speakers': { request: PutStorySpeakersRequestSchema },
+  'PUT /v2/stories/:id/places': {
+    request: PutStoryPlacesRequestSchema,
+    response: StoryWriteResponseSchema,
+  },
+  'PUT /v2/stories/:id/speakers': {
+    request: PutStorySpeakersRequestSchema,
+    response: StoryWriteResponseSchema,
+  },
   'POST /v2/stories/:id/external-links': {
     request: CreateExternalMediaLinkRequestSchema,
     response: ExternalMediaLinkWriteResponseSchema,
   },
   'PATCH /v2/stories/:id/external-links/reorder': {
     request: ReorderExternalMediaLinksRequestSchema,
+    response: ExternalMediaLinksListResponseSchema,
   },
+  // Authenticated community reads reuse the public place/speaker
+  // projections (community-reads.service.ts validates with the same zod
+  // schemas the public routes use).
+  'GET /v2/places': { response: PublicPlacesListResponseSchema },
+  'GET /v2/places/:id': { response: PublicPlaceDetailResponseSchema },
+  'GET /v2/speakers': { response: PublicSpeakersListResponseSchema },
+  'GET /v2/speakers/:id': { response: PublicSpeakerDetailResponseSchema },
   'POST /v2/places': {
     request: CreatePlaceRequestSchema,
     response: PlaceWriteResponseSchema,
@@ -304,6 +362,9 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   },
   // Commit (`POST /v2/imports/:id/commit`) takes no body: it acts on the
   // previewed manifest id only, and answers the detail schema above.
+  'POST /v2/imports/:id/commit': {
+    response: ImportManifestDetailResponseSchema,
+  },
   'POST /v2/community/export': {
     request: CreateCommunityExportRequestSchema,
     response: CreateCommunityExportResponseSchema,
@@ -346,6 +407,11 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   'GET /v2/admin/audit-entries': {
     response: AdminAuditEntryListResponseSchema,
   },
+  'GET /v2/users': { response: ManagedUserListResponseSchema },
+  'GET /v2/users/:id': { response: ManagedUserResponseSchema },
+  'GET /v2/users/:id/sessions': {
+    response: DeviceSessionListResponseSchema,
+  },
   'POST /v2/users': {
     request: CreateManagedUserRequestSchema,
     response: ManagedUserResponseSchema,
@@ -375,9 +441,7 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   'POST /v2/media': {
     request: MediaRawBodySchema,
     requestContentTypes: Object.keys(MEDIA_MIME_RULES),
-    // No response mapping here: MediaUploadResponseSchema is already
-    // documented inline on the direct-upload complete route (S3 owns the
-    // remaining success-response schemas).
+    response: MediaUploadResponseSchema,
     parameters: [
       {
         name: 'filename',

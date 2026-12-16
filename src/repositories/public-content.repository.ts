@@ -1011,35 +1011,61 @@ export class PublicContentRepository {
     if (query.near) {
       const { latitude, longitude, radiusKm } = query.near;
       const radiusMeters = radiusKm * 1000;
-      const candidates: PublicPlaceRecord[] = await this.database
+      // The bbox prefilter derived from the radius is already in
+      // whereClause above. Scan only the columns distance filtering
+      // needs, then load full rows for the requested page ids only;
+      // exact totals still require scanning every prefilter candidate
+      // (bounded SQL-side spatial paging is slice S22).
+      const candidates: Array<{
+        id: number;
+        latitude: number | null;
+        longitude: number | null;
+      }> = await this.database
         .select({
           id: this.tables.places.id,
-          communityId: this.tables.places.communityId,
-          name: this.tables.places.name,
-          description: this.tables.places.description,
-          typeOfPlace: this.tables.places.typeOfPlace,
-          region: this.tables.places.region,
           latitude: this.tables.places.latitude,
           longitude: this.tables.places.longitude,
-          createdAt: this.tables.places.createdAt,
-          updatedAt: this.tables.places.updatedAt,
         })
         .from(this.tables.places)
         .where(whereClause)
         .orderBy(asc(this.tables.places.id));
 
-      const matched = candidates.filter(
-        (place) =>
-          isValidCoordinates(place.latitude, place.longitude) &&
-          SpatialUtils.calculateDistance(
-            latitude,
-            longitude,
-            place.latitude,
-            place.longitude!
-          ) <= radiusMeters
+      const matchedIds = candidates
+        .filter(
+          (place) =>
+            isValidCoordinates(place.latitude, place.longitude) &&
+            SpatialUtils.calculateDistance(
+              latitude,
+              longitude,
+              place.latitude,
+              place.longitude!
+            ) <= radiusMeters
+        )
+        .map((place) => place.id);
+      total = matchedIds.length;
+      const pageIds = matchedIds.slice(
+        query.offset,
+        query.offset + query.limit
       );
-      total = matched.length;
-      places = matched.slice(query.offset, query.offset + query.limit);
+      places =
+        pageIds.length === 0
+          ? []
+          : await this.database
+              .select({
+                id: this.tables.places.id,
+                communityId: this.tables.places.communityId,
+                name: this.tables.places.name,
+                description: this.tables.places.description,
+                typeOfPlace: this.tables.places.typeOfPlace,
+                region: this.tables.places.region,
+                latitude: this.tables.places.latitude,
+                longitude: this.tables.places.longitude,
+                createdAt: this.tables.places.createdAt,
+                updatedAt: this.tables.places.updatedAt,
+              })
+              .from(this.tables.places)
+              .where(and(whereClause, inArray(this.tables.places.id, pageIds))!)
+              .orderBy(asc(this.tables.places.id));
     } else {
       const [totalRow] = await this.database
         .select({ total: count() })

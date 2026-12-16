@@ -100,6 +100,20 @@ describe('PostgreSQL backup production wiring (#136)', () => {
     expect(compose).toContain('uploads_data:/app/uploads:ro');
     expect(compose).toContain('UPLOADS_DIR=/app/uploads');
   });
+
+  it('derives the backup target from the same DATABASE_URL_PROD/TLS selection as the API', () => {
+    const compose = readFileSync(
+      path.join(process.cwd(), 'docker-compose.prod.yml'),
+      'utf8'
+    );
+    // An external DATABASE_URL_PROD must be dumped (with its TLS policy),
+    // never the bundled db beside the live uploads volume.
+    expect(compose).toContain(
+      'BACKUP_DATABASE_URL=${DATABASE_URL_PROD:-postgresql://terrastories:${POSTGRES_PASSWORD}@db:5432/terrastories}'
+    );
+    expect(compose).toContain('DATABASE_SSL=${DATABASE_SSL:?');
+    expect(compose).not.toContain('POSTGRES_HOST=db');
+  });
 });
 
 if (reason && process.env.DRILL_REQUIRE_POSTGRES === 'true') {

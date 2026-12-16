@@ -13,7 +13,10 @@
  * extraction as root leaves it root-owned 0700 and the app user cannot
  * traverse it (or a private extraction parent) even when every file
  * under uploads/ is readable. --verify must check the extracted dir and
- * its parents, and --prepare-restore must make them traversable.
+ * its parents, and --prepare-restore must make the extracted dir itself
+ * traversable. It must never chmod a parent outside the extracted dir
+ * (that could open a private parent of another user): a blocking parent
+ * fails preparation, naming the blocker, before anything is changed.
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -50,8 +53,8 @@ const nobodyUid = Number(
 const roots: string[] = [];
 afterEach(() => {
   for (const root of roots.splice(0)) {
-    // A root-run prepare may have chmodded ancestors; restore owner
-    // modes that recursive removal needs when not running as root.
+    // A root-run prepare may have chmodded the extracted dir; restore
+    // owner modes that recursive removal needs when not running as root.
     try {
       chmodSync(root, 0o755);
     } catch {
@@ -197,6 +200,43 @@ function pgStubDir(): string {
   return dir;
 }
 
+/**
+ * Like pgStubDir, but pg_dump appends "PGSSLMODE <argv>" to a record file
+ * so a test can prove which target and TLS mode the dump used.
+ */
+function recordingPgStubDir(recordFile: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-pgrecord-'));
+  roots.push(dir);
+  writeFileSync(
+    path.join(dir, 'pg_dump'),
+    [
+      '#!/bin/sh',
+      `printf 'PGSSLMODE=%s ARGS=%s\\n' "$PGSSLMODE" "$*" >> "${recordFile}"`,
+      'file=',
+      'for arg in "$@"; do',
+      '  case "$arg" in',
+      '    --file=*) file=${arg#--file=} ;;',
+      '  esac',
+      'done',
+      '[ -n "$file" ] || exit 1',
+      'printf "synthetic dump\\n" > "$file"',
+      '',
+    ].join('\n')
+  );
+  writeFileSync(
+    path.join(dir, 'pg_restore'),
+    [
+      '#!/bin/sh',
+      "printf '%s\\n' 'COPY public.files (id, storage_key, is_active) FROM stdin;'",
+      "printf '%s\\n' '\\.'",
+      '',
+    ].join('\n')
+  );
+  chmodSync(path.join(dir, 'pg_dump'), 0o755);
+  chmodSync(path.join(dir, 'pg_restore'), 0o755);
+  return dir;
+}
+
 function unnamedOwnerEnv(root: string) {
   const fakeUploads = path.join(root, 'fake-uploads');
   mkdirSync(fakeUploads, { recursive: true });
@@ -294,7 +334,7 @@ describe('backup.sh restore traversal boundary (#136 B2)', () => {
   );
 
   it.skipIf(!nobodyExists)(
-    'prepare dry-run prints the traverse fix for the top directory and its parent',
+    'prepare dry-run refuses a blocking parent and never proposes chmodding it',
     () => {
       const { parent, extracted } = makeExtracted('dry-traverse');
       chmodSync(parent, 0o700);
@@ -303,16 +343,22 @@ describe('backup.sh restore traversal boundary (#136 B2)', () => {
         BACKUP_APP_USER: 'nobody',
         BACKUP_RESTORE_DRY_RUN: '1',
       });
-      expect(run.status, run.stdout + run.stderr).toBe(0);
+      // The extracted dir itself would be made traversable, but a parent
+      // outside it is never modified: the dry run fails naming it.
+      expect(run.status).not.toBe(0);
       expect(run.stdout).toContain(
         `DRY-RUN: chown -R nobody ${extracted}/uploads`
       );
       expect(run.stdout).toContain(
-        `DRY-RUN: chmod o+x ${realpathSync(parent)}`
-      );
-      expect(run.stdout).toContain(
         `DRY-RUN: chmod o+x ${realpathSync(extracted)}`
       );
+      // Exact-line check: the extracted path starts with the parent path,
+      // so a substring assertion would false-positive on the dir's own fix.
+      expect(run.stdout.split('\n')).not.toContain(
+        `DRY-RUN: chmod o+x ${realpathSync(parent)}`
+      );
+      expect(run.stderr).toContain(realpathSync(parent));
+      expect(run.stderr).toContain('refusing to modify directories outside');
       // Dry run changes nothing.
       expect(statSync(parent).mode & 0o777).toBe(0o700);
       expect(statSync(extracted).mode & 0o777).toBe(0o700);
@@ -340,7 +386,7 @@ describe('backup.sh restore traversal boundary (#136 B2)', () => {
   });
 
   it.skipIf(process.getuid?.() !== 0 || !nobodyExists)(
-    'real prepare as root makes a different app user able to traverse',
+    'real prepare as root refuses to chmod a blocking parent outside the extracted dir',
     () => {
       const { parent, extracted, uploads } = makeExtracted('root-prepare');
       chmodSync(parent, 0o700);
@@ -349,10 +395,37 @@ describe('backup.sh restore traversal boundary (#136 B2)', () => {
         BACKUP_APP_USER: 'nobody',
         BACKUP_APP_GROUP: undefined,
       });
+      // Fails naming the blocker, before changing anything: the parent
+      // keeps its private mode and uploads are not handed over.
+      expect(prepare.status).not.toBe(0);
+      expect(prepare.stderr).toContain(realpathSync(parent));
+      expect(prepare.stderr).toContain(
+        'refusing to modify directories outside'
+      );
+      expect(prepare.stdout.split('\n')).not.toContain(
+        `+ chmod o+x ${realpathSync(parent)}`
+      );
+      expect(prepare.stdout).not.toContain('+ chown');
+      expect(statSync(parent).mode & 0o777).toBe(0o700);
+      expect(statSync(extracted).mode & 0o777).toBe(0o700);
+      expect(statSync(path.join(uploads, 'file.bin')).uid).toBe(
+        process.getuid?.()
+      );
+    }
+  );
+
+  it.skipIf(process.getuid?.() !== 0 || !nobodyExists)(
+    'real prepare as root makes a different app user able to traverse when parents are traversable',
+    () => {
+      const { extracted, uploads } = makeExtracted('root-prepare-top');
+      chmodSync(extracted, 0o700);
+      const prepare = runScript(['--prepare-restore', extracted], {
+        BACKUP_APP_USER: 'nobody',
+        BACKUP_APP_GROUP: undefined,
+      });
       expect(prepare.status, prepare.stdout + prepare.stderr).toBe(0);
-      expect(prepare.stdout).toContain(`chmod o+x ${realpathSync(parent)}`);
+      // Only the extracted dir itself gets the traverse fix.
       expect(prepare.stdout).toContain(`chmod o+x ${realpathSync(extracted)}`);
-      expect(statSync(parent).mode & 0o001).toBe(0o001);
       expect(statSync(extracted).mode & 0o001).toBe(0o001);
       expect(statSync(path.join(uploads, 'file.bin')).uid).toBe(nobodyUid);
       const verify = runScript(['--verify', extracted], {
@@ -361,6 +434,161 @@ describe('backup.sh restore traversal boundary (#136 B2)', () => {
       expect(verify.status, verify.stdout + verify.stderr).toBe(0);
     }
   );
+});
+
+describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () => {
+  // Built at runtime (password assigned separately, in fragments) so this
+  // file never contains a credential-shaped URL literal for the secret
+  // scan to flag. The value is synthetic and only ever reaches the
+  // recording pg_dump stub.
+  const SENTINEL_PASSWORD = ['s3cr3t', 's3ntinel'].join('-');
+
+  function sentinelUrl(base: string): string {
+    const url = new URL(base);
+    url.username = 'terrastories';
+    url.password = SENTINEL_PASSWORD;
+    return url.toString();
+  }
+
+  const SENTINEL_KEYWORD_URL = [
+    'host=external.example',
+    'port=5432',
+    'user=terrastories',
+    `password=${SENTINEL_PASSWORD}`,
+    'dbname=extdb',
+  ].join(' ');
+
+  function urlModeRun(
+    env: Record<string, string | undefined>,
+    databaseUrl: string = sentinelUrl(
+      'postgresql://external.example:5432/extdb'
+    )
+  ) {
+    const root = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-urlmode-'));
+    roots.push(root);
+    const backups = path.join(root, 'backups');
+    const uploads = path.join(root, 'uploads');
+    mkdirSync(backups, { recursive: true });
+    mkdirSync(uploads, { recursive: true });
+    writeFileSync(path.join(uploads, 'media.bin'), 'media');
+    const recordFile = path.join(root, 'pg-dump.record');
+    const stubDir = recordingPgStubDir(recordFile);
+    const run = runScript([], {
+      BACKUP_DIR: backups,
+      UPLOADS_DIR: uploads,
+      PATH: `${stubDir}:${process.env.PATH ?? ''}`,
+      POSTGRES_PASSWORD: 'synthetic',
+      POSTGRES_DB: 'terrastories',
+      BACKUP_DATABASE_URL: databaseUrl,
+      ...env,
+    });
+    return { run, backups, recordFile };
+  }
+
+  function readArchivedBackupInfo(backups: string): string {
+    const archive = readdirSync(backups).find((f) =>
+      /^terrastories_backup_\d{8}_\d{6}\.tar\.gz$/.test(f)
+    );
+    expect(archive, 'a backup archive was published').toBeTruthy();
+    const extractDir = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-info-'));
+    roots.push(extractDir);
+    const tarRun = spawnSync(
+      'tar',
+      ['-xzf', path.join(backups, archive as string), '-C', extractDir],
+      { encoding: 'utf8' }
+    );
+    expect(tarRun.status, tarRun.stderr).toBe(0);
+    const [top] = readdirSync(extractDir);
+    return readFileSync(path.join(extractDir, top, 'backup_info.json'), 'utf8');
+  }
+
+  it('dumps the connection string with DATABASE_SSL as PGSSLMODE and never logs the secret', () => {
+    const url = sentinelUrl('postgresql://external.example:5432/extdb');
+    const { run, backups, recordFile } = urlModeRun(
+      {
+        DATABASE_SSL: 'require',
+      },
+      url
+    );
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+    const record = readFileSync(recordFile, 'utf8');
+    expect(record).toContain(`--dbname=${url}`);
+    expect(record).toContain('PGSSLMODE=require');
+    expect(record).not.toContain('--host=');
+    // The connection string carries the password: it must not reach logs.
+    expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
+    expect(run.stdout).toContain('Database: extdb');
+    expect(
+      readdirSync(backups).some((f) =>
+        /^terrastories_backup_\d{8}_\d{6}\.tar\.gz$/.test(f)
+      )
+    ).toBe(true);
+    const info = readArchivedBackupInfo(backups);
+    expect(info).not.toContain(SENTINEL_PASSWORD);
+    expect(JSON.parse(info).database).toBe('extdb');
+  });
+
+  it('never leaks the password for a no-path connection URL into logs or backup_info.json', () => {
+    // A valid URL with no database path: libpq defaults the dbname to the
+    // user, so the display name must fall back to POSTGRES_DB instead of
+    // echoing the authority (user:password@host:port).
+    for (const base of [
+      'postgresql://external.example:5432',
+      'postgresql://external.example:5432/',
+      'postgresql://external.example:5432?sslmode=require',
+    ]) {
+      const url = sentinelUrl(base);
+      const { run, backups, recordFile } = urlModeRun(
+        {
+          DATABASE_SSL: 'require',
+        },
+        url
+      );
+      expect(run.status, run.stdout + run.stderr).toBe(0);
+      const record = readFileSync(recordFile, 'utf8');
+      expect(record).toContain(`--dbname=${url}`);
+      expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
+      expect(run.stdout + run.stderr).not.toContain('@external.example');
+      expect(run.stdout).toContain('Database: terrastories');
+      const info = readArchivedBackupInfo(backups);
+      expect(info).not.toContain(SENTINEL_PASSWORD);
+      expect(info).not.toContain('@external.example');
+      expect(JSON.parse(info).database).toBe('terrastories');
+    }
+  });
+
+  it('never leaks the password for a keyword-form connection string into logs or backup_info.json', () => {
+    const { run, backups, recordFile } = urlModeRun(
+      {
+        DATABASE_SSL: 'require',
+      },
+      SENTINEL_KEYWORD_URL
+    );
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+    const record = readFileSync(recordFile, 'utf8');
+    expect(record).toContain(`--dbname=${SENTINEL_KEYWORD_URL}`);
+    expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
+    expect(run.stdout + run.stderr).not.toContain('@external.example');
+    expect(run.stdout).toContain('Database: terrastories');
+    const info = readArchivedBackupInfo(backups);
+    expect(info).not.toContain(SENTINEL_PASSWORD);
+    expect(info).not.toContain('external.example');
+    expect(JSON.parse(info).database).toBe('terrastories');
+  });
+
+  it('fails closed before dumping when DATABASE_SSL is missing or invalid', () => {
+    for (const ssl of [undefined, 'prefer'] as const) {
+      const { run, backups, recordFile } = urlModeRun({
+        DATABASE_SSL: ssl,
+      });
+      expect(run.status).not.toBe(0);
+      expect(run.stderr).toContain('DATABASE_SSL');
+      expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
+      // pg_dump was never called and no archive was published.
+      expect(existsSync(recordFile)).toBe(false);
+      expect(readdirSync(backups)).toEqual([]);
+    }
+  });
 });
 
 describe('backup.sh retention never deletes an extracted restore tree (#136 cold review)', () => {

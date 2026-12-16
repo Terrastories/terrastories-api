@@ -15,6 +15,15 @@
 # place only after the staged files verify against the manifest. The loose
 # .sql.custom and .sql.gz dumps in BACKUP_DIR are kept for compatibility.
 #
+# Database target: POSTGRES_HOST/DB/USER (+ PGPASSWORD) by default. When
+# BACKUP_DATABASE_URL is set (the production Compose backup service sets
+# it from the same DATABASE_URL_PROD selection the API uses, defaulting
+# to the bundled db), pg_dump dumps that connection string instead and
+# DATABASE_SSL (disable|require|verify-full, required then) maps to
+# PGSSLMODE — so an external-database deployment backs up the database
+# the API actually serves, never a stale bundled one. The string is
+# never logged.
+#
 # Secret/env files are never copied: uploads files whose name matches
 # (case-insensitively) .env, .env.*, *.env, *.env.*, .envrc, .netrc, *.pem,
 # *.key, *.p12, *.pfx, *.crt, *.cer, *secret*, *credential* or *password*
@@ -33,8 +42,8 @@
 # Restore: extract the archive, prepare it with `--prepare-restore <dir>`
 # (manifest verification, then chown the restored uploads to the app user,
 # set private modes, and add execute permission for the app user's class
-# on <dir> and any parent directory that would block traversal to it),
-# verify it with `--verify <dir>` (manifest entries, sizes and sha256, the
+# on <dir> itself when that is what blocks traversal), verify it with
+# `--verify <dir>` (manifest entries, sizes and sha256, the
 # manifest_sha256/uploads_files recorded in backup_info.json, no duplicate
 # or unlisted files, and the app user can traverse <dir> and its parents
 # and read the restored uploads), pg_restore database.dump, then point
@@ -42,6 +51,10 @@
 # purge before serving; OPERATIONS-GOVERNANCE 6.5). The app user is
 # BACKUP_APP_USER if set, else the existing UPLOADS_DIR owner if there is
 # one, else terrastories; BACKUP_APP_GROUP optionally pins the group.
+# --prepare-restore never modifies directories outside <dir>: a parent
+# that blocks traversal (e.g. a private home directory) fails the
+# preparation naming that parent, and the archive must be extracted to a
+# location the app user can already traverse to its parent.
 # When the uploads owner/group has no name in this container (the stock
 # postgres backup image has no uid 1001 user, so stat prints UNKNOWN),
 # the numeric uid/gid are used instead, for the user and the group alike.
@@ -61,6 +74,15 @@ DB_HOST="${POSTGRES_HOST:-db}"
 DB_PORT="${POSTGRES_PORT:-5432}"
 DB_NAME="${POSTGRES_DB:-terrastories}"
 DB_USER="${POSTGRES_USER:-terrastories}"
+# Optional full connection string (used by the production Compose backup
+# service so an external DATABASE_URL_PROD is dumped, not the bundled db):
+# when set, pg_dump connects with it instead of POSTGRES_HOST/DB/USER, the
+# password must be in the string, and DATABASE_SSL (disable|require|
+# verify-full, the same policy the API uses) is required and mapped to
+# PGSSLMODE. The string itself is never logged.
+BACKUP_DATABASE_URL="${BACKUP_DATABASE_URL:-}"
+DB_NAME_DISPLAY="$DB_NAME"
+PG_SSL_MODE=""
 RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-7}"
 UPLOADS_DIR="${UPLOADS_DIR:-${HONO_STORAGE_ROOT:-/app/uploads}}"
 UPLOADS_DIR="${UPLOADS_DIR%/}"
@@ -371,11 +393,30 @@ permission_class_for() {
     printf 'o\n'
 }
 
+# Print the first ancestor of <dir> (excluding <dir> itself) that the app
+# user cannot traverse; returns non-zero when every ancestor is fine.
+# Ancestors are outside the extracted tree and may be private directories
+# of other users (e.g. /root's 0700 home): --prepare-restore must never
+# chmod them open, so callers refuse and name the blocker instead.
+first_blocking_parent() {
+    local dir="${1%/}" app_uid="$2" app_gids="$3" canon path
+    canon=$(canonical_dir "$dir") || return 1
+    while IFS= read -r path; do
+        [ "$path" = "$canon" ] && continue
+        if ! app_user_permission_ok "$path" 1 "$app_uid" "$app_gids"; then
+            printf '%s\n' "$path"
+            return 0
+        fi
+    done < <(restore_path_chain "$dir")
+    return 1
+}
+
 # Add execute permission in the app user's class only, and only when the
 # app user cannot already traverse the path: traversal needs no read
 # permission, so this exposes no listing and preserves every other mode
 # bit (including setuid/setgid/sticky bits on already-fine ancestors,
-# which are left untouched).
+# which are left untouched). Only ever called on the extracted directory
+# itself, never on its ancestors (see first_blocking_parent).
 make_app_user_traversable() {
     local path="$1" app_uid="$2" app_gids="$3" cls
     if app_user_permission_ok "$path" 1 "$app_uid" "$app_gids"; then
@@ -433,14 +474,18 @@ verify_app_user_can_read() {
 # Prepare an extracted backup for serving: verify its manifest, hand the
 # uploads tree to the app user with private modes (directories 0700, files
 # 0600 — the app user is the owner, so owner bits are all it needs), add
-# traverse permission for the app user on <dir> and any blocking parent,
+# traverse permission for the app user on <dir> itself when it blocks,
 # then prove the app user can reach and read it. Archive trees are
 # created by the backup job (root, umask 077), so without this step the
 # app user cannot traverse or read restored media even though the
 # manifest verifies. An app user that cannot be resolved at all fails
-# before anything is changed.
+# before anything is changed, and so does an ancestor outside <dir> that
+# blocks traversal (refusing to modify it: that could open a private
+# parent directory to other local users; extract somewhere traversable
+# instead) — checked before anything is changed.
 # BACKUP_RESTORE_DRY_RUN=1 prints the commands instead of running them and
-# skips the readability proof (the tree is unchanged by design).
+# skips the readability proof (the tree is unchanged by design); a blocking
+# ancestor is reported the same way and fails the dry run.
 prepare_restore_uploads() {
     local dir="${1%/}"
     local uploads="$dir/uploads"
@@ -459,27 +504,36 @@ prepare_restore_uploads() {
         printf 'DRY-RUN: chown -R %s %s\n' "$owner_spec" "$uploads"
         printf 'DRY-RUN: find %s -type d -exec chmod 0700 {} +\n' "$uploads"
         printf 'DRY-RUN: find %s -type f -exec chmod 0600 {} +\n' "$uploads"
-        local ids app_uid app_gids trav_path canon
+        local ids app_uid app_gids canon blocking_parent
         if ids=$(app_ids_for_user "$app_user" 2>/dev/null); then
             read -r app_uid app_gids <<< "$ids"
-            while IFS= read -r trav_path; do
-                if ! app_user_permission_ok "$trav_path" 1 "$app_uid" "$app_gids"; then
-                    printf 'DRY-RUN: chmod %s+x %s\n' "$(permission_class_for "$trav_path" "$app_uid" "$app_gids")" "$trav_path"
-                fi
-            done < <(restore_path_chain "$dir")
+            canon=$(canonical_dir "$dir" || printf '%s' "$dir")
+            if ! app_user_permission_ok "$canon" 1 "$app_uid" "$app_gids"; then
+                printf 'DRY-RUN: chmod %s+x %s\n' "$(permission_class_for "$canon" "$app_uid" "$app_gids")" "$canon"
+            fi
+            if blocking_parent=$(first_blocking_parent "$dir" "$app_uid" "$app_gids"); then
+                echo "ERROR: parent directory $blocking_parent blocks app user $app_user from traversing to $dir; refusing to modify directories outside the extracted backup — extract it to a location whose parents are traversable by $app_user" >&2
+                echo "Dry run only: no ownership or mode changes made; app-user readability check skipped" >&2
+                return 1
+            fi
         else
             canon=$(canonical_dir "$dir" || printf '%s' "$dir")
-            printf 'DRY-RUN: ensure app user %s can traverse %s and its parent directories\n' "$app_user" "$canon"
+            printf 'DRY-RUN: ensure app user %s can traverse %s (its parent directories must already be traversable by %s; they are never modified)\n' "$app_user" "$canon" "$app_user"
         fi
         echo "Dry run only: no ownership or mode changes made; app-user readability check skipped"
         return 0
     fi
-    local ids app_uid app_gids trav_path
+    local ids app_uid app_gids canon blocking_parent
     if ! ids=$(app_ids_for_user "$app_user"); then
         echo "ERROR: cannot resolve app user '$app_user' (set BACKUP_APP_USER to the user that runs the app)" >&2
         return 1
     fi
     read -r app_uid app_gids <<< "$ids"
+    if blocking_parent=$(first_blocking_parent "$dir" "$app_uid" "$app_gids"); then
+        echo "ERROR: parent directory $blocking_parent blocks app user $app_user from traversing to $dir; refusing to modify directories outside the extracted backup — extract it to a location whose parents are traversable by $app_user" >&2
+        return 1
+    fi
+    canon=$(canonical_dir "$dir")
     mkdir -p "$uploads"
     printf '+ chown -R %s %s\n' "$owner_spec" "$uploads"
     chown -R "$owner_spec" "$uploads"
@@ -487,9 +541,7 @@ prepare_restore_uploads() {
     find "$uploads" -type d -exec chmod 0700 {} +
     printf '+ find %s -type f -exec chmod 0600 {} +\n' "$uploads"
     find "$uploads" -type f -exec chmod 0600 {} +
-    while IFS= read -r trav_path; do
-        make_app_user_traversable "$trav_path" "$app_uid" "$app_gids"
-    done < <(restore_path_chain "$dir")
+    make_app_user_traversable "$canon" "$app_uid" "$app_gids"
     verify_app_user_can_read "$dir"
 }
 
@@ -542,6 +594,37 @@ check_dump_uploads_coherence() {
     done < "$keys_file"
 }
 
+# Run one pg_dump (custom or plain). With BACKUP_DATABASE_URL set, the
+# connection string is the target (password in the string, PGSSLMODE from
+# DATABASE_SSL) so the backup dumps the same database the API uses —
+# including an external DATABASE_URL_PROD — instead of always the bundled
+# db. Without it, the legacy POSTGRES_HOST/DB/USER + PGPASSWORD settings.
+run_pg_dump() {
+    local format="$1" file="$2"
+    if [ -n "$BACKUP_DATABASE_URL" ]; then
+        PGSSLMODE="$PG_SSL_MODE" pg_dump \
+            --dbname="$BACKUP_DATABASE_URL" \
+            --verbose \
+            --clean \
+            --no-owner \
+            --no-privileges \
+            --format="$format" \
+            --file="$file"
+    else
+        PGPASSWORD="$POSTGRES_PASSWORD" pg_dump \
+            --host="$DB_HOST" \
+            --port="$DB_PORT" \
+            --username="$DB_USER" \
+            --dbname="$DB_NAME" \
+            --verbose \
+            --clean \
+            --no-owner \
+            --no-privileges \
+            --format="$format" \
+            --file="$file"
+    fi
+}
+
 # Restore-time modes: `backup.sh --verify <extracted-dir>` proves the
 # manifest and that the app user can read the restored uploads;
 # `backup.sh --prepare-restore <extracted-dir>` first verifies the
@@ -590,28 +673,64 @@ if [ ! -d "$UPLOADS_DIR" ]; then
     exit 1
 fi
 
+# Connection-string mode mirrors the API's database selection and TLS
+# policy (docker-compose.prod.yml): DATABASE_SSL is required and must be
+# disable|require|verify-full, mapped to PGSSLMODE for pg_dump. The
+# connection string itself (which carries the password) is never logged;
+# only the database name is taken from it for display/metadata.
+if [ -n "$BACKUP_DATABASE_URL" ]; then
+    PG_SSL_MODE=$(printf '%s' "${DATABASE_SSL:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    case "$PG_SSL_MODE" in
+        disable|require|verify-full) ;;
+        "")
+            echo "ERROR: BACKUP_DATABASE_URL is set but DATABASE_SSL is not (set DATABASE_SSL to disable|require|verify-full, the same TLS policy the API uses)" >&2
+            exit 1
+            ;;
+        *)
+            echo "ERROR: invalid DATABASE_SSL '$DATABASE_SSL' (expected disable, require or verify-full)" >&2
+            exit 1
+            ;;
+    esac
+    # Display name only, never the connection string itself: for a
+    # postgresql:// URI take the first path segment after the authority
+    # (scheme://[user[:password]@]host[:port]/<db>...). A URI with no
+    # path is valid (libpq defaults dbname to the user) and any non-URI
+    # form (keyword connstring) fall back to $DB_NAME. Deriving the name
+    # with "${url##*/}" would echo user:password@host:port for the
+    # no-path form — or the whole keyword string — into the log line
+    # below and into backup_info.json.
+    DB_NAME_DISPLAY="$DB_NAME"
+    _db_noquery="${BACKUP_DATABASE_URL%%\?*}"
+    case "$_db_noquery" in
+        postgresql://*|postgres://*)
+            _db_rest="${_db_noquery#*://}"
+            case "$_db_rest" in
+                */*)
+                    _db_segment="${_db_rest#*/}"
+                    _db_segment="${_db_segment%%/*}"
+                    [ -n "$_db_segment" ] && DB_NAME_DISPLAY="$_db_segment"
+                    ;;
+            esac
+            ;;
+    esac
+fi
+
 # Create backup directory if it doesn't exist
 mkdir -p "$BACKUP_DIR"
 
 echo "Starting database backup..."
-echo "Database: $DB_NAME"
-echo "Host: $DB_HOST"
+echo "Database: $DB_NAME_DISPLAY"
+if [ -n "$BACKUP_DATABASE_URL" ]; then
+    echo "Connection: BACKUP_DATABASE_URL connection string (sslmode $PG_SSL_MODE)"
+else
+    echo "Host: $DB_HOST"
+fi
 echo "Uploads directory: $UPLOADS_DIR"
 echo "Backup file: $BACKUP_FILE"
 
 # Create database backup using pg_dump (custom format)
 echo "Creating custom format backup..."
-if ! PGPASSWORD="$POSTGRES_PASSWORD" pg_dump \
-    --host="$DB_HOST" \
-    --port="$DB_PORT" \
-    --username="$DB_USER" \
-    --dbname="$DB_NAME" \
-    --verbose \
-    --clean \
-    --no-owner \
-    --no-privileges \
-    --format=custom \
-    --file="${BACKUP_PATH}.custom"; then
+if ! run_pg_dump custom "${BACKUP_PATH}.custom"; then
     echo "ERROR: Custom format backup failed" >&2
     cleanup_on_error
     exit 1
@@ -619,16 +738,7 @@ fi
 
 # Also create a plain SQL backup for easier inspection
 echo "Creating plain SQL backup..."
-if ! PGPASSWORD="$POSTGRES_PASSWORD" pg_dump \
-    --host="$DB_HOST" \
-    --port="$DB_PORT" \
-    --username="$DB_USER" \
-    --dbname="$DB_NAME" \
-    --clean \
-    --no-owner \
-    --no-privileges \
-    --format=plain \
-    --file="$BACKUP_PATH"; then
+if ! run_pg_dump plain "$BACKUP_PATH"; then
     echo "ERROR: Plain SQL backup failed" >&2
     cleanup_on_error
     exit 1
@@ -693,7 +803,7 @@ cat > "$WORK_PATH/backup_info.json" << EOF
 {
   "backup_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "backup_type": "postgresql",
-  "database": "$(json_escape "$DB_NAME")",
+  "database": "$(json_escape "$DB_NAME_DISPLAY")",
   "dump_file": "database.dump",
   "manifest_file": "manifest.tsv",
   "manifest_sha256": "$(sha256_of "$WORK_PATH/manifest.tsv")",

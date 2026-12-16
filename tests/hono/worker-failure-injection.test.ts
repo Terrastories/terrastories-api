@@ -15,7 +15,11 @@
  * authoritative state is unreadable):
  * - D1 exception: protected routes answer a content-free 503, write nothing,
  *   and recover to normal responses once the fault clears. `/health` stays
- *   up (liveness is not a dependency), `/ready` does not.
+ *   up (liveness is not a dependency), `/ready` does not. The fault is
+ *   injected three ways: synchronously at `prepare`, asynchronously at
+ *   statement execution (`run`/`all`/`first`/`raw`/`batch`), and selectively
+ *   on session-table statements only — the last leaves the sovereignty guard
+ *   and pre-auth public routes passing, isolating the `/v2/*` auth gate.
  * - R2 `put` failure during a raw media upload: the upload fails with 500,
  *   no `files` row is left behind, and no object or multipart journal is
  *   orphaned in the bucket. Clearing the fault makes the same upload
@@ -32,16 +36,64 @@ import {
 
 const GATEWAY = `
 import worker from './src/worker.js';
-const fault = { d1: false, r2Put: false };
+const fault = { d1: false, d1Exec: false, d1Auth: false, r2Put: false };
 const dbProxies = new WeakMap();
 const bucketProxies = new WeakMap();
+const stmtSql = new WeakMap();
+const stmtTargets = new WeakMap();
+function shouldFailExec(sql) {
+  return (
+    fault.d1Exec ||
+    (fault.d1Auth && /"sessions"/.test(String(sql ?? '')))
+  );
+}
+function wrapStatement(stmt, sql) {
+  if (!stmt || typeof stmt !== 'object') return stmt;
+  const proxy = new Proxy(stmt, {
+    get(target, key, receiver) {
+      if (key === 'bind') {
+        return (...args) => wrapStatement(target.bind(...args), sql);
+      }
+      if (
+        shouldFailExec(sql) &&
+        (key === 'run' || key === 'all' || key === 'first' || key === 'raw')
+      ) {
+        return async () => {
+          throw new Error('Injected D1 execution failure');
+        };
+      }
+      const value = Reflect.get(target, key, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  stmtSql.set(proxy, sql);
+  stmtTargets.set(proxy, stmt);
+  return proxy;
+}
 function wrapDb(db) {
   if (dbProxies.has(db)) return dbProxies.get(db);
   const proxy = new Proxy(db, {
     get(target, key, receiver) {
-      if (fault.d1 && (key === 'prepare' || key === 'batch')) {
-        return () => {
-          throw new Error('Injected D1 failure');
+      if (key === 'prepare') {
+        return (sql) => {
+          if (fault.d1) throw new Error('Injected D1 failure');
+          return wrapStatement(target.prepare(sql), sql);
+        };
+      }
+      if (key === 'batch') {
+        return async (stmts) => {
+          if (fault.d1) throw new Error('Injected D1 failure');
+          if (fault.d1Exec) {
+            throw new Error('Injected D1 execution failure');
+          }
+          if (
+            fault.d1Auth &&
+            stmts.some((stmt) => shouldFailExec(stmtSql.get(stmt)))
+          ) {
+            throw new Error('Injected D1 execution failure');
+          }
+          const real = stmts.map((stmt) => stmtTargets.get(stmt) ?? stmt);
+          return target.batch(real);
         };
       }
       const value = Reflect.get(target, key, receiver);
@@ -76,6 +128,8 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/__fault__') {
       fault.d1 = url.searchParams.get('d1') === '1';
+      fault.d1Exec = url.searchParams.get('d1Exec') === '1';
+      fault.d1Auth = url.searchParams.get('d1Auth') === '1';
       fault.r2Put = url.searchParams.get('r2Put') === '1';
       return new Response('ok');
     }
@@ -83,6 +137,91 @@ export default {
       ...env,
       DB: wrapDb(env.DB),
       MEDIA: wrapBucket(env.MEDIA),
+    });
+  },
+};
+`;
+
+// The raw-upload path always sends a SHA-256, so it takes the verified
+// single-put branch and never writes a multipart journal. This gateway
+// drives the real R2 storage adapter's multipart branch directly (the same
+// pattern as worker-erasure.test.ts) so journal creation and cleanup are
+// proven non-vacuously: it reports the journal count observed from inside
+// the failing `uploadPart`, before the adapter's abort/cleanup runs.
+const MULTIPART_GATEWAY = `
+import { createR2Storage } from './src/worker.js';
+function wrapBucket(bucket, state) {
+  return new Proxy(bucket, {
+    get(target, key, receiver) {
+      if (key === 'createMultipartUpload') {
+        return async (...args) => {
+          const upload = await target.createMultipartUpload(...args);
+          return new Proxy(upload, {
+            get(uTarget, uKey) {
+              if (uKey === 'uploadPart' && state.faultPart) {
+                return async () => {
+                  const journal = await target.list({
+                    prefix: 'communities/1/.multipart/',
+                  });
+                  state.journalsDuringFailure = journal.objects.length;
+                  throw new Error('Injected R2 uploadPart failure');
+                };
+              }
+              const value = Reflect.get(uTarget, uKey, uTarget);
+              return typeof value === 'function'
+                ? value.bind(uTarget)
+                : value;
+            },
+          });
+        };
+      }
+      const value = Reflect.get(target, key, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const state = {
+      faultPart: url.searchParams.get('faultPart') === '1',
+      journalsDuringFailure: 0,
+    };
+    const storage = createR2Storage(wrapBucket(env.MEDIA, state));
+    const key = 'communities/1/media/multipart-fault-probe';
+    const bytes = new Uint8Array([1, 2, 3, 4, 5]);
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    });
+    let outcome = 'published';
+    let error = null;
+    try {
+      await storage.put(key, body);
+    } catch (caught) {
+      outcome = 'refused';
+      error = String((caught && caught.message) || caught);
+    }
+    const journals = await env.MEDIA.list({
+      prefix: 'communities/1/.multipart/',
+    });
+    const objects = await env.MEDIA.list({ prefix: 'communities/1/media/' });
+    let storedBytes = null;
+    if (objects.objects.length > 0) {
+      const object = await env.MEDIA.get(key);
+      storedBytes = object
+        ? Array.from(new Uint8Array(await object.arrayBuffer()))
+        : null;
+    }
+    return Response.json({
+      outcome,
+      error,
+      journalsDuringFailure: state.journalsDuringFailure,
+      journalsAfter: journals.objects.length,
+      objectsAfter: objects.objects.length,
+      storedBytes,
     });
   },
 };
@@ -136,11 +275,20 @@ async function startSeededWorker(
     ]);
     await setup?.(mf);
     const cookie = `ts_session=${token}`;
-    const setFault = async (next: { d1?: boolean; r2Put?: boolean }) => {
+    const setFault = async (next: {
+      d1?: boolean;
+      d1Exec?: boolean;
+      d1Auth?: boolean;
+      r2Put?: boolean;
+    }) => {
+      const params = new URLSearchParams({
+        d1: next.d1 ? '1' : '0',
+        d1Exec: next.d1Exec ? '1' : '0',
+        d1Auth: next.d1Auth ? '1' : '0',
+        r2Put: next.r2Put ? '1' : '0',
+      });
       const response = await mf.dispatchFetch(
-        `https://worker.test/__fault__?d1=${next.d1 ? 1 : 0}&r2Put=${
-          next.r2Put ? 1 : 0
-        }`
+        `https://worker.test/__fault__?${params.toString()}`
       );
       expect(response.status).toBe(200);
     };
@@ -168,8 +316,32 @@ async function startSeededWorker(
 it('fails closed with a content-free 503 on protected routes while D1 throws, then recovers (#149)', async () => {
   const fx = await startSeededWorker();
   try {
+    const createStory = () =>
+      fx.request('/v2/stories', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://worker.test',
+        },
+        body: JSON.stringify({
+          title: 'Must not be written during the outage',
+          description: '<p>Fault-injected story</p>',
+          visibility: 'public',
+          topic: 'Outage',
+        }),
+      });
+    const storyCount = async () => {
+      const row = await fx.db
+        .prepare('SELECT COUNT(*) AS n FROM stories')
+        .first<{ n: number }>();
+      return Number(row?.n);
+    };
+
     expect((await fx.request('/v2/auth/me')).status).toBe(200);
     expect((await fx.request('/ready')).status).toBe(200);
+    // Pre-auth public control: passes the sovereignty guard, never touches
+    // the session table. The auth-isolated phase below relies on it.
+    expect((await fx.request('/v2/public/communities')).status).toBe(200);
 
     await fx.setFault({ d1: true });
 
@@ -182,19 +354,7 @@ it('fails closed with a content-free 503 on protected routes while D1 throws, th
     expect(stories.status).toBe(503);
     expect(await stories.json()).toEqual({ error: 'Service unavailable' });
 
-    const created = await fx.request('/v2/stories', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Origin: 'https://worker.test',
-      },
-      body: JSON.stringify({
-        title: 'Must not be written during the outage',
-        description: '<p>Fault-injected story</p>',
-        visibility: 'public',
-        topic: 'Outage',
-      }),
-    });
+    const created = await createStory();
     expect(created.status).toBe(503);
     expect(await created.json()).toEqual({ error: 'Service unavailable' });
 
@@ -202,10 +362,7 @@ it('fails closed with a content-free 503 on protected routes while D1 throws, th
     expect((await fx.request('/ready')).status).toBe(503);
     expect((await fx.request('/health')).status).toBe(200);
 
-    const count = await fx.db
-      .prepare('SELECT COUNT(*) AS n FROM stories')
-      .first<{ n: number }>();
-    expect(Number(count?.n)).toBe(0);
+    expect(await storyCount()).toBe(0);
 
     await fx.setFault({});
 
@@ -216,10 +373,54 @@ it('fails closed with a content-free 503 on protected routes while D1 throws, th
     });
     expect((await fx.request('/ready')).status).toBe(200);
     expect((await fx.request('/v2/stories')).status).toBe(200);
+    // Write recovery: the identical POST that failed closed now lands.
+    expect((await createStory()).status).toBe(201);
+    expect(await storyCount()).toBe(1);
+
+    // A real outage may surface asynchronously at execution, not at prepare.
+    await fx.setFault({ d1Exec: true });
+
+    const execMe = await fx.request('/v2/auth/me');
+    expect(execMe.status).toBe(503);
+    expect(await execMe.json()).toEqual({ error: 'Service unavailable' });
+    expect(execMe.headers.get('set-cookie')).toBeNull();
+
+    const execCreated = await createStory();
+    expect(execCreated.status).toBe(503);
+    expect(await execCreated.json()).toEqual({
+      error: 'Service unavailable',
+    });
+    expect((await fx.request('/ready')).status).toBe(503);
+    expect((await fx.request('/health')).status).toBe(200);
+    expect(await storyCount()).toBe(1);
+
+    await fx.setFault({});
+    expect((await fx.request('/v2/auth/me')).status).toBe(200);
+
+    // Isolate the auth gate: only session-table statements fail, so the
+    // sovereignty guard and pre-auth public route still pass while every
+    // protected route fails closed at the session read.
+    await fx.setFault({ d1Auth: true });
+
+    expect((await fx.request('/v2/public/communities')).status).toBe(200);
+    const authMe = await fx.request('/v2/auth/me');
+    expect(authMe.status).toBe(503);
+    expect(await authMe.json()).toEqual({ error: 'Service unavailable' });
+    expect(authMe.headers.get('set-cookie')).toBeNull();
+    const authStories = await fx.request('/v2/stories');
+    expect(authStories.status).toBe(503);
+    expect(await authStories.json()).toEqual({
+      error: 'Service unavailable',
+    });
+    expect(await storyCount()).toBe(1);
+
+    await fx.setFault({});
+    expect((await fx.request('/v2/auth/me')).status).toBe(200);
+    expect((await fx.request('/ready')).status).toBe(200);
   } finally {
     await fx.mf.dispose();
   }
-}, 60000);
+}, 90000);
 
 it('leaves no File row, object or journal when the R2 put fails during upload, then recovers (#149)', async () => {
   const fx = await startSeededWorker();
@@ -273,6 +474,47 @@ it('leaves no File row, object or journal when the R2 put fails during upload, t
     expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(PNG_BYTES);
   } finally {
     await fx.mf.dispose();
+  }
+}, 60000);
+
+it('aborts the multipart upload and deletes its journal when an R2 part fails, then publishes after recovery (#149)', async () => {
+  const mf = startWorkerRuntime(await bundleWorkerModule(MULTIPART_GATEWAY), {
+    ENVIRONMENT: 'test',
+  });
+  try {
+    const probe = async (faultPart: boolean) =>
+      (
+        await mf.dispatchFetch(
+          `https://worker.test/multipart?faultPart=${faultPart ? 1 : 0}`
+        )
+      ).json();
+
+    // journalsDuringFailure=1 proves the journal existed when the part
+    // failed; journalsAfter=0 proves the adapter aborted and removed it.
+    expect(await probe(true)).toEqual({
+      outcome: 'refused',
+      error: 'Injected R2 uploadPart failure',
+      journalsDuringFailure: 1,
+      journalsAfter: 0,
+      objectsAfter: 0,
+      storedBytes: null,
+    });
+
+    expect(await probe(false)).toEqual({
+      outcome: 'published',
+      error: null,
+      journalsDuringFailure: 0,
+      journalsAfter: 0,
+      objectsAfter: 1,
+      storedBytes: [1, 2, 3, 4, 5],
+    });
+
+    const bucket = await mf.getR2Bucket('MEDIA');
+    expect(
+      (await bucket.list({ prefix: 'communities/1/.multipart/' })).objects
+    ).toEqual([]);
+  } finally {
+    await mf.dispose();
   }
 }, 60000);
 

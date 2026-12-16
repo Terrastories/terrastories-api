@@ -226,9 +226,9 @@ jobs:
           echo /usr/lib/postgresql/13/bin >> "$GITHUB_PATH"
       - name: Run restore drills
         run: npm run test:drills
-      - name: Require all three drill reports
+      - name: Require all drill reports
         run: |
-          for profile in sqlite d1 postgres; do
+          for profile in sqlite d1 postgres postgres-media; do
             test -s "drill-reports/restore-drill-$profile.json" || {
               echo "missing restore drill report: $profile" >&2
               exit 1

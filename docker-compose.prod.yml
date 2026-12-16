@@ -217,12 +217,19 @@ services:
     image: postgres:13-alpine
     volumes:
       - postgres_backups:/backups
+      # Media bytes for the PostgreSQL profile: backup.sh archives these
+      # uploads with the dump (read-only; erasure records are never mounted).
+      - uploads_data:/app/uploads:ro
       - ./scripts/backup.sh:/backup.sh:ro
     environment:
-      - POSTGRES_HOST=db
-      - POSTGRES_DB=terrastories
-      - POSTGRES_USER=terrastories
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      # Same database selection and TLS policy as the API service above:
+      # BACKUP_DATABASE_URL derives from DATABASE_URL_PROD (bundled db by
+      # default) and DATABASE_SSL has no default, so an external-database
+      # deployment dumps the database the API serves (with TLS) instead of
+      # the bundled db. backup.sh never logs the connection string.
+      - BACKUP_DATABASE_URL=${DATABASE_URL_PROD:-postgresql://terrastories:${POSTGRES_PASSWORD}@db:5432/terrastories}
+      - DATABASE_SSL=${DATABASE_SSL:?set DATABASE_SSL - disable only for the bundled in-network postgres, require or verify-full for an external database}
+      - UPLOADS_DIR=/app/uploads
       - BACKUP_RETENTION_DAYS=7
     depends_on:
       - db

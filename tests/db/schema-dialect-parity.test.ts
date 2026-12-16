@@ -26,8 +26,27 @@
  *     (`column.default`) and the APPLICATION generator (`column.defaultFn`) are
  *     two INDEPENDENT facets, each recorded per side.
  *
+ * App-generator fingerprints are NORMALISED by a real parse + re-print
+ * (the TypeScript printer, comments removed): the parser resolves ASI
+ * and reads regex literals as tokens, and the re-print is layout-
+ * canonical, so reformatting a `$defaultFn` body does not change the
+ * fingerprint. Any changed token — including whitespace INSIDE a
+ * string/template/regex literal, which the printer preserves — does,
+ * and an unmapped generator then fails closed.
+ * See `normalizeGeneratorSource`.
+ *
+ * HOW TO UPDATE THE PINS: run this file and read the failure — it names the
+ * pin. Update only pins the schema change legitimately moves:
+ * `EXPECTED_PAIR_COUNT`, the column total + `EXPECTED_TYPE_PAIR_MEMBERSHIP`,
+ * `SCHEMA_MODULES` (and its import) for a new module, `KNOWN_DIFFERENCES`
+ * (exact keys; shrink-only — fixing a drift removes its entry),
+ * `EXPECTED_DEFAULT_GENERATORS`, and the normalised keys in
+ * `APP_DEFAULT_GENERATOR_NAMES` for an intended generator-token change.
+ * Several censuses also hard-code counts (tables, indexes, columns); update
+ * those in the same change, with the justification beside the pin.
+ *
  * The three remaining value-producing mechanisms are compared by CONTENT, not
- * presence (Round 14): `generated` (what the DATABASE computes — including its
+ * presence: `generated` (what the DATABASE computes — including its
  * `mode`, since pg `generatedAlwaysAs` is always `stored` while SQLite defaults
  * to `virtual`), `generatedIdentity` (pg-only; `type` + optional sequence), and
  * `$onUpdateFn` (what an UPDATE writes when it omits the column, compared by the
@@ -42,8 +61,8 @@
  * today). The DDL surface differs on both sides regardless of the runtime path.
  *
  * SQL expressions (CHECKs, partial-index predicates, SQL defaults) are compared
- * by a FRAMED identity in which every Drizzle chunk KIND has its own node
- * (Rounds 16–20): template text is ONLY a `StringChunk` (`t`); an IDENTIFIER
+ * by a FRAMED identity in which every Drizzle chunk KIND has its own node:
+ * template text is ONLY a `StringChunk` (`t`); an IDENTIFIER
  * (`sql.identifier(…)`) is `i`; an ALIASED expression is `a`; a `Subquery` is
  * `u`; a pg enum is `g`; a `Table` is `T`; a `View` is `V`; a `SQLWrapper`
  * (any object with a `getSQL` FUNCTION — Drizzle's own rule) is `w`, carrying
@@ -54,19 +73,20 @@
  * order and the dispatch-order table are documented at the renderer
  * (`renderSql`).
  *
- * FAIL CLOSED ON UNSUPPORTED CHUNKS (Round 19, §3): the renderer is NO LONGER
+ * FAIL CLOSED ON UNSUPPORTED CHUNKS: the renderer is NO LONGER
  * "TOTAL (never throws)". A chunk it cannot render to a faithful identity — an
  * unsupported kind, a cycle, depth exhaustion, a throwing `getSQL()`, an
  * unmappable `Param`, a `symbol`/`function` chunk — raises a typed
  * `SqlIdentityError` instead of returning a COMPARABLE marker (a shared marker
  * was a shared identity: two DIFFERENT broken expressions compared EQUAL). The
  * comparator wraps every render in `safeRender`, which records a NAMED failure
- * `{ table, surface, reason }`; a live-schema control (R19.7) FAILS if any live
- * CHECK / partial-index predicate / index expression / `generated.as` / default
- * renders a failure (today the count is 0). So an unsupported chunk kind can
- * never pass CI silently, and two broken expressions can never compare EQUAL.
+ * `{ table, surface, reason }`; the main gate test AND a live-schema control
+ * (R19.7) FAIL if any live CHECK / partial-index predicate / index expression
+ * / `generated.as` / default renders a failure (today the count is 0). So an
+ * unsupported chunk kind can never pass CI silently, and two broken
+ * expressions can never compare EQUAL.
  *
- * FLATTEN-AND-MERGE PRE-PASS (Round 16, §3.5; brand-gated Round 19, §1): before
+ * FLATTEN-AND-MERGE PRE-PASS: before
  * framing, `renderSql` canonicalises the chunk list the way Drizzle EMITS it
  * (`buildQueryFromSourceParams`): ONLY a BRANDED `SQL` (`is(chunk, SQL)`) is
  * INLINED (its `queryChunks` spliced into the parent) and ADJACENT
@@ -76,93 +96,49 @@
  * So the identity follows the emitted SQL, not the
  * syntax typed — an expression written directly and the same expression wrapped
  * in another SQL template (extracting a CHECK/index predicate into a helper)
- * produce the SAME identity (R16.9), while columns and bound values stay
- * type-tagged (R16.10). A `SQL.Aliased` is NOT nested SQL (it has `.sql`, not
+ * produce the SAME identity, while columns and bound values stay
+ * type-tagged. A `SQL.Aliased` is NOT nested SQL (it has `.sql`, not
  * `.queryChunks`) and keeps its own `a` node.
  *
- * A DEFAULT IS SQL ONLY WHEN DRIZZLE BRANDS IT SQL (Round 26, §1 / R26.1).
- * The same rule governs every place that asks "is this value a `SQL`": the
- * BRAND — `is(value, SQL)` — never "has a `queryChunks` array". Drizzle and
- * drizzle-kit both decide by the brand (`drizzle-orm/sql/sql.js:104`;
- * `drizzle-kit/bin.cjs:17022` for a pg default, `:18612` for a sqlite default,
- * `:16981` / `:18607` for `generated.as`). `is` is
- * `node_modules/drizzle-orm/entity.js:3-25`: it returns `false` for anything
- * that is not an object and for `null` (`:4-6`, so an explicit `null` default
- * stays a literal), answers `instanceof` first (`:7-9`), then walks the
- * prototype chain comparing the static `[entityKind]` (`:15-24`); a
- * prototype-less object makes it THROW (`:15`), which `safeIs` below turns
- * into `false`. A LITERAL that happens to carry `queryChunks: []` —
- * `Object.assign(new Date(0), { queryChunks: [] })`, which `.default()` accepts
- * without a cast — is therefore a LITERAL here too. Duck typing called it SQL,
- * rendered it as the same Date token on both sides and skipped the literal
- * mirrors: the two DDL texts the tool writes for it (PostgreSQL
- * `'1970-01-01T00:00:00.000Z'`, SQLite `'"1970-01-01T00:00:00.000Z"'`) were
- * never compared. The Round 26 sweep of every duck-typed kind decision is
- * recorded at the `round-26 defaults` controls.
+ * A DEFAULT IS SQL ONLY WHEN DRIZZLE BRANDS IT SQL. The same rule governs
+ * every place that asks "is this value a `SQL`": the BRAND — `is(value,
+ * SQL)` — never "has a `queryChunks` array" (Drizzle and drizzle-kit both
+ * decide by the brand; `safeIs` below turns `is()`'s throw on a
+ * prototype-less object into `false`, and `is()` returns `false` for
+ * non-objects and `null`, so an explicit `null` default stays a literal).
+ * A LITERAL that happens to carry `queryChunks: []` —
+ * `Object.assign(new Date(0), { queryChunks: [] })`, which `.default()`
+ * accepts without a cast — is therefore a LITERAL here too. Duck typing
+ * called it SQL and skipped the literal mirrors: the two DDL texts the
+ * tool writes for it (PostgreSQL `'1970-01-01T00:00:00.000Z'`, SQLite
+ * `'"1970-01-01T00:00:00.000Z"'`) were never compared.
  *
- * EMPTY TEXT CHUNKS ARE ALL DROPPED (Round 17, §3.1): `canonicalChunks` drops
- * EVERY empty `StringChunk`, not only those after the first. `sql.fromList([col])`
- * and `sql.join([col])` produce ONE chunk (the column) while ``sql`${col}` ``
- * produces THREE (`text('')`, column, `text('')`); all three emit the SAME SQL,
- * so they must get the SAME identity. The change is SYMMETRIC across dialects
- * (it introduces no drift), no PIN changed, and the drift count stays 41. It
- * DOES change live identities: over the gate's pair scope, 62 identities had a
- * leading empty text node and 10 a trailing one, so 72 live identities changed
- * (each ONLY by the removal of an empty text node). After the change 0 live
- * identities contain an empty text node at all (R16.7 pins that), and 0 START
- * with one.
+ * EMPTY TEXT CHUNKS ARE ALL DROPPED: `canonicalChunks` drops EVERY empty
+ * `StringChunk`, not only those after the first. `sql.fromList([col])` and
+ * `sql.join([col])` produce ONE chunk (the column) while ``sql`${col}` ``
+ * produces THREE (`text('')`, column, `text('')`); all three emit the SAME
+ * SQL, so they must get the SAME identity.
  *
- * `SQL.Aliased` STRICTNESS (Round 17, §3.4): the `a` node deliberately carries
- * BOTH the inner SQL AND the alias, which is MORE than Drizzle emits when an
- * aliased expression is INTERPOLATED into a SQL template — there Drizzle emits
- * ONLY the escaped alias (`escapeName(chunk.fieldAlias)`,
- * `drizzle-orm/sql/sql.js:157`). The gate's identity is therefore STRICTER than
- * the emitted SQL in this context, so it can produce a FALSE POSITIVE, never a
- * false negative. R17.10 shows the divergence (the alias alone vs the stricter
- * identity) so it is visible rather than hidden.
+ * `SQL.Aliased` STRICTNESS: the `a` node deliberately carries BOTH the
+ * inner SQL AND the alias, which is MORE than Drizzle emits when an
+ * aliased expression is INTERPOLATED into a SQL template — there Drizzle
+ * emits ONLY the escaped alias. The gate's identity is therefore STRICTER
+ * than the emitted SQL in this context, so it can produce a FALSE
+ * POSITIVE, never a false negative.
  *
  * `safeIs` guards the `is()` gate: Drizzle's `is(value, type)` reads
  * `Object.getPrototypeOf(value).constructor`, which THROWS on a prototype-less
  * object (`Object.create(null)`). The renderer never calls `is()` on such a
  * value (it is prototype-safe); a prototype-less unsupported object FAILS
- * CLOSED (R16.8, R19).
+ * CLOSED.
  *
- * ROUND 21 (the twenty-first round) closes two reviewer blockers with two
- * losslessness fixes, without moving any verdict:
- *   - GENERATOR FINGERPRINT IS THE EXACT SOURCE (§1): `generatorSource(fn)` is
- *     `fn.toString()` VERBATIM (no whitespace collapsing, no quote/regex
- *     scanning), so two generators that BEHAVE differently can never compare
- *     EQUAL; a non-function / a throwing `toString()` / a `[native code]`
- *     (bound) source FAILS CLOSED (`SqlIdentityError('unmappable'`, D20). The
- *     fingerprint is the TRANSFORMER's re-print (D19).
- *   - COMPOSITE IDENTITIES ARE INJECTIVE (§2): primary keys, unique/index column
- *     lists, unique/index rules, foreign keys and CHECKs are built with
- *     `frameParts(...)` (each component `fr()`-length-prefixed), so a component
- *     containing `|`/`,` can never collide; a positional parse uses
- *     `unframeParts` (D21).
- *   - A mapped `Param` whose `JSON.stringify` yields `undefined` FAILS CLOSED
- *     with a NAMED error (§4), and the wrapper's `shouldOmitSQLParens()` runs
- *     BEFORE `getSQL()` (§5, Drizzle's order).
- *
- * ROUND 22 (the twenty-second round) closes three reviewer blockers plus the
- * hardening / opus findings, without moving any live pin:
- *   - AN EXPLICIT `null` DATABASE DEFAULT IS A LITERAL, NOT AN ABSENCE (§1):
- *     `defaultShape`/`dbDefaultIdentity` return `literal` / `literal:null` for
- *     `column.default === null` (only `undefined` is `none`), so an explicit
- *     JSONB `null` default is distinguishable from an omitted one (R22.1).
- *   - AN UNREGISTERED APP GENERATOR FAILS CLOSED (§2): `generatorName` raises
- *     `SqlIdentityError('unmappable')` (the `app:unmapped:` identity is gone),
- *     the app facet is routed through `safeIdentity` (a NAMED failure, R19.7
- *     fatal), and the fingerprint uses `Function.prototype.toString.call(fn)`
- *     so an own `toString` cannot forge it (R22.2–R22.4, D22).
- *   - THE FK TARGET SCHEMA IS COMPARED (§3): the FK identity uses
- *     `getTableUniqueName` (`public.<name>` on both live dialects, `other.files`
- *     detected), and a live target-OBJECT check proves the referenced object is
- *     the exported table (R22.5–R22.6, D24).
- *   - HARDENING: `inlineParamContent` fails closed on a non-string `toString()`
- *     (R22.7); `unframeParts` rejects a dangling separator (R22.8); the depth
- *     budget is raised 8 -> 32 (R22.12); a column-chunk table name must be a
- *     string (R22.11); two engine-level differences are recorded as D26/D27.
+ * COMPOSITE IDENTITIES ARE INJECTIVE: primary keys, unique/index column
+ * lists, unique/index rules, foreign keys and CHECKs are built with
+ * `frameParts(...)` (each component length-prefixed), so a component
+ * containing `|`/`,` can never collide. An explicit `null` database
+ * default is a LITERAL (`literal:null`), not an absence — only
+ * `undefined` is `none` — and the FK identity includes the target schema
+ * (`getTableUniqueName`).
  *
  * Read-only with respect to the product: this file changes no schema, no
  * migration, no runtime code.
@@ -244,6 +220,7 @@ import {
   Subquery,
 } from 'drizzle-orm';
 import { CasingCache } from 'drizzle-orm/casing';
+import ts from 'typescript';
 import { readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as schema from '../../src/db/schema/index.js';
@@ -445,32 +422,29 @@ type DefaultGenerator =
   'none' | `literal:${string}` | `sqlExpr:${string}` | `app:${string}`;
 
 // The `$defaultFn` generators in the live schema, keyed by the generator's
-// EXACT runtime source (`Function.prototype.toString.call(fn)`, verbatim —
-// Round 21 §1 / Round 22 §2) and mapped to a stable, human-meaningful name. The
-// name is what the pin records; the source is what the map is keyed by. This map
-// is a REVIEWED CONTRACT (Round 22, §2 / D22): a generator whose source is NOT
-// in this map FAILS CLOSED (`generatorName` raises `SqlIdentityError`), so an
-// unregistered generator can never silently inherit an accepted exception. Keys
-// are the TRANSFORMER's re-print of the function (NOT the file's original text)
-// and are pasted verbatim from the runtime under vitest (the stable CI runner —
-// D19): a transformer change makes the generator UNMAPPED and the 24-entry pin
-// FAILS LOUDLY, so a human re-maps and re-pins (fail loud, not fail silent).
-// Last re-mapped 2026-12-13 (R25.14): `main` moved from vite 6 (esbuild) to
-// vite 8.4.2 (oxc), so both keys were re-pinned to the oxc re-print observed
-// under vitest 4.1.12:
-//   - `now`          : `() => new Date()` (the 23 timestamp app defaults; oxc
-//     adds no annotation).
-//   - `uuid-v4-weak` : the Math.random()-based UUID v4 generator on `files.id`.
-//     Under oxc its re-print KEEPS the source comment line
-//     (`// Generate UUID for SQLite`) and is printed with tab indentation that
-//     FOLLOWS THE SOURCE TEXT, so this fingerprint also follows that comment
-//     and that indentation. Either difference fails LOUD (`unmappable`).
-//     The weakness (Math.random(), NOT a CSPRNG) is a known, separately tracked
-//     issue; the name records it honestly and this slice does NOT change the
-//     product code.
+// NORMALISED runtime source (`generatorSource`: the TypeScript-printer
+// canonical re-print of the parsed source — see `normalizeGeneratorSource`
+// below; string/template/regex literal contents are preserved verbatim) and
+// mapped to a stable, human-meaningful name. The name is what the pin
+// records; the normalised source is what the map is keyed by. This map is a
+// REVIEWED CONTRACT: a generator whose normalised source is NOT in this map
+// FAILS CLOSED (`generatorName` raises `SqlIdentityError`), so an
+// unregistered generator can never silently inherit an accepted exception.
+// Keys are the printer-canonical re-print of the TRANSFORMER output observed
+// under vitest, and each key is a fixed point (a valid function source whose
+// own re-print is itself), so a `Function`-built generator round-trips
+// byte-identically. A transformer/printer change that alters TOKENS (not
+// merely comments or formatting) makes the generator UNMAPPED and the
+// 24-entry pin FAILS LOUDLY, so a human re-maps and re-pins (fail loud, not
+// fail silent). The S23 review-thread fix changed the key FORM (printer
+// canonical text, spaces included) but not the approved generators.
+//   - `now`          : `() => new Date()` (the 23 timestamp app defaults).
+//   - `uuid-v4-weak` : the Math.random()-based UUID v4 generator on `files.id`
+//     (weakness: Math.random(), NOT a CSPRNG — a known, separately tracked
+//     issue; the name records it honestly).
 const APP_DEFAULT_GENERATOR_NAMES: Record<string, string> = {
   '() => new Date()': 'now',
-  '() => {\n\t\t// Generate UUID for SQLite\n\t\treturn "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function(c) {\n\t\t\tconst r = Math.random() * 16 | 0;\n\t\t\tconst v = c === "x" ? r : r & 3 | 8;\n\t\t\treturn v.toString(16);\n\t\t});\n\t}':
+  '() => { return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) { const r = Math.random() * 16 | 0; const v = c === "x" ? r : r & 3 | 8; return v.toString(16); }); }':
     'uuid-v4-weak',
 };
 
@@ -544,32 +518,83 @@ const APP_GENERATOR_BEHAVIOUR: Record<string, BehaviourContract> = {
   },
 };
 
+// ---------------------------------------------------------------------------
+// GENERATOR-SOURCE NORMALISATION (S23, #365): canonicalise a generator by
+// a REAL parse + re-print with the TypeScript compiler (already a
+// devDependency), never a hand-written scanner. The parser resolves ASI
+// (a line break after `return` is a `return;` statement in the AST, so it
+// can never fingerprint as the approved generator), reads regex literals
+// as tokens in every grammatical position (after `if (x)`, `/[]/`, …),
+// and the printer (comments removed) emits one canonical text, so
+// reformatting a `$defaultFn` body (indentation, line breaks, comment
+// text — e.g. in `src/db/schema/files.ts`) does not break the gate.
+// Literal CONTENTS are data the printer preserves verbatim: whitespace
+// inside a string, a template literal's text, or a regex literal still
+// changes the fingerprint, as does any changed token. A plain
+// `printFile` of the parsed file still preserves the SOURCE layout of
+// blocks/collections (the parser's `multiLine` flags and node ranges),
+// so a single-line body and its multi-line reformat would print
+// differently. Clearing every node's range (`pos`/`end` = -1, i.e.
+// synthesized) and `multiLine` flag before printing makes the printer
+// emit its one synthesized layout for every node, so layout — single-
+// vs multi-line blocks included — truly vanishes. The trailing `;`+LF
+// `printFile` adds to terminate its synthetic program is not part of a
+// function's source and is stripped, keeping each fingerprint a valid
+// function source (a fixed point for `Function`-built generators).
+// ---------------------------------------------------------------------------
+
 /**
- * The EXACT runtime source of a generator function (`$defaultFn` or
- * `$onUpdateFn`) — `Function.prototype.toString.call(fn)` VERBATIM (Round 21,
- * §1; Round 22, §2). No whitespace collapsing, no reformatting, no quote/regex
- * scanning: the source is the fingerprint, so two generators that BEHAVE
- * differently (a regex literal with significant whitespace, a nested template
- * literal, an unmapped source) can never compare EQUAL. The source is the
- * TRANSFORMER's re-print of the function (D19), not the file's original text.
- * Under vite 8 (oxc), observed 2026-12-13: `now` prints `() => new Date()`;
- * the uuid generator's re-print keeps its `// Generate UUID for SQLite`
- * comment line and tab indentation that follows the source text, so its
- * fingerprint follows that comment and indentation too. Either difference
- * fails LOUD (`unmappable`); a transformer change makes the generator
- * unmapped, the pin fails loudly, and a human re-maps and re-pins (D19).
- *
- * `Function.prototype.toString.call(fn)` (NOT `fn.toString()`) is used so an
- * OWN `toString` property on the function object cannot replace the fingerprint
- * (Round 22, §2 / C30): the fingerprint is always the REAL source.
+ * The NORMALISED source of a generator function: the TypeScript-printer
+ * canonical re-print of the parsed source (see the section header). Two
+ * generators that differ only in comments/formatting share a fingerprint;
+ * two that differ in any token (including whitespace INSIDE a string,
+ * template text or regex literal, or an ASI line break the parser turns
+ * into a different AST) do not. The input is the TRANSFORMER's re-print
+ * of the function, not the file's original text.
+ */
+function normalizeGeneratorSource(src: string): string {
+  const sourceFile = ts.createSourceFile(
+    'generator.js',
+    src,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.JS
+  );
+  // Make every node synthesized so the printer emits its canonical
+  // layout instead of preserving this source's block/collection layout.
+  function canonicaliseLayout(node: ts.Node): void {
+    const mutable = node as { pos: number; end: number; multiLine?: boolean };
+    mutable.pos = -1;
+    mutable.end = -1;
+    if ('multiLine' in node) mutable.multiLine = false;
+    node.forEachChild(canonicaliseLayout);
+  }
+  canonicaliseLayout(sourceFile);
+  const printed = ts
+    .createPrinter({
+      removeComments: true,
+      newLine: ts.NewLineKind.LineFeed,
+    })
+    .printFile(sourceFile);
+  const canonical = printed.trimEnd();
+  return canonical.endsWith(';') ? canonical.slice(0, -1) : canonical;
+}
+
+/**
+ * The normalised runtime source of a generator function (`$defaultFn` or
+ * `$onUpdateFn`) — `normalizeGeneratorSource` over
+ * `Function.prototype.toString.call(fn)`, so an OWN `toString` property on
+ * the function object cannot forge the fingerprint: it is always the REAL
+ * source. Reformatting/commenting the body in the schema file does not
+ * change the fingerprint; changing a token does (an unmapped result then
+ * fails LOUD, `unmappable`).
  *
  * FAILS CLOSED (`SqlIdentityError('unmappable')`) when:
  *   - `fn` is not a function;
  *   - `toString` THROWS;
  *   - the source contains `[native code]` (a bound / native function). Every
  *     bound function prints the SAME text, so two DIFFERENT bound generators
- *     would otherwise compare EQUAL and their behaviour would be invisible
- *     (D20).
+ *     would otherwise compare EQUAL and their behaviour would be invisible.
  */
 function generatorSource(fn: (...args: any[]) => any): string {
   if (typeof fn !== 'function') throw new SqlIdentityError('unmappable');
@@ -580,13 +605,13 @@ function generatorSource(fn: (...args: any[]) => any): string {
     throw new SqlIdentityError('unmappable');
   }
   if (src.includes('[native code]')) throw new SqlIdentityError('unmappable');
-  return src;
+  return normalizeGeneratorSource(src);
 }
 
 /**
  * The stable NAME for a generator. An app generator is only comparable if its
- * EXACT source is EXPLICITLY registered in `APP_DEFAULT_GENERATOR_NAMES` (a
- * REVIEWED CONTRACT — Round 22, §2 / D22). An UNREGISTERED generator FAILS
+ * NORMALISED source is EXPLICITLY registered in `APP_DEFAULT_GENERATOR_NAMES`
+ * (a REVIEWED CONTRACT). An UNREGISTERED generator FAILS
  * CLOSED: this raises `SqlIdentityError('unmappable')` instead of inventing an
  * `app:unmapped:<source>` identity (which two different unknown generators
  * could share, and which a factory closing over different captured values would
@@ -599,7 +624,7 @@ function generatorName(fn: (...args: any[]) => any): string {
   return name;
 }
 
-/** The EXACT runtime source of a column's `$defaultFn` generator. */
+/** The NORMALISED runtime source of a column's `$defaultFn` generator. */
 function appGeneratorSource(column: any): string {
   return generatorSource(column.defaultFn);
 }
@@ -6822,6 +6847,9 @@ describe('schema dialect parity (#192)', () => {
   it('reports no drift outside the pinned known-differences list, and no stale list entry', () => {
     const drifts = collectRealDrifts();
     const registry = registryDrifts();
+    // S23 (#365): a render failure must fail THIS gate directly, not only
+    // through the separate R19.7 live-schema control.
+    expect(renderFailures).toEqual([]);
     // A type-signature drift whose pair IS in the bidirectional allowed list is
     // an EXPECTED difference, not new drift — the pair list is the allowlist for
     // the `typeSig` surface. Anything else on that surface is new drift.
@@ -12256,14 +12284,12 @@ describe('schema dialect parity round-20 param/column/fk/generator mirror (#192)
     ]);
   });
 
-  it('R20.9: the generator fingerprint is the EXACT source text (superseded by R21.1–R21.3)', () => {
-    // Round 20, §5 collapsed whitespace OUTSIDE literals; Round 21, §1 removed
-    // that lossy normaliser entirely (it could not see regex literals and tracked
-    // only one quote state). The fingerprint is now `fn.toString()` VERBATIM, so
-    // this control asserts the lossless contract: a change ANYWHERE in the source
-    // (inside or outside a literal) yields a DIFFERENT source, and the source is
-    // returned verbatim (a multi-line body keeps its newlines). The dedicated
-    // regex / nested-template / unmapped regressions are R21.1–R21.3.
+  it('R20.9: the generator fingerprint is the NORMALISED source text (superseded by R21.1–R21.3 and S23)', () => {
+    // S23 (#365) supersedes the earlier verbatim contract: comments are
+    // stripped and whitespace OUTSIDE literals is minimised, so reformatting
+    // a body does not change the fingerprint. Whitespace INSIDE a literal is
+    // data and still changes it. The dedicated regex / nested-template /
+    // unmapped regressions are R21.1–R21.3 and the S23 controls below.
     expect(generatorSource(() => 'a  b')).not.toBe(
       generatorSource(() => 'a b')
     );
@@ -12271,9 +12297,9 @@ describe('schema dialect parity round-20 param/column/fk/generator mirror (#192)
     const multi = generatorSource(function () {
       return new Date();
     });
-    // VERBATIM: the newlines and indentation of the body are preserved.
-    expect(multi).toContain('\n');
-    expect(multi).toContain('return');
+    // NORMALISED: newlines and indentation are gone, the tokens remain.
+    expect(multi).not.toContain('\n');
+    expect(multi).toContain('return new Date()');
   });
 
   it('R20.10: a `generated.as` CALLBACK FAILS the identity computation (a validation failure), not compared by its source', () => {
@@ -17196,15 +17222,15 @@ describe('schema dialect parity round-25 non-integer number literal defaults on 
 });
 
 // ---------------------------------------------------------------------------
-// ROUND 25, PART 8 (R25.14) — re-map the generator fingerprints to the
-// transformer on `main` (vite 8 / oxc) and leave no rendering hard-coded
-// outside the map. `main` moved from vite 6 (esbuild) to vite 8.4.2 while
-// this branch was open; the two map keys were re-pinned to the oxc re-print
-// (see the map comment and D19). Every test factory that needs an approved
-// source now takes it from the map via `approvedGeneratorSource`, so a
-// future transformer change fails LOUD at the map/A.6 and moves every
-// consumer with it. A.6 owns "the keys equal the live sources"; this block
-// does not duplicate it.
+// ROUND 25, PART 8 (R25.14) — leave no rendering hard-coded outside the
+// map. Every test factory that needs an approved source takes it from
+// the map via `approvedGeneratorSource`, so a future transformer/token
+// change fails LOUD at the map/A.6 and moves every consumer with it.
+// The map keys are the TypeScript-printer canonical re-print (S23
+// review-thread fix): each key is a fixed point — a valid function
+// source whose own re-print is itself — so a `Function`-built generator
+// round-trips byte-identically (asserted below). A.6 owns "the keys
+// equal the live sources"; this block does not duplicate it.
 // ---------------------------------------------------------------------------
 describe('schema dialect parity round-25 generator re-map to vite 8 (#192)', () => {
   it('R25.14: a generator built from the map (real globals captured) is byte-identical to its key, maps to its name, and satisfies its behaviour contract', () => {
@@ -20237,5 +20263,158 @@ describe('schema dialect parity round-26 index names equal to table names (#192)
         liteIndexed('r26_idx_b', 'dup'),
       ])
     ).toEqual(['sqlite.dup -> r26_idx_a, r26_idx_b']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// S23 (#365) — parity-gate tidy-up: the app-generator fingerprint ignores
+// comments and formatting whitespace outside literals, so reformatting a
+// `$defaultFn` body (indentation, line breaks, comment text) cannot break
+// the gate, while a changed token (behaviour) still fails closed. Functions
+// are built with `Function` from explicit source strings so the fingerprint
+// input is exactly the variant under test, independent of how this file
+// itself is transformed.
+// ---------------------------------------------------------------------------
+describe('schema dialect parity S23 generator fingerprint normalisation (#365)', () => {
+  it('S23.1: a reformatted/commented `now` body keeps the `now` fingerprint and name', () => {
+    // Same tokens as `() => new Date()`, different comments/whitespace only.
+    // (Adding a block/`return` would be a token change, not reformatting.)
+    const reformatted = Function(
+      'Date',
+      'return () => /* created_at */ new Date( /* now */ )'
+    )(Date);
+    // Comment text, indentation and line breaks are not part of the fingerprint.
+    expect(generatorSource(reformatted)).toBe(
+      generatorSource(() => new Date())
+    );
+    expect(generatorSource(reformatted)).toBe(approvedGeneratorSource('now'));
+    expect(generatorName(reformatted)).toBe('now');
+  });
+
+  it('S23.2: a reformatted/commented uuid body still maps to `uuid-v4-weak`', () => {
+    const reformatted = Function(
+      'Math',
+      'return () => { /* uuid for files.id */ return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(\n' +
+        '  /[xy]/g,\n' +
+        '  function (c) {\n' +
+        '    const r = Math.random() * 16 | 0;\n' +
+        '    const v = c === "x" ? r : r & 3 | 8;\n' +
+        '    return v.toString(16);\n' +
+        '  }\n' +
+        '); }'
+    )(Math);
+    expect(generatorSource(reformatted)).toBe(
+      approvedGeneratorSource('uuid-v4-weak')
+    );
+    expect(generatorName(reformatted)).toBe('uuid-v4-weak');
+  });
+
+  it('S23.3: changing a generator token changes the fingerprint and fails closed', () => {
+    // A different behaviour token (`new Date(0)` instead of `new Date()`).
+    const epoch = Function('Date', 'return () => new Date(0)')(Date);
+    expect(generatorSource(epoch)).not.toBe(approvedGeneratorSource('now'));
+    expect(() => generatorName(epoch)).toThrow(SqlIdentityError);
+    // Adding block/`return` tokens is a token change, not reformatting.
+    const blockNow = Function('return () => { return new Date(); }')();
+    expect(generatorSource(blockNow)).not.toBe(approvedGeneratorSource('now'));
+    // A different token inside the uuid body (`toString(10)` for `toString(16)`).
+    const otherUuid = Function(
+      'Math',
+      'return () => { return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function(c) { const r = Math.random() * 16 | 0; const v = c === "x" ? r : r & 3 | 8; return v.toString(10); }); }'
+    )(Math);
+    expect(generatorSource(otherUuid)).not.toBe(
+      approvedGeneratorSource('uuid-v4-weak')
+    );
+    expect(() => generatorName(otherUuid)).toThrow(SqlIdentityError);
+    // Whitespace INSIDE a string literal is data, not formatting.
+    expect(generatorSource(() => 'a  b')).not.toBe(
+      generatorSource(() => 'a b')
+    );
+    // Whitespace INSIDE a regex literal is data, not formatting.
+    expect(generatorSource(() => /a  b/.source)).not.toBe(
+      generatorSource(() => /a b/.source)
+    );
+    // Whitespace in template-literal TEXT is data; formatting inside `${}`
+    // is code whitespace and is normalised away.
+    expect(generatorSource(() => `a  b`)).not.toBe(
+      generatorSource(() => `a b`)
+    );
+    expect(
+      generatorSource(Function('return () => `${ 1 }`')() as () => string)
+    ).toBe(generatorSource(() => `${1}`));
+  });
+
+  it('S23.4: a `return` split by a newline (ASI) does NOT fingerprint as `uuid-v4-weak`', () => {
+    // Codex P2 regression: the old normaliser discarded every newline, so
+    // replacing the approved uuid generator's first `return"` with
+    // `return\n"` (ASI makes it return `undefined`) normalised to the
+    // registered `uuid-v4-weak` key. The parser turns the line break into
+    // `return;` plus a separate expression statement — a different AST.
+    const asiUuid = Function(
+      'Math',
+      'return () => { return\n"xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function(c) { const r = Math.random() * 16 | 0; const v = c === "x" ? r : r & 3 | 8; return v.toString(16); }); }'
+    )(Math);
+    // Behaviourally broken: ASI makes it return `undefined`, not a UUID.
+    expect(asiUuid()).toBeUndefined();
+    expect(generatorSource(asiUuid)).not.toBe(
+      approvedGeneratorSource('uuid-v4-weak')
+    );
+    expect(() => generatorName(asiUuid)).toThrow(SqlIdentityError);
+  });
+
+  it('S23.5: a regex literal after `if (x)` fingerprints by its literal contents', () => {
+    // Greptile P2 regression: the old scanner treated a `/` after `)` as
+    // division, so `/a  b/` and `/a b/` after `if (x)` shared a fingerprint.
+    // The parser reads a real regex token in that position.
+    const doubleSpace = Function(
+      'return () => { if (x) /a  b/.test(y); return 1; }'
+    )() as (...args: any[]) => unknown;
+    const singleSpace = Function(
+      'return () => { if (x) /a b/.test(y); return 1; }'
+    )() as (...args: any[]) => unknown;
+    expect(generatorSource(doubleSpace)).not.toBe(generatorSource(singleSpace));
+    expect(generatorSource(doubleSpace)).toContain('/a  b/');
+    expect(generatorSource(singleSpace)).toContain('/a b/');
+  });
+
+  it('S23.6: a `/[]/` regex literal ends at its closing slash; following code is code', () => {
+    // Greptile P2 regression: the old scanner kept the character class
+    // open for `/[]/`, swallowing the following code into the "regex".
+    const tail = Function(
+      'return () => { return /[]/.source + "tail"; }'
+    )() as () => string;
+    const reformattedTail = Function(
+      'return () => { /* still the empty class */ return /[]/.source+"tail"; }'
+    )() as () => string;
+    const otherTail = Function(
+      'return () => { return /[]/.source + "other"; }'
+    )() as () => string;
+    // Formatting after the literal is formatting, not literal text…
+    expect(generatorSource(reformattedTail)).toBe(generatorSource(tail));
+    expect(generatorSource(tail)).toContain('/[]/.source + "tail"');
+    // …but a different following token still changes the fingerprint.
+    expect(generatorSource(otherTail)).not.toBe(generatorSource(tail));
+  });
+
+  it('S23.7: reformatting/comments (incl. single- ↔ multi-line blocks) keep the fingerprint', () => {
+    // S23.1/S23.2 cover the expression-body and multi-line uuid cases; this
+    // pins the remaining layout axes: a block body collapsed onto one line
+    // vs spread over many, comments between tokens, and omitted
+    // semicolons the parser re-inserts — none may change the fingerprint.
+    const collapsed = Function(
+      'return () => { return new Date(); }'
+    )() as () => Date;
+    const spread = Function(
+      'return () => {\n  // the approved clock\n  return /* the instant */ new Date()\n}'
+    )() as () => Date;
+    expect(generatorSource(spread)).toBe(generatorSource(collapsed));
+    const commentedUuid = Function(
+      'Math',
+      'return () => { /* uuid for files.id */ return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) { const r = Math.random() * 16 | 0 /* roll */; const v = c === "x" ? r : r & 3 | 8; return v.toString(16); }); }'
+    )(Math);
+    expect(generatorSource(commentedUuid)).toBe(
+      approvedGeneratorSource('uuid-v4-weak')
+    );
+    expect(generatorName(commentedUuid)).toBe('uuid-v4-weak');
   });
 });

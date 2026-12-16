@@ -147,7 +147,10 @@ export default {
 // drives the real R2 storage adapter's multipart branch directly (the same
 // pattern as worker-erasure.test.ts) so journal creation and cleanup are
 // proven non-vacuously: it reports the journal count observed from inside
-// the failing `uploadPart`, before the adapter's abort/cleanup runs.
+// the failing `uploadPart`, before the adapter's abort/cleanup runs, records
+// successful `abort()` calls for the captured uploadId, and probes the
+// uploadId afterwards — an aborted upload refuses a resumed `uploadPart`,
+// so deleting the journal without aborting would still be caught.
 const MULTIPART_GATEWAY = `
 import { createR2Storage } from './src/worker.js';
 function wrapBucket(bucket, state) {
@@ -156,8 +159,17 @@ function wrapBucket(bucket, state) {
       if (key === 'createMultipartUpload') {
         return async (...args) => {
           const upload = await target.createMultipartUpload(...args);
+          state.uploadId = upload.uploadId;
+          const uploadId = upload.uploadId;
           return new Proxy(upload, {
             get(uTarget, uKey) {
+              if (uKey === 'abort') {
+                return async (...abortArgs) => {
+                  const result = await uTarget.abort(...abortArgs);
+                  state.abortedUploadIds.push(uploadId);
+                  return result;
+                };
+              }
               if (uKey === 'uploadPart' && state.faultPart) {
                 return async () => {
                   const journal = await target.list({
@@ -186,6 +198,8 @@ export default {
     const state = {
       faultPart: url.searchParams.get('faultPart') === '1',
       journalsDuringFailure: 0,
+      uploadId: null,
+      abortedUploadIds: [],
     };
     const storage = createR2Storage(wrapBucket(env.MEDIA, state));
     const key = 'communities/1/media/multipart-fault-probe';
@@ -203,6 +217,22 @@ export default {
     } catch (caught) {
       outcome = 'refused';
       error = String((caught && caught.message) || caught);
+    }
+    // Unfinished multipart uploads are invisible to listings, so listing
+    // alone cannot prove the abort: resume the captured uploadId and check
+    // a further part is refused (a still-live upload would accept it).
+    let resumeAfterCleanup = 'not-attempted';
+    if (state.uploadId) {
+      try {
+        const resumed = await env.MEDIA.resumeMultipartUpload(
+          key,
+          state.uploadId
+        );
+        await resumed.uploadPart(99, new Uint8Array([9]));
+        resumeAfterCleanup = 'accepted';
+      } catch {
+        resumeAfterCleanup = 'refused';
+      }
     }
     const journals = await env.MEDIA.list({
       prefix: 'communities/1/.multipart/',
@@ -222,6 +252,11 @@ export default {
       journalsAfter: journals.objects.length,
       objectsAfter: objects.objects.length,
       storedBytes,
+      uploadIdCaptured: Boolean(state.uploadId),
+      successfulAbortsForUploadId: state.abortedUploadIds.filter(
+        (id) => id === state.uploadId
+      ).length,
+      resumeAfterCleanup,
     });
   },
 };
@@ -490,7 +525,10 @@ it('aborts the multipart upload and deletes its journal when an R2 part fails, t
       ).json();
 
     // journalsDuringFailure=1 proves the journal existed when the part
-    // failed; journalsAfter=0 proves the adapter aborted and removed it.
+    // failed. journalsAfter=0 alone would also pass if cleanup deleted the
+    // journal without aborting (unfinished uploads never list), so the
+    // exactly-one successful abort for the captured uploadId and the
+    // refused resumed uploadPart prove the upload itself is gone.
     expect(await probe(true)).toEqual({
       outcome: 'refused',
       error: 'Injected R2 uploadPart failure',
@@ -498,6 +536,9 @@ it('aborts the multipart upload and deletes its journal when an R2 part fails, t
       journalsAfter: 0,
       objectsAfter: 0,
       storedBytes: null,
+      uploadIdCaptured: true,
+      successfulAbortsForUploadId: 1,
+      resumeAfterCleanup: 'refused',
     });
 
     expect(await probe(false)).toEqual({
@@ -507,6 +548,9 @@ it('aborts the multipart upload and deletes its journal when an R2 part fails, t
       journalsAfter: 0,
       objectsAfter: 1,
       storedBytes: [1, 2, 3, 4, 5],
+      uploadIdCaptured: true,
+      successfulAbortsForUploadId: 0,
+      resumeAfterCleanup: 'refused',
     });
 
     const bucket = await mf.getR2Bucket('MEDIA');

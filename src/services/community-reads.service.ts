@@ -45,10 +45,7 @@ import {
   PublicPlacesListResponseSchema,
   PublicSpeakerDetailResponseSchema,
   PublicSpeakersListResponseSchema,
-  type CommunityBoundingBox,
   type CommunityMapConfigResponse,
-  type CommunityNearFilter,
-  type CommunityPlacesQuery,
   type CommunityReadDetailResponse,
   type CommunityStoriesListResponse,
   type CommunityStoriesQuery,
@@ -70,6 +67,9 @@ import {
 } from './public-communities.service.js';
 import {
   INVALID_REQUEST_BODY,
+  parseBboxParam,
+  parseCommunityPlacesQuery,
+  parseNearParam,
   parsePublicPaginationQuery,
   parsePublicStoriesQuery,
   projectExternalMediaLink,
@@ -78,8 +78,9 @@ import {
   projectStoryAttachment,
 } from './public-content.service.js';
 
+export { parseBboxParam, parseCommunityPlacesQuery, parseNearParam };
+
 const MAX_SEARCH_LENGTH = 500;
-const MAX_NEAR_RADIUS_KM = 20_050;
 
 export type CommunityReadResult<T> =
   | { status: 200; body: T }
@@ -112,82 +113,6 @@ function validateResponse<T>(
   return { status: 200, body: parsed.data };
 }
 
-function parseFiniteNumber(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) {
-    return null;
-  }
-  const value = Number(trimmed);
-  return Number.isFinite(value) ? value : null;
-}
-
-export function parseBboxParam(
-  params: URLSearchParams
-): CommunityBoundingBox | undefined | null {
-  const values = params.getAll('bbox');
-  if (values.length === 0) {
-    return undefined;
-  }
-  if (values.length > 1) {
-    return null;
-  }
-  const parts = values[0]!.split(',');
-  if (parts.length !== 4) {
-    return null;
-  }
-  const nums = parts.map(parseFiniteNumber);
-  if (nums.some((value) => value === null)) {
-    return null;
-  }
-  const [west, south, east, north] = nums as [number, number, number, number];
-  if (
-    west < -180 ||
-    west > 180 ||
-    east < -180 ||
-    east > 180 ||
-    south < -90 ||
-    south > 90 ||
-    north < -90 ||
-    north > 90 ||
-    south > north
-  ) {
-    return null;
-  }
-  return { west, south, east, north };
-}
-
-export function parseNearParam(
-  params: URLSearchParams
-): CommunityNearFilter | undefined | null {
-  const values = params.getAll('near');
-  if (values.length === 0) {
-    return undefined;
-  }
-  if (values.length > 1) {
-    return null;
-  }
-  const parts = values[0]!.split(',');
-  if (parts.length !== 3) {
-    return null;
-  }
-  const nums = parts.map(parseFiniteNumber);
-  if (nums.some((value) => value === null)) {
-    return null;
-  }
-  const [latitude, longitude, radiusKm] = nums as [number, number, number];
-  if (
-    latitude < -90 ||
-    latitude > 90 ||
-    longitude < -180 ||
-    longitude > 180 ||
-    radiusKm <= 0 ||
-    radiusKm > MAX_NEAR_RADIUS_KM
-  ) {
-    return null;
-  }
-  return { latitude, longitude, radiusKm };
-}
-
 export function parseCommunityStoriesQuery(
   params: URLSearchParams
 ): CommunityStoriesQuery | null {
@@ -204,28 +129,6 @@ export function parseCommunityStoriesQuery(
     return null;
   }
   return search !== undefined ? { ...base, search } : base;
-}
-
-export function parseCommunityPlacesQuery(
-  params: URLSearchParams
-): CommunityPlacesQuery | null {
-  const pagination = parsePublicPaginationQuery(params);
-  if (!pagination) {
-    return null;
-  }
-  const bbox = parseBboxParam(params);
-  if (bbox === null) {
-    return null;
-  }
-  const near = parseNearParam(params);
-  if (near === null) {
-    return null;
-  }
-  return {
-    ...pagination,
-    ...(bbox !== undefined ? { bbox } : {}),
-    ...(near !== undefined ? { near } : {}),
-  };
 }
 
 export interface CommunityReadsServiceOptions {

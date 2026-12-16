@@ -103,6 +103,8 @@ import {
   PublicCommunityDetailResponseSchema,
 } from '../../src/shared/schemas/public-communities.js';
 import {
+  DEFAULT_PUBLIC_PAGE_LIMIT,
+  MAX_PUBLIC_PAGE_LIMIT,
   PublicPlaceDetailResponseSchema,
   PublicPlacesListResponseSchema,
   PublicSpeakerDetailResponseSchema,
@@ -110,6 +112,7 @@ import {
   PublicStoriesListResponseSchema,
   PublicStoryDetailResponseSchema,
 } from '../../src/shared/schemas/public-content.js';
+import { MAX_DATABASE_ID } from '../../src/shared/types/public.js';
 import {
   CreateExternalMediaLinkRequestSchema,
   CreateStoryRequestSchema,
@@ -160,6 +163,12 @@ export interface RouteSchemas {
   /** Query/header parameters beyond the path parameters the generator adds. */
   parameters?: readonly RouteOperationParameter[];
 }
+
+// Finite decimal number as accepted in the comma-separated spatial
+// query values (`bbox`/`near` in public-content.service.ts parsers).
+const SPATIAL_NUMBER = '-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?';
+const bboxPattern = `^${SPATIAL_NUMBER}(?:,${SPATIAL_NUMBER}){3}$`;
+const nearPattern = `^${SPATIAL_NUMBER}(?:,${SPATIAL_NUMBER}){2}$`;
 
 export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   'GET /health': { response: HealthResponseSchema },
@@ -271,6 +280,55 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   },
   'GET /v2/public/communities/:slug/places': {
     response: PublicPlacesListResponseSchema,
+    parameters: [
+      {
+        name: 'bbox',
+        in: 'query',
+        required: false,
+        description:
+          'Comma-separated bounding box `minLon,minLat,maxLon,maxLat` ' +
+          '(west,south,east,north): longitudes in degrees in [-180, 180], ' +
+          'latitudes in degrees in [-90, 90], with minLat <= maxLat. ' +
+          'minLon > maxLon crosses the antimeridian. ' +
+          'Example: `-60.1,-3.4,-59.9,-2.9`',
+        schema: { type: 'string', pattern: bboxPattern },
+      },
+      {
+        name: 'near',
+        in: 'query',
+        required: false,
+        description:
+          'Comma-separated proximity filter `lat,lon,radiusKm`: latitude ' +
+          'in degrees in [-90, 90], longitude in degrees in [-180, 180], ' +
+          'radius in kilometres with 0 < radiusKm <= 20050. ' +
+          'Example: `10,180,100`',
+        schema: { type: 'string', pattern: nearPattern },
+      },
+      {
+        name: 'limit',
+        in: 'query',
+        required: false,
+        description: `Page size (default ${DEFAULT_PUBLIC_PAGE_LIMIT})`,
+        schema: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_PUBLIC_PAGE_LIMIT,
+          default: DEFAULT_PUBLIC_PAGE_LIMIT,
+        },
+      },
+      {
+        name: 'offset',
+        in: 'query',
+        required: false,
+        description: 'Zero-based page offset (default 0)',
+        schema: {
+          type: 'integer',
+          minimum: 0,
+          maximum: MAX_DATABASE_ID,
+          default: 0,
+        },
+      },
+    ],
   },
   'GET /v2/public/communities/:slug/places/:placeId': {
     response: PublicPlaceDetailResponseSchema,

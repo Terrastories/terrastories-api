@@ -22,6 +22,7 @@
  *   succeed end to end.
  */
 import { createHash, randomBytes } from 'node:crypto';
+import type { Miniflare } from 'miniflare';
 import { expect, it } from 'vitest';
 import {
   applyD1Migrations,
@@ -93,64 +94,75 @@ const PNG_BYTES = Uint8Array.from([
   0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
 ]);
 
-async function startSeededWorker() {
+async function startSeededWorker(
+  setup?: (mf: Miniflare) => void | Promise<void>
+) {
   const authSecret = randomBytes(24).toString('hex');
   const mf = startWorkerRuntime(await bundleWorkerModule(GATEWAY), {
     ENVIRONMENT: 'test',
     AUTH_SERVER_SECRET: authSecret,
   });
-  const db = await mf.getD1Database('DB');
-  const bucket = await mf.getR2Bucket('MEDIA');
-  await applyD1Migrations(db);
-  const token = 'a'.repeat(64);
-  const digest = createHash('sha256').update(token).digest('hex');
-  const salt = randomBytes(16).toString('base64');
-  const params = JSON.stringify({
-    memoryKiB: 19 * 1024,
-    iterations: 2,
-    parallelism: 1,
-  });
-  const verifier = createHash('sha256')
-    .update('fault-injection-editor-key')
-    .digest('hex');
-  await db.batch([
-    db.prepare(
-      "INSERT INTO communities(id,name,slug,created_at,updated_at) VALUES(1,'Own','own',0,0)"
-    ),
-    db
-      .prepare(
-        "INSERT INTO users(id,email,password_hash,first_name,last_name,role,community_id,created_at,updated_at,password_algorithm,password_salt,password_params,password_verifier) VALUES(1,'editor@example.org','source-hash','Test','Editor','editor',1,0,0,?,?,?,?)"
-      )
-      .bind('client-argon2id+sha256', salt, params, verifier),
-    db
-      .prepare(
-        'INSERT INTO sessions(id,token_hash,user_id,expires_at) VALUES(?,?,1,?)'
-      )
-      .bind('fault-session', digest, Date.now() + 10 * 60_000),
-  ]);
-  const cookie = `ts_session=${token}`;
-  const setFault = async (next: { d1?: boolean; r2Put?: boolean }) => {
-    const response = await mf.dispatchFetch(
-      `https://worker.test/__fault__?d1=${next.d1 ? 1 : 0}&r2Put=${
-        next.r2Put ? 1 : 0
-      }`
-    );
-    expect(response.status).toBe(200);
-  };
-  const request = (
-    path: string,
-    init: {
-      method?: string;
-      headers?: Record<string, string>;
-      body?: BodyInit;
-    } = {}
-  ) =>
-    mf.dispatchFetch(`https://worker.test${path}`, {
-      method: init.method ?? 'GET',
-      headers: { Cookie: cookie, ...init.headers },
-      body: init.body,
+  // Dispose the runtime on any setup failure: callers never receive `mf`
+  // when a step above throws, so their `finally` blocks cannot clean it up.
+  try {
+    const db = await mf.getD1Database('DB');
+    const bucket = await mf.getR2Bucket('MEDIA');
+    await applyD1Migrations(db);
+    const token = 'a'.repeat(64);
+    const digest = createHash('sha256').update(token).digest('hex');
+    const salt = randomBytes(16).toString('base64');
+    const params = JSON.stringify({
+      memoryKiB: 19 * 1024,
+      iterations: 2,
+      parallelism: 1,
     });
-  return { mf, db, bucket, setFault, request };
+    const verifier = createHash('sha256')
+      .update('fault-injection-editor-key')
+      .digest('hex');
+    await db.batch([
+      db.prepare(
+        "INSERT INTO communities(id,name,slug,created_at,updated_at) VALUES(1,'Own','own',0,0)"
+      ),
+      db
+        .prepare(
+          "INSERT INTO users(id,email,password_hash,first_name,last_name,role,community_id,created_at,updated_at,password_algorithm,password_salt,password_params,password_verifier) VALUES(1,'editor@example.org','source-hash','Test','Editor','editor',1,0,0,?,?,?,?)"
+        )
+        .bind('client-argon2id+sha256', salt, params, verifier),
+      db
+        .prepare(
+          'INSERT INTO sessions(id,token_hash,user_id,expires_at) VALUES(?,?,1,?)'
+        )
+        .bind('fault-session', digest, Date.now() + 10 * 60_000),
+    ]);
+    await setup?.(mf);
+    const cookie = `ts_session=${token}`;
+    const setFault = async (next: { d1?: boolean; r2Put?: boolean }) => {
+      const response = await mf.dispatchFetch(
+        `https://worker.test/__fault__?d1=${next.d1 ? 1 : 0}&r2Put=${
+          next.r2Put ? 1 : 0
+        }`
+      );
+      expect(response.status).toBe(200);
+    };
+    const request = (
+      path: string,
+      init: {
+        method?: string;
+        headers?: Record<string, string>;
+        body?: BodyInit;
+      } = {}
+    ) =>
+      mf.dispatchFetch(`https://worker.test${path}`, {
+        method: init.method ?? 'GET',
+        headers: { Cookie: cookie, ...init.headers },
+        body: init.body,
+      });
+    return { mf, db, bucket, setFault, request };
+  } catch (error) {
+    // A disposal failure must not mask the setup failure already in hand.
+    await mf.dispose().catch(() => undefined);
+    throw error;
+  }
 }
 
 it('fails closed with a content-free 503 on protected routes while D1 throws, then recovers (#149)', async () => {
@@ -262,4 +274,18 @@ it('leaves no File row, object or journal when the R2 put fails during upload, t
   } finally {
     await fx.mf.dispose();
   }
+}, 60000);
+
+it('disposes the worker runtime when a setup step fails (#149)', async () => {
+  let runtime: Miniflare | undefined;
+  await expect(
+    startSeededWorker((mf) => {
+      runtime = mf;
+      throw new Error('forced setup failure');
+    })
+  ).rejects.toThrow('forced setup failure');
+  expect(runtime).toBeDefined();
+  await expect(
+    runtime!.dispatchFetch('https://worker.test/health')
+  ).rejects.toThrow(/disposed/);
 }, 60000);

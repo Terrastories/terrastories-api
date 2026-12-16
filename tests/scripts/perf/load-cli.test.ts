@@ -21,11 +21,12 @@ const repoRoot = resolve(here, '../../..');
 const tsxBin = resolve(repoRoot, 'node_modules/.bin/tsx');
 const cli = resolve(repoRoot, 'scripts/perf/load.ts');
 
-function runCli(args: readonly string[]) {
+function runCli(args: readonly string[], env: NodeJS.ProcessEnv = process.env) {
   return spawnSync(tsxBin, [cli, ...args], {
     cwd: repoRoot,
     encoding: 'utf8',
     timeout: 120_000,
+    env,
   });
 }
 
@@ -35,6 +36,28 @@ describe('perf load CLI', () => {
     expect(result.status).not.toBe(0);
     expect(result.stderr).toMatch(/unsupported --profile "node-postgresql"/);
     // No mislabeled report on stdout.
+    expect(result.stdout.trim()).toBe('');
+  });
+
+  it('rejects --backend postgres without QA_POSTGRES_URL instead of falling back to SQLite', () => {
+    const result = runCli(['--backend', 'postgres', '--iterations', '1'], {
+      ...process.env,
+      QA_POSTGRES_URL: '',
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/requires QA_POSTGRES_URL/);
+    expect(result.stdout.trim()).toBe('');
+  });
+
+  it('rejects a --profile that does not match --backend', () => {
+    const result = runCli([
+      '--backend',
+      'postgres',
+      '--profile',
+      'node-sqlite',
+    ]);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/unsupported --profile "node-sqlite"/);
     expect(result.stdout.trim()).toBe('');
   });
 
@@ -165,6 +188,16 @@ describe('parseArgs', () => {
     expect(
       parseArgs(['--profile', 'node-sqlite', '--iterations', '2'])
     ).toEqual({ profile: 'node-sqlite', iterations: 2 });
+  });
+
+  it('parses --backend and rejects an unknown backend', () => {
+    expect(parseArgs(['--backend', 'postgres'])).toEqual({
+      backend: 'postgres',
+    });
+    expect(parseArgs(['--backend=sqlite'])).toEqual({ backend: 'sqlite' });
+    expect(() => parseArgs(['--backend', 'mysql'])).toThrow(
+      /invalid --backend "mysql"/
+    );
   });
 
   it('recognizes --enforce, --enforce=true, and --enforce=false', () => {

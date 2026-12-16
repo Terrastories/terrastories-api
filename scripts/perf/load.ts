@@ -1,25 +1,32 @@
 /**
- * Offline load/capacity runner for the Node+SQLite (Hono) profile (#144).
+ * Offline load/capacity runner for the Node profiles (#144).
  *
  *   npm run perf:load:sqlite                 # report only, never fails CI
  *   npm run perf:load:sqlite -- --enforce    # exit non-zero on a breach
+ *   npx tsx scripts/perf/load.ts --backend postgres   # needs QA_POSTGRES_URL
  *   npm run perf:load:sqlite -- --iterations 200 --concurrency 8 --warmup 20
  *
- * Runs entirely in-process against an in-memory SQLite Hono app (no network,
- * no staging): a warm-up pass, then each versioned scenario with C parallel
- * loops. Writes a JSON report (scenarioVersion, profile, git SHA,
- * `transport: 'in-process'`, per-scenario percentiles/throughput/error rate,
- * CPU/memory) to stdout. Exits non-zero ONLY when `--enforce` is passed AND a
- * threshold breaks; thresholds are not enforced in CI yet.
+ * Runs entirely in-process (no network, no staging): a warm-up pass, then each
+ * versioned scenario with C parallel loops. `--backend sqlite` (the default)
+ * uses an in-memory SQLite app; `--backend postgres` builds the same app on a
+ * throwaway PostgreSQL database created from QA_POSTGRES_URL and dropped
+ * afterwards (see `lib/pg-app.ts`). Both emit the SAME JSON report shape
+ * (scenarioVersion, profile, git SHA, `transport: 'in-process'`, per-scenario
+ * percentiles/throughput/error rate, CPU/memory) to stdout. Exits non-zero
+ * ONLY when `--enforce` is passed AND a threshold breaks; thresholds are not
+ * enforced in CI yet.
  */
-import { notInArray } from 'drizzle-orm';
 import { execSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import {
   createSqliteAppHarness,
-  SEEDED_STORY_COUNT,
+  type SqliteAppHarness,
 } from './lib/sqlite-app.js';
-import { storiesSqlite } from '../../src/db/schema/stories.js';
+import {
+  createPostgresAppHarness,
+  type PostgresAppHarness,
+} from './lib/pg-app.js';
+import { SEEDED_STORY_COUNT } from './lib/dataset.js';
 import {
   resourceDelta,
   resourceSnapshot,
@@ -41,13 +48,23 @@ import {
 } from './thresholds.js';
 
 /**
- * The only profile this slice can actually run. The report's `profile` field
- * and the threshold lookup are BOTH bound to this constant, so a user-supplied
- * `--profile` label can never diverge from what actually executed.
+ * The backend actually executed. The report's `profile` field and the
+ * threshold lookup are BOTH derived from it, so a user-supplied `--profile`
+ * label can never diverge from what ran.
  */
-export const SUPPORTED_PROFILE = 'node-sqlite';
+export type Backend = 'sqlite' | 'postgres';
+
+export const BACKENDS: readonly Backend[] = ['sqlite', 'postgres'];
+
+/** The report profile a backend maps to (thresholds are keyed by profile). */
+export function profileForBackend(
+  backend: Backend
+): 'node-sqlite' | 'node-postgresql' {
+  return backend === 'postgres' ? 'node-postgresql' : 'node-sqlite';
+}
 
 export interface LoadOptions {
+  backend?: Backend;
   profile?: string;
   iterations?: number;
   concurrency?: number;
@@ -177,10 +194,12 @@ function isInvalidInteger(value: number | undefined, min: number): boolean {
 }
 
 /**
- * Validate every numeric option BEFORE any fixture/app is built. A NaN, 0,
- * negative or non-integer must never reach the runner (it would create zero
+ * Validate every option BEFORE any fixture/app is built. A NaN, 0, negative or
+ * non-integer must never reach the runner (it would create zero
  * workers/iterations and produce null percentiles + a 0% error rate that looks
- * like a pass). Throws a clear error the CLI turns into a non-zero exit.
+ * like a pass), an unknown backend must never silently fall back to SQLite,
+ * and a `--profile` must name the profile of the backend that will run.
+ * Throws a clear error the CLI turns into a non-zero exit.
  */
 function validateOptions(options: LoadOptions): void {
   if (isInvalidInteger(options.iterations, 1))
@@ -195,9 +214,14 @@ function validateOptions(options: LoadOptions): void {
     throw new Error(
       `invalid --warmup: expected an integer >= 0, got ${String(options.warmup)}`
     );
-  if (options.profile !== undefined && options.profile !== SUPPORTED_PROFILE)
+  if (options.backend !== undefined && !BACKENDS.includes(options.backend))
     throw new Error(
-      `unsupported --profile "${options.profile}": this slice only supports "${SUPPORTED_PROFILE}"`
+      `invalid --backend "${String(options.backend)}": expected "sqlite" or "postgres"`
+    );
+  const profile = profileForBackend(options.backend ?? 'sqlite');
+  if (options.profile !== undefined && options.profile !== profile)
+    throw new Error(
+      `unsupported --profile "${options.profile}" for --backend "${options.backend ?? 'sqlite'}": expected "${profile}"`
     );
 }
 
@@ -207,10 +231,14 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
   const iterations = options.iterations ?? 50;
   const concurrency = options.concurrency ?? 4;
   const warmup = options.warmup ?? 10;
-  // Bound to the one profile that actually ran; never a user-supplied label.
-  const profile = SUPPORTED_PROFILE;
+  const backend = options.backend ?? 'sqlite';
+  // Bound to the backend that actually ran; never a user-supplied label.
+  const profile = profileForBackend(backend);
 
-  const harness = await createSqliteAppHarness();
+  const harness: SqliteAppHarness | PostgresAppHarness =
+    backend === 'postgres'
+      ? await createPostgresAppHarness()
+      : await createSqliteAppHarness();
   const ctx: HarnessContext = {
     request: async (path, init) =>
       harness.app.request(`http://test${path}`, init),
@@ -220,15 +248,14 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
   };
 
   try {
-    // Warm-up: not measured, just primes the JIT, the pool and SQLite pages.
-    // It DOES exercise the `story-write` route (so the first measured write is
-    // not paying cold-start cost), but the stories it creates are removed again
-    // before the measured phase (see below). That keeps the dataset the
-    // measured `story-read` sees EXACTLY the seeded set (SEEDED_STORY_COUNT)
-    // for every `--warmup` value, so read percentiles stay comparable.
-    const seededIds = (
-      await harness.db.select({ id: storiesSqlite.id }).from(storiesSqlite)
-    ).map((row) => row.id);
+    // Warm-up: not measured, just primes the JIT, the pool and the database
+    // pages. It DOES exercise the `story-write` route (so the first measured
+    // write is not paying cold-start cost), but the stories it creates are
+    // removed again before the measured phase (see below). That keeps the
+    // dataset the measured `story-read` sees EXACTLY the seeded set
+    // (SEEDED_STORY_COUNT) for every `--warmup` value, so read percentiles stay
+    // comparable.
+    const seededIds = await harness.seededStoryIds();
     let warmupWrites = 0;
     for (const scenario of scenarios) {
       for (let i = 0; i < warmup; i++) {
@@ -244,12 +271,9 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
     }
     // Approach (c): drop every story the warm-up created so the measured read
     // set is exactly the seeded dataset again. `seededIds` is non-empty (the
-    // harness always seeds SEEDED_STORY_COUNT stories), so `notInArray` is safe.
-    if (warmupWrites > 0 && seededIds.length > 0) {
-      await harness.db
-        .delete(storiesSqlite)
-        .where(notInArray(storiesSqlite.id, seededIds));
-    }
+    // harness always seeds SEEDED_STORY_COUNT stories), so the cleanup is safe.
+    if (warmupWrites > 0 && seededIds.length > 0)
+      await harness.removeStoriesExcept(seededIds);
 
     const cpuStart = resourceSnapshot();
     const results: ScenarioResult[] = [];
@@ -320,7 +344,7 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
       breaches: listBreaches(results),
     };
   } finally {
-    harness.sqlite.close();
+    await harness.close();
   }
 }
 
@@ -330,7 +354,8 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
  * Accepted forms (both `--flag value` and `--flag=value`):
  *   --enforce            boolean flag, true
  *   --enforce=true|false boolean flag with explicit value
- *   --profile <p>        string (must be a supported profile, checked later)
+ *   --backend <b>        "sqlite" (default) or "postgres"
+ *   --profile <p>        string (must match the selected backend, checked later)
  *   --iterations <n>     integer >= 1 (validated later)
  *   --concurrency <n>    integer >= 1 (validated later)
  *   --warmup <n>         integer >= 0 (validated later)
@@ -385,6 +410,17 @@ export function parseArgs(argv: readonly string[]): LoadOptions {
       case '--profile': {
         const { raw, next } = takeValue(arg, inline, i);
         options.profile = requireNonBlank(arg, raw);
+        i = next;
+        break;
+      }
+      case '--backend': {
+        const { raw, next } = takeValue(arg, inline, i);
+        const value = requireNonBlank(arg, raw);
+        if (value !== 'sqlite' && value !== 'postgres')
+          throw new Error(
+            `invalid --backend "${value}": expected "sqlite" or "postgres"`
+          );
+        options.backend = value;
         i = next;
         break;
       }

@@ -1,0 +1,229 @@
+/**
+ * PostgreSQL Hono harness for the perf scripts (#144).
+ *
+ * The PostgreSQL twin of `sqlite-app.ts`: it builds the same Hono app
+ * (`createHonoApp`) the production runtime starts, on a freshly migrated
+ * PostgreSQL database, and seeds the same one public community, one
+ * administrator with a known client-stretched derived key, one live session
+ * and the fixed story dataset.
+ *
+ * The target comes from `QA_POSTGRES_URL` (the repository's dedicated
+ * PostgreSQL test-server variable, never `DATABASE_URL`, which the Vitest
+ * config pins to in-memory SQLite). Each run creates its OWN throwaway
+ * database on that server, migrates it with the PostgreSQL migration history,
+ * and drops it again on close, so concurrent runs and other PostgreSQL suites
+ * never share schema or data and no existing database is reset.
+ */
+import { randomBytes } from 'node:crypto';
+import { and, eq, notInArray } from 'drizzle-orm';
+import { drizzle as drizzlePostgres } from 'drizzle-orm/postgres-js';
+import { migrate as migratePostgres } from 'drizzle-orm/postgres-js/migrator';
+import type postgres from 'postgres';
+import { createHonoApp } from '../../../src/hono-app.js';
+import { createPostgresClient } from '../../../src/db/index.js';
+import { HonoFoundationRepository } from '../../../src/repositories/hono-foundation.repository.js';
+import { CommunitySovereigntyRepository } from '../../../src/repositories/community-sovereignty.repository.js';
+import { HonoFoundationService } from '../../../src/services/hono-foundation.service.js';
+import { communitiesPg } from '../../../src/db/schema/communities.js';
+import { usersPg } from '../../../src/db/schema/users.js';
+import { storiesPg } from '../../../src/db/schema/stories.js';
+import { sessionLifetime } from '../../../src/shared/session-policy.js';
+import { createJsonLogger } from '../../../src/shared/observability/log.js';
+import {
+  argon2Seed,
+  makeDerivedKey,
+} from '../../../tests/hono/auth-test-utils.js';
+import { SEEDED_STORY_COUNT } from './dataset.js';
+
+/** The dedicated PostgreSQL test-server variable this harness reads. */
+export const POSTGRES_URL_ENV = 'QA_POSTGRES_URL';
+
+const POSTGRES_MIGRATIONS = 'src/db/migrations/postgres';
+
+/**
+ * The PostgreSQL server URL when it is set and actually points at
+ * PostgreSQL, otherwise `null` (so a caller can skip cleanly). `DATABASE_URL`
+ * is deliberately not consulted: it is not a PostgreSQL selector here.
+ */
+export function resolvePerfPostgresUrl(
+  env: NodeJS.ProcessEnv = process.env
+): string | null {
+  const raw = env[POSTGRES_URL_ENV]?.trim();
+  if (!raw || !/^(?:postgres|postgresql):\/\//.test(raw)) return null;
+  return raw;
+}
+
+export interface PostgresAppHarness {
+  db: ReturnType<typeof drizzlePostgres>;
+  app: ReturnType<typeof createHonoApp>;
+  repository: HonoFoundationRepository;
+  sovereignty: CommunitySovereigntyRepository;
+  service: HonoFoundationService;
+  /** Live session token; send it as the `ts_session` cookie value. */
+  token: string;
+  /** The client-stretched key the seeded account authenticates with. */
+  derivedKey: string;
+  user: typeof usersPg.$inferSelect;
+  community: typeof communitiesPg.$inferSelect;
+  /** The instant the session was issued. */
+  now: Date;
+  serverSecret: string;
+  /** Unique throwaway database this harness migrated, seeded and owns. */
+  databaseName: string;
+  /** Ids of the seeded story dataset (the measured read set). */
+  seededStoryIds(): Promise<number[]>;
+  /** Delete stories in the seeded community except `ids` (warm-up cleanup). */
+  removeStoriesExcept(ids: readonly number[]): Promise<void>;
+  /** Close the pool and drop the throwaway database. */
+  close(): Promise<void>;
+}
+
+/**
+ * Build the app on a throwaway PostgreSQL database and seed community + admin
+ * + session + the fixed story dataset. Throws (never silently falls back to
+ * SQLite) when no PostgreSQL URL is configured.
+ */
+export async function createPostgresAppHarness(
+  url: string | null = resolvePerfPostgresUrl()
+): Promise<PostgresAppHarness> {
+  if (!url)
+    throw new Error(
+      `--backend postgres requires ${POSTGRES_URL_ENV} to point at a PostgreSQL server; nothing ran`
+    );
+
+  const databaseName = `perf_load_${randomBytes(6).toString('hex')}`;
+  const admin = createPostgresClient(url, {
+    max: 1,
+    onnotice: () => undefined,
+  });
+  let client: postgres.Sql | null = null;
+  let closed = false;
+
+  try {
+    await admin`CREATE DATABASE ${admin(databaseName)}`;
+    const target = new URL(url);
+    target.pathname = `/${databaseName}`;
+    const pool = createPostgresClient(target.toString(), {
+      max: 5,
+      onnotice: () => undefined,
+    });
+    client = pool;
+    const db = drizzlePostgres(pool);
+    await migratePostgres(db, { migrationsFolder: POSTGRES_MIGRATIONS });
+
+    const [community] = await db
+      .insert(communitiesPg)
+      .values({
+        name: 'Bench',
+        slug: 'bench',
+        publicStories: true,
+        isActive: true,
+      })
+      .returning();
+    const derivedKey = makeDerivedKey();
+    const seed = await argon2Seed(derivedKey);
+    const [user] = await db
+      .insert(usersPg)
+      .values({
+        email: 'bench@example.test',
+        username: 'bench',
+        displayName: 'Bench',
+        ...seed,
+        firstName: 'B',
+        lastName: 'B',
+        role: 'admin',
+        communityId: community!.id,
+        isActive: true,
+      })
+      .returning();
+    await db.insert(storiesPg).values(
+      Array.from({ length: SEEDED_STORY_COUNT }, (_, index) => ({
+        title: `Seeded story ${index + 1}`,
+        slug: `seeded-story-${index + 1}`,
+        communityId: community!.id,
+        createdBy: user!.id,
+        privacyLevel: 'public',
+        isRestricted: false,
+      }))
+    );
+    const repository = new HonoFoundationRepository(db as never);
+    const sovereignty = new CommunitySovereigntyRepository(db as never);
+    const storage = { read: async () => null };
+    const service = new HonoFoundationService(repository, storage as never);
+    const now = new Date();
+    const token = 'a'.repeat(64);
+    const { tokenDigest } =
+      await import('../../../src/services/hono-foundation.service.js');
+    const tokenHash = await tokenDigest(token);
+    await repository.createSession({
+      tokenHash,
+      user: user as never,
+      kind: 'standard',
+      createdAt: now,
+      idleExpiresAt: new Date(now.getTime() + sessionLifetime),
+      absoluteExpiresAt: new Date(now.getTime() + sessionLifetime),
+    });
+    const serverSecret = makeDerivedKey();
+    const app = createHonoApp({
+      repository,
+      storage,
+      serverSecret,
+      secureCookies: false,
+      // Keep the JSON report on stdout clean: per-request log lines are
+      // discarded rather than interleaved with it.
+      logger: createJsonLogger({ level: 'error', sink: () => {} }),
+    });
+    return {
+      db,
+      app,
+      repository,
+      sovereignty,
+      service,
+      token,
+      derivedKey,
+      user: user as never,
+      community: community as never,
+      now,
+      serverSecret,
+      databaseName,
+      seededStoryIds: async () =>
+        (
+          await db
+            .select({ id: storiesPg.id })
+            .from(storiesPg)
+            .where(eq(storiesPg.communityId, community!.id))
+        ).map((row) => row.id),
+      removeStoriesExcept: async (ids) => {
+        if (ids.length === 0) return;
+        await db
+          .delete(storiesPg)
+          .where(
+            and(
+              eq(storiesPg.communityId, community!.id),
+              notInArray(storiesPg.id, [...ids])
+            )
+          );
+      },
+      close: async () => {
+        if (closed) return;
+        closed = true;
+        try {
+          await pool.end();
+          await admin`SELECT pg_terminate_backend(pid)
+            FROM pg_stat_activity
+            WHERE datname = ${databaseName} AND pid <> pg_backend_pid()`;
+          await admin`DROP DATABASE IF EXISTS ${admin(databaseName)}`;
+        } finally {
+          await admin.end();
+        }
+      },
+    };
+  } catch (error) {
+    if (client) await client.end().catch(() => undefined);
+    await admin`DROP DATABASE IF EXISTS ${admin(databaseName)}`.catch(
+      () => undefined
+    );
+    await admin.end().catch(() => undefined);
+    throw error;
+  }
+}

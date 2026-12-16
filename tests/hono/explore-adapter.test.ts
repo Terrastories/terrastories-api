@@ -234,7 +234,7 @@ const seed = async () => {
   });
   fileIds.aRestricted = await file('restricted.png', {
     communityId: ids.a,
-    culturalRestrictions: '{}',
+    culturalRestrictions: {},
   });
   fileIds.cross = await file('cross.png', { communityId: ids.a });
   fileIds.b = await file('beta.png', { communityId: ids.b });

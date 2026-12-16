@@ -96,15 +96,34 @@ describe('GitHub Actions supply-chain policy', () => {
     const ci = readRepo('.github/workflows/ci.yml');
     const docker = readRepo('.github/workflows/docker-ci.yml');
     const supplyChain = readRepo('.github/workflows/supply-chain.yml');
+    // The container gate logic moved out of the workflow into this script
+    // (#142 S11); the fail-closed assertions follow it there, and the
+    // workflow must actually invoke the script in both modes.
+    const gateScript = readRepo('scripts/ci/container-runtime-gate.sh');
 
     expect(ci).not.toContain('continue-on-error: true');
     expect(docker).not.toContain('continue-on-error: true');
     expect(docker).not.toMatch(/docker run[^\n]*\|\|\s*echo/);
     expect(docker).not.toMatch(/npm list[^\n]*\|\|\s*echo/);
-    expect(docker).toContain('curl --fail --silent --show-error');
-    expect(docker).toContain('docker inspect');
-    expect(docker).toContain('/v2/bootstrap');
-    expect(docker).toContain("typeof bootstrap.open !== 'boolean'");
+    expect(docker).toContain(
+      'MODE=production IMAGE="terrastories-api:${{ matrix.target }}-test" ' +
+        'bash scripts/ci/container-runtime-gate.sh'
+    );
+    expect(docker).toContain(
+      'MODE=field-kit IMAGE="terrastories-api:${{ matrix.target }}-test" ' +
+        'bash scripts/ci/container-runtime-gate.sh'
+    );
+    // Production probes must require exactly HTTP 200: curl's fail-on-error
+    // flag accepts any status below 400, so the gate captures the HTTP
+    // status and compares it to 200 instead of using that flag.
+    expect(gateScript).toContain('curl --silent --show-error --max-time 5');
+    expect(gateScript).toContain("--write-out '%{http_code}'");
+    expect(gateScript).toContain('answered HTTP ${code}, expected 200');
+    expect(gateScript).not.toContain('--fail');
+    expect(gateScript).toContain('docker inspect');
+    expect(gateScript).toContain('/v2/bootstrap');
+    expect(gateScript).toContain("typeof bootstrap.open !== 'boolean'");
+    expect(gateScript).not.toContain('|| true');
     expect(supplyChain).toContain('/v2/bootstrap');
   });
 

@@ -42,6 +42,11 @@ import {
   type PublicStorySort,
   type PublicStorySummary,
 } from '../shared/schemas/public-content.js';
+import type {
+  CommunityBoundingBox,
+  CommunityNearFilter,
+  CommunityPlacesQuery,
+} from '../shared/schemas/community-reads.js';
 import { isBrowserRenderableMime } from '../shared/schemas/media-v2.js';
 import { toPublicPlacePhotoRef } from '../shared/schemas/public-communities.js';
 import { isDatabaseIdString, MAX_DATABASE_ID } from '../shared/types/public.js';
@@ -218,6 +223,106 @@ export function parsePublicPaginationQuery(
   }
 
   return { limit, offset };
+}
+
+const MAX_NEAR_RADIUS_KM = 20_050;
+
+function parseFiniteNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const value = Number(trimmed);
+  return Number.isFinite(value) ? value : null;
+}
+
+export function parseBboxParam(
+  params: URLSearchParams
+): CommunityBoundingBox | undefined | null {
+  const values = params.getAll('bbox');
+  if (values.length === 0) {
+    return undefined;
+  }
+  if (values.length > 1) {
+    return null;
+  }
+  const parts = values[0]!.split(',');
+  if (parts.length !== 4) {
+    return null;
+  }
+  const nums = parts.map(parseFiniteNumber);
+  if (nums.some((value) => value === null)) {
+    return null;
+  }
+  const [west, south, east, north] = nums as [number, number, number, number];
+  if (
+    west < -180 ||
+    west > 180 ||
+    east < -180 ||
+    east > 180 ||
+    south < -90 ||
+    south > 90 ||
+    north < -90 ||
+    north > 90 ||
+    south > north
+  ) {
+    return null;
+  }
+  return { west, south, east, north };
+}
+
+export function parseNearParam(
+  params: URLSearchParams
+): CommunityNearFilter | undefined | null {
+  const values = params.getAll('near');
+  if (values.length === 0) {
+    return undefined;
+  }
+  if (values.length > 1) {
+    return null;
+  }
+  const parts = values[0]!.split(',');
+  if (parts.length !== 3) {
+    return null;
+  }
+  const nums = parts.map(parseFiniteNumber);
+  if (nums.some((value) => value === null)) {
+    return null;
+  }
+  const [latitude, longitude, radiusKm] = nums as [number, number, number];
+  if (
+    latitude < -90 ||
+    latitude > 90 ||
+    longitude < -180 ||
+    longitude > 180 ||
+    radiusKm <= 0 ||
+    radiusKm > MAX_NEAR_RADIUS_KM
+  ) {
+    return null;
+  }
+  return { latitude, longitude, radiusKm };
+}
+
+export function parseCommunityPlacesQuery(
+  params: URLSearchParams
+): CommunityPlacesQuery | null {
+  const pagination = parsePublicPaginationQuery(params);
+  if (!pagination) {
+    return null;
+  }
+  const bbox = parseBboxParam(params);
+  if (bbox === null) {
+    return null;
+  }
+  const near = parseNearParam(params);
+  if (near === null) {
+    return null;
+  }
+  return {
+    ...pagination,
+    ...(bbox !== undefined ? { bbox } : {}),
+    ...(near !== undefined ? { near } : {}),
+  };
 }
 
 export function parsePublicStoriesQuery(
@@ -482,12 +587,12 @@ export class PublicContentService {
     searchParams: URLSearchParams,
     origin: string
   ): Promise<PublicContentJsonResult<PublicPlacesListResponse>> {
-    const pagination = parsePublicPaginationQuery(searchParams);
-    if (!pagination) {
+    const query = parseCommunityPlacesQuery(searchParams);
+    if (!query) {
       return badRequestJson();
     }
 
-    const page = await this.repository.listPlaces(slug, pagination);
+    const page = await this.repository.listPlaces(slug, query);
     if (!page) {
       return notFoundJson();
     }
@@ -518,9 +623,9 @@ export class PublicContentService {
       data,
       meta: {
         total: page.total,
-        limit: pagination.limit,
-        offset: pagination.offset,
-        hasNextPage: pagination.offset + data.length < page.total,
+        limit: query.limit,
+        offset: query.offset,
+        hasNextPage: query.offset + data.length < page.total,
       },
     });
   }

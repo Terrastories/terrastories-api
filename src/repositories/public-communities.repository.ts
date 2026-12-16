@@ -26,10 +26,12 @@ import {
   PUBLIC_BRANDING_MEDIA_ALLOWED,
   activeCommunityCondition,
   activeUnrestrictedFileCondition,
+  culturalRestrictionsPresence,
   publicCommunityCondition,
   readablePlaceConditionForViewer,
   readableSpeakerConditionForViewer,
   storyConditionForViewer,
+  storedCulturalRestrictionsPresent,
   validPointCoordinatesCondition,
 } from './public-visibility.js';
 
@@ -97,6 +99,7 @@ interface RawMapConfigJoinRow {
   fileCommunityId: number | null;
   fileIsActive: boolean | null;
   fileCulturalRestrictions: unknown;
+  fileHasStoredCulturalRestrictions?: unknown;
 }
 
 const COMMUNITY_BRANDING_ROLES = [
@@ -125,7 +128,12 @@ function toSafeMapConfig(row: RawMapConfigJoinRow): PublicMapConfigRow {
     row.fileId === row.staticMapFileId &&
     row.fileCommunityId === row.communityId &&
     row.fileIsActive === true &&
-    row.fileCulturalRestrictions === null
+    // SQL-level presence when selected: a stored JSON null decodes to JS
+    // null, like SQL NULL, and must not make the static map file safe.
+    !storedCulturalRestrictionsPresent(
+      row.fileHasStoredCulturalRestrictions,
+      row.fileCulturalRestrictions
+    )
       ? row.fileId
       : null;
 
@@ -462,6 +470,7 @@ export class PublicCommunitiesRepository {
         fileCommunityId: files.communityId,
         fileIsActive: files.isActive,
         fileCulturalRestrictions: files.culturalRestrictions,
+        fileHasStoredCulturalRestrictions: culturalRestrictionsPresence(files),
       })
       .from(communityMapConfigs)
       .innerJoin(

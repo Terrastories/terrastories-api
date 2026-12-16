@@ -1088,9 +1088,7 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
               await db
                 .update(tables.files)
                 .set({
-                  culturalRestrictions: JSON.stringify({
-                    accessLevel: 'family',
-                  }),
+                  culturalRestrictions: { accessLevel: 'family' },
                 })
                 .where(eq(tables.files.id, namedId));
             } else {

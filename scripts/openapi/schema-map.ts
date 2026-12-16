@@ -1,8 +1,20 @@
 import { z } from 'zod';
-import { MediaUploadResponseSchema } from '../../src/shared/schemas/media-v2.js';
+import {
+  AttachmentListResponseSchema,
+  AttachmentResponseSchema,
+  CreateAttachmentRequestSchema,
+  MAX_METADATA_JSON_LENGTH,
+  MEDIA_MIME_RULES,
+  MediaMetadataResponseSchema,
+  MediaRawBodySchema,
+  MediaUploadResponseSchema,
+  ReorderAttachmentsRequestSchema,
+} from '../../src/shared/schemas/media-v2.js';
 import {
   CompleteDirectUploadRequestSchema,
   CreateDirectUploadRequestSchema,
+  DirectUploadPartBodySchema,
+  DirectUploadPartResponseSchema,
   DirectUploadSessionResponseSchema,
 } from '../../src/shared/schemas/media-uploads-v2.js';
 import {
@@ -46,6 +58,7 @@ import {
   CommunityStoryDetailResponseSchema,
 } from '../../src/shared/schemas/community-reads.js';
 import {
+  AdminErasuresListResponseSchema,
   CancelSovereigntyRequestSchema,
   CancelSovereigntyResponseSchema,
   CommunityErasureRequestSchema,
@@ -56,6 +69,17 @@ import {
   PutCommunityStewardRequestSchema,
   PutCommunityStewardResponseSchema,
 } from '../../src/shared/schemas/community-sovereignty.js';
+import {
+  ExploreCommunitiesListResponseSchema,
+  ExploreCommunityDetailResponseSchema,
+  ExplorePlaceDetailResponseSchema,
+  ExploreStoriesListResponseSchema,
+  ExploreStoryDetailResponseSchema,
+} from '../../src/shared/schemas/explore.js';
+import {
+  HealthResponseSchema,
+  ReadyResponseSchema,
+} from '../../src/shared/schemas/health.js';
 import {
   CreatePlaceRequestSchema,
   CreateSpeakerRequestSchema,
@@ -69,14 +93,18 @@ import {
   SpeakerWriteResponseSchema,
 } from '../../src/shared/schemas/community-writes.js';
 import {
+  ALLOWED_CSV_MIME_TYPES,
   ImportManifestDetailResponseSchema,
   ImportManifestListResponseSchema,
+  ImportPreviewRequestSchema,
 } from '../../src/shared/schemas/imports.js';
 import {
   PublicCommunitiesListResponseSchema,
   PublicCommunityDetailResponseSchema,
 } from '../../src/shared/schemas/public-communities.js';
 import {
+  DEFAULT_PUBLIC_PAGE_LIMIT,
+  MAX_PUBLIC_PAGE_LIMIT,
   PublicPlaceDetailResponseSchema,
   PublicPlacesListResponseSchema,
   PublicSpeakerDetailResponseSchema,
@@ -84,29 +112,88 @@ import {
   PublicStoriesListResponseSchema,
   PublicStoryDetailResponseSchema,
 } from '../../src/shared/schemas/public-content.js';
+import { MAX_DATABASE_ID } from '../../src/shared/types/public.js';
 import {
   CreateExternalMediaLinkRequestSchema,
   CreateStoryRequestSchema,
   ExternalMediaLinkWriteResponseSchema,
+  ExternalMediaLinksListResponseSchema,
   PatchStoryRequestSchema,
   PutStoryPlacesRequestSchema,
   PutStorySpeakersRequestSchema,
   ReorderExternalMediaLinksRequestSchema,
   StoryWriteResponseSchema,
 } from '../../src/shared/schemas/story-writes.js';
+import {
+  AdminLoginCodeResponseSchema,
+  AdminPasswordResetRequestSchema,
+  CreateManagedUserRequestSchema,
+  DeviceSessionListResponseSchema,
+  ManagedUserListResponseSchema,
+  ManagedUserResponseSchema,
+  PatchManagedUserRequestSchema,
+} from '../../src/shared/schemas/users-admin.js';
 
 /**
- * Body schemas per route (#148). Partial on purpose: a route absent here is
- * still emitted with method, path, auth and status codes. Add an entry when
- * a route gains a zod schema; the generated document then changes and
+ * Body schemas per route (#148). A route absent here is still emitted with
+ * method, path, auth and status codes, but the ratchet in
+ * tests/openapi/v2-contract-drift.test.ts fails when a 2xx JSON operation
+ * has no response schema (binary downloads and 204s excepted). Add an entry
+ * when a route gains a zod schema; the generated document then changes and
  * `npm run openapi:generate` must be re-run.
  */
+export interface RouteOperationParameter {
+  name: string;
+  in: 'query' | 'header';
+  required: boolean;
+  description?: string;
+  schema: Record<string, unknown>;
+}
+
 export interface RouteSchemas {
   request?: z.ZodType;
   response?: z.ZodType;
+  /** Media types keying `requestBody.content`; defaults to JSON. */
+  requestContentTypes?: readonly string[];
+  /**
+   * Multipart part encodings keyed by property name (OpenAPI Encoding
+   * Object), emitted as `requestBody.content[<type>].encoding`.
+   */
+  requestEncoding?: Record<string, { contentType: string }>;
+  /** Query/header parameters beyond the path parameters the generator adds. */
+  parameters?: readonly RouteOperationParameter[];
 }
 
+// Finite decimal number as accepted in the comma-separated spatial
+// query values (`bbox`/`near` in public-content.service.ts parsers).
+const SPATIAL_NUMBER = '-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?';
+const bboxPattern = `^${SPATIAL_NUMBER}(?:,${SPATIAL_NUMBER}){3}$`;
+const nearPattern = `^${SPATIAL_NUMBER}(?:,${SPATIAL_NUMBER}){2}$`;
+
 export const SCHEMA_MAP: Record<string, RouteSchemas> = {
+  'GET /health': { response: HealthResponseSchema },
+  'GET /ready': { response: ReadyResponseSchema },
+  'GET /explore/communities': {
+    response: ExploreCommunitiesListResponseSchema,
+  },
+  'GET /explore/communities/:slug': {
+    response: ExploreCommunityDetailResponseSchema,
+  },
+  'GET /explore/communities/:slug/stories': {
+    response: ExploreStoriesListResponseSchema,
+  },
+  'GET /explore/communities/:slug/stories/:storyId': {
+    response: ExploreStoryDetailResponseSchema,
+  },
+  'GET /explore/communities/:slug/places/:placeId': {
+    response: ExplorePlaceDetailResponseSchema,
+  },
+  'GET /v2/media/:id/metadata': {
+    response: MediaMetadataResponseSchema,
+  },
+  'GET /v2/admin/erasures': {
+    response: AdminErasuresListResponseSchema,
+  },
   'POST /v2/auth/prelogin': {
     request: PreloginRequestSchema,
     response: PreloginResponseSchema,
@@ -133,6 +220,34 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   'POST /v2/media/uploads/:id/complete': {
     request: CompleteDirectUploadRequestSchema,
     response: MediaUploadResponseSchema,
+  },
+  // Presign (`POST /v2/media/uploads/:id/parts/presign`) takes no body: it
+  // re-issues the session's part targets, answered with the same session
+  // schema documented on the create route above.
+  'POST /v2/media/uploads/:id/parts/presign': {
+    response: DirectUploadSessionResponseSchema,
+  },
+  'PUT /v2/media/uploads/:id/parts/:partNumber': {
+    request: DirectUploadPartBodySchema,
+    requestContentTypes: ['application/octet-stream'],
+    response: DirectUploadPartResponseSchema,
+    parameters: [
+      {
+        name: 'Content-Length',
+        in: 'header',
+        required: true,
+        description: 'Exact part size from the part target',
+        schema: { type: 'integer', minimum: 1 },
+      },
+      {
+        name: 'x-amz-checksum-sha256',
+        in: 'header',
+        required: true,
+        description:
+          'Base64-encoded part SHA-256, exactly as given in the part target headers',
+        schema: { type: 'string' },
+      },
+    ],
   },
   'POST /v2/auth/recovery-codes': {
     request: RecoveryCodesRequestSchema,
@@ -165,6 +280,55 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   },
   'GET /v2/public/communities/:slug/places': {
     response: PublicPlacesListResponseSchema,
+    parameters: [
+      {
+        name: 'bbox',
+        in: 'query',
+        required: false,
+        description:
+          'Comma-separated bounding box `minLon,minLat,maxLon,maxLat` ' +
+          '(west,south,east,north): longitudes in degrees in [-180, 180], ' +
+          'latitudes in degrees in [-90, 90], with minLat <= maxLat. ' +
+          'minLon > maxLon crosses the antimeridian. ' +
+          'Example: `-60.1,-3.4,-59.9,-2.9`',
+        schema: { type: 'string', pattern: bboxPattern },
+      },
+      {
+        name: 'near',
+        in: 'query',
+        required: false,
+        description:
+          'Comma-separated proximity filter `lat,lon,radiusKm`: latitude ' +
+          'in degrees in [-90, 90], longitude in degrees in [-180, 180], ' +
+          'radius in kilometres with 0 < radiusKm <= 20050. ' +
+          'Example: `10,180,100`',
+        schema: { type: 'string', pattern: nearPattern },
+      },
+      {
+        name: 'limit',
+        in: 'query',
+        required: false,
+        description: `Page size (default ${DEFAULT_PUBLIC_PAGE_LIMIT})`,
+        schema: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_PUBLIC_PAGE_LIMIT,
+          default: DEFAULT_PUBLIC_PAGE_LIMIT,
+        },
+      },
+      {
+        name: 'offset',
+        in: 'query',
+        required: false,
+        description: 'Zero-based page offset (default 0)',
+        schema: {
+          type: 'integer',
+          minimum: 0,
+          maximum: MAX_DATABASE_ID,
+          default: 0,
+        },
+      },
+    ],
   },
   'GET /v2/public/communities/:slug/places/:placeId': {
     response: PublicPlaceDetailResponseSchema,
@@ -197,15 +361,29 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
     request: PatchStoryRequestSchema,
     response: StoryWriteResponseSchema,
   },
-  'PUT /v2/stories/:id/places': { request: PutStoryPlacesRequestSchema },
-  'PUT /v2/stories/:id/speakers': { request: PutStorySpeakersRequestSchema },
+  'PUT /v2/stories/:id/places': {
+    request: PutStoryPlacesRequestSchema,
+    response: StoryWriteResponseSchema,
+  },
+  'PUT /v2/stories/:id/speakers': {
+    request: PutStorySpeakersRequestSchema,
+    response: StoryWriteResponseSchema,
+  },
   'POST /v2/stories/:id/external-links': {
     request: CreateExternalMediaLinkRequestSchema,
     response: ExternalMediaLinkWriteResponseSchema,
   },
   'PATCH /v2/stories/:id/external-links/reorder': {
     request: ReorderExternalMediaLinksRequestSchema,
+    response: ExternalMediaLinksListResponseSchema,
   },
+  // Authenticated community reads reuse the public place/speaker
+  // projections (community-reads.service.ts validates with the same zod
+  // schemas the public routes use).
+  'GET /v2/places': { response: PublicPlacesListResponseSchema },
+  'GET /v2/places/:id': { response: PublicPlaceDetailResponseSchema },
+  'GET /v2/speakers': { response: PublicSpeakersListResponseSchema },
+  'GET /v2/speakers/:id': { response: PublicSpeakerDetailResponseSchema },
   'POST /v2/places': {
     request: CreatePlaceRequestSchema,
     response: PlaceWriteResponseSchema,
@@ -225,7 +403,26 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   'GET /v2/imports': { response: ImportManifestListResponseSchema },
   'GET /v2/imports/:id': { response: ImportManifestDetailResponseSchema },
   'DELETE /v2/imports/:id': { response: ImportManifestDetailResponseSchema },
-  'POST /v2/imports/preview': { response: ImportManifestDetailResponseSchema },
+  'POST /v2/imports/preview': {
+    request: ImportPreviewRequestSchema,
+    requestContentTypes: ['multipart/form-data'],
+    // The CSV and media parts are binary, so without an encoding the
+    // OpenAPI default (`application/octet-stream`) would be sent — and
+    // rejected by the imports service (400 'Unsupported CSV Content-Type'
+    // for `file`; `validateMediaHeaderBytes` rejects unlisted media types
+    // for `media`). Declare every content type the service accepts for
+    // each part, derived from the same shared constants the server uses.
+    requestEncoding: {
+      file: { contentType: [...ALLOWED_CSV_MIME_TYPES].join(', ') },
+      media: { contentType: Object.keys(MEDIA_MIME_RULES).join(', ') },
+    },
+    response: ImportManifestDetailResponseSchema,
+  },
+  // Commit (`POST /v2/imports/:id/commit`) takes no body: it acts on the
+  // previewed manifest id only, and answers the detail schema above.
+  'POST /v2/imports/:id/commit': {
+    response: ImportManifestDetailResponseSchema,
+  },
   'POST /v2/community/export': {
     request: CreateCommunityExportRequestSchema,
     response: CreateCommunityExportResponseSchema,
@@ -267,5 +464,94 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   },
   'GET /v2/admin/audit-entries': {
     response: AdminAuditEntryListResponseSchema,
+  },
+  'GET /v2/users': { response: ManagedUserListResponseSchema },
+  'GET /v2/users/:id': { response: ManagedUserResponseSchema },
+  'GET /v2/users/:id/sessions': {
+    response: DeviceSessionListResponseSchema,
+  },
+  'POST /v2/users': {
+    request: CreateManagedUserRequestSchema,
+    response: ManagedUserResponseSchema,
+  },
+  'PATCH /v2/users/:id': {
+    request: PatchManagedUserRequestSchema,
+    response: ManagedUserResponseSchema,
+  },
+  // Password reset answers 204 with no content (see generate.ts).
+  'POST /v2/users/:id/password-reset': {
+    request: AdminPasswordResetRequestSchema,
+  },
+  // Login-code issue takes no body: the code is server-side entropy.
+  'POST /v2/users/:id/login-codes': {
+    response: AdminLoginCodeResponseSchema,
+  },
+  'POST /v2/attachments': {
+    request: CreateAttachmentRequestSchema,
+    response: AttachmentResponseSchema,
+  },
+  'PATCH /v2/attachments/reorder': {
+    request: ReorderAttachmentsRequestSchema,
+    response: AttachmentListResponseSchema,
+  },
+  // Raw-body upload: `Content-Type` is the declared media type the service
+  // sniffs against, so the content types are the supported types themselves.
+  'POST /v2/media': {
+    request: MediaRawBodySchema,
+    requestContentTypes: Object.keys(MEDIA_MIME_RULES),
+    response: MediaUploadResponseSchema,
+    parameters: [
+      {
+        name: 'filename',
+        in: 'query',
+        required: true,
+        description:
+          'Original filename; its extension must match the declared Content-Type',
+        schema: { type: 'string', minLength: 1 },
+      },
+      {
+        name: 'role',
+        in: 'query',
+        required: false,
+        description:
+          "Only 'user_photo' may bind on this route; other roles use POST /v2/attachments",
+        schema: { type: 'string' },
+      },
+      {
+        name: 'ownerType',
+        in: 'query',
+        required: false,
+        description: "Only 'user' (together with role=user_photo)",
+        schema: { type: 'string' },
+      },
+      {
+        name: 'ownerId',
+        in: 'query',
+        required: false,
+        schema: { type: 'string', pattern: '^[0-9]+$' },
+      },
+      {
+        name: 'metadata',
+        in: 'query',
+        required: false,
+        description: 'JSON string of file metadata',
+        schema: { type: 'string', maxLength: MAX_METADATA_JSON_LENGTH },
+      },
+      {
+        name: 'x-content-sha256',
+        in: 'header',
+        required: true,
+        description: '64-character hex SHA-256 of the raw body bytes',
+        schema: { type: 'string', pattern: '^[0-9a-fA-F]{64}$' },
+      },
+      {
+        name: 'Content-Length',
+        in: 'header',
+        required: false,
+        description:
+          'Required on Workers (411 without it); on Node the streamed length is checked instead',
+        schema: { type: 'integer', minimum: 0 },
+      },
+    ],
   },
 };

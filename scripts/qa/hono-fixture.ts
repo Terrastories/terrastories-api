@@ -40,6 +40,7 @@ import { createHonoApp } from '../../src/hono-app.js';
 import { HonoFoundationRepository } from '../../src/repositories/hono-foundation.repository.js';
 import { toBase64Url, toHex } from '../../src/shared/auth-crypto.js';
 import { dialectOf, tablesFor } from '../../src/db/dialect.js';
+import type { CulturalRestrictions } from '../../src/db/schema/files.js';
 import {
   communityMediaPg,
   communityMediaSqlite,
@@ -299,6 +300,8 @@ export const HONO_PERSONA_CULTURAL_STRINGS: readonly string[] = [
   'QA restricted place',
   'QA unassociated place',
   'QA members-only place',
+  'QA antimeridian east place',
+  'QA antimeridian west place',
   'QA foreign place',
   'QA inactive community place',
   'QA private community place',
@@ -757,9 +760,12 @@ export async function createFixture(
     // foreign+restricted or foreign+unrestricted; each withheld file fails
     // exactly one gate.
     const mediaBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    // files.cultural_restrictions is a JSON column on every backend (#192
+    // slice 2): the restriction is the object itself, never JSON.stringify()
+    // output.
     const brandingFile = async (
       ownerCommunityId: number,
-      culturalRestrictions: string | null
+      culturalRestrictions: CulturalRestrictions | null
     ) => {
       const id = crypto.randomUUID();
       const path = `communities/${ownerCommunityId}/${id}.png`;
@@ -791,10 +797,9 @@ export async function createFixture(
     // CulturalRestrictionsSchema-shaped, clearly non-empty metadata: the
     // gates below prove the cultural-restriction condition itself, not the
     // empty-'{}' edge.
-    const restrictedFileId = await brandingFile(
-      communityId,
-      JSON.stringify({ accessLevel: 'family' })
-    );
+    const restrictedFileId = await brandingFile(communityId, {
+      accessLevel: 'family',
+    });
     // Foreign AND unrestricted, in the public foreign community: publicly
     // servable there (its Explore surface and its own users get 200), so a
     // 404 for community personas is community scoping, not restrictions.
@@ -809,7 +814,7 @@ export async function createFixture(
     // keeping this file off every Explore surface).
     const superAdminRestrictedFileId = await brandingFile(
       fixtures.systemCommunity.id,
-      JSON.stringify({ accessLevel: 'family' })
+      { accessLevel: 'family' }
     );
     const sponsorLogoFileId = crypto.randomUUID();
     const sponsorLogoPath = `communities/${communityId}/${sponsorLogoFileId}.png`;
@@ -952,6 +957,26 @@ export async function createFixture(
         communityId,
         isActive: true,
       })
+      .returning();
+    // S8 (#145): antimeridian pair at lat 10 (lon ±179.5), evidenced by the
+    // public story below so the same two ids answer bbox/near wrap queries
+    // anonymously and for every own-community role on every backend.
+    const [antimeridianEastPlace, antimeridianWestPlace] = await db
+      .insert(places)
+      .values([
+        {
+          name: 'QA antimeridian east place',
+          communityId,
+          latitude: 10,
+          longitude: 179.5,
+        },
+        {
+          name: 'QA antimeridian west place',
+          communityId,
+          latitude: 10,
+          longitude: -179.5,
+        },
+      ])
       .returning();
     const [storylessSpeaker, withdrawnSpeaker] = await db
       .insert(speakers)
@@ -1276,6 +1301,17 @@ export async function createFixture(
         placeId: foreignPlace.id,
       },
       { communityId, storyId: publicStory.id, placeId: restrictedPlace.id },
+      // S8 edge order: visible public-story places are public, east, west.
+      {
+        communityId,
+        storyId: publicStory.id,
+        placeId: antimeridianEastPlace.id,
+      },
+      {
+        communityId,
+        storyId: publicStory.id,
+        placeId: antimeridianWestPlace.id,
+      },
       // Distinct edge (#191): no visible story evidences membersPlace.
       { communityId, storyId: membersStory.id, placeId: membersPlace.id },
       {
@@ -2122,10 +2158,11 @@ export async function createFixture(
         );
       };
     // Shared by the anonymous and session'd journeys so both assert the same
-    // exact projection: one visible place, one visible speaker.
+    // exact projection: the public places (incl. the S8 antimeridian pair
+    // the public story evidences), one visible speaker.
     const publicStoryDetailCheck = storyDetailCheck(
       publicStory.id,
-      [publicPlace.id],
+      [publicPlace.id, antimeridianEastPlace.id, antimeridianWestPlace.id],
       [speaker.id],
       { title: 'QA public story', desc: 'QA public story description' }
     );
@@ -2205,7 +2242,11 @@ export async function createFixture(
     const ownCommunityDetailCheck = (body: unknown): boolean => {
       const projection = communityDetailCheck(communitySlug, {
         storiesCount: 2,
-        placeIds: [publicPlace.id],
+        placeIds: [
+          publicPlace.id,
+          antimeridianEastPlace.id,
+          antimeridianWestPlace.id,
+        ],
         speakerIds: [speaker.id],
       })(body);
       const text = JSON.stringify(body) ?? '';
@@ -2893,13 +2934,13 @@ export async function createFixture(
         parsed.data.data.stories.map((s) => s.id).join(',') ===
           `${publicStory.id},${unevidencedStory.id}` &&
         parsed.data.data.stories[0]?.places.map((p) => p.id).join(',') ===
-          String(publicPlace.id) &&
+          `${publicPlace.id},${antimeridianEastPlace.id},${antimeridianWestPlace.id}` &&
         parsed.data.data.stories[0]?.speakers.map((s) => s.id).join(',') ===
           String(speaker.id) &&
         parsed.data.data.stories[1]?.places.length === 0 &&
         parsed.data.data.stories[1]?.speakers.length === 0 &&
         parsed.data.data.points.map((p) => p.id).join(',') ===
-          String(publicPlace.id) &&
+          `${publicPlace.id},${antimeridianEastPlace.id},${antimeridianWestPlace.id}` &&
         !text.includes('QA restricted') &&
         !text.includes('QA unknown-privacy') &&
         !text.includes('QA members-only') &&
@@ -2916,7 +2957,7 @@ export async function createFixture(
         parsed.data.data.stories.map((s) => s.id).join(',') ===
           String(publicStory.id) &&
         parsed.data.data.points.map((p) => p.id).join(',') ===
-          String(publicPlace.id)
+          `${publicPlace.id},${antimeridianEastPlace.id},${antimeridianWestPlace.id}`
       );
     };
     const v2PublicStoryDetailCheck = (body: unknown): boolean => {
@@ -2926,11 +2967,11 @@ export async function createFixture(
       return (
         parsed.data.data.id === publicStory.id &&
         parsed.data.data.places.map((p) => p.id).join(',') ===
-          String(publicPlace.id) &&
+          `${publicPlace.id},${antimeridianEastPlace.id},${antimeridianWestPlace.id}` &&
         parsed.data.data.speakers.map((s) => s.id).join(',') ===
           String(speaker.id) &&
         parsed.data.data.points.map((p) => p.id).join(',') ===
-          String(publicPlace.id) &&
+          `${publicPlace.id},${antimeridianEastPlace.id},${antimeridianWestPlace.id}` &&
         !text.includes('QA restricted') &&
         !text.includes('QA members-only')
       );
@@ -2940,9 +2981,9 @@ export async function createFixture(
       if (!parsed.success) return false;
       const text = JSON.stringify(body) ?? '';
       return (
-        parsed.data.meta.total === 1 &&
+        parsed.data.meta.total === 3 &&
         parsed.data.data.map((p) => p.id).join(',') ===
-          String(publicPlace.id) &&
+          `${publicPlace.id},${antimeridianEastPlace.id},${antimeridianWestPlace.id}` &&
         !text.includes('QA restricted') &&
         !text.includes('QA unassociated') &&
         !text.includes('QA members-only')
@@ -3089,8 +3130,12 @@ export async function createFixture(
           data.mapConfig as unknown as Record<string, unknown>
         ) &&
         data.storiesCount === 2 &&
-        idsExactlyAsSet(data.points, [publicPlace.id]) &&
-        data.points.length === 1 &&
+        idsExactlyAsSet(data.points, [
+          publicPlace.id,
+          antimeridianEastPlace.id,
+          antimeridianWestPlace.id,
+        ]) &&
+        data.points.length === 3 &&
         data.points[0]?.properties.name === 'QA public place' &&
         data.points[0]?.properties.description === null &&
         data.points[0]?.properties.region === null &&
@@ -3098,7 +3143,11 @@ export async function createFixture(
         JSON.stringify(data.categories) ===
           JSON.stringify(PUBLIC_COMMUNITY_FILTER_CATEGORIES) &&
         JSON.stringify(optionValues('place')) ===
-          JSON.stringify([publicPlace.id]) &&
+          JSON.stringify([
+            publicPlace.id,
+            antimeridianEastPlace.id,
+            antimeridianWestPlace.id,
+          ]) &&
         JSON.stringify(optionValues('speaker')) ===
           JSON.stringify([speaker.id]) &&
         JSON.stringify(optionValues('typeOfPlace')) ===
@@ -3145,6 +3194,101 @@ export async function createFixture(
     ) {
       filterAtCapParams.append('speaker', String(995000 + i));
     }
+    // S8 (#145): public spatial reads pin exact ids and totals (a route
+    // ignoring bbox/near returns the unfiltered public set and fails).
+    // The same steps run anonymously and with a session: a session never
+    // widens the anonymous projection.
+    const publicSpatialIs =
+      (ids: number[], page?: { limit: number; offset: number }) =>
+      (body: unknown): boolean => {
+        const parsed = PublicPlacesListResponseSchema.safeParse(body);
+        if (!parsed.success) return false;
+        const pageIds = page
+          ? ids.slice(page.offset, page.offset + page.limit)
+          : ids;
+        return (
+          parsed.data.meta.total === ids.length &&
+          parsed.data.data.map((p) => p.id).join(',') === pageIds.join(',') &&
+          (page === undefined ||
+            (parsed.data.meta.limit === page.limit &&
+              parsed.data.meta.offset === page.offset &&
+              parsed.data.meta.hasNextPage ===
+                page.offset + pageIds.length < ids.length))
+        );
+      };
+    const invalidRequestCheck = (body: unknown): boolean =>
+      keysExactly(body, ['error']) &&
+      (body as { error?: string }).error === 'Invalid request';
+    const publicSpatialSteps: Step[] = [
+      {
+        name: 'v2 public places bbox filter',
+        method: 'GET',
+        path: `/v2/public/communities/${communitySlug}/places?bbox=-60.1,-3.4,-59.9,-2.9`,
+        expected: 200,
+        check: publicSpatialIs([publicPlace.id]),
+      },
+      {
+        name: 'v2 public places bbox excludes non-public place',
+        method: 'GET',
+        path: `/v2/public/communities/${communitySlug}/places?bbox=-60.06,-3.06,-60.04,-3.04`,
+        expected: 200,
+        check: publicSpatialIs([]),
+      },
+      {
+        name: 'v2 public places bbox antimeridian wrap',
+        method: 'GET',
+        path: `/v2/public/communities/${communitySlug}/places?bbox=179,9,-179,11`,
+        expected: 200,
+        check: publicSpatialIs([
+          antimeridianEastPlace.id,
+          antimeridianWestPlace.id,
+        ]),
+      },
+      {
+        name: 'v2 public places bbox antimeridian limit/offset totals',
+        method: 'GET',
+        path: `/v2/public/communities/${communitySlug}/places?bbox=179,9,-179,11&limit=1&offset=0`,
+        expected: 200,
+        check: publicSpatialIs(
+          [antimeridianEastPlace.id, antimeridianWestPlace.id],
+          { limit: 1, offset: 0 }
+        ),
+      },
+      {
+        name: 'v2 public places near filter',
+        method: 'GET',
+        path: `/v2/public/communities/${communitySlug}/places?near=-3,-60,2`,
+        expected: 200,
+        check: publicSpatialIs([publicPlace.id]),
+      },
+      {
+        name: 'v2 public places near antimeridian wrap',
+        method: 'GET',
+        path: `/v2/public/communities/${communitySlug}/places?near=10,180,100`,
+        expected: 200,
+        check: publicSpatialIs([
+          antimeridianEastPlace.id,
+          antimeridianWestPlace.id,
+        ]),
+      },
+      {
+        name: 'v2 public places near antimeridian limit/offset totals',
+        method: 'GET',
+        path: `/v2/public/communities/${communitySlug}/places?near=10,180,100&limit=1&offset=1`,
+        expected: 200,
+        check: publicSpatialIs(
+          [antimeridianEastPlace.id, antimeridianWestPlace.id],
+          { limit: 1, offset: 1 }
+        ),
+      },
+      {
+        name: 'v2 public places invalid bbox rejected',
+        method: 'GET',
+        path: `/v2/public/communities/${communitySlug}/places?bbox=1,2,3`,
+        expected: 400,
+        check: invalidRequestCheck,
+      },
+    ];
     const publicCommunities: Step[] = [
       {
         name: 'v2 public communities list',
@@ -3347,6 +3491,7 @@ export async function createFixture(
           return true;
         },
       },
+      ...publicSpatialSteps,
       {
         name: 'v2 public place detail',
         method: 'GET',
@@ -3679,6 +3824,7 @@ export async function createFixture(
           canonicalPublicPlacesJson !== '' &&
           JSON.stringify(body) === canonicalPublicPlacesJson,
       },
+      ...publicSpatialSteps,
       {
         name: 'v2 public place detail matches anonymous projection',
         method: 'GET',
@@ -3762,10 +3908,25 @@ export async function createFixture(
           : [publicStory.id, unevidencedStory.id];
       const expectedPointIds = (
         canReadEditors
-          ? [publicPlace.id, communityPlace.id, editorsPlace.id]
+          ? [
+              publicPlace.id,
+              antimeridianEastPlace.id,
+              antimeridianWestPlace.id,
+              communityPlace.id,
+              editorsPlace.id,
+            ]
           : canReadCommunity
-            ? [publicPlace.id, communityPlace.id]
-            : [publicPlace.id]
+            ? [
+                publicPlace.id,
+                antimeridianEastPlace.id,
+                antimeridianWestPlace.id,
+                communityPlace.id,
+              ]
+            : [
+                publicPlace.id,
+                antimeridianEastPlace.id,
+                antimeridianWestPlace.id,
+              ]
       ).sort((a, b) => a - b);
       const expectedPlaceIds = (
         canReadEditors
@@ -3774,12 +3935,23 @@ export async function createFixture(
               publicPlace.id,
               unassociatedPlace.id,
               membersPlace.id,
+              antimeridianEastPlace.id,
+              antimeridianWestPlace.id,
               communityPlace.id,
               editorsPlace.id,
             ]
           : canReadCommunity
-            ? [publicPlace.id, communityPlace.id]
-            : [publicPlace.id]
+            ? [
+                publicPlace.id,
+                antimeridianEastPlace.id,
+                antimeridianWestPlace.id,
+                communityPlace.id,
+              ]
+            : [
+                publicPlace.id,
+                antimeridianEastPlace.id,
+                antimeridianWestPlace.id,
+              ]
       ).sort((a, b) => a - b);
       const expectedSpeakerIds = (
         canReadEditors
@@ -3842,6 +4014,145 @@ export async function createFixture(
                 meta.hasNextPage === page.offset + page.limit < total))
           );
         };
+      // S8 (#145) spatial expectations: exact id lists (list order is id
+      // asc) and totals per role, so a bbox/near filter that is ignored,
+      // wraps the antimeridian wrongly, or pages before filtering fails.
+      const placesListIs =
+        (ids: number[], page?: { limit: number; offset: number }) =>
+        (body: unknown): boolean => {
+          const parsed = PublicPlacesListResponseSchema.safeParse(body);
+          if (!parsed.success) return false;
+          const pageIds = page
+            ? ids.slice(page.offset, page.offset + page.limit)
+            : ids;
+          return (
+            parsed.data.meta.total === ids.length &&
+            parsed.data.data.map((p) => p.id).join(',') === pageIds.join(',') &&
+            (page === undefined ||
+              (parsed.data.meta.limit === page.limit &&
+                parsed.data.meta.offset === page.offset &&
+                parsed.data.meta.hasNextPage ===
+                  page.offset + pageIds.length < ids.length))
+          );
+        };
+      // editorsPlace (-60.25) sits west of this bbox and stays out for all.
+      const bboxClusterIds = (
+        canReadEditors
+          ? [
+              publicPlace.id,
+              unassociatedPlace.id,
+              membersPlace.id,
+              communityPlace.id,
+            ]
+          : canReadCommunity
+            ? [publicPlace.id, communityPlace.id]
+            : [publicPlace.id]
+      ).sort((a, b) => a - b);
+      const antimeridianIds = [
+        antimeridianEastPlace.id,
+        antimeridianWestPlace.id,
+      ].sort((a, b) => a - b);
+      const nearWideIds = (
+        canReadEditors
+          ? [
+              publicPlace.id,
+              unassociatedPlace.id,
+              membersPlace.id,
+              communityPlace.id,
+            ]
+          : canReadCommunity
+            ? [publicPlace.id, communityPlace.id]
+            : [publicPlace.id]
+      ).sort((a, b) => a - b);
+      const spatialSteps: Step[] = [
+        {
+          name: `v2 places bbox filter (${role})`,
+          method: 'GET',
+          path: '/v2/places?bbox=-60.1,-3.4,-59.9,-2.9',
+          expected: 200,
+          check: placesListIs(bboxClusterIds),
+        },
+        {
+          name: `v2 places bbox excludes outside places (${role})`,
+          method: 'GET',
+          path: '/v2/places?bbox=-60.06,-3.06,-60.04,-3.04',
+          expected: 200,
+          check: placesListIs(canReadCommunity ? [communityPlace.id] : []),
+        },
+        {
+          name: `v2 places bbox antimeridian wrap (${role})`,
+          method: 'GET',
+          path: '/v2/places?bbox=179,9,-179,11',
+          expected: 200,
+          check: placesListIs(antimeridianIds),
+        },
+        {
+          name: `v2 places bbox antimeridian east edge only (${role})`,
+          method: 'GET',
+          path: '/v2/places?bbox=179,9,180,11',
+          expected: 200,
+          check: placesListIs([antimeridianEastPlace.id]),
+        },
+        {
+          name: `v2 places bbox limit/offset totals (${role})`,
+          method: 'GET',
+          path: '/v2/places?bbox=-60.1,-3.4,-59.9,-2.9&limit=2&offset=1',
+          expected: 200,
+          check: placesListIs(bboxClusterIds, { limit: 2, offset: 1 }),
+        },
+        {
+          name: `v2 places near limit/offset totals first page (${role})`,
+          method: 'GET',
+          path: '/v2/places?near=-3.05,-60.05,10&limit=1&offset=0',
+          expected: 200,
+          check: placesListIs(nearWideIds, { limit: 1, offset: 0 }),
+        },
+        {
+          name: `v2 places near limit/offset totals second page (${role})`,
+          method: 'GET',
+          path: '/v2/places?near=-3.05,-60.05,10&limit=2&offset=1',
+          expected: 200,
+          check: placesListIs(nearWideIds, { limit: 2, offset: 1 }),
+        },
+        {
+          name: `v2 places near offset beyond total (${role})`,
+          method: 'GET',
+          path: `/v2/places?near=-3.05,-60.05,10&limit=2&offset=${nearWideIds.length}`,
+          expected: 200,
+          check: placesListIs(nearWideIds, {
+            limit: 2,
+            offset: nearWideIds.length,
+          }),
+        },
+        {
+          name: `v2 places near antimeridian wrap (${role})`,
+          method: 'GET',
+          path: '/v2/places?near=10,180,100',
+          expected: 200,
+          check: placesListIs(antimeridianIds),
+        },
+        {
+          name: `v2 places invalid bbox south>north (${role})`,
+          method: 'GET',
+          path: '/v2/places?bbox=-60,10,-59,-10',
+          expected: 400,
+          check: invalidRequestCheck,
+        },
+        {
+          name: `v2 places invalid bbox longitude range (${role})`,
+          method: 'GET',
+          path: '/v2/places?bbox=181,0,182,1',
+          expected: 400,
+          check: invalidRequestCheck,
+        },
+        {
+          name: `v2 places invalid near radius (${role})`,
+          method: 'GET',
+          path: '/v2/places?near=-3.05,-60.05,0',
+          expected: 400,
+          check: invalidRequestCheck,
+        },
+      ];
       const sortSteps: Step[] = [
         ['newest', newestIds],
         ['title_desc', titleDescIds],
@@ -4116,7 +4427,7 @@ export async function createFixture(
             return (
               parsed.data.data.id === publicStory.id &&
               parsed.data.data.places.map((p) => p.id).join(',') ===
-                String(publicPlace.id) &&
+                `${publicPlace.id},${antimeridianEastPlace.id},${antimeridianWestPlace.id}` &&
               parsed.data.data.speakers
                 .map((s) => s.id)
                 .sort((a, b) => a - b)
@@ -4233,6 +4544,7 @@ export async function createFixture(
             );
           },
         },
+        ...spatialSteps,
         {
           name: `v2 place detail public (${role})`,
           method: 'GET',

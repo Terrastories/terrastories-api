@@ -1047,25 +1047,43 @@ export class PublicContentRepository {
         query.offset,
         query.offset + query.limit
       );
-      places =
-        pageIds.length === 0
-          ? []
-          : await this.database
-              .select({
-                id: this.tables.places.id,
-                communityId: this.tables.places.communityId,
-                name: this.tables.places.name,
-                description: this.tables.places.description,
-                typeOfPlace: this.tables.places.typeOfPlace,
-                region: this.tables.places.region,
-                latitude: this.tables.places.latitude,
-                longitude: this.tables.places.longitude,
-                createdAt: this.tables.places.createdAt,
-                updatedAt: this.tables.places.updatedAt,
-              })
-              .from(this.tables.places)
-              .where(and(whereClause, inArray(this.tables.places.id, pageIds))!)
-              .orderBy(asc(this.tables.places.id));
+      // Reload the page in chunks: a full limit=100 page plus the spatial
+      // clauses would exceed D1's 100 bound-parameter limit per statement.
+      // The ids already passed the spatial filter above, so only the
+      // readable-place gate is needed here (at most 12 params for any
+      // viewer: base gate plus two story gates), leaving headroom within
+      // the 80-id chunks.
+      const rowsById = new Map<number, PublicPlaceRecord>();
+      for (const chunk of chunkValues(pageIds)) {
+        const rows: PublicPlaceRecord[] = await this.database
+          .select({
+            id: this.tables.places.id,
+            communityId: this.tables.places.communityId,
+            name: this.tables.places.name,
+            description: this.tables.places.description,
+            typeOfPlace: this.tables.places.typeOfPlace,
+            region: this.tables.places.region,
+            latitude: this.tables.places.latitude,
+            longitude: this.tables.places.longitude,
+            createdAt: this.tables.places.createdAt,
+            updatedAt: this.tables.places.updatedAt,
+          })
+          .from(this.tables.places)
+          .where(
+            and(
+              this.placeReadableConditions(community.id, viewer),
+              inArray(this.tables.places.id, chunk)
+            )!
+          )
+          .orderBy(asc(this.tables.places.id));
+        for (const row of rows) {
+          rowsById.set(row.id, row);
+        }
+      }
+      places = pageIds.flatMap((id) => {
+        const row = rowsById.get(id);
+        return row ? [row] : [];
+      });
     } else {
       const [totalRow] = await this.database
         .select({ total: count() })

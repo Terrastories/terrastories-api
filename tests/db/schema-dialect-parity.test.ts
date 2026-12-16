@@ -26,11 +26,13 @@
  *     (`column.default`) and the APPLICATION generator (`column.defaultFn`) are
  *     two INDEPENDENT facets, each recorded per side.
  *
- * App-generator fingerprints are NORMALISED: comments are stripped and
- * whitespace outside string/template/regex literals is minimised to the
- * separators tokenisation needs, so reformatting a `$defaultFn` body does
- * not change the fingerprint. Any changed token — including whitespace
- * INSIDE a literal — does, and an unmapped generator then fails closed.
+ * App-generator fingerprints are NORMALISED by a real parse + re-print
+ * (the TypeScript printer, comments removed): the parser resolves ASI
+ * and reads regex literals as tokens, and the re-print is layout-
+ * canonical, so reformatting a `$defaultFn` body does not change the
+ * fingerprint. Any changed token — including whitespace INSIDE a
+ * string/template/regex literal, which the printer preserves — does,
+ * and an unmapped generator then fails closed.
  * See `normalizeGeneratorSource`.
  *
  * HOW TO UPDATE THE PINS: run this file and read the failure — it names the
@@ -218,6 +220,7 @@ import {
   Subquery,
 } from 'drizzle-orm';
 import { CasingCache } from 'drizzle-orm/casing';
+import ts from 'typescript';
 import { readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as schema from '../../src/db/schema/index.js';
@@ -419,25 +422,29 @@ type DefaultGenerator =
   'none' | `literal:${string}` | `sqlExpr:${string}` | `app:${string}`;
 
 // The `$defaultFn` generators in the live schema, keyed by the generator's
-// NORMALISED runtime source (`generatorSource`: comments stripped and
-// whitespace outside literals minimised — see `normalizeGeneratorSource`
+// NORMALISED runtime source (`generatorSource`: the TypeScript-printer
+// canonical re-print of the parsed source — see `normalizeGeneratorSource`
 // below; string/template/regex literal contents are preserved verbatim) and
 // mapped to a stable, human-meaningful name. The name is what the pin
 // records; the normalised source is what the map is keyed by. This map is a
 // REVIEWED CONTRACT: a generator whose normalised source is NOT in this map
 // FAILS CLOSED (`generatorName` raises `SqlIdentityError`), so an
 // unregistered generator can never silently inherit an accepted exception.
-// Keys are the normalised TRANSFORMER re-print observed under vitest: a
-// transformer change that alters TOKENS (not merely comments or formatting
-// whitespace) makes the generator UNMAPPED and the 24-entry pin FAILS LOUDLY,
-// so a human re-maps and re-pins (fail loud, not fail silent).
-//   - `now`          : `()=>new Date()` (the 23 timestamp app defaults).
+// Keys are the printer-canonical re-print of the TRANSFORMER output observed
+// under vitest, and each key is a fixed point (a valid function source whose
+// own re-print is itself), so a `Function`-built generator round-trips
+// byte-identically. A transformer/printer change that alters TOKENS (not
+// merely comments or formatting) makes the generator UNMAPPED and the
+// 24-entry pin FAILS LOUDLY, so a human re-maps and re-pins (fail loud, not
+// fail silent). The S23 review-thread fix changed the key FORM (printer
+// canonical text, spaces included) but not the approved generators.
+//   - `now`          : `() => new Date()` (the 23 timestamp app defaults).
 //   - `uuid-v4-weak` : the Math.random()-based UUID v4 generator on `files.id`
 //     (weakness: Math.random(), NOT a CSPRNG — a known, separately tracked
 //     issue; the name records it honestly).
 const APP_DEFAULT_GENERATOR_NAMES: Record<string, string> = {
-  '()=>new Date()': 'now',
-  '()=>{return"xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g,function(c){const r=Math.random()*16|0;const v=c==="x"?r:r&3|8;return v.toString(16);});}':
+  '() => new Date()': 'now',
+  '() => { return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) { const r = Math.random() * 16 | 0; const v = c === "x" ? r : r & 3 | 8; return v.toString(16); }); }':
     'uuid-v4-weak',
 };
 
@@ -512,311 +519,65 @@ const APP_GENERATOR_BEHAVIOUR: Record<string, BehaviourContract> = {
 };
 
 // ---------------------------------------------------------------------------
-// GENERATOR-SOURCE NORMALISATION (S23, #365): strip comments and minimise
-// whitespace OUTSIDE literals to the separators tokenisation needs, so
-// reformatting a `$defaultFn` body (indentation, line breaks, comment text —
-// e.g. in `src/db/schema/files.ts`) does not break the gate. Literal CONTENTS
-// are data and are preserved verbatim: whitespace inside a string, a template
-// literal's text, or a regex literal still changes the fingerprint, as does
-// any changed token. The lexer is deliberately small and deterministic; it
-// only ever runs on `Function.prototype.toString` output for `$defaultFn` /
-// `$onUpdateFn` values.
+// GENERATOR-SOURCE NORMALISATION (S23, #365): canonicalise a generator by
+// a REAL parse + re-print with the TypeScript compiler (already a
+// devDependency), never a hand-written scanner. The parser resolves ASI
+// (a line break after `return` is a `return;` statement in the AST, so it
+// can never fingerprint as the approved generator), reads regex literals
+// as tokens in every grammatical position (after `if (x)`, `/[]/`, …),
+// and the printer (comments removed) emits one canonical text, so
+// reformatting a `$defaultFn` body (indentation, line breaks, comment
+// text — e.g. in `src/db/schema/files.ts`) does not break the gate.
+// Literal CONTENTS are data the printer preserves verbatim: whitespace
+// inside a string, a template literal's text, or a regex literal still
+// changes the fingerprint, as does any changed token. A plain
+// `printFile` of the parsed file still preserves the SOURCE layout of
+// blocks/collections (the parser's `multiLine` flags and node ranges),
+// so a single-line body and its multi-line reformat would print
+// differently. Clearing every node's range (`pos`/`end` = -1, i.e.
+// synthesized) and `multiLine` flag before printing makes the printer
+// emit its one synthesized layout for every node, so layout — single-
+// vs multi-line blocks included — truly vanishes. The trailing `;`+LF
+// `printFile` adds to terminate its synthetic program is not part of a
+// function's source and is stripped, keeping each fingerprint a valid
+// function source (a fixed point for `Function`-built generators).
 // ---------------------------------------------------------------------------
 
-type GeneratorTokenKind =
-  'word' | 'number' | 'string' | 'template' | 'regex' | 'punct';
-
-interface GeneratorToken {
-  kind: GeneratorTokenKind;
-  text: string;
-}
-
-/** Longest-first, so the first `startsWith` hit is the longest operator. */
-const GENERATOR_OPERATORS: readonly string[] =
-  '>>>= ... === !== >>> **= <<= >>= &&= ||= ??= => == != <= >= && || ?? ?. ++ -- += -= *= /= %= &= |= ^= << >> **'.split(
-    ' '
-  );
-
-/** Words after which a `/` opens a regex literal rather than division. */
-const GENERATOR_REGEX_AFTER_WORD = new Set(
-  'return typeof void delete new in of instanceof case yield await throw else do'.split(
-    ' '
-  )
-);
-
-function isGeneratorWordChar(ch: string): boolean {
-  return /[A-Za-z0-9_$]/.test(ch) || ch.charCodeAt(0) > 127;
-}
-
-function isGeneratorWordStart(ch: string): boolean {
-  return /[A-Za-z_$]/.test(ch) || ch.charCodeAt(0) > 127;
-}
-
-function isGeneratorDigit(ch: string | undefined): boolean {
-  return ch !== undefined && ch >= '0' && ch <= '9';
-}
-
-function lexGeneratorString(
-  src: string,
-  start: number
-): { text: string; next: number } {
-  const quote = src[start];
-  let i = start + 1;
-  while (i < src.length) {
-    const ch = src[i];
-    if (ch === '\\') {
-      i += 2;
-      continue;
-    }
-    i++;
-    if (ch === quote) break;
-  }
-  return { text: src.slice(start, i), next: i };
-}
-
-function lexGeneratorTemplate(
-  src: string,
-  start: number
-): { text: string; next: number } {
-  let text = '`';
-  let i = start + 1;
-  while (i < src.length) {
-    const ch = src[i];
-    if (ch === '\\') {
-      text += src.slice(i, i + 2);
-      i += 2;
-      continue;
-    }
-    if (ch === '`') {
-      text += '`';
-      i++;
-      return { text, next: i };
-    }
-    if (ch === '$' && src[i + 1] === '{') {
-      // Template TEXT is verbatim; the `${…}` interior is code and is
-      // normalised like any other code (nested templates recurse).
-      const inner = lexGeneratorCode(src, i + 2, true);
-      text += '${' + joinGeneratorTokens(inner.tokens) + '}';
-      i = inner.next;
-      if (src[i] === '}') i++;
-      continue;
-    }
-    text += ch;
-    i++;
-  }
-  return { text, next: i };
-}
-
-function lexGeneratorRegex(
-  src: string,
-  start: number
-): { text: string; next: number } {
-  let i = start + 1;
-  let inClass = false;
-  let classChars = 0;
-  while (i < src.length) {
-    const ch = src[i];
-    if (ch === '\\') {
-      i += 2;
-      if (inClass) classChars++;
-      continue;
-    }
-    if (ch === '[' && !inClass) {
-      inClass = true;
-      classChars = 0;
-      i++;
-      continue;
-    }
-    if (ch === ']' && inClass) {
-      // A `]` immediately after `[` or `[^` is a literal member, not the end.
-      const literalBracket =
-        classChars === 0 || (classChars === 1 && src[i - 1] === '^');
-      if (!literalBracket) inClass = false;
-      classChars++;
-      i++;
-      continue;
-    }
-    if (inClass) classChars++;
-    if (ch === '/' && !inClass) {
-      i++;
-      break;
-    }
-    if (ch === '\n') break;
-    i++;
-  }
-  while (i < src.length && isGeneratorWordChar(src[i])) i++;
-  return { text: src.slice(start, i), next: i };
-}
-
-function lexGeneratorNumber(
-  src: string,
-  start: number
-): { text: string; next: number } {
-  let i = start;
-  while (i < src.length) {
-    const ch = src[i];
-    if (isGeneratorWordChar(ch)) {
-      i++;
-      // Exponent sign (`1e-7`, `1E+21`) belongs to the number token.
-      if (
-        (ch === 'e' || ch === 'E') &&
-        (src[i] === '+' || src[i] === '-') &&
-        isGeneratorDigit(src[i + 1])
-      )
-        i++;
-      continue;
-    }
-    if (ch === '.' && isGeneratorDigit(src[i + 1])) {
-      i++;
-      continue;
-    }
-    break;
-  }
-  return { text: src.slice(start, i), next: i };
-}
-
-function generatorRegexAllowed(prev: GeneratorToken | undefined): boolean {
-  if (!prev) return true;
-  if (prev.kind === 'word') return GENERATOR_REGEX_AFTER_WORD.has(prev.text);
-  if (prev.kind !== 'punct') return false;
-  return (
-    prev.text !== ')' &&
-    prev.text !== ']' &&
-    prev.text !== '}' &&
-    prev.text !== '++' &&
-    prev.text !== '--'
-  );
-}
-
-function lexGeneratorCode(
-  src: string,
-  start: number,
-  stopAtBrace: boolean
-): { tokens: GeneratorToken[]; next: number } {
-  const tokens: GeneratorToken[] = [];
-  let i = start;
-  let braceDepth = 0;
-  while (i < src.length) {
-    const ch = src[i];
-    if (' \t\n\r\f\v'.includes(ch)) {
-      i++;
-      continue;
-    }
-    // Comments carry no behaviour: skip them entirely.
-    if (ch === '/' && src[i + 1] === '/') {
-      i += 2;
-      while (i < src.length && src[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '/' && src[i + 1] === '*') {
-      const end = src.indexOf('*/', i + 2);
-      i = end === -1 ? src.length : end + 2;
-      continue;
-    }
-    if (stopAtBrace && ch === '}' && braceDepth === 0) break;
-    if (ch === '{') {
-      braceDepth++;
-      tokens.push({ kind: 'punct', text: '{' });
-      i++;
-      continue;
-    }
-    if (ch === '}') {
-      braceDepth = Math.max(0, braceDepth - 1);
-      tokens.push({ kind: 'punct', text: '}' });
-      i++;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      const s = lexGeneratorString(src, i);
-      tokens.push({ kind: 'string', text: s.text });
-      i = s.next;
-      continue;
-    }
-    if (ch === '`') {
-      const t = lexGeneratorTemplate(src, i);
-      tokens.push({ kind: 'template', text: t.text });
-      i = t.next;
-      continue;
-    }
-    if (ch === '/' && generatorRegexAllowed(tokens[tokens.length - 1])) {
-      const r = lexGeneratorRegex(src, i);
-      tokens.push({ kind: 'regex', text: r.text });
-      i = r.next;
-      continue;
-    }
-    if (isGeneratorWordStart(ch)) {
-      let j = i + 1;
-      while (j < src.length && isGeneratorWordChar(src[j])) j++;
-      tokens.push({ kind: 'word', text: src.slice(i, j) });
-      i = j;
-      continue;
-    }
-    if (isGeneratorDigit(ch) || (ch === '.' && isGeneratorDigit(src[i + 1]))) {
-      const n = lexGeneratorNumber(src, i);
-      tokens.push({ kind: 'number', text: n.text });
-      i = n.next;
-      continue;
-    }
-    let matched = '';
-    for (const op of GENERATOR_OPERATORS) {
-      if (!src.startsWith(op, i)) continue;
-      // `?.` followed by a digit is `?` + a `.5` number, not optional chaining.
-      if (op === '?.' && isGeneratorDigit(src[i + 2])) continue;
-      matched = op;
-      break;
-    }
-    if (matched) {
-      tokens.push({ kind: 'punct', text: matched });
-      i += matched.length;
-      continue;
-    }
-    tokens.push({ kind: 'punct', text: ch });
-    i++;
-  }
-  return { tokens, next: i };
-}
-
 /**
- * Whether joining two adjacent tokens needs a separating space so the join
- * re-tokenises to the same two tokens (`return new`, `a + +b`, `/re/ in x` …).
- * Everywhere else the whitespace is pure formatting and is dropped.
- */
-function generatorTokensNeedSpace(
-  prev: GeneratorToken,
-  next: GeneratorToken
-): boolean {
-  const last = prev.text[prev.text.length - 1] ?? '';
-  const first = next.text[0] ?? '';
-  if (isGeneratorWordChar(last) && isGeneratorWordChar(first)) return true;
-  if (prev.kind === 'regex' && isGeneratorWordChar(first)) return true;
-  if (prev.kind === 'number' && first === '.') return true;
-  if (last === '+' && first === '+') return true;
-  if (last === '-' && first === '-') return true;
-  if (last === '/' && (first === '/' || first === '*')) return true;
-  return false;
-}
-
-function joinGeneratorTokens(tokens: GeneratorToken[]): string {
-  let out = '';
-  let prev: GeneratorToken | undefined;
-  for (const tok of tokens) {
-    if (prev && generatorTokensNeedSpace(prev, tok)) out += ' ';
-    out += tok.text;
-    prev = tok;
-  }
-  return out;
-}
-
-/**
- * The NORMALISED source of a generator function: comments stripped,
- * whitespace outside literals minimised, literal contents verbatim. Two
+ * The NORMALISED source of a generator function: the TypeScript-printer
+ * canonical re-print of the parsed source (see the section header). Two
  * generators that differ only in comments/formatting share a fingerprint;
  * two that differ in any token (including whitespace INSIDE a string,
- * template text or regex literal) do not. The input is the TRANSFORMER's
- * re-print of the function, not the file's original text.
+ * template text or regex literal, or an ASI line break the parser turns
+ * into a different AST) do not. The input is the TRANSFORMER's re-print
+ * of the function, not the file's original text.
  */
 function normalizeGeneratorSource(src: string): string {
-  return joinGeneratorTokens(lexGeneratorCode(src, 0, false).tokens);
+  const sourceFile = ts.createSourceFile(
+    'generator.js',
+    src,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.JS
+  );
+  // Make every node synthesized so the printer emits its canonical
+  // layout instead of preserving this source's block/collection layout.
+  function canonicaliseLayout(node: ts.Node): void {
+    const mutable = node as { pos: number; end: number; multiLine?: boolean };
+    mutable.pos = -1;
+    mutable.end = -1;
+    if ('multiLine' in node) mutable.multiLine = false;
+    node.forEachChild(canonicaliseLayout);
+  }
+  canonicaliseLayout(sourceFile);
+  const printed = ts
+    .createPrinter({
+      removeComments: true,
+      newLine: ts.NewLineKind.LineFeed,
+    })
+    .printFile(sourceFile);
+  const canonical = printed.trimEnd();
+  return canonical.endsWith(';') ? canonical.slice(0, -1) : canonical;
 }
 
 /**
@@ -17461,15 +17222,15 @@ describe('schema dialect parity round-25 non-integer number literal defaults on 
 });
 
 // ---------------------------------------------------------------------------
-// ROUND 25, PART 8 (R25.14) — re-map the generator fingerprints to the
-// transformer on `main` (vite 8 / oxc) and leave no rendering hard-coded
-// outside the map. `main` moved from vite 6 (esbuild) to vite 8.4.2 while
-// this branch was open; the two map keys were re-pinned to the oxc re-print
-// (see the map comment and D19). Every test factory that needs an approved
-// source now takes it from the map via `approvedGeneratorSource`, so a
-// future transformer change fails LOUD at the map/A.6 and moves every
-// consumer with it. A.6 owns "the keys equal the live sources"; this block
-// does not duplicate it.
+// ROUND 25, PART 8 (R25.14) — leave no rendering hard-coded outside the
+// map. Every test factory that needs an approved source takes it from
+// the map via `approvedGeneratorSource`, so a future transformer/token
+// change fails LOUD at the map/A.6 and moves every consumer with it.
+// The map keys are the TypeScript-printer canonical re-print (S23
+// review-thread fix): each key is a fixed point — a valid function
+// source whose own re-print is itself — so a `Function`-built generator
+// round-trips byte-identically (asserted below). A.6 owns "the keys
+// equal the live sources"; this block does not duplicate it.
 // ---------------------------------------------------------------------------
 describe('schema dialect parity round-25 generator re-map to vite 8 (#192)', () => {
   it('R25.14: a generator built from the map (real globals captured) is byte-identical to its key, maps to its name, and satisfies its behaviour contract', () => {
@@ -20581,5 +20342,79 @@ describe('schema dialect parity S23 generator fingerprint normalisation (#365)',
     expect(
       generatorSource(Function('return () => `${ 1 }`')() as () => string)
     ).toBe(generatorSource(() => `${1}`));
+  });
+
+  it('S23.4: a `return` split by a newline (ASI) does NOT fingerprint as `uuid-v4-weak`', () => {
+    // Codex P2 regression: the old normaliser discarded every newline, so
+    // replacing the approved uuid generator's first `return"` with
+    // `return\n"` (ASI makes it return `undefined`) normalised to the
+    // registered `uuid-v4-weak` key. The parser turns the line break into
+    // `return;` plus a separate expression statement — a different AST.
+    const asiUuid = Function(
+      'Math',
+      'return () => { return\n"xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function(c) { const r = Math.random() * 16 | 0; const v = c === "x" ? r : r & 3 | 8; return v.toString(16); }); }'
+    )(Math);
+    // Behaviourally broken: ASI makes it return `undefined`, not a UUID.
+    expect(asiUuid()).toBeUndefined();
+    expect(generatorSource(asiUuid)).not.toBe(
+      approvedGeneratorSource('uuid-v4-weak')
+    );
+    expect(() => generatorName(asiUuid)).toThrow(SqlIdentityError);
+  });
+
+  it('S23.5: a regex literal after `if (x)` fingerprints by its literal contents', () => {
+    // Greptile P2 regression: the old scanner treated a `/` after `)` as
+    // division, so `/a  b/` and `/a b/` after `if (x)` shared a fingerprint.
+    // The parser reads a real regex token in that position.
+    const doubleSpace = Function(
+      'return () => { if (x) /a  b/.test(y); return 1; }'
+    )() as (...args: any[]) => unknown;
+    const singleSpace = Function(
+      'return () => { if (x) /a b/.test(y); return 1; }'
+    )() as (...args: any[]) => unknown;
+    expect(generatorSource(doubleSpace)).not.toBe(generatorSource(singleSpace));
+    expect(generatorSource(doubleSpace)).toContain('/a  b/');
+    expect(generatorSource(singleSpace)).toContain('/a b/');
+  });
+
+  it('S23.6: a `/[]/` regex literal ends at its closing slash; following code is code', () => {
+    // Greptile P2 regression: the old scanner kept the character class
+    // open for `/[]/`, swallowing the following code into the "regex".
+    const tail = Function(
+      'return () => { return /[]/.source + "tail"; }'
+    )() as () => string;
+    const reformattedTail = Function(
+      'return () => { /* still the empty class */ return /[]/.source+"tail"; }'
+    )() as () => string;
+    const otherTail = Function(
+      'return () => { return /[]/.source + "other"; }'
+    )() as () => string;
+    // Formatting after the literal is formatting, not literal text…
+    expect(generatorSource(reformattedTail)).toBe(generatorSource(tail));
+    expect(generatorSource(tail)).toContain('/[]/.source + "tail"');
+    // …but a different following token still changes the fingerprint.
+    expect(generatorSource(otherTail)).not.toBe(generatorSource(tail));
+  });
+
+  it('S23.7: reformatting/comments (incl. single- ↔ multi-line blocks) keep the fingerprint', () => {
+    // S23.1/S23.2 cover the expression-body and multi-line uuid cases; this
+    // pins the remaining layout axes: a block body collapsed onto one line
+    // vs spread over many, comments between tokens, and omitted
+    // semicolons the parser re-inserts — none may change the fingerprint.
+    const collapsed = Function(
+      'return () => { return new Date(); }'
+    )() as () => Date;
+    const spread = Function(
+      'return () => {\n  // the approved clock\n  return /* the instant */ new Date()\n}'
+    )() as () => Date;
+    expect(generatorSource(spread)).toBe(generatorSource(collapsed));
+    const commentedUuid = Function(
+      'Math',
+      'return () => { /* uuid for files.id */ return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) { const r = Math.random() * 16 | 0 /* roll */; const v = c === "x" ? r : r & 3 | 8; return v.toString(16); }); }'
+    )(Math);
+    expect(generatorSource(commentedUuid)).toBe(
+      approvedGeneratorSource('uuid-v4-weak')
+    );
+    expect(generatorName(commentedUuid)).toBe('uuid-v4-weak');
   });
 });

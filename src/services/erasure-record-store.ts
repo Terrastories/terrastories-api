@@ -1,20 +1,9 @@
-import { z } from 'zod';
-import { ErasureRecordSummarySchema } from '../shared/schemas/community-sovereignty.js';
+import type { z } from 'zod';
+import { ErasureRecordViewSchema } from '../shared/schemas/community-sovereignty.js';
 import { ERASURE_DISPUTE_WINDOW_MS } from '../shared/sovereignty-policy.js';
 
-export const ErasureRecordSchema = ErasureRecordSummarySchema.extend({
-  requestingActorId: z.number().int().positive().nullable(),
-  archiveCustody: z
-    .object({
-      custodianType: z.enum(['community', 'steward']),
-      custodianUserId: z.number().int().positive().nullable(),
-      retentionUntil: z.string().datetime(),
-      destructionAttestationRef: z.string().nullable(),
-    })
-    .strict()
-    .nullable()
-    .optional(),
-}).strict();
+/** Stored-record schema; the wire shape lives in the shared schemas (#148 S3). */
+export const ErasureRecordSchema = ErasureRecordViewSchema;
 export type ErasureRecord = z.infer<typeof ErasureRecordSchema>;
 
 /** Must reside outside EVERY restorable DB/media/whole-state backup set. */

@@ -28,6 +28,7 @@ import {
   integer,
   text as sqliteText,
   real,
+  index as sqliteIndex,
 } from 'drizzle-orm/sqlite-core';
 import { relations } from 'drizzle-orm';
 import { createInsertSchema, createSelectSchema } from 'drizzle-zod';
@@ -122,29 +123,43 @@ export const themesPg = pgTable(
 );
 
 // SQLite table for development/testing
-export const themesSqlite = sqliteTable('themes', {
-  id: integer('id').primaryKey({ autoIncrement: true }),
-  name: sqliteText('name').notNull(),
-  description: sqliteText('description'),
-  mapboxStyleUrl: sqliteText('mapbox_style_url'),
-  mapboxAccessToken: sqliteText('mapbox_access_token'),
-  centerLat: real('center_lat'),
-  centerLong: real('center_long'),
-  swBoundaryLat: real('sw_boundary_lat'),
-  swBoundaryLong: real('sw_boundary_long'),
-  neBoundaryLat: real('ne_boundary_lat'),
-  neBoundaryLong: real('ne_boundary_long'),
-  active: integer('active', { mode: 'boolean' }).notNull().default(false),
-  communityId: integer('community_id')
-    .notNull()
-    .references(() => communitiesSqlite.id),
-  createdAt: integer('created_at', { mode: 'timestamp_ms' })
-    .notNull()
-    .$defaultFn(() => new Date()),
-  updatedAt: integer('updated_at', { mode: 'timestamp_ms' })
-    .notNull()
-    .$defaultFn(() => new Date()),
-});
+export const themesSqlite = sqliteTable(
+  'themes',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    name: sqliteText('name').notNull(),
+    description: sqliteText('description'),
+    mapboxStyleUrl: sqliteText('mapbox_style_url'),
+    mapboxAccessToken: sqliteText('mapbox_access_token'),
+    centerLat: real('center_lat'),
+    centerLong: real('center_long'),
+    swBoundaryLat: real('sw_boundary_lat'),
+    swBoundaryLong: real('sw_boundary_long'),
+    neBoundaryLat: real('ne_boundary_lat'),
+    neBoundaryLong: real('ne_boundary_long'),
+    active: integer('active', { mode: 'boolean' }).notNull().default(false),
+    communityId: integer('community_id')
+      .notNull()
+      .references(() => communitiesSqlite.id),
+    createdAt: integer('created_at', { mode: 'timestamp_ms' })
+      .notNull()
+      .$defaultFn(() => new Date()),
+    updatedAt: integer('updated_at', { mode: 'timestamp_ms' })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (table) => ({
+    communityIdIdx: sqliteIndex('idx_themes_community_id').on(
+      table.communityId
+    ),
+    activeIdx: sqliteIndex('idx_themes_active').on(table.active),
+    nameIdx: sqliteIndex('idx_themes_name').on(table.name),
+    communityActiveIdx: sqliteIndex('idx_themes_community_active').on(
+      table.communityId,
+      table.active
+    ),
+  })
+);
 
 // Relations for PostgreSQL
 export const themesPgRelations = relations(themesPg, ({ one }) => ({

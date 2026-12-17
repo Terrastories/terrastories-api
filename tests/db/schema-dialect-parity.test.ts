@@ -5625,7 +5625,7 @@ interface KnownDifference {
   issue: string;
   /**
    * For a KEY-SET entry (one entry justifying a SET of drift keys, e.g. the 21
-   * timestamp defaults or the 4 themes indexes): the exact keys this entry
+   * timestamp defaults): the exact keys this entry
    * accounts for. Staleness is then evaluated PER KEY, so fixing ONE key of the
    * set is reported by name even while the other keys keep the entry alive.
    * Omitted for single-drift entries, whose `id` IS the key.
@@ -5638,8 +5638,8 @@ interface KnownDifference {
 // Exactly the 21 `<table>.<created_at|updated_at>.default` keys that carry the
 // pg `sqlExpr` vs sqlite `app` timestamp default today. An EXACT set, not a
 // `^(.*)\.` wildcard: a NEW table's timestamp default difference must FAIL the
-// gate, not be silently accepted (same fix already applied to the themes
-// indexes). Shrink-only — adding a table to the schema without adding it here
+// gate, not be silently accepted. Shrink-only — adding a table to the schema
+// without adding it here
 // fails the gate until the entry is justified.
 const TIMESTAMP_DEFAULT_KEYS = new Set<string>([
   'attachments.created_at.default',
@@ -5674,22 +5674,6 @@ const timestampDefaultRule = (drift: Drift): boolean => {
   if (!TIMESTAMP_DEFAULT_KEYS.has(drift.key)) return false;
   return /pg=sqlExpr sqlite=app$/.test(drift.line);
 };
-
-// Exactly the four themes indexes the `themes.indexes` reason names. A fifth
-// pg-only themes index must FAIL the gate, not be silently accepted.
-// Keys carry the NEW FRAMED identity format (Round 21, §2):
-//   `frameParts(name, colsToken, 'where=<rendered>', 'using=<tok>',
-//               'only=<tok>')` with each column token
-//   `frameParts(colName, 'asc=<tok>', 'nulls=<tok>', 'opclass=<tok>')` and
-//   `colsToken` the column tokens joined with `,`. All four are default
-//   b-tree, no predicate, default op-class, no ON ONLY. PASTED VERBATIM from
-//   the runtime drift keys (never hand-written).
-const THEMES_INDEX_KEYS = new Set<string>([
-  'themes.index.23:idx_themes_community_id|66:12:community_id|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default',
-  'themes.index.17:idx_themes_active|59:6:active|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default',
-  'themes.index.15:idx_themes_name|57:4:name|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default',
-  'themes.index.27:idx_themes_community_active|126:12:community_id|11:asc=default|13:nulls=default|15:opclass=default,6:active|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default',
-]);
 
 // Exactly the five UUID columns whose pg type is `uuid` and sqlite type is
 // `text`. The pair `PgUUID <=> SQLiteText` is justified ONLY here: PostgreSQL
@@ -6522,27 +6506,6 @@ const KNOWN_DIFFERENCES: KnownDifference[] = [
       /pg=PgNumericNumber:numeric\(10,6\) sqlite=SQLiteReal$/.test(d.line),
   },
   {
-    id: 'themes.indexes',
-    reason:
-      'themesSqlite declares no indexes; themesPg has idx_themes_community_id, idx_themes_active, idx_themes_name, idx_themes_community_active. Performance/semantics gap, not a correctness bug; needs an additive SQLite migration (later slice). This entry pins the accepted DIRECTION: the four named indexes are present on PostgreSQL ONLY and missing from SQLite (pg=present sqlite=<missing>). The reverse (pg=<missing> sqlite=present) is a product-semantics asymmetry SPEC-V2 §8 forbids and MUST NOT be accepted here.',
-    issue: '#192',
-    // Match EXACTLY the four index keys the reason names — never a `themes.index.*`
-    // prefix, which would silently accept a fifth, un-justified pg-only index.
-    keys: THEMES_INDEX_KEYS,
-    // The KEY alone is identical for every value combination (an index drift key
-    // is name+columns), so a key-only match accepted the REVERSED gap — an index
-    // moved from pg to sqlite keeps the same key with the values swapped
-    // (`pg=<missing> sqlite=present`), leaving the gate green while a pg index
-    // silently disappeared. The value part is therefore anchored at END of line
-    // (`$`): only `pg=present sqlite=<missing>` is accepted; `pg=<missing>
-    // sqlite=present` is rejected. The `$` anchor also means a different key can
-    // never satisfy the pattern. `keys` is kept unchanged: the per-key staleness
-    // machinery depends on it.
-    match: (d) =>
-      THEMES_INDEX_KEYS.has(d.key) &&
-      /pg=present sqlite=<missing>$/.test(d.line),
-  },
-  {
     id: 'timestamp.default.sql-vs-app',
     reason:
       'Dialect-appropriate default mechanism: pg .defaultNow() (SQL now()) vs sqlite $defaultFn(() => new Date()). Both produce "now", but NOT the same instant: pg now() is the TRANSACTION start time (identical for every row of a transaction), while the sqlite generator is the JS WALL CLOCK at insert time. The difference is NOT invisible even for a single-row insert: the insert can occur AFTER the PostgreSQL transaction started, so pg now() is the earlier transaction-start instant while the sqlite generator is the later wall-clock instant. The difference is accepted for now. Rule fires only while a real drift of this shape exists (one-directional, shrink-only).',
@@ -6648,7 +6611,7 @@ function registryDrifts(): Drift[] {
 // ---------------------------------------------------------------------------
 //
 // An entry with no live drift is stale by ID. A key-set entry (`keys` present,
-// e.g. the 21 timestamp defaults or the 4 themes indexes) is judged PER KEY: it
+// e.g. the 21 timestamp defaults) is judged PER KEY: it
 // stays alive while ONE of its keys still matches, but every key of the set that
 // no longer matches an observed drift is itself stale and is reported as
 // `id::key`. Without the per-key pass, fixing one of the 21 timestamp defaults
@@ -6894,8 +6857,10 @@ describe('schema dialect parity (#192)', () => {
     });
     // Fail with the full deterministic report.
     if (unmatched.length || staleAll.length) throw new Error(report);
-    // Pin the counts the brief requires (41 schema + 1 registry, 0/0). The 41 =
-    // the 39 these lines held after #192 slice 2 retired the two `files.*`
+    // Pin the counts the brief requires (37 schema + 1 registry, 0/0). The 37 =
+    // the 41 these lines held before #192 S24 added the four themes SQLite
+    // indexes (retiring the four `themes.index.*` drifts). The 41 was the 39
+    // these lines held after #192 slice 2 retired the two `files.*`
     // jsonb-vs-text typeSig drifts PLUS the same two drifts back under the
     // tolerant custom pair (`PgJsonb <=> SQLiteCustomColumn`, exact-key entry
     // `files.tolerant-json.typeSig`): the custom type changes this gate's
@@ -6907,10 +6872,10 @@ describe('schema dialect parity (#192)', () => {
       allowedTypeSigLines,
       allowlistedLines,
     }).toEqual({
-      schemaLines: 41,
+      schemaLines: 37,
       registryLines: 1,
       allowedTypeSigLines: 0,
-      allowlistedLines: 41,
+      allowlistedLines: 37,
     });
   });
 
@@ -7655,99 +7620,7 @@ describe('schema dialect parity comparator (negative controls)', () => {
     expect(KNOWN_DIFFERENCES.some((k) => k.match(valueDrift))).toBe(false);
   });
 
-  it('does NOT mask a fifth, un-named themes index (finding 2)', () => {
-    // The `themes.indexes` entry names exactly four indexes. A fifth pg-only
-    // index must NOT be matched by it.
-    const fifthDrift: Drift = {
-      key: 'themes.index.21:idx_themes_created_at|64:10:created_at|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default',
-      line: '[SCHEMA DRIFT] themes.index.21:idx_themes_created_at|64:10:created_at|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default: pg=present sqlite=<missing>',
-    };
-    const themesEntry = KNOWN_DIFFERENCES.find(
-      (k) => k.id === 'themes.indexes'
-    )!;
-    expect(themesEntry.match(fifthDrift)).toBe(false);
-
-    // And the comparator actually emits the extra drift for a synthetic themes
-    // pair that carries a fifth pg-only index, while still matching the four
-    // named ones.
-    const pg = pgTable(
-      'themes',
-      {
-        id: pgText('id').primaryKey(),
-        community_id: pgText('community_id'),
-        active: pgText('active'),
-        name: pgText('name'),
-        created_at: pgText('created_at'),
-      },
-      (t) => [
-        pgIndex('idx_themes_community_id').on(t.community_id),
-        pgIndex('idx_themes_active').on(t.active),
-        pgIndex('idx_themes_name').on(t.name),
-        pgIndex('idx_themes_community_active').on(t.community_id, t.active),
-        pgIndex('idx_themes_created_at').on(t.created_at),
-      ]
-    );
-    const lite = sqliteTable('themes', {
-      id: sqliteText('id').primaryKey(),
-      community_id: sqliteText('community_id'),
-      active: sqliteText('active'),
-      name: sqliteText('name'),
-      created_at: sqliteText('created_at'),
-    });
-    const drifts = comparePair(
-      'themes',
-      pgTableConfig(pg),
-      sqliteTableConfig(lite)
-    );
-    const fifth = drifts.find(
-      (d) =>
-        d.key ===
-        'themes.index.21:idx_themes_created_at|64:10:created_at|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default'
-    );
-    expect(fifth).toBeDefined();
-    expect(themesEntry.match(fifth!)).toBe(false);
-    // The four named indexes are still matched by the entry.
-    for (const key of THEMES_INDEX_KEYS) {
-      const d = drifts.find((x) => x.key === key);
-      expect(d).toBeDefined();
-      expect(themesEntry.match(d!)).toBe(true);
-    }
-  });
-
-  it('themes.indexes: the live accepted direction (pg=present sqlite=<missing>) still matches', () => {
-    // Control 1 — the entry must NOT go stale: for each of the four real keys a
-    // live drift ending in `pg=present sqlite=<missing>` must exist and be
-    // matched by the exception's OWN predicate (looked up by id, not copied).
-    const themesEntry = KNOWN_DIFFERENCES.find(
-      (k) => k.id === 'themes.indexes'
-    )!;
-    const drifts = collectRealDrifts();
-    for (const key of THEMES_INDEX_KEYS) {
-      const live = drifts.find(
-        (d) => d.key === key && /pg=present sqlite=<missing>$/.test(d.line)
-      );
-      expect(live).toBeDefined();
-      expect(themesEntry.match(live!)).toBe(true);
-    }
-  });
-
-  it('themes.indexes: the reversed gap (pg=<missing> sqlite=present) is NOT accepted', () => {
-    // Control 2 — an index MOVED from pg to sqlite keeps the same key with the
-    // values reversed. The entry must reject it, otherwise a disappeared pg
-    // index leaves the gate green.
-    const themesEntry = KNOWN_DIFFERENCES.find(
-      (k) => k.id === 'themes.indexes'
-    )!;
-    const reversed: Drift = {
-      key: 'themes.index.17:idx_themes_active|59:6:active|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default',
-      line: '[SCHEMA DRIFT] themes.index.17:idx_themes_active|59:6:active|11:asc=default|13:nulls=default|15:opclass=default|6:where=|13:using=default|12:only=default: pg=<missing> sqlite=present',
-    };
-    expect(themesEntry.match(reversed)).toBe(false);
-    // And no allowlist entry at all may claim the reversed gap.
-    expect(KNOWN_DIFFERENCES.some((k) => k.match(reversed))).toBe(false);
-  });
-
-  it('themes.indexes: every KNOWN_DIFFERENCES matcher pins the pg/sqlite VALUES (class sweep)', () => {
+  it('every KNOWN_DIFFERENCES matcher pins the pg/sqlite VALUES (class sweep)', () => {
     // Control 3 — the class sweep. Each entry must pin the pg/sqlite VALUES, not
     // merely the key, so a reversed or different-valued drift can never be
     // silently accepted. A key-only matcher is the defect this slice closes.
@@ -8105,8 +7978,8 @@ describe('schema dialect parity comparator (negative controls)', () => {
         x.startsWith('timestamp.default.sql-vs-app::')
       )
     ).toEqual([]);
-    // All 25 keys (21 timestamp + 4 themes) are live, so the gate reports 0.
-    expect(TIMESTAMP_DEFAULT_KEYS.size + THEMES_INDEX_KEYS.size).toBe(25);
+    // All 21 timestamp keys are live, so the gate reports 0.
+    expect(TIMESTAMP_DEFAULT_KEYS.size).toBe(21);
     expect(
       staleKnownDifferences([...collectRealDrifts(), ...registryDrifts()])
     ).toEqual([]);
@@ -8116,10 +7989,6 @@ describe('schema dialect parity comparator (negative controls)', () => {
     // Control 3: nothing drifts -> the entry is reported by id and every one of
     // its keys is named. Single-drift entries (no `keys`) are still id-only.
     const stale = staleKnownDifferences([]);
-    expect(stale).toContain('themes.indexes');
-    for (const key of THEMES_INDEX_KEYS) {
-      expect(stale).toContain(`themes.indexes::${key}`);
-    }
     expect(stale).toContain('files.created_at.default');
     // The 21 timestamp keys are each named too.
     for (const key of TIMESTAMP_DEFAULT_KEYS) {
@@ -10025,8 +9894,8 @@ describe('schema dialect parity structural SQL renderer (#192 round 12)', () => 
     expect(changedVerdicts).toBe(0);
     expect(splitViolations).toEqual([]);
     // And the comparator's set surfaces (unique/index/check) are unchanged:
-    // the live drift count stays 41 (asserted by the main gate).
-    expect(collectRealDrifts().length).toBe(41);
+    // the live drift count stays 37 (asserted by the main gate).
+    expect(collectRealDrifts().length).toBe(37);
   });
 
   it('B.2: the 9 real partial-index predicates render EXACTLY the pinned readable strings and compare EQUAL', () => {
@@ -10734,7 +10603,7 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
     // Round 16 changes NO live identity. Evidence, by walking the real schema:
     //   (a) every live CHECK still compares EQUAL across dialects (30);
     //   (b) every live partial-index predicate still compares EQUAL (9);
-    //   (c) the drift count stays 41;
+    //   (c) the drift count stays 37;
     //   (d) 0 `Name`, 0 `SQL.Aliased` and 0 `Placeholder` chunks in any CHECK /
     //       partial-index predicate / default. (d) goes further: 0 chunk of ANY
     //       kind other than a `SQL` / `StringChunk` / column — exactly the
@@ -10855,7 +10724,7 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
     }
     expect(checksSeen).toBe(30);
     expect(partialSeen).toBe(9);
-    expect(collectRealDrifts().length).toBe(41);
+    expect(collectRealDrifts().length).toBe(37);
     // (e) 0 NESTED SQL chunks live: the FLATTENING therefore moves no live
     // identity. (The canonicalisation's rule 3 — dropping an empty text node
     // that is not the first — DOES change 10 live identities; see (f).)
@@ -10875,7 +10744,7 @@ describe('schema dialect parity chunk-kind discrimination (#192 round 16)', () =
     // 0 live identities contain an empty text node at all (neither leading nor
     // inner/trailing). Under the Round-15 renderer 62 STARTED with an empty
     // text node and 10 had a trailing one; each empty node contributes nothing
-    // to the emitted SQL. No PIN changed and the drift count stays 41.
+    // to the emitted SQL. No PIN changed and the drift count stays 37.
     expect(liveIdentities.length).toBe(100);
     expect(liveIdentities.filter((id) => id.includes('t:0:')).length).toBe(0);
     // Not vacuous: the SAME walker sees each of the three discriminated kinds
@@ -11651,7 +11520,7 @@ describe('schema dialect parity round-17 blockers + non-blocking (#192)', () => 
 //   §5 The live non-table-DDL control NAMES every offender (module + export name
 //      + kind) and DEDUPLICATES by object identity (no double-counting).
 // The live schema has 0 subqueries and 0 pg enums, so the `u` / `g` rules change
-// NO live identity; every PIN and the 41-drift count are unchanged.
+// NO live identity; every PIN and the 37-drift count are unchanged.
 // ---------------------------------------------------------------------------
 describe('schema dialect parity round-18 subquery/enum/guard (#192)', () => {
   it('R18.1: a Subquery is a `u` node, not a `w` node, and the identity is SHORT', () => {
@@ -11858,7 +11727,7 @@ describe('schema dialect parity round-18 subquery/enum/guard (#192)', () => {
 //   §9  the coverage assertion checks the matched entry's declared keys.
 // The live schema has 0 subqueries / 0 pg enums / 0 wrappers / 0 bound Param
 // chunks / 0 bigint / 0 Date / 0 null chunks on any compared surface, so §1–§8
-// change NO live identity; every PIN and the 41-drift count are unchanged.
+// change NO live identity; every PIN and the 37-drift count are unchanged.
 // ---------------------------------------------------------------------------
 describe('schema dialect parity round-19 dispatch-mirror + fail-closed (#192)', () => {
   it('R19.2: type-tagged primitives differ; `null` ≠ `undefined`', () => {
@@ -14745,8 +14614,9 @@ describe('schema dialect parity round-25 duplicate constraint and index names (#
     expect(offenders).toEqual([]);
     // No `src/**` edit: a second index named like a real one is appended to
     // the live pg table's extra-config builder and removed again in `finally`
-    // — the in-place technique of R25.2 / R25.5. `themes` carries the four
-    // pinned `themes.indexes` lines, so the REJECTION is visible too.
+    // — the in-place technique of R25.2 / R25.5. `themes` has index parity
+    // (#192 S24), so the spliced duplicate is visible ONLY through the NAMED
+    // render failure below.
     const pair = realPairs().get('themes')!;
     const SYMBOL = (PgTable as any).Symbol.ExtraConfigBuilder;
     const original = (pair.pg as any)[SYMBOL];
@@ -14767,7 +14637,7 @@ describe('schema dialect parity round-25 duplicate constraint and index names (#
     const rest = (lines: string[]): string[] =>
       lines.filter((line) => !line.startsWith('[SCHEMA DRIFT] themes.index.'));
     const before = collectRealDrifts().map((d) => d.line);
-    expect(pinned(before)).toHaveLength(4);
+    expect(pinned(before)).toEqual([]);
     try {
       (pair.pg as any)[SYMBOL] = spliced;
       // (1) NAMED, under the exact string R19.7 fails with.
@@ -14783,8 +14653,8 @@ describe('schema dialect parity round-25 duplicate constraint and index names (#
       expect(printed()).toEqual([
         'themes.indexes:duplicate-index-name:idx_themes_active',
       ]);
-      // (2) REJECTED: `themes` contributes no identity-Set drift, so its four
-      // pinned index lines shrink (the count pin fails too) …
+      // (2) REJECTED: the duplicate name contributes no identity-Set drift (the
+      // index Set collapses it), so `themes` still emits no index line …
       expect(pinned(after)).toEqual([]);
       // … while every other drift line is byte-identical.
       expect(rest(after)).toEqual(rest(before));
@@ -15443,7 +15313,7 @@ describe('schema dialect parity round-25 case-variant duplicate names on SQLite 
     expect(offenders).toEqual([]);
     expect(liveDuplicateTableNameOffenders()).toEqual([]);
     expect(liveDuplicateIndexNameOffenders()).toEqual([]);
-    expect(collectRealDrifts().length).toBe(41);
+    expect(collectRealDrifts().length).toBe(37);
     expect(renderFailures).toEqual([]);
     // The membership pins build on the same guard: a sqlite case variant
     // makes BOTH throw, naming the spellings and the dialect.
@@ -15740,7 +15610,7 @@ describe('schema dialect parity round-25 equal DDL texts with different meanings
     renderFailures.length = 0;
   });
 
-  it('R25.11: LIVE — no live column carries a non-finite default (41 drift lines, 0 named failures); one spliced into the live `themes` pair is fatal through R19.7', () => {
+  it('R25.11: LIVE — no live column carries a non-finite default (37 drift lines, 0 named failures); one spliced into the live `themes` pair is fatal through R19.7', () => {
     // No `src/**` edit: the two LIVE `center_lat` columns of `themes` (pg
     // `numeric(10,6)`, sqlite `real`) are given a `NaN` default in place and
     // restored in `finally` — the in-place technique of R25.2.
@@ -15754,10 +15624,10 @@ describe('schema dialect parity round-25 equal DDL texts with different meanings
     expect(pgCol).toBeDefined();
     expect(liteCol).toBeDefined();
     const saved = [pgCol.default, liteCol.default];
-    // The live run: 41 schema drift lines, nothing failed to render.
+    // The live run: 37 schema drift lines, nothing failed to render.
     renderFailures.length = 0;
     const before = collectRealDrifts().map((d) => d.line);
-    expect(before).toHaveLength(41);
+    expect(before).toHaveLength(37);
     expect(renderFailures).toEqual([]);
     try {
       pgCol.default = NaN;
@@ -16515,7 +16385,7 @@ describe('schema dialect parity round-25 number literal defaults beyond the pg n
     renderFailures.length = 0;
   });
 
-  it('R25.12: LIVE — exactly the six `themes` coordinate columns declare a scale (numeric(10, 6)); 41 drift lines, 0 named failures; `1.23456789` spliced into the live pair is fatal through R19.7', () => {
+  it('R25.12: LIVE — exactly the six `themes` coordinate columns declare a scale (numeric(10, 6)); 37 drift lines, 0 named failures; `1.23456789` spliced into the live pair is fatal through R19.7', () => {
     // (1) WHICH live pg columns declare a scale: the six columns of the
     // `themes.coordinates.typeSig` entry, and no other.
     const scaled: string[] = [];
@@ -16544,10 +16414,10 @@ describe('schema dialect parity round-25 number literal defaults beyond the pg n
       undefined,
       undefined,
     ]);
-    // (2) The live run: 41 schema drift lines, nothing failed to render.
+    // (2) The live run: 37 schema drift lines, nothing failed to render.
     renderFailures.length = 0;
     const before = collectRealDrifts().map((d) => d.line);
-    expect(before).toHaveLength(41);
+    expect(before).toHaveLength(37);
     expect(renderFailures).toEqual([]);
     // (3) No `src/**` edit: the two LIVE `center_lat` columns of `themes` (pg
     // `numeric(10,6)`, sqlite `real`) are given a `1.23456789` default in
@@ -17165,10 +17035,10 @@ describe('schema dialect parity round-25 non-integer number literal defaults on 
     renderFailures.length = 0;
   });
 
-  it('R25.13: LIVE — 41 drift lines, 0 named failures; `1.5` spliced into the live integer pair (`stories.community_id`) is fatal through R19.7', () => {
+  it('R25.13: LIVE — 37 drift lines, 0 named failures; `1.5` spliced into the live integer pair (`stories.community_id`) is fatal through R19.7', () => {
     renderFailures.length = 0;
     const before = collectRealDrifts().map((d) => d.line);
-    expect(before).toHaveLength(41);
+    expect(before).toHaveLength(37);
     expect(renderFailures).toEqual([]);
     // No `src/**` edit: the two LIVE `community_id` columns of `stories`
     // (pg `integer`, sqlite `integer`) are given a `1.5` default in place
@@ -17437,10 +17307,10 @@ describe('schema dialect parity round-26 defaults (#192)', () => {
     expect(liteCol).toBeDefined();
     const saved = [pgCol.default, liteCol.default];
     expect(saved).toEqual([undefined, undefined]);
-    // The live run: 41 schema drift lines, nothing failed to render.
+    // The live run: 37 schema drift lines, nothing failed to render.
     renderFailures.length = 0;
     const before = collectRealDrifts().map((d) => d.line);
-    expect(before).toHaveLength(41);
+    expect(before).toHaveLength(37);
     expect(renderFailures).toEqual([]);
     const prefix = 'users.last_login_at';
     const beforeColumn = before.filter((line) => line.includes(` ${prefix}.`));
@@ -18232,7 +18102,7 @@ describe('schema dialect parity round-26 defaults (#192)', () => {
     renderFailures.length = 0;
   });
 
-  it("R26.2: LIVE — the 19 sqlite rowid aliases carry no real default (41 drift lines, 0 named failures); sol's `.default(7)` on the live `community_map_configs` pair is fatal through R19.7", () => {
+  it("R26.2: LIVE — the 19 sqlite rowid aliases carry no real default (37 drift lines, 0 named failures); sol's `.default(7)` on the live `community_map_configs` pair is fatal through R19.7", () => {
     // (1) WHICH live sqlite columns are rowid aliases: the four keys of D3
     // (no autoIncrement) and the fifteen `id` keys of D5 — and no other.
     const plain: string[] = [];
@@ -18272,10 +18142,10 @@ describe('schema dialect parity round-26 defaults (#192)', () => {
       'users.id',
     ]);
     expect(withDefault).toEqual([]);
-    // (2) The live run: 41 schema drift lines, nothing failed to render.
+    // (2) The live run: 37 schema drift lines, nothing failed to render.
     renderFailures.length = 0;
     const before = collectRealDrifts().map((d) => d.line);
-    expect(before).toHaveLength(41);
+    expect(before).toHaveLength(37);
     expect(renderFailures).toEqual([]);
     // (3) No `src/**` edit: the two LIVE `community_id` declarations of
     // `community_map_configs` (pg `integer` primary key, sqlite `integer`
@@ -18700,7 +18570,7 @@ describe('schema dialect parity round-26 defaults (#192)', () => {
     renderFailures.length = 0;
   });
 
-  it("R26.3: LIVE — no live pg integer-type or scaled column has a SQL default (41 drift lines, 0 named failures); sol's `.default(sql`(1.5)`)` on the live `stories.community_id` pair is fatal through R19.7", () => {
+  it("R26.3: LIVE — no live pg integer-type or scaled column has a SQL default (37 drift lines, 0 named failures); sol's `.default(sql`(1.5)`)` on the live `stories.community_id` pair is fatal through R19.7", () => {
     // (1) WHICH live pg columns the SQL-template guards protect, and that
     // none of them carries a SQL default.
     const guarded: string[] = [];
@@ -18718,10 +18588,10 @@ describe('schema dialect parity round-26 defaults (#192)', () => {
     expect(
       guarded.filter((key) => THEMES_COORDINATE_COLUMNS.has(`${key}.typeSig`))
     ).toHaveLength(THEMES_COORDINATE_COLUMNS.size);
-    // (2) The live run: 41 schema drift lines, nothing failed to render.
+    // (2) The live run: 37 schema drift lines, nothing failed to render.
     renderFailures.length = 0;
     const before = collectRealDrifts().map((d) => d.line);
-    expect(before).toHaveLength(41);
+    expect(before).toHaveLength(37);
     expect(renderFailures).toEqual([]);
     // (3) No `src/**` edit: the two LIVE `community_id` columns of `stories`
     // (pg `integer`, sqlite `integer`, neither a primary key) are given
@@ -19366,11 +19236,11 @@ describe('schema dialect parity round-26 SQLite index names as drizzle-kit emits
     // The three live SQLite names the census now FOLDS — `users_email_
     // community_unique`, `communities_slug_unique`, `sessions_token_hash_
     // unique` — are the one unique constraint and the two column `.unique()`
-    // there; none has a case variant among the other 69.
+    // there; none has a case variant among the other 73.
     expect(walked).toEqual({
       pg: { index: 59, columnUnique: 2, uniqueIndex: 10, uniqueConstraint: 5 },
       sqlite: {
-        index: 55,
+        index: 59,
         columnUnique: 2,
         uniqueIndex: 14,
         uniqueConstraint: 1,
@@ -19381,7 +19251,7 @@ describe('schema dialect parity round-26 SQLite index names as drizzle-kit emits
     expect(liveForeignTargetOffenders()).toEqual([]);
     expect(liveAppGeneratorBehaviourOffenders()).toEqual([]);
     expect(liveNullsOrderingOffenders()).toHaveLength(32);
-    expect(collectRealDrifts()).toHaveLength(41);
+    expect(collectRealDrifts()).toHaveLength(37);
     expect(renderFailures).toEqual([]);
     // IN PLACE (no `src/**` edit; everything restored in `finally`; the
     // technique of R25.9): the two reviewers' counterexamples, on LIVE
@@ -19770,14 +19640,14 @@ describe('schema dialect parity round-26 SQLite index names as drizzle-kit emits
     ]);
   });
 
-  it('R26.7: the control above left two failures in the shared array — this LIVE control still starts from an EMPTY one: 41 drift lines, 0 named failures, every live census list clean', () => {
+  it('R26.7: the control above left two failures in the shared array — this LIVE control still starts from an EMPTY one: 37 drift lines, 0 named failures, every live census list clean', () => {
     // (1) On entry the array is EMPTY — the `beforeEach` emptied it. Without
     // that hook these are the two failures of the previous control, on an
     // unchanged schema (sol, Round 25).
     expect(renderFailures).toEqual([]);
     // (2) The live assertions. There is NO clear of the array anywhere below:
     // nothing in this control repairs what the hook failed to do.
-    expect(collectRealDrifts()).toHaveLength(41);
+    expect(collectRealDrifts()).toHaveLength(37);
     expect(renderFailures).toEqual([]);
     expect(printed()).toEqual([]);
     expect(liveDuplicateTableNameOffenders()).toEqual([]);
@@ -20052,7 +19922,7 @@ describe('schema dialect parity round-26 PostgreSQL identifier limit (#192)', ()
     ).toEqual([]);
   });
 
-  it('R26.8: LIVE — no live name is longer than 63 bytes and none collides after truncation; 41 drift lines, 0 named failures, every census list empty', () => {
+  it('R26.8: LIVE — no live name is longer than 63 bytes and none collides after truncation; 37 drift lines, 0 named failures, every census list empty', () => {
     const bytes = (s: string): number => new TextEncoder().encode(s).length;
     const longNames: string[] = [];
     const memberOffenders: string[] = [];
@@ -20098,7 +19968,7 @@ describe('schema dialect parity round-26 PostgreSQL identifier limit (#192)', ()
     expect(columnOffenders).toEqual([]);
     expect(liveDuplicateTableNameOffenders()).toEqual([]);
     expect(liveDuplicateIndexNameOffenders()).toEqual([]);
-    expect(collectRealDrifts()).toHaveLength(41);
+    expect(collectRealDrifts()).toHaveLength(37);
     expect(renderFailures).toEqual([]);
   });
 });

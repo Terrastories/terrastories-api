@@ -2490,13 +2490,19 @@ function sqliteCheckConstraintNames(createSql: string): string[] {
 }
 
 /**
- * Compare a migrated SQLite database against meta/0006_snapshot.json — the
+ * Compare a migrated SQLite database against meta/0021_snapshot.json — the
  * structure `drizzle-kit generate` derived from the Drizzle schema — so the
  * hand-written table rebuilds in 0005 cannot drift from the schema (a dropped
  * column, default, CHECK expression, index, inline UNIQUE, or FK in the SQL
- * would fail this gate). 0006 (ms timestamps) is data-only: its snapshot is
- * content-identical to 0005's because SQLite snapshots do not record the
- * Drizzle timestamp mode.
+ * would fail this gate). The rebuilt-tables comparison deliberately stays
+ * on 0021: 0022's snapshot serializes users columns in schema order (email
+ * second) while applied databases have email last from the 0021 rebuild, so
+ * reading column order from 0022 would fail every applied database even
+ * though the snapshot contents are otherwise identical. The themes indexes
+ * added by 0022 are asserted against 0022_snapshot.json explicitly below:
+ * themes is not a rebuilt table (its 0000 CREATE leaves the FK unnamed,
+ * which the FK-name check in this gate cannot match), so it stays out of
+ * rebuiltTables.
  *
  * PRAGMA foreign_key_list is name-blind (SQLite keeps CONSTRAINT names only in
  * the sqlite_master SQL text), so foreign keys are compared structurally and
@@ -2723,6 +2729,62 @@ function verifySqliteSnapshotDrift(
       );
     }
   }
+
+  // 0022 (#192): the four themes indexes must exist on the applied database
+  // with the PostgreSQL-parity names, columns and non-uniqueness, and the
+  // 0022 snapshot must declare the same set. Asserting the explicit names
+  // (not only snapshot-vs-applied agreement) means an empty 0022 fails here
+  // instead of passing with both sides empty.
+  const expectedThemesIndexes = [
+    { name: 'idx_themes_community_id', columns: ['community_id'] },
+    { name: 'idx_themes_active', columns: ['active'] },
+    { name: 'idx_themes_name', columns: ['name'] },
+    {
+      name: 'idx_themes_community_active',
+      columns: ['community_id', 'active'],
+    },
+  ];
+  const themesSnapshot = JSON.parse(
+    readFileSync(
+      path.join(sqliteMigrations, 'meta', '0022_snapshot.json'),
+      'utf8'
+    )
+  ) as Snapshot;
+  const snapshotThemes = themesSnapshot.tables.themes;
+  assert.ok(snapshotThemes, `${label}: 0022 snapshot must describe themes`);
+  assert.deepEqual(
+    Object.values(snapshotThemes.indexes ?? {})
+      .map((index) => ({
+        name: index.name,
+        columns: index.columns,
+        isUnique: index.isUnique,
+      }))
+      .sort((left, right) => left.name.localeCompare(right.name)),
+    expectedThemesIndexes
+      .map((index) => ({ ...index, isUnique: false }))
+      .sort((left, right) => left.name.localeCompare(right.name)),
+    `${label}: themes indexes in the 0022 snapshot must match the expected set`
+  );
+  const appliedThemesIndexes = (
+    sqlite.prepare('PRAGMA index_list(themes)').all() as any[]
+  )
+    .filter((row) => row.origin === 'c')
+    .map((row) => ({
+      name: String(row.name),
+      isUnique: Number(row.unique) === 1,
+      columns: (sqlite.prepare(`PRAGMA index_info(${row.name})`).all() as any[])
+        .slice()
+        .sort((left, right) => left.seqno - right.seqno)
+        .map((indexColumn) => String(indexColumn.name)),
+    }))
+    .sort((left, right) => left.name.localeCompare(right.name));
+  assert.deepEqual(
+    appliedThemesIndexes,
+    expectedThemesIndexes
+      .map((index) => ({ ...index, isUnique: false }))
+      .sort((left, right) => left.name.localeCompare(right.name)),
+    `${label}: themes indexes on the applied database must match the expected set`
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -2912,6 +2974,7 @@ async function verifySqliteCrossCommunityGuard(): Promise<void> {
       '0019_erasure_lifecycle_guard.sql',
       '0020_map_config_mapbox_protomaps.sql',
       '0021_users_email_nullable.sql',
+      '0022_themes_indexes.sql',
     ]) {
       const nextStatements = splitStatements(
         await readFile(path.join(sqliteMigrations, file), 'utf8')

@@ -1,14 +1,12 @@
 /**
  * Real-D1 evidence for large `near` pages on the public places list (#145 S8).
  *
- * The page reload after the in-memory distance filter must stay within
- * D1's 100 bound-parameter limit per statement: a full `limit=100` page
- * plus the readable-place gate (and, when present, the bbox/near spatial
- * clauses) exceeds 100 parameters in a single `IN` list. SQLite and
- * PostgreSQL have no such limit, so only a real D1 database under workerd
- * reproduces the failure. The reload therefore loads the page ids in
- * chunks with only the readable-place gate — the ids have already passed
- * the spatial filter.
+ * Distance filtering, ordering and paging happen in SQL (#192 S22), so the
+ * page query binds only the origin, the radius threshold and the readable
+ * place gate: a full `limit=100` page stays far below D1's 100
+ * bound-parameter limit per statement. This test keeps the largest near page
+ * honest on a real D1 database under workerd, where the parameter limit and
+ * D1's SQLite math functions are the real runtime's.
  */
 import { expect, it } from 'vitest';
 import { drizzle } from 'drizzle-orm/d1';

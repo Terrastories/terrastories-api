@@ -9,7 +9,7 @@
 // NOTE: Many 'any' types in this file are unavoidable due to Drizzle ORM's
 // complex typing with multi-database compatibility.
 
-import { eq, and, asc, desc, sql, count, type SQL } from 'drizzle-orm';
+import { eq, and, asc, desc, sql, count, lte, type SQL } from 'drizzle-orm';
 import {
   type Place,
   type NewPlace,
@@ -19,6 +19,8 @@ import { storyAudienceCondition } from './story.repository.js';
 import type { TransitionalStoryReadAccess } from '../shared/authorization/sovereignty-policy.js';
 import {
   dialectOf,
+  haversineRadiusThreshold,
+  haversineTerm,
   tablesFor,
   textOrder,
   type Dialect,
@@ -428,40 +430,34 @@ export class PlaceRepository {
       whereConditions.push(eq(placesTable.isRestricted, false));
     }
 
-    const candidates = await (this.db as any)
+    // Exact radius filtering, distance ordering and paging in SQL (#192
+    // S22): the bbox above only prefilters, and the Haversine term is
+    // monotonic in distance, so ordering by it is ordering by distance with
+    // the id tie-break kept for equal distances.
+    const distanceTerm = haversineTerm(
+      placesTable.latitude,
+      placesTable.longitude,
+      latitude,
+      longitude
+    );
+    const whereCondition = and(
+      ...whereConditions,
+      lte(distanceTerm, haversineRadiusThreshold(radiusKm * 1000))
+    )!;
+
+    const [totalRow] = await (this.db as any)
+      .select({ count: count() })
+      .from(placesTable)
+      .where(whereCondition);
+    const total = Number(totalRow?.count ?? 0);
+
+    const paginatedPlaces: Place[] = await (this.db as any)
       .select()
       .from(placesTable)
-      .where(and(...whereConditions));
-
-    const nearbyPlaces = candidates
-      .filter(
-        (
-          place: Place
-        ): place is Place & { latitude: number; longitude: number } =>
-          place.latitude !== null && place.longitude !== null
-      )
-      .map((place: Place & { latitude: number; longitude: number }) => ({
-        place,
-        distance: this.calculateHaversineDistance(
-          latitude,
-          longitude,
-          place.latitude,
-          place.longitude
-        ),
-      }))
-      .filter(({ distance }: { distance: number }) => distance <= radiusKm)
-      // Distance, then id, so equal distances page deterministically.
-      .sort(
-        (
-          a: { distance: number; place: Place },
-          b: { distance: number; place: Place }
-        ) => a.distance - b.distance || a.place.id - b.place.id
-      );
-
-    const total = nearbyPlaces.length;
-    const paginatedPlaces = nearbyPlaces
-      .slice(offset, offset + limit)
-      .map(({ place }: { place: Place }) => place);
+      .where(whereCondition)
+      .orderBy(distanceTerm, asc(placesTable.id))
+      .limit(limit)
+      .offset(offset);
 
     return {
       data: paginatedPlaces,
@@ -646,34 +642,6 @@ export class PlaceRepository {
           eq(this.tables.storyPlaces.placeId, placeId)
         )
       );
-  }
-
-  private calculateHaversineDistance(
-    lat1: number,
-    lon1: number,
-    lat2: number,
-    lon2: number
-  ): number {
-    const R = 6371; // Earth's radius in kilometers
-    const dLat = this.toRadians(lat2 - lat1);
-    const dLon = this.toRadians(lon2 - lon1);
-
-    const a =
-      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-      Math.cos(this.toRadians(lat1)) *
-        Math.cos(this.toRadians(lat2)) *
-        Math.sin(dLon / 2) *
-        Math.sin(dLon / 2);
-
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    return R * c;
-  }
-
-  /**
-   * Convert degrees to radians
-   */
-  private toRadians(degrees: number): number {
-    return degrees * (Math.PI / 180);
   }
 
   /**

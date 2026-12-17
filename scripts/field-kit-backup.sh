@@ -5,6 +5,10 @@
 # POSIX sh: runs under BusyBox ash in the field-kit container (no bash, no GNU
 # cp --parents). Any failed copy fails the whole backup (set -e, no find -exec
 # predicates), so an archive is never reported complete when it is not.
+# Every run also writes backup-status.json next to the backups (atomic
+# temp + rename, on success and on failure): finished_at, exit code,
+# backend and the manifest/archive sha256 only. It never carries row
+# contents, a URL or a secret; scripts/ops/check-backup-freshness.ts reads it.
 # =============================================================================
 
 set -eu
@@ -17,6 +21,8 @@ umask 077
 # Paths default to the field-kit container mounts; the restore drills
 # (tests/drills) override them to run the real procedure against a temp tree.
 BACKUP_DIR="${BACKUP_DIR:-/backups}"
+# Run status written next to the backups on every run (see write_backup_status).
+BACKUP_STATUS_FILE="${BACKUP_STATUS_FILE:-$BACKUP_DIR/backup-status.json}"
 DATA_DIR="${DATA_DIR:-/data}"
 UPLOADS_DIR="${UPLOADS_DIR:-/uploads}"
 TILES_DIR="${TILES_DIR:-/tiles}"
@@ -25,8 +31,6 @@ COMPRESSION="${BACKUP_COMPRESSION:-true}"
 # Online-backup helper (node + better-sqlite3 in the app image); the sqlite3
 # CLI is used when the helper is not configured.
 SQLITE_BACKUP_HELPER="${SQLITE_BACKUP_HELPER:-}"
-
-mkdir -p "$BACKUP_DIR"
 
 BACKUP_DATE=$(date +"%Y%m%d_%H%M%S")
 BACKUP_NAME="fieldkit_backup_${BACKUP_DATE}"
@@ -37,7 +41,70 @@ WORK_PATH="$BACKUP_DIR/.partial-$BACKUP_NAME"
 LIST_FILE="$BACKUP_DIR/.${BACKUP_NAME}.list"
 KEYS_FILE="$BACKUP_DIR/.${BACKUP_NAME}.keys"
 PARTIAL_ARCHIVE="$BACKUP_DIR/.partial-${BACKUP_NAME}.tar.gz"
-trap 'rm -f "$LIST_FILE" "$KEYS_FILE" "$PARTIAL_ARCHIVE"; [ -d "$WORK_PATH" ] && rm -rf "$WORK_PATH"' EXIT
+
+# Status hashes, filled in as the run produces the manifest and archive.
+STATUS_MANIFEST_SHA=""
+STATUS_ARCHIVE_SHA=""
+
+sha256_of() {
+    sha256sum "$1" | cut -d ' ' -f 1
+}
+
+# A JSON string for a value that may be absent (null).
+json_optional_string() {
+    if [ -n "$1" ]; then
+        printf '"%s"' "$1"
+    else
+        printf 'null'
+    fi
+}
+
+# Write this run's status next to the backups: finished_at, exit code,
+# backend and the manifest/archive hashes only. Never row contents, a
+# connection string, a URL or a secret. The file is written under a
+# temporary name in the same directory and renamed, so a reader never sees
+# a half-written file; the EXIT trap calls this on success and on failure.
+write_backup_status() {
+    status_exit="$1"
+    status_tmp="$BACKUP_STATUS_FILE.tmp.$$"
+    if mkdir -p "$(dirname "$BACKUP_STATUS_FILE")" 2>/dev/null; then
+        if {
+            printf '{\n'
+            printf '  "schema_version": 1,\n'
+            printf '  "backend": "field-kit",\n'
+            printf '  "finished_at": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            printf '  "exit_code": %s,\n' "$status_exit"
+            printf '  "manifest_sha256": %s,\n' "$(json_optional_string "$STATUS_MANIFEST_SHA")"
+            printf '  "archive_sha256": %s\n' "$(json_optional_string "$STATUS_ARCHIVE_SHA")"
+            printf '}\n'
+        } > "$status_tmp"; then
+            if ! mv -f "$status_tmp" "$BACKUP_STATUS_FILE"; then
+                echo "WARNING: could not publish backup status to $BACKUP_STATUS_FILE" >&2
+            fi
+        fi
+    else
+        echo "WARNING: could not create the directory for $BACKUP_STATUS_FILE" >&2
+    fi
+    rm -f "$status_tmp" 2>/dev/null || true
+}
+
+# Cleanup and status on every exit, success or failure (set -e included).
+on_exit() {
+    status_code=$?
+    rm -f "$LIST_FILE" "$KEYS_FILE" "$PARTIAL_ARCHIVE" 2>/dev/null || true
+    if [ -d "$WORK_PATH" ]; then rm -rf "$WORK_PATH"; fi
+    write_backup_status "$status_code" || true
+}
+# A run killed by a signal must be recorded as a failure: without these
+# traps sh skips or misreports the EXIT status for an interrupted run.
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
+trap on_exit EXIT
+
+# Created after the EXIT trap is installed, so even this failure is recorded
+# (when BACKUP_STATUS_FILE points somewhere writable).
+mkdir -p "$BACKUP_DIR"
 
 echo "Starting field kit backup..."
 echo "Data directory: $DATA_DIR"
@@ -102,6 +169,7 @@ if [ -d "$UPLOADS_DIR" ]; then
         cp -p "$f" "$WORK_PATH$f"
     done < "$LIST_FILE"
     cp "$LIST_FILE" "$WORK_PATH/uploads_manifest.txt"
+    STATUS_MANIFEST_SHA=$(sha256_of "$WORK_PATH/uploads_manifest.txt")
     # Every manifest entry must exist in the backup.
     while IFS= read -r f; do
         [ -f "$WORK_PATH$f" ] || { echo "ERROR: missing in backup: $f" >&2; exit 1; }
@@ -162,6 +230,7 @@ if [ "$COMPRESSION" = "true" ]; then
     tar -czf "$PARTIAL_ARCHIVE" "$BACKUP_NAME"
     chmod 600 "$PARTIAL_ARCHIVE"
     mv "$PARTIAL_ARCHIVE" "${BACKUP_NAME}.tar.gz"
+    STATUS_ARCHIVE_SHA=$(sha256_of "$BACKUP_DIR/${BACKUP_NAME}.tar.gz")
     rm -rf "$BACKUP_NAME"
     FINAL_SIZE=$(du -h "${BACKUP_NAME}.tar.gz" | cut -f1)
     echo "Compressed backup created: ${BACKUP_NAME}.tar.gz ($FINAL_SIZE)"

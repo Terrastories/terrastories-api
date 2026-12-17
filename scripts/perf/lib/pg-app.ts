@@ -208,7 +208,14 @@ export async function createPostgresAppHarness(
         if (closed) return;
         closed = true;
         try {
-          await pool.end();
+          // Bound the graceful drain: when close races an in-flight load
+          // (the SIGINT/SIGTERM path in `load.ts`), a graceful `end()` can
+          // pend indefinitely on connections still held by that work, which
+          // would block the DROP below forever. With a timeout, postgres.js
+          // destroys the connections and rejects queued queries instead, so
+          // cleanup always proceeds. On the normal path no queries are in
+          // flight and the drain completes long before the timeout.
+          await pool.end({ timeout: 5 });
           await admin`SELECT pg_terminate_backend(pid)
             FROM pg_stat_activity
             WHERE datname = ${databaseName} AND pid <> pg_backend_pid()`;

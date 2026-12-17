@@ -235,19 +235,63 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
   // Bound to the backend that actually ran; never a user-supplied label.
   const profile = profileForBackend(backend);
 
-  const harness: SqliteAppHarness | PostgresAppHarness =
-    backend === 'postgres'
-      ? await createPostgresAppHarness()
-      : await createSqliteAppHarness();
-  const ctx: HarnessContext = {
-    request: async (path, init) =>
-      harness.app.request(`http://test${path}`, init),
-    sessionCookie: `ts_session=${harness.token}`,
-    loginEmail: harness.user.email ?? 'bench@example.test',
-    derivedKey: harness.derivedKey,
+  let harness: SqliteAppHarness | PostgresAppHarness | undefined;
+  let cleanupPromise: Promise<void> | undefined;
+  // Run the harness cleanup at most once, whether the finally below or a
+  // signal handler gets there first (the PostgreSQL close drops its
+  // throwaway `perf_load_*` database; a second close must be a no-op).
+  const closeHarness = (): Promise<void> => {
+    if (!harness) return Promise.resolve();
+    cleanupPromise ??= harness.close();
+    return cleanupPromise;
   };
+  // Interrupt handling: a Ctrl-C/SIGTERM must not leave a PostgreSQL
+  // `perf_load_*` database behind (the default signal exit skips the
+  // finally cleanup entirely). The first signal records the conventional
+  // exit status (130 for SIGINT, 143 for SIGTERM), runs the same cleanup,
+  // then exits with that status; later signals are ignored so cleanup
+  // still runs exactly once. Registered BEFORE the harness is built: a
+  // signal during PostgreSQL setup (the database exists but the harness
+  // has not returned yet) is recorded and honoured as soon as creation
+  // finishes, and the creation failure path already drops the database.
+  let interruptExitCode: number | undefined;
+  const onSignal = (exitCode: number): void => {
+    if (interruptExitCode !== undefined) return;
+    interruptExitCode = exitCode;
+    if (!harness) return; // honoured right after creation, below
+    void closeHarness()
+      .catch(() => undefined)
+      .then(() => process.exit(exitCode));
+  };
+  const onSigint = (): void => onSignal(130);
+  const onSigterm = (): void => onSignal(143);
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
 
   try {
+    harness =
+      backend === 'postgres'
+        ? await createPostgresAppHarness()
+        : await createSqliteAppHarness();
+    if (interruptExitCode !== undefined) {
+      await closeHarness().catch(() => undefined);
+      process.exit(interruptExitCode);
+    }
+    const ctx: HarnessContext = {
+      // Once interrupted, no new requests are issued: the load loops stop
+      // at their next iteration instead of spinning on queries the closing
+      // pool rejects instantly (a pure-microtask spin that would starve
+      // timers and stall the drain in `closeHarness`). The throw lands in
+      // the catch below, which exits with the interrupted status.
+      request: async (path, init) => {
+        if (interruptExitCode !== undefined)
+          throw new Error('load interrupted');
+        return harness!.app.request(`http://test${path}`, init);
+      },
+      sessionCookie: `ts_session=${harness!.token}`,
+      loginEmail: harness!.user.email ?? 'bench@example.test',
+      derivedKey: harness!.derivedKey,
+    };
     // Warm-up: not measured, just primes the JIT, the pool and the database
     // pages. It DOES exercise the `story-write` route (so the first measured
     // write is not paying cold-start cost), but the stories it creates are
@@ -343,8 +387,21 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
       },
       breaches: listBreaches(results),
     };
+  } catch (error) {
+    // Interrupted while the harness was still being built (or a request
+    // failed because the signal handler closed it): cleanup has run (or,
+    // for a failed PostgreSQL creation, the harness itself dropped the
+    // database), so exit with the interrupted status instead of letting
+    // the database leak or a misleading report/error surface.
+    if (interruptExitCode !== undefined) {
+      await closeHarness().catch(() => undefined);
+      process.exit(interruptExitCode);
+    }
+    throw error;
   } finally {
-    await harness.close();
+    process.removeListener('SIGINT', onSigint);
+    process.removeListener('SIGTERM', onSigterm);
+    await closeHarness();
   }
 }
 

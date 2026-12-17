@@ -8,6 +8,9 @@
  * top-level keys, same scenarios in the same order) and no unexpected status.
  * It makes NO timing assertions.
  */
+import { spawn } from 'node:child_process';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { runLoad } from '../../../scripts/perf/load.js';
 import {
@@ -16,8 +19,12 @@ import {
 } from '../../../scripts/perf/lib/pg-app.js';
 import { SEEDED_STORY_COUNT } from '../../../scripts/perf/lib/dataset.js';
 import { scenarios } from '../../../scripts/perf/scenarios/v1.js';
+import { createPostgresClient } from '../../../src/db/index.js';
 
 const pgUrl = resolvePerfPostgresUrl();
+const here = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(here, '../../..');
+const cli = resolve(repoRoot, 'scripts/perf/load.ts');
 
 describe('perf load PostgreSQL smoke', () => {
   it('reads only a PostgreSQL QA_POSTGRES_URL', () => {
@@ -55,6 +62,16 @@ describe('perf load PostgreSQL smoke', () => {
         concurrency: 2,
         warmup: 0,
       });
+      // Non-zero warm-up: exercises `removeStoriesExcept()` (the warm-up
+      // writes are deleted before the measured phase), which a warmup of 0
+      // never reaches. The measured read set must still be exactly the
+      // seeded dataset, identical to the zero-warm-up run above.
+      const pgWarm = await runLoad({
+        backend: 'postgres',
+        iterations: 3,
+        concurrency: 2,
+        warmup: 5,
+      });
 
       expect(pg.profile).toBe('node-postgresql');
       expect(sqlite.profile).toBe('node-sqlite');
@@ -77,6 +94,159 @@ describe('perf load PostgreSQL smoke', () => {
       }
       // No PostgreSQL threshold row is enforced yet (owner decision, #144).
       expect(pg.breaches).toEqual([]);
+
+      // The warm-up really wrote (one `story-write` request per warm-up
+      // iteration), its stories were removed again, and every measured
+      // request still succeeded against exactly the seeded read set.
+      expect(pgWarm.warmup).toBe(5);
+      expect(pgWarm.warmupWrites).toBe(5);
+      expect(pgWarm.warmupWrites).toBeGreaterThan(0);
+      expect(pgWarm.measuredStoryIds).toEqual(pg.measuredStoryIds);
+      expect(pgWarm.measuredStoryIds.length).toBe(SEEDED_STORY_COUNT);
+      expect(pgWarm.seededStories).toBe(SEEDED_STORY_COUNT);
+      for (const summary of pgWarm.scenarios) {
+        expect(summary.count).toBe(3);
+        expect(summary.duration).not.toBeNull();
+        expect(summary.errorCount).toBe(0);
+        expect(summary.unexpectedErrorRate).toBe(0);
+      }
+      expect(pgWarm.breaches).toEqual([]);
+    },
+    180_000
+  );
+
+  it.skipIf(pgUrl === null)(
+    'drops its perf_load_* database and exits 130 on SIGINT',
+    async () => {
+      const admin = createPostgresClient(pgUrl!, {
+        max: 1,
+        onnotice: () => undefined,
+      });
+      const listPerfDatabases = async (): Promise<string[]> =>
+        (
+          await admin<{ datname: string }[]>`
+            SELECT datname FROM pg_database
+            WHERE datname LIKE 'perf_load_%'
+          `
+        ).map((row) => row.datname);
+      // Spawned with `--import tsx` (as in process-kill-recovery.test.ts) so
+      // the child process IS the load runner: the `tsx` CLI launcher forks a
+      // separate Node process and relays signals to it on a 30ms IPC budget,
+      // which can SIGKILL the runner before its cleanup/drop can complete.
+      const child = spawn(
+        process.execPath,
+        [
+          '--import',
+          'tsx',
+          cli,
+          '--backend',
+          'postgres',
+          // A huge iteration count keeps the measured phase running long
+          // enough for the signal to land mid-run (after setup), whatever
+          // the machine speed; it never completes.
+          '--iterations',
+          '100000',
+          '--concurrency',
+          '2',
+          '--warmup',
+          '0',
+        ],
+        { cwd: repoRoot, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let stderr = '';
+      let stdout = '';
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        stdout += chunk;
+      });
+      const exitPromise = new Promise<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+      }>((resolveExit, rejectExit) => {
+        child.once('exit', (code, signal) => resolveExit({ code, signal }));
+        child.once('error', rejectExit);
+      });
+      try {
+        const before = new Set(await listPerfDatabases());
+        // Wait until the child's throwaway database appears...
+        let databaseName: string | undefined;
+        const deadline = Date.now() + 120_000;
+        while (!databaseName && Date.now() < deadline) {
+          if (child.exitCode !== null) break;
+          const names = await listPerfDatabases();
+          databaseName = names.find((name) => !before.has(name));
+          if (!databaseName)
+            await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+        }
+        expect(
+          databaseName,
+          `child never created a perf_load_* database; stderr: ${stderr}`
+        ).toBeDefined();
+
+        // ...and until its setup has seeded the story dataset, so the
+        // SIGINT lands after setup rather than during database creation.
+        const target = new URL(pgUrl!);
+        target.pathname = `/${databaseName}`;
+        const probe = createPostgresClient(target.toString(), {
+          max: 1,
+          onnotice: () => undefined,
+        });
+        try {
+          let seeded = false;
+          const seedDeadline = Date.now() + 120_000;
+          while (!seeded && Date.now() < seedDeadline) {
+            if (child.exitCode !== null) break;
+            seeded = await probe<{ count: string }[]>`
+              SELECT count(*)::text AS count FROM stories
+            `
+              .then((rows) => Number(rows[0]?.count) >= SEEDED_STORY_COUNT)
+              .catch(() => false);
+            if (!seeded)
+              await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+          }
+          expect(
+            seeded,
+            `child database was never seeded; stderr: ${stderr}`
+          ).toBe(true);
+        } finally {
+          await probe.end({ timeout: 5 }).catch(() => undefined);
+        }
+
+        child.kill('SIGINT');
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const exit = await Promise.race([
+          exitPromise,
+          new Promise<never>((_resolve, rejectExit) => {
+            timer = setTimeout(
+              () =>
+                rejectExit(
+                  new Error(
+                    `child did not exit after SIGINT; stderr: ${stderr}`
+                  )
+                ),
+              60_000
+            );
+          }),
+        ]).finally(() => {
+          if (timer !== undefined) clearTimeout(timer);
+        });
+        expect(exit.signal).toBeNull();
+        expect(exit.code).toBe(130);
+        // The interrupted run's database is gone (cleanup ran before exit,
+        // so this holds immediately), and no report was emitted.
+        expect(await listPerfDatabases()).not.toContain(databaseName);
+        expect(stdout.trim()).toBe('');
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await exitPromise.catch(() => undefined);
+        }
+        await admin.end({ timeout: 5 }).catch(() => undefined);
+      }
     },
     180_000
   );

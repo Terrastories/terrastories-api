@@ -352,8 +352,9 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
     );
   }
 
-  // S2: name ordering must be collation-independent byte order on both
-  // backends, not the server locale's alphabetical order.
+  // S26: name ordering is case-insensitive (lower()) and collation-independent
+  // byte order on both backends, not the server locale's alphabetical order.
+  // Accented letters compare by code point after the ASCII letters.
   const orderingCommunity = await communities.create({
     name: 'Byte Order Community',
   });
@@ -365,7 +366,7 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
       longitude: 0,
     });
   }
-  const byteOrderAsc = await places.getByCommunity(orderingCommunity.id, {
+  const nameOrderAsc = await places.getByCommunity(orderingCommunity.id, {
     page: 1,
     limit: 20,
     includeRestricted: true,
@@ -373,10 +374,10 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
     sortOrder: 'asc',
   });
   assert.deepEqual(
-    byteOrderAsc.data.map((place) => place.name),
-    ['Banana', 'Zebra', 'apple', 'cherry', 'Álamo']
+    nameOrderAsc.data.map((place) => place.name),
+    ['apple', 'Banana', 'cherry', 'Zebra', 'Álamo']
   );
-  const byteOrderDesc = await places.getByCommunity(orderingCommunity.id, {
+  const nameOrderDesc = await places.getByCommunity(orderingCommunity.id, {
     page: 1,
     limit: 20,
     includeRestricted: true,
@@ -384,8 +385,8 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
     sortOrder: 'desc',
   });
   assert.deepEqual(
-    byteOrderDesc.data.map((place) => place.name),
-    ['Álamo', 'cherry', 'apple', 'Zebra', 'Banana']
+    nameOrderDesc.data.map((place) => place.name),
+    ['Álamo', 'Zebra', 'cherry', 'Banana', 'apple']
   );
 
   // Equal names must fall back to ascending id so pages stay deterministic.
@@ -511,8 +512,9 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
     tags: ['Water', 'Sacred'],
   });
 
-  // S2 (V2 read path): PublicContentRepository story ordering must be byte
-  // order on both backends, exercised through the real query, not the helper.
+  // S26 (V2 read path): PublicContentRepository story ordering must be
+  // case-insensitive byte order on both backends, exercised through the real
+  // query, not the helper. Accented letters follow the ASCII letters.
   const { PublicContentRepository } =
     await import('../src/repositories/public-content.repository.js');
   const { tablesFor: orderTablesFor } = await import('../src/db/dialect.js');
@@ -541,8 +543,8 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
   }
   const publicStories = new PublicContentRepository(database as any);
   for (const [sort, expected] of [
-    ['title_asc', ['Banana', 'Zebra', 'apple', 'cherry', 'Álamo']],
-    ['title_desc', ['Álamo', 'cherry', 'apple', 'Zebra', 'Banana']],
+    ['title_asc', ['apple', 'Banana', 'cherry', 'Zebra', 'Álamo']],
+    ['title_desc', ['Álamo', 'Zebra', 'cherry', 'Banana', 'apple']],
   ] as const) {
     const page = await publicStories.listStories(publicOrderSlug, {
       sort,
@@ -552,7 +554,7 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
     assert.deepEqual(
       page?.stories.map((story: any) => story.title),
       expected,
-      `public stories ${sort} must be byte order`
+      `public stories ${sort} must be case-insensitive byte order`
     );
   }
 
@@ -857,7 +859,8 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
   assert.equal(rereadTheme?.name, 'River Theme Renamed');
   assertValidDate(renamedTheme.updatedAt, 'themes.update updatedAt');
 
-  // Name ordering must be collation-independent byte order on both backends.
+  // Name ordering is case-insensitive, collation-independent byte order on
+  // both backends (S26).
   const themeOrderCommunity = await communities.create({
     name: 'Theme Byte Order Community',
   });
@@ -873,7 +876,7 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
   assert.equal(themesAsc.total, 3);
   assert.deepEqual(
     themesAsc.data.map((theme) => theme.name),
-    ['Banana', 'Zebra', 'apple']
+    ['apple', 'Banana', 'Zebra']
   );
   const themesDesc = await themes.findByCommunityId(themeOrderCommunity.id, {
     page: 1,
@@ -883,7 +886,7 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
   });
   assert.deepEqual(
     themesDesc.data.map((theme) => theme.name),
-    ['apple', 'Zebra', 'Banana']
+    ['Zebra', 'Banana', 'apple']
   );
 
   // Theme coordinates must be numbers on every return path, and zero must

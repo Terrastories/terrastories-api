@@ -169,6 +169,24 @@ export function containsInsensitive(
 }
 
 /**
+ * The column as a text value in collation-independent byte order (no
+ * direction). PostgreSQL is pinned to `COLLATE "C"`; SQLite's default BINARY
+ * collation already compares bytes.
+ *
+ * Use the same expression in the select list and the ORDER BY when the query
+ * is `SELECT DISTINCT`: PostgreSQL rejects an ORDER BY expression that does
+ * not appear in the select list.
+ */
+export function textValue<T = string>(
+  dialect: Dialect,
+  column: AnyColumn
+): SQL<T> {
+  return (
+    dialect === 'postgresql' ? sql`${column} COLLATE "C"` : sql`${column}`
+  ) as SQL<T>;
+}
+
+/**
  * Collation-independent text ordering: byte (code point) order on both
  * backends. PostgreSQL otherwise sorts by the server locale (glibc and musl
  * differ), while SQLite's default BINARY collation is byte order.
@@ -178,8 +196,7 @@ export function textOrder(
   column: AnyColumn,
   direction: 'asc' | 'desc' = 'asc'
 ): SQL {
-  const ordered =
-    dialect === 'postgresql' ? sql`${column} COLLATE "C"` : sql`${column}`;
+  const ordered = textValue(dialect, column);
   return direction === 'desc' ? sql`${ordered} DESC` : sql`${ordered} ASC`;
 }
 
@@ -190,6 +207,47 @@ export function orderWithTiebreak(
   direction: 'asc' | 'desc' = 'asc'
 ): SQL[] {
   return [primary, direction === 'desc' ? desc(idColumn) : asc(idColumn)];
+}
+
+/**
+ * Case-insensitive text ordering that is identical on SQLite/D1 and
+ * PostgreSQL, with explicit NULL placement and a final id tie-break (#192 S26).
+ *
+ * - `lower(column)` folds case before comparing. Folding is ASCII-reliable on
+ *   both backends; non-ASCII case follows each backend's `lower()` (SQLite
+ *   folds ASCII only, PostgreSQL uses the database locale), the same stated
+ *   limitation as {@link containsInsensitive}. Accents themselves are not
+ *   stripped: an accented letter compares by code point, so `é` sorts after
+ *   every ASCII letter at the same position.
+ * - PostgreSQL compares under `COLLATE "C"` so the server locale (glibc vs
+ *   musl) cannot change the order. SQLite's default BINARY collation already
+ *   compares bytes.
+ * - NULLs get an explicit rank instead of relying on the backend: SQLite
+ *   treats NULL as smallest (first ascending, last descending) while
+ *   PostgreSQL treats it as largest. The rank makes `nulls` authoritative in
+ *   both directions.
+ * - The raw column breaks `lower()` ties (for example `Apple` before `apple`)
+ *   and the id makes the order total, so equal names never swap between pages.
+ */
+export function orderText(
+  dialect: Dialect,
+  column: AnyColumn,
+  idColumn: AnyColumn,
+  direction: 'asc' | 'desc' = 'asc',
+  nulls: 'first' | 'last' = 'last'
+): SQL[] {
+  const collation = dialect === 'postgresql' ? sql` COLLATE "C"` : sql``;
+  const order = direction === 'desc' ? sql` DESC` : sql` ASC`;
+  const nullRank =
+    nulls === 'last'
+      ? sql`(${column} IS NULL) ASC`
+      : sql`(${column} IS NULL) DESC`;
+  return [
+    nullRank,
+    sql`lower(${column})${collation}${order}`,
+    sql`${column}${collation}${order}`,
+    direction === 'desc' ? desc(idColumn) : asc(idColumn),
+  ];
 }
 
 /** Mean Earth radius in meters, matching `SpatialUtils`' 6371 km. */

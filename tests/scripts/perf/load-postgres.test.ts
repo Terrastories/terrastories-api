@@ -129,6 +129,30 @@ describe('perf load PostgreSQL smoke', () => {
             WHERE datname LIKE 'perf_load_%'
           `
         ).map((row) => row.datname);
+      // Drop a database the child left behind. `WITH (FORCE)` (PostgreSQL
+      // 13+) terminates remaining backends itself; older servers get their
+      // backends terminated explicitly first.
+      const dropDatabase = async (name: string): Promise<void> => {
+        const identifier = `"${name.replaceAll('"', '""')}"`;
+        try {
+          await admin.unsafe(
+            `DROP DATABASE IF EXISTS ${identifier} WITH (FORCE)`
+          );
+          return;
+        } catch {
+          // `WITH (FORCE)` unsupported: fall back to terminating backends.
+        }
+        await admin`
+          SELECT pg_terminate_backend(pid)
+          FROM pg_stat_activity
+          WHERE datname = ${name} AND pid <> pg_backend_pid()
+        `;
+        await admin.unsafe(`DROP DATABASE IF EXISTS ${identifier}`);
+      };
+      // Snapshot BEFORE spawning: the child may create its database before
+      // the first admin query returns, and a database created after this
+      // point is then always recognised as the child's own.
+      const before = new Set(await listPerfDatabases());
       // Spawned with `--import tsx` (as in process-kill-recovery.test.ts) so
       // the child process IS the load runner: the `tsx` CLI launcher forks a
       // separate Node process and relays signals to it on a 30ms IPC budget,
@@ -171,7 +195,6 @@ describe('perf load PostgreSQL smoke', () => {
         child.once('error', rejectExit);
       });
       try {
-        const before = new Set(await listPerfDatabases());
         // Wait until the child's throwaway database appears...
         let databaseName: string | undefined;
         const deadline = Date.now() + 120_000;
@@ -244,6 +267,18 @@ describe('perf load PostgreSQL smoke', () => {
         if (child.exitCode === null && child.signalCode === null) {
           child.kill('SIGKILL');
           await exitPromise.catch(() => undefined);
+        }
+        // Drop anything the child left behind on a failure path: a
+        // SIGKILLed runner cannot run its own cleanup, and a leaked
+        // perf_load_* database would poison later runs.
+        for (const name of await listPerfDatabases()) {
+          if (before.has(name)) continue;
+          await dropDatabase(name).catch((error: unknown) => {
+            console.error(
+              `[perf-load] failed to drop leftover database ${name}`,
+              error
+            );
+          });
         }
         await admin.end({ timeout: 5 }).catch(() => undefined);
       }

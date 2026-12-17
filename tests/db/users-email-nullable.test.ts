@@ -3,7 +3,7 @@
  * rows, indexes, triggers or child-table references.
  */
 import {
-  cpSync,
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -18,16 +18,35 @@ import { describe, expect, it } from 'vitest';
 
 const full = 'src/db/migrations';
 
-function migrationsUpTo0019(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'mig-0019-'));
-  cpSync(full, dir, { recursive: true });
-  const journalPath = join(dir, 'meta', '_journal.json');
-  const journal = JSON.parse(readFileSync(journalPath, 'utf8')) as {
-    entries: Array<{ tag: string }>;
-  };
-  journal.entries = journal.entries.filter((e) => !e.tag.startsWith('0021_'));
-  writeFileSync(journalPath, JSON.stringify(journal));
-  mkdirSync(dir, { recursive: true });
+/**
+ * A migrations folder holding every entry before 0021. Cutting the journal
+ * at 0021 (rather than filtering that one entry out) matters: with 0022
+ * still present, the first migrate() would apply 0022 and record a newer
+ * journal position than 0021, so the second migrate() would then skip 0021
+ * entirely. Slicing also keeps this correct when later migrations arrive.
+ */
+function migrationsBefore0021(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'mig-before-0021-'));
+  mkdirSync(join(dir, 'meta'), { recursive: true });
+  const journal = JSON.parse(
+    readFileSync(join(full, 'meta', '_journal.json'), 'utf8')
+  ) as { entries: Array<{ tag: string }> };
+  const end = journal.entries.findIndex(
+    (e) => e.tag === '0021_users_email_nullable'
+  );
+  if (end < 0) {
+    throw new Error(
+      'Migration tag not found in _journal.json: 0021_users_email_nullable'
+    );
+  }
+  const entries = journal.entries.slice(0, end);
+  writeFileSync(
+    join(dir, 'meta', '_journal.json'),
+    JSON.stringify({ ...journal, entries }, null, 2)
+  );
+  for (const entry of entries) {
+    copyFileSync(join(full, `${entry.tag}.sql`), join(dir, `${entry.tag}.sql`));
+  }
   return dir;
 }
 
@@ -35,7 +54,7 @@ describe('0021_users_email_nullable', () => {
   it('keeps data, indexes and triggers and allows NULL emails', () => {
     const db = new Database(':memory:');
     db.pragma('foreign_keys = ON');
-    migrate(drizzle(db), { migrationsFolder: migrationsUpTo0019() });
+    migrate(drizzle(db), { migrationsFolder: migrationsBefore0021() });
     const now = Date.now();
     db.prepare(
       "INSERT INTO communities (id, name, slug, created_at, updated_at) VALUES (1, 'c', 'c', ?, ?)"

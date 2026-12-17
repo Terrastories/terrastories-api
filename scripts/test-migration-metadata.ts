@@ -27,7 +27,8 @@ async function assertSnapshotMetadata(
   snapshotPath: string,
   usersTableKey: string,
   communitiesTableKey: string,
-  mapConfigsTableKey: string
+  mapConfigsTableKey: string,
+  themesTableKey: string
 ): Promise<void> {
   const snapshot = JSON.parse(
     await readFile(path.join(rootDir, snapshotPath), 'utf8')
@@ -93,23 +94,43 @@ async function assertSnapshotMetadata(
       `${label} snapshot community_map_configs.${col} notNull mismatch`
     );
   }
+
+  const themesTable = snapshot.tables?.[themesTableKey];
+  assert.ok(themesTable, `${label} snapshot must contain ${themesTableKey}`);
+  const themesIndexNames = Object.values(themesTable.indexes ?? {})
+    .map((index) => index.name)
+    .filter((name): name is string => Boolean(name))
+    .sort();
+  for (const expected of [
+    'idx_themes_community_id',
+    'idx_themes_active',
+    'idx_themes_name',
+    'idx_themes_community_active',
+  ]) {
+    assert.ok(
+      themesIndexNames.includes(expected),
+      `${label} snapshot must declare themes index ${expected}`
+    );
+  }
 }
 
 async function main(): Promise<void> {
   console.log('🧭 Migration metadata regression gate');
   await assertSnapshotMetadata(
     'SQLite',
-    'src/db/migrations/meta/0021_snapshot.json',
+    'src/db/migrations/meta/0022_snapshot.json',
     'users',
     'communities',
-    'community_map_configs'
+    'community_map_configs',
+    'themes'
   );
   await assertSnapshotMetadata(
     'PostgreSQL',
     'src/db/migrations/postgres/meta/0021_snapshot.json',
     'public.users',
     'public.communities',
-    'public.community_map_configs'
+    'public.community_map_configs',
+    'public.themes'
   );
   console.log('✅ Migration metadata regression gate passed');
 }

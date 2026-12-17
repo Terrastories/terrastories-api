@@ -2,8 +2,9 @@
  * Places table schema with multi-database support
  *
  * Supports PostgreSQL and SQLite/D1-compatible deployments with the same
- * latitude/longitude storage contract. Spatial calculations are application-level
- * so neither backend requires a database spatial extension.
+ * latitude/longitude storage contract. Spatial calculations use portable SQL
+ * scalar math (radians/sin/cos), so neither backend requires a database
+ * spatial extension.
  *
  * Features:
  * - Multi-tenant data isolation via communityId
@@ -74,6 +75,12 @@ export const placesPg = pgTable(
   (table) => ({
     // Standard indexes for filtering
     communityIdx: index('places_community_id_idx').on(table.communityId),
+    // Bbox/near prefilter: community first, then the coordinate range (#192 S22)
+    communityCoordinatesIdx: index('places_community_coordinates_idx').on(
+      table.communityId,
+      table.latitude,
+      table.longitude
+    ),
     // Index for photo URL queries (for media management)
     photoUrlIdx: index('places_photo_url_idx').on(table.photoUrl),
     // Parent key for composite tenant FKs from stories/story_places (#186)
@@ -117,6 +124,12 @@ export const placesSqlite = sqliteTable(
   (table) => ({
     // Standard indexes for filtering
     communityIdx: sqliteIndex('places_community_id_idx').on(table.communityId),
+    // Bbox/near prefilter: community first, then the coordinate range (#192 S22)
+    communityCoordinatesIdx: sqliteIndex('places_community_coordinates_idx').on(
+      table.communityId,
+      table.latitude,
+      table.longitude
+    ),
     // Index for photo URL queries (for media management)
     photoUrlIdx: sqliteIndex('places_photo_url_idx').on(table.photoUrl),
     // Parent key for composite tenant FKs from stories/story_places (#186)

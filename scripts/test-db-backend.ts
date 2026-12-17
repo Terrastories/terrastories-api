@@ -2495,14 +2495,17 @@ function sqliteCheckConstraintNames(createSql: string): string[] {
  * hand-written table rebuilds in 0005 cannot drift from the schema (a dropped
  * column, default, CHECK expression, index, inline UNIQUE, or FK in the SQL
  * would fail this gate). The rebuilt-tables comparison deliberately stays
- * on 0021: 0022's snapshot serializes users columns in schema order (email
- * second) while applied databases have email last from the 0021 rebuild, so
- * reading column order from 0022 would fail every applied database even
- * though the snapshot contents are otherwise identical. The themes indexes
- * added by 0022 are asserted against 0022_snapshot.json explicitly below:
- * themes is not a rebuilt table (its 0000 CREATE leaves the FK unnamed,
- * which the FK-name check in this gate cannot match), so it stays out of
- * rebuiltTables.
+ * on 0021 for columns and constraints: 0022's snapshot serializes users
+ * columns in schema order (email second) while applied databases have email
+ * last from the 0021 rebuild, so reading column order from 0022 would fail
+ * every applied database even though the snapshot contents are otherwise
+ * identical. INDEXES are compared against the LATEST journal snapshot
+ * instead: they carry no column-order artifact, and an index added by a later
+ * migration (0022 themes, 0023 places coordinates) must be present exactly.
+ * The themes indexes are additionally asserted against 0022_snapshot.json
+ * explicitly below: themes is not a rebuilt table (its 0000 CREATE leaves the
+ * FK unnamed, which the FK-name check in this gate cannot match), so it stays
+ * out of rebuiltTables.
  *
  * PRAGMA foreign_key_list is name-blind (SQLite keeps CONSTRAINT names only in
  * the sqlite_master SQL text), so foreign keys are compared structurally and
@@ -2518,6 +2521,21 @@ function verifySqliteSnapshotDrift(
       'utf8'
     )
   ) as Snapshot;
+  const journal = JSON.parse(
+    readFileSync(path.join(sqliteMigrations, 'meta', '_journal.json'), 'utf8')
+  ) as { entries: Array<{ tag: string }> };
+  const latestTag = journal.entries[journal.entries.length - 1]?.tag;
+  // Snapshot files are named by the migration's numeric prefix only
+  // (`0023_snapshot.json` for tag `0023_places_community_coordinates`).
+  const latestPrefix = latestTag?.split('_')[0];
+  const latestSnapshot = latestPrefix
+    ? (JSON.parse(
+        readFileSync(
+          path.join(sqliteMigrations, 'meta', `${latestPrefix}_snapshot.json`),
+          'utf8'
+        )
+      ) as Snapshot)
+    : snapshot;
 
   for (const table of rebuiltTables) {
     const expected = snapshot.tables[table];
@@ -2595,7 +2613,9 @@ function verifySqliteSnapshotDrift(
         namedIndexes.set(String(row.name), applied);
       }
     }
-    const expectedIndexes = Object.values(expected.indexes ?? {});
+    const expectedIndexes = Object.values(
+      (latestSnapshot.tables[table] ?? expected).indexes ?? {}
+    );
     assert.deepEqual(
       [...namedIndexes.keys()].sort(),
       expectedIndexes.map((index) => index.name).sort(),
@@ -2975,6 +2995,7 @@ async function verifySqliteCrossCommunityGuard(): Promise<void> {
       '0020_map_config_mapbox_protomaps.sql',
       '0021_users_email_nullable.sql',
       '0022_themes_indexes.sql',
+      '0023_places_community_coordinates.sql',
     ]) {
       const nextStatements = splitStatements(
         await readFile(path.join(sqliteMigrations, file), 'utf8')

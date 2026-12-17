@@ -541,7 +541,7 @@ describe('schema dialect parity (#192)', () => {
     expect(liveAppGeneratorBehaviourOffenders()).toEqual([]);
   });
 
-  it('R23.13: the LIVE NULL-ordering census is EXACTLY the pinned 32 instances / 26 indexes (D8 made executable)', () => {
+  it('R23.13: the LIVE NULL-ordering census is EXACTLY the pinned 34 instances / 27 indexes (D8 made executable)', () => {
     // Round 23, §13: the observable NULL-ordering differences (ASC pg NULLS LAST
     // vs sqlite NULLS FIRST, DESC the reverse) over NULLABLE indexed columns are
     // pinned to an exact set. A NEW nullable-column index (or a NOT NULL column

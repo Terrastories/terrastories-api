@@ -191,3 +191,48 @@ export function orderWithTiebreak(
 ): SQL[] {
   return [primary, direction === 'desc' ? desc(idColumn) : asc(idColumn)];
 }
+
+/** Mean Earth radius in meters, matching `SpatialUtils`' 6371 km. */
+const EARTH_RADIUS_METERS = 6_371_000;
+
+/**
+ * Haversine `a` term between a row's coordinates and an origin point, as
+ * portable SQL (#192 S22).
+ *
+ * Both backends provide the same radian math scalars (`radians`, `sin`,
+ * `cos`), so one expression serves SQLite/D1 and PostgreSQL:
+ * `a = sin²(Δφ/2) + cos φ1 · cos φ2 · sin²(Δλ/2)`.
+ *
+ * `a` is monotonic in great-circle distance (`a = sin²(d / 2R)`), so ordering
+ * by it orders by distance, and a radius predicate compares it against
+ * {@link haversineRadiusThreshold} instead of materialising `atan2`, whose
+ * `sqrt(1 - a)` can leave its domain on rounding for antipodal points.
+ */
+export function haversineTerm(
+  latitude: AnyColumn,
+  longitude: AnyColumn,
+  originLatitude: number,
+  originLongitude: number
+): SQL {
+  const originLatRadians = (originLatitude * Math.PI) / 180;
+  const latitudeRadians = sql`radians(${latitude})`;
+  // Convert the DEGREE difference, not each endpoint, so a pair that is
+  // symmetric around the origin keeps the same half-delta magnitude and ties
+  // exactly (as the previous in-memory formula did). Rounding radians(first)
+  // - radians(origin) can differ by an ulp between the two sides.
+  const halfLatitudeDelta = sql`radians(${latitude} - ${originLatitude}) / 2`;
+  const halfLongitudeDelta = sql`radians(${longitude} - ${originLongitude}) / 2`;
+  return sql`(sin(${halfLatitudeDelta}) * sin(${halfLatitudeDelta}) + cos(${originLatRadians}) * cos(${latitudeRadians}) * sin(${halfLongitudeDelta}) * sin(${halfLongitudeDelta}))`;
+}
+
+/**
+ * The `a` threshold for {@link haversineTerm}: a point is within
+ * `radiusMeters` exactly when its term is at most `sin²(radiusMeters / 2R)`.
+ * Returns 1 (every point) from half the planet's circumference, where the
+ * sine starts to decrease again.
+ */
+export function haversineRadiusThreshold(radiusMeters: number): number {
+  if (radiusMeters >= Math.PI * EARTH_RADIUS_METERS) return 1;
+  const sine = Math.sin(radiusMeters / (2 * EARTH_RADIUS_METERS));
+  return sine * sine;
+}

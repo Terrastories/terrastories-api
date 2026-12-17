@@ -3477,7 +3477,7 @@ function rlsEnabled(
 //     compares DEFINITIONS and reports NO drift. The difference is OBSERVABLE
 //     only over a NULLABLE indexed column (a NOT NULL column can never be NULL).
 //     This deferral is now EXECUTABLE: `liveNullsOrderingOffenders()` computes
-//     the exact observable set and R23.13 pins it to 32 instances across 26
+//     the exact observable set and R23.13 pins it to 34 instances across 27
 //     indexes (a NEW nullable-column index trips the gate loudly). The earlier
 //     prose named `claim_tokens.claim_tokens_community_idx` as a second
 //     instance — that is WRONG: `claim_tokens.community_id` is NOT NULL, so the
@@ -5197,6 +5197,7 @@ const EXPECTED_NULLS_ORDERING_INDEXES: string[] = [
   'import_manifests.import_manifests_created_by_idx',
   'import_manifests.import_manifests_status_committed_at_idx',
   'login_codes.login_codes_community_idx',
+  'places.places_community_coordinates_idx',
   'places.places_photo_url_idx',
   'speakers.speakers_bio_audio_url_idx',
   'speakers.speakers_cultural_role_idx',
@@ -5209,7 +5210,7 @@ const EXPECTED_NULLS_ORDERING_INDEXES: string[] = [
   'users.users_null_community_email_normalized_unique',
   'users.users_username_normalized_unique',
 ];
-const EXPECTED_NULLS_ORDERING_INSTANCE_COUNT = 32;
+const EXPECTED_NULLS_ORDERING_INSTANCE_COUNT = 34;
 
 /**
  * The effective NULL placement for a pg index column: the explicit
@@ -5235,8 +5236,8 @@ function sqliteEffectiveNulls(col: any): 'first' | 'last' | undefined {
 /**
  * Every observable NULL-ordering difference over the LIVE pg schema, as
  * `<table>.<index> [<column>]` strings (ALL offenders, sorted). A difference is
- * observable only when the pg column is NULLABLE. Today this is exactly 32
- * instances across 26 indexes (see EXPECTED_NULLS_ORDERING_*).
+ * observable only when the pg column is NULLABLE. Today this is exactly 34
+ * instances across 27 indexes (see EXPECTED_NULLS_ORDERING_*).
  */
 function liveNullsOrderingOffenders(
   tables: Iterable<unknown> = collectSchemaTables()

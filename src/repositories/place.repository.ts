@@ -380,8 +380,9 @@ export class PlaceRepository {
   }
 
   /**
-   * Search places within a radius using the same application-level Haversine
-   * calculation on every supported database backend.
+   * Search places within a radius using the same SQL-side Haversine term on
+   * every supported database backend (#192 S22): the bounding box prefilters,
+   * then the exact radius predicate, distance order and paging run in SQL.
    */
   async searchNear(
     params: NearbySearchParams

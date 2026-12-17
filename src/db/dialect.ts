@@ -215,10 +215,13 @@ export function haversineTerm(
   originLongitude: number
 ): SQL {
   const originLatRadians = (originLatitude * Math.PI) / 180;
-  const originLngRadians = (originLongitude * Math.PI) / 180;
   const latitudeRadians = sql`radians(${latitude})`;
-  const halfLatitudeDelta = sql`(radians(${latitude}) - ${originLatRadians}) / 2`;
-  const halfLongitudeDelta = sql`(radians(${longitude}) - ${originLngRadians}) / 2`;
+  // Convert the DEGREE difference, not each endpoint, so a pair that is
+  // symmetric around the origin keeps the same half-delta magnitude and ties
+  // exactly (as the previous in-memory formula did). Rounding radians(first)
+  // - radians(origin) can differ by an ulp between the two sides.
+  const halfLatitudeDelta = sql`radians(${latitude} - ${originLatitude}) / 2`;
+  const halfLongitudeDelta = sql`radians(${longitude} - ${originLongitude}) / 2`;
   return sql`(sin(${halfLatitudeDelta}) * sin(${halfLatitudeDelta}) + cos(${originLatRadians}) * cos(${latitudeRadians}) * sin(${halfLongitudeDelta}) * sin(${halfLongitudeDelta}))`;
 }
 

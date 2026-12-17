@@ -2,8 +2,9 @@
  * Places table schema with multi-database support
  *
  * Supports PostgreSQL and SQLite/D1-compatible deployments with the same
- * latitude/longitude storage contract. Spatial calculations are application-level
- * so neither backend requires a database spatial extension.
+ * latitude/longitude storage contract. Spatial calculations use portable SQL
+ * scalar math (radians/sin/cos), so neither backend requires a database
+ * spatial extension.
  *
  * Features:
  * - Multi-tenant data isolation via communityId

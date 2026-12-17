@@ -111,6 +111,8 @@ function seedPublicStory(placeIds: number[]): void {
 }
 
 function expectBounded(records: StatementRecord[], limit: number): void {
+  // A spy that recorded nothing would pass the row bound vacuously.
+  expect(records.length).toBeGreaterThan(0);
   const over = records.filter((record) => record.rows > limit);
   expect(over).toEqual([]);
 }
@@ -153,6 +155,30 @@ describe('bounded SQL-side spatial paging (#192 S22)', () => {
     expect(second.total).toBe(4);
     expect(second.data.map((place) => place.id)).toEqual([1, 4]);
     expectBounded(records, 2);
+  });
+
+  it('V1 near search: a symmetric east/west pair around a non-zero origin ties and keeps id order', async () => {
+    seedCommunity();
+    // Same latitude as the origin, 0.01 degrees west (id 2) and east (id 3):
+    // the same great-circle distance. The old term converted each endpoint to
+    // radians before subtracting, so the two half-deltas differed by an ulp
+    // and the east place sorted first, ahead of its lower id.
+    seedPlaces([
+      { id: 2, latitude: -3, longitude: -60.01 },
+      { id: 3, latitude: -3, longitude: -59.99 },
+    ]);
+    const repository = new PlaceRepository(drizzle(sqlite));
+
+    const result = await repository.searchNear({
+      communityId: 1,
+      latitude: -3,
+      longitude: -60,
+      radiusKm: 5,
+      page: 1,
+      limit: 10,
+    });
+    expect(result.total).toBe(2);
+    expect(result.data.map((place) => place.id)).toEqual([2, 3]);
   });
 
   it('public near list: keeps id order and exact totals, and a limit=1 request never returns more than 1 row per statement', async () => {

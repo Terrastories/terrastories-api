@@ -6,24 +6,46 @@
  * import manifest must be all-or-nothing, the restart-safe orphan sweep must
  * remove the partial upload bytes and journal, and the app must serve requests.
  *
- * The kill points are deterministic, not timed: the upload request is a stream
- * this test keeps open, and the import commit is held at its SQLite commit
- * boundary by a read transaction from the test process (rollback-journal mode,
- * where a pending writer waits for readers at commit) until the kill lands.
+ * The server is spawned with `--import tsx` so the child process IS the
+ * server: the `tsx` CLI launcher forks a separate Node process that SIGKILL
+ * cannot reach, which would leave the real server alive (answering the
+ * "restarted" readiness probes and cleaning up after itself). Every kill is
+ * followed by a port-refusal assertion before any restart on the same port.
+ *
+ * The kill points are observed, not assumed: the upload request is a stream
+ * this test keeps open with its `.tmp-*` staging file on disk, and the
+ * import commit is killed only once its rollback journal carries the valid
+ * header magic and the database file has grown past its pre-commit size —
+ * i.e. SQLite's commit phase (syncJournal writes the header under the
+ * EXCLUSIVE lock, then dirty pages are written to the database file) is
+ * provably under way, so the restart must exercise real hot-journal
+ * rollback. A writer merely blocked on a lock (zero journal header, pages
+ * still only in cache) would prove nothing, so no such state is used.
+ *
+ * The orphan sweep runs through a coordinator in this test process against
+ * the real storage root and database, not inside the restarted server: the
+ * production server deliberately does not sweep at startup (first sweep
+ * after ORPHAN_SWEEP_FIRST_DELAY_MS, plus the grace window), so the
+ * restarted server proves serving and database rollback while the
+ * coordinator invocation proves the restart-safe sweeper reclaims the
+ * crashed upload's bytes and journal.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import {
+  closeSync,
   existsSync,
   mkdtempSync,
-  readdirSync,
+  openSync,
   readFileSync,
+  readSync,
+  readdirSync,
   rmSync,
   statSync,
 } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import http from 'node:http';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Sqlite from 'better-sqlite3';
@@ -45,6 +67,11 @@ const PNG_HEAD = Uint8Array.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49,
   0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06,
   0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+]);
+
+/** SQLite rollback-journal header magic (aJournalMagic in sqlite3.c). */
+const JOURNAL_MAGIC = Buffer.from([
+  0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7,
 ]);
 
 const children = new Set<ChildProcess>();
@@ -89,9 +116,14 @@ async function startServer(options: ServerOptions): Promise<{
   base: string;
 }> {
   const stderr: string[] = [];
+  // `--import tsx` registers the TypeScript loader in this process, so the
+  // spawned child is itself the server and SIGKILL reaches it directly. The
+  // tsx CLI (node_modules/tsx/dist/cli.mjs) instead forks a grandchild Node
+  // process; SIGKILL to the launcher cannot be forwarded and the server
+  // would survive every kill below.
   const child = spawn(
     process.execPath,
-    ['node_modules/tsx/dist/cli.mjs', 'src/hono-server.ts'],
+    ['--import', 'tsx', 'src/hono-server.ts'],
     {
       env: {
         PATH: process.env.PATH,
@@ -116,12 +148,22 @@ async function startServer(options: ServerOptions): Promise<{
   });
   const base = `http://127.0.0.1:${options.port}`;
   try {
-    await waitFor(
-      async () => (await fetch(`${base}/ready`)).status === 200,
-      'hono-server readiness'
-    );
+    // Race readiness against early exit: a child that died at startup (for
+    // example EADDRINUSE from a surviving predecessor) must fail here with
+    // its stderr, not be masked by whatever answers on the port.
+    await Promise.race([
+      waitFor(
+        async () => (await fetch(`${base}/ready`)).status === 200,
+        'hono-server readiness'
+      ),
+      once(child, 'exit').then(([code, signal]) => {
+        throw new Error(
+          `hono-server exited before becoming ready (code=${String(code)}, signal=${String(signal)})\nserver stderr:\n${stderr.join('')}`
+        );
+      }),
+    ]);
   } catch (error) {
-    child.kill('SIGKILL');
+    await killAndWait(child);
     throw new Error(`${String(error)}\nserver stderr:\n${stderr.join('')}`, {
       cause: error,
     });
@@ -138,6 +180,32 @@ async function killAndWait(child: ChildProcess): Promise<void> {
   child.kill('SIGKILL');
   await exited;
   children.delete(child);
+}
+
+function portRefusesConnections(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host: '127.0.0.1', port });
+    const done = (refused: boolean) => {
+      socket.destroy();
+      resolve(refused);
+    };
+    socket.once('connect', () => done(false));
+    socket.once('error', () => done(true));
+    socket.setTimeout(1_000, () => done(false));
+  });
+}
+
+/**
+ * Prove the killed server is really gone before restarting on the same
+ * port: a surviving process would answer the restart's readiness probes and
+ * silently invalidate every recovery assertion that follows.
+ */
+async function assertPortClosed(port: number): Promise<void> {
+  await waitFor(
+    () => portRefusesConnections(port),
+    `port ${port} refusing connections after SIGKILL`,
+    5_000
+  );
 }
 
 afterEach(async () => {
@@ -162,8 +230,9 @@ async function prepareState(): Promise<SeededState> {
   const sqlite = new Sqlite(dbPath);
   sqlite.pragma('foreign_keys = ON');
   try {
-    // The commit-boundary kill below relies on a pending writer waiting for a
-    // reader at commit, which only holds in rollback-journal mode.
+    // The hot-journal rollback below relies on rollback-journal mode
+    // (SQLite's default `delete` journal), where a killed commit leaves a
+    // `<db>-journal` file the next connection replays.
     expect(sqlite.pragma('journal_mode')).toEqual([{ journal_mode: 'delete' }]);
     const db = drizzle(sqlite);
     migrate(db, { migrationsFolder: 'src/db/migrations' });
@@ -325,10 +394,23 @@ describe('process kill recovery', () => {
           ),
         'partial upload staging bytes'
       );
+      const tmpName = readdirSync(multipartDir).find((name) =>
+        name.startsWith('.tmp-')
+      )!;
+      const tmpPath = path.join(multipartDir, tmpName);
+      expect(statSync(tmpPath).size).toBeGreaterThan(0);
 
+      // Kill the server itself (not a launcher) while the request is still
+      // open, and prove the port is dead before touching the client socket:
+      // with the server gone, nothing can clean up after the abort, so the
+      // partial staging bytes and the session journal must both survive
+      // untouched until the sweep. (Destroying the request against a live
+      // server would let its own error handler delete the staging file.)
       await killAndWait(child);
+      await assertPortClosed(port);
       request.destroy();
 
+      expect(existsSync(tmpPath)).toBe(true);
       // The journal is a complete record, never a half-written file.
       expect(existsSync(journalPath)).toBe(true);
       const journal = JSON.parse(readFileSync(journalPath, 'utf8')) as {
@@ -341,7 +423,10 @@ describe('process kill recovery', () => {
 
       const sweep = await sweepOnce(state);
       expect(sweep.failedCount).toBe(0);
-      expect(sweep.deletedCount).toBeGreaterThan(0);
+      // The sweep removes BOTH the partial staging bytes and the journal
+      // left by the killed upload — not just one of them.
+      expect(sweep.deletedCount).toBeGreaterThanOrEqual(2);
+      expect(existsSync(tmpPath)).toBe(false);
       expect(existsSync(journalPath)).toBe(false);
       expect(readdirSync(multipartDir)).toEqual([]);
       expect(
@@ -369,10 +454,26 @@ describe('process kill recovery', () => {
     try {
       const cookie = await login(base);
 
-      // Preview a small places import through the real HTTP surface.
-      const csv = `name\n${Array.from(
-        { length: 8 },
-        (_, index) => `Crash Place ${index + 1}`
+      // Preview a places import through the real HTTP surface, sized so
+      // the commit writes enough new pages that its commit phase — writing
+      // the dirty pages to the database file after the journal header is
+      // synced — spans many poll iterations, letting the kill below land
+      // provably inside it. CSV imports are capped at 5,000 data rows
+      // (MAX_CSV_ROWS), so the width comes from the rows instead: names
+      // padded toward the 200-char limit plus a 1,200-char description
+      // (stored twice, as HTML and plain text), keeping the CSV near 7 MiB
+      // under the 10 MiB cap and the commit's dirty set near — but under —
+      // the default 16 MiB page cache, so pages reach the file at commit
+      // rather than in an earlier cache spill.
+      const ROW_COUNT = 5_000;
+      const placeName = (index: number) => {
+        const token = `CrashPlace${index + 1}`;
+        return token + 'x'.repeat(190 - token.length);
+      };
+      const description = 'y'.repeat(1_200);
+      const csv = `name,description\n${Array.from(
+        { length: ROW_COUNT },
+        (_, index) => `${placeName(index)},${description}`
       ).join('\n')}\n`;
       const form = new FormData();
       form.set('kind', 'places');
@@ -382,35 +483,118 @@ describe('process kill recovery', () => {
         headers: { cookie, origin: PUBLIC_ORIGIN },
         body: form,
       });
-      expect(preview.status).toBe(201);
+      if (preview.status !== 201) {
+        throw new Error(
+          `preview failed ${preview.status}: ${await preview.text()}`
+        );
+      }
       const manifestId = ((await preview.json()) as { data: { id: number } })
         .data.id;
 
-      // Hold a read transaction so the commit's transaction cannot reach
-      // its EXCLUSIVE commit lock; it stays mid-transaction with a hot
-      // journal until the kill.
-      const reader = new Sqlite(state.dbPath);
-      reader.exec('BEGIN');
-      reader.prepare('SELECT id FROM communities LIMIT 1').all();
+      // Database size with the preview committed and no transaction open.
+      // The commit's inserts alone cannot grow the file from a cold cache
+      // this size (dirty pages wait in cache until the commit phase), so
+      // growth past this baseline is commit-phase page writing.
+      const baselineDbSize = statSync(state.dbPath).size;
       const journalPath = `${state.dbPath}-journal`;
+
+      let commitSettled = false;
+      const commit = fetch(`${base}/v2/imports/${manifestId}/commit`, {
+        method: 'POST',
+        headers: { cookie, origin: PUBLIC_ORIGIN },
+      })
+        .then((response) => {
+          commitSettled = true;
+          return response;
+        })
+        .catch(() => {
+          commitSettled = true;
+          return null;
+        });
+
+      // Poll tightly for the provable mid-commit state: a journal whose
+      // header carries the SQLite magic (syncJournal writes it only after
+      // taking the EXCLUSIVE lock, immediately before dirty pages are
+      // written to the database file — a writer merely blocked on a lock
+      // still has a zero header and an untouched database file) AND a
+      // database file larger than its pre-commit baseline (new pages are
+      // already being written). SIGKILL on the first such observation
+      // lands while the remaining pages are still being written.
+      let journalFd: number | null = null;
+      const journalHeader = Buffer.alloc(JOURNAL_MAGIC.length);
       try {
-        const commit = fetch(`${base}/v2/imports/${manifestId}/commit`, {
-          method: 'POST',
-          headers: { cookie, origin: PUBLIC_ORIGIN },
-        }).catch(() => null);
-        await waitFor(
-          () => existsSync(journalPath) && statSync(journalPath).size > 0,
-          'hot SQLite journal from the committing transaction'
-        );
-        expect(child.exitCode).toBeNull();
-        await killAndWait(child);
-        await commit;
+        const deadline = Date.now() + 60_000;
+        while (true) {
+          if (child.exitCode !== null || child.signalCode !== null) {
+            throw new Error(
+              'server exited before the commit kill point was reached'
+            );
+          }
+          if (commitSettled) {
+            throw new Error(
+              'import commit finished before the SIGKILL window opened; the mid-commit kill point was missed'
+            );
+          }
+          if (Date.now() > deadline) {
+            throw new Error(
+              'timed out waiting for the mid-commit journal state'
+            );
+          }
+          if (journalFd === null && existsSync(journalPath)) {
+            try {
+              journalFd = openSync(journalPath, 'r');
+            } catch {
+              // Racing commit cleanup; retry on the next iteration.
+            }
+          }
+          let magicSeen = false;
+          if (journalFd !== null) {
+            try {
+              magicSeen =
+                readSync(
+                  journalFd,
+                  journalHeader,
+                  0,
+                  JOURNAL_MAGIC.length,
+                  0
+                ) === JOURNAL_MAGIC.length &&
+                journalHeader.equals(JOURNAL_MAGIC);
+            } catch {
+              magicSeen = false;
+            }
+          }
+          const dbSizeNow = statSync(state.dbPath).size;
+          if (magicSeen && dbSizeNow > baselineDbSize) break;
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
       } finally {
-        reader.exec('ROLLBACK');
-        reader.close();
+        if (journalFd !== null) closeSync(journalFd);
       }
 
-      // Restart and force rollback of the hot journal through readiness.
+      expect(child.exitCode).toBeNull();
+      await killAndWait(child);
+      await commit;
+      await assertPortClosed(port);
+
+      // Evidence the kill landed mid-commit, not at a lock: the journal
+      // still carries its valid header AND the database file on disk is
+      // larger than before the commit — new pages reached the file while
+      // the journal was hot, so only hot-journal rollback can undo them.
+      expect(existsSync(journalPath)).toBe(true);
+      const headerAfterKill = Buffer.alloc(JOURNAL_MAGIC.length);
+      const fdAfterKill = openSync(journalPath, 'r');
+      try {
+        expect(
+          readSync(fdAfterKill, headerAfterKill, 0, JOURNAL_MAGIC.length, 0)
+        ).toBe(JOURNAL_MAGIC.length);
+      } finally {
+        closeSync(fdAfterKill);
+      }
+      expect(headerAfterKill.equals(JOURNAL_MAGIC)).toBe(true);
+      expect(statSync(state.dbPath).size).toBeGreaterThan(baselineDbSize);
+
+      // Restart: the server's first database access replays the hot
+      // journal, rolling the database back to its pre-commit pages.
       const restarted = await startServer({ ...state, port });
       expect(existsSync(journalPath)).toBe(false);
       integrityCheck(state.dbPath);
@@ -452,7 +636,7 @@ describe('process kill recovery', () => {
           sqliteAfter
             .prepare('SELECT COUNT(*) AS n FROM places WHERE community_id = ?')
             .get(state.communityId)
-        ).toEqual({ n: 8 });
+        ).toEqual({ n: ROW_COUNT });
       } finally {
         sqliteAfter.close();
       }
@@ -460,5 +644,5 @@ describe('process kill recovery', () => {
     } finally {
       await killAndWait(child);
     }
-  }, 90_000);
+  }, 180_000);
 });

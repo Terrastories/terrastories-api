@@ -32,6 +32,8 @@ import type { DrizzleD1Database } from 'drizzle-orm/d1';
 import type { Database } from '../db/index.js';
 import {
   dialectOf,
+  haversineRadiusThreshold,
+  haversineTerm,
   orderWithTiebreak,
   tablesFor,
   textOrder,
@@ -981,10 +983,11 @@ export class PublicContentRepository {
       clauses.push(...boundingBoxClauses(this.tables.places, query.bbox));
     }
     if (query.near) {
+      const { latitude, longitude, radiusKm } = query.near;
       const box = SpatialUtils.calculateBoundingBox(
-        query.near.latitude,
-        query.near.longitude,
-        query.near.radiusKm
+        latitude,
+        longitude,
+        radiusKm
       );
       clauses.push(validPointCoordinatesCondition(this.tables.places));
       clauses.push(gte(this.tables.places.latitude, box.south));
@@ -1002,114 +1005,47 @@ export class PublicContentRepository {
               )!
         );
       }
+      // Exact radius predicate in SQL: the bbox above only prefilters, and
+      // distance filtering, ordering and paging stay in the database
+      // (#192 S22). Id order is the established list order and is kept.
+      clauses.push(
+        lte(
+          haversineTerm(
+            this.tables.places.latitude,
+            this.tables.places.longitude,
+            latitude,
+            longitude
+          ),
+          haversineRadiusThreshold(radiusKm * 1000)
+        )
+      );
     }
 
     const whereClause = and(...clauses)!;
-    let total: number;
-    let places: PublicPlaceRecord[];
+    const [totalRow] = await this.database
+      .select({ total: count() })
+      .from(this.tables.places)
+      .where(whereClause);
+    const total = Number(totalRow?.total ?? 0);
 
-    if (query.near) {
-      const { latitude, longitude, radiusKm } = query.near;
-      const radiusMeters = radiusKm * 1000;
-      // The bbox prefilter derived from the radius is already in
-      // whereClause above. Scan only the columns distance filtering
-      // needs, then load full rows for the requested page ids only;
-      // exact totals still require scanning every prefilter candidate
-      // (bounded SQL-side spatial paging is slice S22).
-      const candidates: Array<{
-        id: number;
-        latitude: number | null;
-        longitude: number | null;
-      }> = await this.database
-        .select({
-          id: this.tables.places.id,
-          latitude: this.tables.places.latitude,
-          longitude: this.tables.places.longitude,
-        })
-        .from(this.tables.places)
-        .where(whereClause)
-        .orderBy(asc(this.tables.places.id));
-
-      const matchedIds = candidates
-        .filter(
-          (place) =>
-            isValidCoordinates(place.latitude, place.longitude) &&
-            SpatialUtils.calculateDistance(
-              latitude,
-              longitude,
-              place.latitude,
-              place.longitude!
-            ) <= radiusMeters
-        )
-        .map((place) => place.id);
-      total = matchedIds.length;
-      const pageIds = matchedIds.slice(
-        query.offset,
-        query.offset + query.limit
-      );
-      // Reload the page in chunks: a full limit=100 page plus the spatial
-      // clauses would exceed D1's 100 bound-parameter limit per statement.
-      // The ids already passed the spatial filter above, so only the
-      // readable-place gate is needed here (at most 12 params for any
-      // viewer: base gate plus two story gates), leaving headroom within
-      // the 80-id chunks.
-      const rowsById = new Map<number, PublicPlaceRecord>();
-      for (const chunk of chunkValues(pageIds)) {
-        const rows: PublicPlaceRecord[] = await this.database
-          .select({
-            id: this.tables.places.id,
-            communityId: this.tables.places.communityId,
-            name: this.tables.places.name,
-            description: this.tables.places.description,
-            typeOfPlace: this.tables.places.typeOfPlace,
-            region: this.tables.places.region,
-            latitude: this.tables.places.latitude,
-            longitude: this.tables.places.longitude,
-            createdAt: this.tables.places.createdAt,
-            updatedAt: this.tables.places.updatedAt,
-          })
-          .from(this.tables.places)
-          .where(
-            and(
-              this.placeReadableConditions(community.id, viewer),
-              inArray(this.tables.places.id, chunk)
-            )!
-          )
-          .orderBy(asc(this.tables.places.id));
-        for (const row of rows) {
-          rowsById.set(row.id, row);
-        }
-      }
-      places = pageIds.flatMap((id) => {
-        const row = rowsById.get(id);
-        return row ? [row] : [];
-      });
-    } else {
-      const [totalRow] = await this.database
-        .select({ total: count() })
-        .from(this.tables.places)
-        .where(whereClause);
-      total = Number(totalRow?.total ?? 0);
-
-      places = await this.database
-        .select({
-          id: this.tables.places.id,
-          communityId: this.tables.places.communityId,
-          name: this.tables.places.name,
-          description: this.tables.places.description,
-          typeOfPlace: this.tables.places.typeOfPlace,
-          region: this.tables.places.region,
-          latitude: this.tables.places.latitude,
-          longitude: this.tables.places.longitude,
-          createdAt: this.tables.places.createdAt,
-          updatedAt: this.tables.places.updatedAt,
-        })
-        .from(this.tables.places)
-        .where(whereClause)
-        .orderBy(asc(this.tables.places.id))
-        .limit(query.limit)
-        .offset(query.offset);
-    }
+    const places: PublicPlaceRecord[] = await this.database
+      .select({
+        id: this.tables.places.id,
+        communityId: this.tables.places.communityId,
+        name: this.tables.places.name,
+        description: this.tables.places.description,
+        typeOfPlace: this.tables.places.typeOfPlace,
+        region: this.tables.places.region,
+        latitude: this.tables.places.latitude,
+        longitude: this.tables.places.longitude,
+        createdAt: this.tables.places.createdAt,
+        updatedAt: this.tables.places.updatedAt,
+      })
+      .from(this.tables.places)
+      .where(whereClause)
+      .orderBy(asc(this.tables.places.id))
+      .limit(query.limit)
+      .offset(query.offset);
 
     const { photosByPlaceId, photoMimeByFileId, placenameAudioByPlaceId } =
       await this.loadPlaceMediaMaps(

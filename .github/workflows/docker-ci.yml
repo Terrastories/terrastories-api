@@ -61,12 +61,15 @@ jobs:
 
             echo "Testing field-kit offline start: same image with --network none, /ready and bootstrap over container loopback..."
             MODE=field-kit IMAGE="terrastories-api:${{ matrix.target }}-test" bash scripts/ci/container-runtime-gate.sh
+
+            echo "Testing full media disk: failed upload leaves no row or partial bytes, reads keep working, recovery succeeds..."
+            IMAGE="terrastories-api:${{ matrix.target }}-test" bash scripts/ci/full-disk-check.sh
           fi
 
       - name: Cleanup Docker image test
         if: always() && matrix.target == 'production'
         run: |
-          for container in test-container missing-secret-container terrastories-gate-production terrastories-gate-field-kit; do
+          for container in test-container missing-secret-container terrastories-gate-production terrastories-gate-field-kit terrastories-full-disk; do
             if docker container inspect "$container" >/dev/null 2>&1; then
               docker rm -f "$container" > /dev/null
             fi

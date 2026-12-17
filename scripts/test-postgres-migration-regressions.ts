@@ -19,7 +19,7 @@ const previousReleaseFixture = path.join(
   rootDir,
   'tests/fixtures/db/postgres-previous-release.sql'
 );
-const snapshotPath = path.join(migrationsFolder, 'meta/0021_snapshot.json');
+const snapshotPath = path.join(migrationsFolder, 'meta/0022_snapshot.json');
 
 const canonicalUniqueConstraints = [
   'communities_slug_unique',

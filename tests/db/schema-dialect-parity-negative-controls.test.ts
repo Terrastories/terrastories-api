@@ -12408,11 +12408,11 @@ describe('schema dialect parity round-26 SQLite index names as drizzle-kit emits
     // The three live SQLite names the census now FOLDS — `users_email_
     // community_unique`, `communities_slug_unique`, `sessions_token_hash_
     // unique` — are the one unique constraint and the two column `.unique()`
-    // there; none has a case variant among the other 73.
+    // there; none has a case variant among the other 74.
     expect(walked).toEqual({
-      pg: { index: 59, columnUnique: 2, uniqueIndex: 10, uniqueConstraint: 5 },
+      pg: { index: 60, columnUnique: 2, uniqueIndex: 10, uniqueConstraint: 5 },
       sqlite: {
-        index: 59,
+        index: 60,
         columnUnique: 2,
         uniqueIndex: 14,
         uniqueConstraint: 1,
@@ -12422,7 +12422,7 @@ describe('schema dialect parity round-26 SQLite index names as drizzle-kit emits
     expect(liveDuplicateIndexNameOffenders()).toEqual([]);
     expect(liveForeignTargetOffenders()).toEqual([]);
     expect(liveAppGeneratorBehaviourOffenders()).toEqual([]);
-    expect(liveNullsOrderingOffenders()).toHaveLength(32);
+    expect(liveNullsOrderingOffenders()).toHaveLength(34);
     expect(collectRealDrifts()).toHaveLength(37);
     expect(renderFailures).toEqual([]);
     // IN PLACE (no `src/**` edit; everything restored in `finally`; the
@@ -12826,7 +12826,7 @@ describe('schema dialect parity round-26 SQLite index names as drizzle-kit emits
     expect(liveDuplicateIndexNameOffenders()).toEqual([]);
     expect(liveForeignTargetOffenders()).toEqual([]);
     expect(liveAppGeneratorBehaviourOffenders()).toEqual([]);
-    expect(liveNullsOrderingOffenders()).toHaveLength(32);
+    expect(liveNullsOrderingOffenders()).toHaveLength(34);
   });
 });
 

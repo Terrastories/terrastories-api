@@ -1,0 +1,1 @@
+CREATE INDEX `places_community_coordinates_idx` ON `places` (`community_id`,`latitude`,`longitude`);

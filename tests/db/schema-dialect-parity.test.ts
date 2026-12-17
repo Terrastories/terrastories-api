@@ -5369,6 +5369,7 @@ const EXPECTED_NULLS_ORDERING_INDEXES: string[] = [
   'import_manifests.import_manifests_created_by_idx',
   'import_manifests.import_manifests_status_committed_at_idx',
   'login_codes.login_codes_community_idx',
+  'places.places_community_coordinates_idx',
   'places.places_photo_url_idx',
   'speakers.speakers_bio_audio_url_idx',
   'speakers.speakers_cultural_role_idx',
@@ -5381,7 +5382,7 @@ const EXPECTED_NULLS_ORDERING_INDEXES: string[] = [
   'users.users_null_community_email_normalized_unique',
   'users.users_username_normalized_unique',
 ];
-const EXPECTED_NULLS_ORDERING_INSTANCE_COUNT = 32;
+const EXPECTED_NULLS_ORDERING_INSTANCE_COUNT = 34;
 
 /**
  * The effective NULL placement for a pg index column: the explicit
@@ -5407,8 +5408,8 @@ function sqliteEffectiveNulls(col: any): 'first' | 'last' | undefined {
 /**
  * Every observable NULL-ordering difference over the LIVE pg schema, as
  * `<table>.<index> [<column>]` strings (ALL offenders, sorted). A difference is
- * observable only when the pg column is NULLABLE. Today this is exactly 32
- * instances across 26 indexes (see EXPECTED_NULLS_ORDERING_*).
+ * observable only when the pg column is NULLABLE. Today this is exactly 34
+ * instances across 27 indexes (see EXPECTED_NULLS_ORDERING_*).
  */
 function liveNullsOrderingOffenders(
   tables: Iterable<unknown> = collectSchemaTables()
@@ -6967,7 +6968,7 @@ describe('schema dialect parity (#192)', () => {
     expect(liveAppGeneratorBehaviourOffenders()).toEqual([]);
   });
 
-  it('R23.13: the LIVE NULL-ordering census is EXACTLY the pinned 32 instances / 26 indexes (D8 made executable)', () => {
+  it('R23.13: the LIVE NULL-ordering census is EXACTLY the pinned 34 instances / 27 indexes (D8 made executable)', () => {
     // Round 23, §13: the observable NULL-ordering differences (ASC pg NULLS LAST
     // vs sqlite NULLS FIRST, DESC the reverse) over NULLABLE indexed columns are
     // pinned to an exact set. A NEW nullable-column index (or a NOT NULL column
@@ -19236,11 +19237,11 @@ describe('schema dialect parity round-26 SQLite index names as drizzle-kit emits
     // The three live SQLite names the census now FOLDS — `users_email_
     // community_unique`, `communities_slug_unique`, `sessions_token_hash_
     // unique` — are the one unique constraint and the two column `.unique()`
-    // there; none has a case variant among the other 73.
+    // there; none has a case variant among the other 74.
     expect(walked).toEqual({
-      pg: { index: 59, columnUnique: 2, uniqueIndex: 10, uniqueConstraint: 5 },
+      pg: { index: 60, columnUnique: 2, uniqueIndex: 10, uniqueConstraint: 5 },
       sqlite: {
-        index: 59,
+        index: 60,
         columnUnique: 2,
         uniqueIndex: 14,
         uniqueConstraint: 1,
@@ -19250,7 +19251,7 @@ describe('schema dialect parity round-26 SQLite index names as drizzle-kit emits
     expect(liveDuplicateIndexNameOffenders()).toEqual([]);
     expect(liveForeignTargetOffenders()).toEqual([]);
     expect(liveAppGeneratorBehaviourOffenders()).toEqual([]);
-    expect(liveNullsOrderingOffenders()).toHaveLength(32);
+    expect(liveNullsOrderingOffenders()).toHaveLength(34);
     expect(collectRealDrifts()).toHaveLength(37);
     expect(renderFailures).toEqual([]);
     // IN PLACE (no `src/**` edit; everything restored in `finally`; the
@@ -19654,7 +19655,7 @@ describe('schema dialect parity round-26 SQLite index names as drizzle-kit emits
     expect(liveDuplicateIndexNameOffenders()).toEqual([]);
     expect(liveForeignTargetOffenders()).toEqual([]);
     expect(liveAppGeneratorBehaviourOffenders()).toEqual([]);
-    expect(liveNullsOrderingOffenders()).toHaveLength(32);
+    expect(liveNullsOrderingOffenders()).toHaveLength(34);
   });
 });
 

@@ -317,6 +317,32 @@ describe('Docker Configuration Tests', () => {
       expect(content).toContain('limit_req_zone');
       expect(content).toContain('limit_req');
     });
+
+    it('should apply the uploads rate-limit zone to media locations', async () => {
+      const nginxPath = path.join(projectRoot, 'config/nginx/nginx.conf');
+      const content = await fs.readFile(nginxPath, 'utf-8');
+
+      // The uploads zone exists and is stricter than the general API zone.
+      expect(content).toMatch(
+        /limit_req_zone\s+\$binary_remote_addr\s+zone=uploads:/
+      );
+
+      // /v2/media is a prefix location, so it also serves /v2/media/uploads*.
+      const mediaBlocks = Array.from(
+        content.matchAll(/location\s+(\/v2\/media[^{]*)\{([^}]*)\}/g),
+        (match) => ({ location: match[1].trim(), body: match[2] })
+      );
+
+      expect(mediaBlocks.length).toBeGreaterThan(0);
+      for (const { location, body } of mediaBlocks) {
+        expect(body, `${location} must use the uploads zone`).toContain(
+          'limit_req zone=uploads'
+        );
+        expect(body, `${location} must not use the api zone`).not.toContain(
+          'limit_req zone=api'
+        );
+      }
+    });
   });
 
   describe('Resource Constraints', () => {

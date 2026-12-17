@@ -22,6 +22,14 @@
  * rollback. A writer merely blocked on a lock (zero journal header, pages
  * still only in cache) would prove nothing, so no such state is used.
  *
+ * Nothing can stop the server between observing that state and SIGKILL, so a
+ * paused test process could let a healthy commit finish and delete its
+ * journal first. The import scenario therefore runs in bounded attempts:
+ * an attempt counts only if the journal is still present (with its valid
+ * header and a grown database file) after the process exit; a server that
+ * finished first is recorded, its state discarded, and the scenario retried
+ * from a clean state. The test fails only if no attempt lands in the window.
+ *
  * The orphan sweep runs through a coordinator in this test process against
  * the real storage root and database, not inside the restarted server: the
  * production server deliberately does not sweep at startup (first sweep
@@ -448,201 +456,292 @@ describe('process kill recovery', () => {
   }, 90_000);
 
   it('SIGKILL mid import commit rolls back the manifest and bytes atomically, then commits after restart', async () => {
-    const state = await prepareState();
-    const port = await freePort();
-    const { child, base } = await startServer({ ...state, port });
-    try {
-      const cookie = await login(base);
+    // Bounded attempts: the 1 ms poll below can observe the hot journal and
+    // still miss SIGKILLing inside it if this test process is paused before
+    // the signal is sent — the healthy server finishes the commit and
+    // deletes the journal in the gap. A miss is retried from a clean state;
+    // only an attempt whose journal survives the kill proceeds to the
+    // recovery assertions.
+    const MAX_ATTEMPTS = 5;
+    const missedAttempts: string[] = [];
 
-      // Preview a places import through the real HTTP surface, sized so
-      // the commit writes enough new pages that its commit phase — writing
-      // the dirty pages to the database file after the journal header is
-      // synced — spans many poll iterations, letting the kill below land
-      // provably inside it. CSV imports are capped at 5,000 data rows
-      // (MAX_CSV_ROWS), so the width comes from the rows instead: names
-      // padded toward the 200-char limit plus a 1,200-char description
-      // (stored twice, as HTML and plain text), keeping the CSV near 7 MiB
-      // under the 10 MiB cap and the commit's dirty set near — but under —
-      // the default 16 MiB page cache, so pages reach the file at commit
-      // rather than in an earlier cache spill.
-      const ROW_COUNT = 5_000;
-      const placeName = (index: number) => {
-        const token = `CrashPlace${index + 1}`;
-        return token + 'x'.repeat(190 - token.length);
-      };
-      const description = 'y'.repeat(1_200);
-      const csv = `name,description\n${Array.from(
-        { length: ROW_COUNT },
-        (_, index) => `${placeName(index)},${description}`
-      ).join('\n')}\n`;
-      const form = new FormData();
-      form.set('kind', 'places');
-      form.set('file', new Blob([csv], { type: 'text/csv' }), 'places.csv');
-      const preview = await fetch(`${base}/v2/imports/preview`, {
-        method: 'POST',
-        headers: { cookie, origin: PUBLIC_ORIGIN },
-        body: form,
-      });
-      if (preview.status !== 201) {
-        throw new Error(
-          `preview failed ${preview.status}: ${await preview.text()}`
-        );
-      }
-      const manifestId = ((await preview.json()) as { data: { id: number } })
-        .data.id;
+    // Preview a places import through the real HTTP surface, sized so
+    // the commit writes enough new pages that its commit phase — writing
+    // the dirty pages to the database file after the journal header is
+    // synced — spans many poll iterations, letting the kill below land
+    // provably inside it. CSV imports are capped at 5,000 data rows
+    // (MAX_CSV_ROWS), so the width comes from the rows instead: names
+    // padded toward the 200-char limit plus a 1,200-char description
+    // (stored twice, as HTML and plain text), keeping the CSV near 7 MiB
+    // under the 10 MiB cap and the commit's dirty set near — but under —
+    // the default 16 MiB page cache, so pages reach the file at commit
+    // rather than in an earlier cache spill.
+    const ROW_COUNT = 5_000;
+    const placeName = (index: number) => {
+      const token = `CrashPlace${index + 1}`;
+      return token + 'x'.repeat(190 - token.length);
+    };
+    const description = 'y'.repeat(1_200);
+    const csv = `name,description\n${Array.from(
+      { length: ROW_COUNT },
+      (_, index) => `${placeName(index)},${description}`
+    ).join('\n')}\n`;
 
-      // Database size with the preview committed and no transaction open.
-      // The commit's inserts alone cannot grow the file from a cold cache
-      // this size (dirty pages wait in cache until the commit phase), so
-      // growth past this baseline is commit-phase page writing.
-      const baselineDbSize = statSync(state.dbPath).size;
-      const journalPath = `${state.dbPath}-journal`;
+    let landedAttempt = false;
+    for (
+      let attempt = 1;
+      attempt <= MAX_ATTEMPTS && !landedAttempt;
+      attempt++
+    ) {
+      const state = await prepareState();
+      const port = await freePort();
+      const { child, base } = await startServer({ ...state, port });
+      try {
+        const cookie = await login(base);
 
-      let commitSettled = false;
-      const commit = fetch(`${base}/v2/imports/${manifestId}/commit`, {
-        method: 'POST',
-        headers: { cookie, origin: PUBLIC_ORIGIN },
-      })
-        .then((response) => {
-          commitSettled = true;
-          return response;
-        })
-        .catch(() => {
-          commitSettled = true;
-          return null;
+        const form = new FormData();
+        form.set('kind', 'places');
+        form.set('file', new Blob([csv], { type: 'text/csv' }), 'places.csv');
+        const preview = await fetch(`${base}/v2/imports/preview`, {
+          method: 'POST',
+          headers: { cookie, origin: PUBLIC_ORIGIN },
+          body: form,
         });
-
-      // Poll tightly for the provable mid-commit state: a journal whose
-      // header carries the SQLite magic (syncJournal writes it only after
-      // taking the EXCLUSIVE lock, immediately before dirty pages are
-      // written to the database file — a writer merely blocked on a lock
-      // still has a zero header and an untouched database file) AND a
-      // database file larger than its pre-commit baseline (new pages are
-      // already being written). SIGKILL on the first such observation
-      // lands while the remaining pages are still being written.
-      let journalFd: number | null = null;
-      const journalHeader = Buffer.alloc(JOURNAL_MAGIC.length);
-      try {
-        const deadline = Date.now() + 60_000;
-        while (true) {
-          if (child.exitCode !== null || child.signalCode !== null) {
-            throw new Error(
-              'server exited before the commit kill point was reached'
-            );
-          }
-          if (commitSettled) {
-            throw new Error(
-              'import commit finished before the SIGKILL window opened; the mid-commit kill point was missed'
-            );
-          }
-          if (Date.now() > deadline) {
-            throw new Error(
-              'timed out waiting for the mid-commit journal state'
-            );
-          }
-          if (journalFd === null && existsSync(journalPath)) {
-            try {
-              journalFd = openSync(journalPath, 'r');
-            } catch {
-              // Racing commit cleanup; retry on the next iteration.
-            }
-          }
-          let magicSeen = false;
-          if (journalFd !== null) {
-            try {
-              magicSeen =
-                readSync(
-                  journalFd,
-                  journalHeader,
-                  0,
-                  JOURNAL_MAGIC.length,
-                  0
-                ) === JOURNAL_MAGIC.length &&
-                journalHeader.equals(JOURNAL_MAGIC);
-            } catch {
-              magicSeen = false;
-            }
-          }
-          const dbSizeNow = statSync(state.dbPath).size;
-          if (magicSeen && dbSizeNow > baselineDbSize) break;
-          await new Promise((resolve) => setTimeout(resolve, 1));
+        if (preview.status !== 201) {
+          throw new Error(
+            `preview failed ${preview.status}: ${await preview.text()}`
+          );
         }
+        const manifestId = ((await preview.json()) as { data: { id: number } })
+          .data.id;
+
+        // Database size with the preview committed and no transaction open.
+        // The commit's inserts alone cannot grow the file from a cold cache
+        // this size (dirty pages wait in cache until the commit phase), so
+        // growth past this baseline is commit-phase page writing.
+        const baselineDbSize = statSync(state.dbPath).size;
+        const journalPath = `${state.dbPath}-journal`;
+
+        let commitSettled = false;
+        const commit = fetch(`${base}/v2/imports/${manifestId}/commit`, {
+          method: 'POST',
+          headers: { cookie, origin: PUBLIC_ORIGIN },
+        })
+          .then((response) => {
+            commitSettled = true;
+            return response;
+          })
+          .catch(() => {
+            commitSettled = true;
+            return null;
+          });
+
+        // Poll tightly for the provable mid-commit state: a journal whose
+        // header carries the SQLite magic (syncJournal writes it only after
+        // taking the EXCLUSIVE lock, immediately before dirty pages are
+        // written to the database file — a writer merely blocked on a lock
+        // still has a zero header and an untouched database file) AND a
+        // database file larger than its pre-commit baseline (new pages are
+        // already being written). SIGKILL on the first such observation
+        // lands while the remaining pages are still being written.
+        let hotSeen = false;
+        let missedReason: string | null = null;
+        let journalFd: number | null = null;
+        const journalHeader = Buffer.alloc(JOURNAL_MAGIC.length);
+        try {
+          const deadline = Date.now() + 60_000;
+          while (true) {
+            if (child.exitCode !== null || child.signalCode !== null) {
+              missedReason =
+                'server exited before the commit kill point was reached';
+              break;
+            }
+            if (commitSettled) {
+              missedReason =
+                'import commit finished before the hot-journal state was observed';
+              break;
+            }
+            if (Date.now() > deadline) {
+              missedReason =
+                'timed out waiting for the mid-commit journal state';
+              break;
+            }
+            if (journalFd === null && existsSync(journalPath)) {
+              try {
+                journalFd = openSync(journalPath, 'r');
+              } catch {
+                // Racing commit cleanup; retry on the next iteration.
+              }
+            }
+            let magicSeen = false;
+            if (journalFd !== null) {
+              try {
+                magicSeen =
+                  readSync(
+                    journalFd,
+                    journalHeader,
+                    0,
+                    JOURNAL_MAGIC.length,
+                    0
+                  ) === JOURNAL_MAGIC.length &&
+                  journalHeader.equals(JOURNAL_MAGIC);
+              } catch {
+                magicSeen = false;
+              }
+            }
+            const dbSizeNow = statSync(state.dbPath).size;
+            if (magicSeen && dbSizeNow > baselineDbSize) {
+              hotSeen = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 1));
+          }
+        } finally {
+          if (journalFd !== null) closeSync(journalFd);
+        }
+
+        // Snapshot before signalling: after SIGKILL the commit fetch settles
+        // with the socket error, so `commitSettled` alone cannot afterwards
+        // distinguish a kill that landed mid-commit from one that arrived
+        // after a healthy finish. The surviving journal below can.
+        const settledBeforeKill = commitSettled;
+        const childAliveBeforeKill =
+          child.exitCode === null && child.signalCode === null;
+
+        if (!hotSeen || settledBeforeKill || !childAliveBeforeKill) {
+          missedAttempts.push(
+            `attempt ${attempt}/${MAX_ATTEMPTS}: missed hot window before SIGKILL (${
+              missedReason ??
+              `settledBeforeKill=${settledBeforeKill}, childAliveBeforeKill=${childAliveBeforeKill}`
+            })`
+          );
+          await killAndWait(child);
+          await commit;
+          continue;
+        }
+
+        await killAndWait(child);
+        await commit;
+        await assertPortClosed(port);
+
+        // Confirm the kill landed mid-commit, not at a lock and not after a
+        // healthy finish: the journal still exists after the process exit,
+        // still carries its valid header, AND the database file on disk is
+        // larger than before the commit — new pages reached the file while
+        // the journal was hot, so only hot-journal rollback can undo them.
+        // A finished commit deletes its journal, so a missing journal here
+        // means the server won the race (e.g. this process was paused between
+        // the poll and the signal) — discard this attempt and retry clean.
+        const journalExistsAfterKill = existsSync(journalPath);
+        let journalMagicAfterKill = false;
+        let dbSizeAfterKill = baselineDbSize;
+        if (journalExistsAfterKill) {
+          const headerAfterKill = Buffer.alloc(JOURNAL_MAGIC.length);
+          const fdAfterKill = openSync(journalPath, 'r');
+          try {
+            journalMagicAfterKill =
+              readSync(
+                fdAfterKill,
+                headerAfterKill,
+                0,
+                JOURNAL_MAGIC.length,
+                0
+              ) === JOURNAL_MAGIC.length &&
+              headerAfterKill.equals(JOURNAL_MAGIC);
+          } finally {
+            closeSync(fdAfterKill);
+          }
+          dbSizeAfterKill = statSync(state.dbPath).size;
+        }
+        const killLandedInHotWindow =
+          !settledBeforeKill &&
+          journalExistsAfterKill &&
+          journalMagicAfterKill &&
+          dbSizeAfterKill > baselineDbSize;
+
+        if (!killLandedInHotWindow) {
+          missedAttempts.push(
+            `attempt ${attempt}/${MAX_ATTEMPTS}: SIGKILL missed hot window (settledBeforeKill=${settledBeforeKill}, journalExistsAfterKill=${journalExistsAfterKill}, journalMagicAfterKill=${journalMagicAfterKill}, dbSizeAfterKill=${dbSizeAfterKill}, baselineDbSize=${baselineDbSize})`
+          );
+          continue;
+        }
+
+        expect(journalExistsAfterKill).toBe(true);
+        expect(journalMagicAfterKill).toBe(true);
+        expect(dbSizeAfterKill).toBeGreaterThan(baselineDbSize);
+
+        // Restart: the server's first database access replays the hot
+        // journal, rolling the database back to its pre-commit pages.
+        const restarted = await startServer({ ...state, port });
+        expect(existsSync(journalPath)).toBe(false);
+        integrityCheck(state.dbPath);
+
+        const sqlite = new Sqlite(state.dbPath);
+        try {
+          const manifest = sqlite
+            .prepare(
+              'SELECT status, committed_at FROM import_manifests WHERE id = ?'
+            )
+            .get(manifestId) as
+            { status: string; committed_at: number | null } | undefined;
+          // The killed transaction is fully rolled back: still previewed,
+          // with no half-written committed_at.
+          expect(manifest).toEqual({ status: 'previewed', committed_at: null });
+          expect(
+            sqlite
+              .prepare(
+                'SELECT COUNT(*) AS n FROM places WHERE community_id = ?'
+              )
+              .get(state.communityId)
+          ).toEqual({ n: 0 });
+        } finally {
+          sqlite.close();
+        }
+
+        // The same manifest commits cleanly after the restart.
+        const recommit = await fetch(
+          `${base}/v2/imports/${manifestId}/commit`,
+          {
+            method: 'POST',
+            headers: { cookie, origin: PUBLIC_ORIGIN },
+          }
+        );
+        expect(recommit.status).toBe(200);
+        const committed = (await recommit.json()) as {
+          data: { status: string };
+        };
+        expect(committed.data.status).toBe('committed');
+        integrityCheck(state.dbPath);
+        const sqliteAfter = new Sqlite(state.dbPath, { readonly: true });
+        try {
+          expect(
+            sqliteAfter
+              .prepare(
+                'SELECT COUNT(*) AS n FROM places WHERE community_id = ?'
+              )
+              .get(state.communityId)
+          ).toEqual({ n: ROW_COUNT });
+        } finally {
+          sqliteAfter.close();
+        }
+        expect((await fetch(`${restarted.base}/health`)).status).toBe(200);
+        landedAttempt = true;
       } finally {
-        if (journalFd !== null) closeSync(journalFd);
+        await killAndWait(child);
+        if (!landedAttempt) {
+          // Missed attempt (or a recovery assertion failure): discard this
+          // attempt's state so a retry starts clean. A landed attempt keeps
+          // its directory for the assertions above; `afterEach` removes it.
+          if (workDir) rmSync(workDir, { recursive: true, force: true });
+          workDir = '';
+        }
       }
+    }
 
-      expect(child.exitCode).toBeNull();
-      await killAndWait(child);
-      await commit;
-      await assertPortClosed(port);
-
-      // Evidence the kill landed mid-commit, not at a lock: the journal
-      // still carries its valid header AND the database file on disk is
-      // larger than before the commit — new pages reached the file while
-      // the journal was hot, so only hot-journal rollback can undo them.
-      expect(existsSync(journalPath)).toBe(true);
-      const headerAfterKill = Buffer.alloc(JOURNAL_MAGIC.length);
-      const fdAfterKill = openSync(journalPath, 'r');
-      try {
-        expect(
-          readSync(fdAfterKill, headerAfterKill, 0, JOURNAL_MAGIC.length, 0)
-        ).toBe(JOURNAL_MAGIC.length);
-      } finally {
-        closeSync(fdAfterKill);
-      }
-      expect(headerAfterKill.equals(JOURNAL_MAGIC)).toBe(true);
-      expect(statSync(state.dbPath).size).toBeGreaterThan(baselineDbSize);
-
-      // Restart: the server's first database access replays the hot
-      // journal, rolling the database back to its pre-commit pages.
-      const restarted = await startServer({ ...state, port });
-      expect(existsSync(journalPath)).toBe(false);
-      integrityCheck(state.dbPath);
-
-      const sqlite = new Sqlite(state.dbPath);
-      try {
-        const manifest = sqlite
-          .prepare(
-            'SELECT status, committed_at FROM import_manifests WHERE id = ?'
-          )
-          .get(manifestId) as
-          { status: string; committed_at: number | null } | undefined;
-        // The killed transaction is fully rolled back: still previewed,
-        // with no half-written committed_at.
-        expect(manifest).toEqual({ status: 'previewed', committed_at: null });
-        expect(
-          sqlite
-            .prepare('SELECT COUNT(*) AS n FROM places WHERE community_id = ?')
-            .get(state.communityId)
-        ).toEqual({ n: 0 });
-      } finally {
-        sqlite.close();
-      }
-
-      // The same manifest commits cleanly after the restart.
-      const recommit = await fetch(`${base}/v2/imports/${manifestId}/commit`, {
-        method: 'POST',
-        headers: { cookie, origin: PUBLIC_ORIGIN },
-      });
-      expect(recommit.status).toBe(200);
-      const committed = (await recommit.json()) as {
-        data: { status: string };
-      };
-      expect(committed.data.status).toBe('committed');
-      integrityCheck(state.dbPath);
-      const sqliteAfter = new Sqlite(state.dbPath, { readonly: true });
-      try {
-        expect(
-          sqliteAfter
-            .prepare('SELECT COUNT(*) AS n FROM places WHERE community_id = ?')
-            .get(state.communityId)
-        ).toEqual({ n: ROW_COUNT });
-      } finally {
-        sqliteAfter.close();
-      }
-      expect((await fetch(`${restarted.base}/health`)).status).toBe(200);
-    } finally {
-      await killAndWait(child);
+    if (!landedAttempt) {
+      throw new Error(
+        `SIGKILL never landed in the hot-journal window after ${MAX_ATTEMPTS} attempts:\n${missedAttempts.join('\n')}`
+      );
     }
   }, 180_000);
 });

@@ -6,12 +6,14 @@
  * and (when present) BusyBox ash, and prove a failed copy fails the backup.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -218,4 +220,60 @@ describe('field-kit-backup.sh is POSIX sh (#136)', () => {
       }
     }
   );
+});
+
+describe('field-kit-backup.sh status file (#143 S19)', () => {
+  const readStatus = (dirs: ReturnType<typeof tree>) =>
+    JSON.parse(
+      readFileSync(path.join(dirs.backups, 'backup-status.json'), 'utf8')
+    );
+
+  it('writes an atomic, content-free status on success', () => {
+    const dirs = tree();
+    const r = run(['sh'], dirs);
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(
+      path.join(dirs.backups, 'backup-status.json'),
+      'utf8'
+    );
+    const status = JSON.parse(text);
+    expect(Object.keys(status).sort()).toEqual([
+      'archive_sha256',
+      'backend',
+      'exit_code',
+      'finished_at',
+      'manifest_sha256',
+      'schema_version',
+    ]);
+    expect(status.backend).toBe('field-kit');
+    expect(status.exit_code).toBe(0);
+    expect(Number.isFinite(Date.parse(status.finished_at))).toBe(true);
+    const archive = archives(dirs)[0] as string;
+    expect(status.archive_sha256).toBe(
+      createHash('sha256')
+        .update(readFileSync(path.join(dirs.backups, archive)))
+        .digest('hex')
+    );
+    expect(status.manifest_sha256).toMatch(/^[0-9a-f]{64}$/);
+    // No storage key, upload path or content reaches the status.
+    expect(text).not.toContain('a.bin');
+    expect(text).not.toContain(dirs.uploads);
+    expect(
+      readdirSync(dirs.backups).filter((f) => f.includes('.tmp.'))
+    ).toEqual([]);
+  });
+
+  it('records a failed run with the failing exit code', () => {
+    const dirs = tree();
+    const r = run(['sh'], dirs, {
+      SQLITE_BACKUP_HELPER: path.join(dirs.root, 'missing-helper.mjs'),
+    });
+    expect(r.status).not.toBe(0);
+    const status = readStatus(dirs);
+    expect(status.exit_code).not.toBe(0);
+    expect(status.backend).toBe('field-kit');
+    expect(status.manifest_sha256).toBeNull();
+    expect(status.archive_sha256).toBeNull();
+    expect(archives(dirs)).toHaveLength(0);
+  });
 });

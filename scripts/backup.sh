@@ -15,6 +15,12 @@
 # place only after the staged files verify against the manifest. The loose
 # .sql.custom and .sql.gz dumps in BACKUP_DIR are kept for compatibility.
 #
+# Every run also writes backup-status.json next to the backups (atomic
+# temp + rename, on success and on failure): finished_at, exit code,
+# backend and the manifest/archive sha256 only. It never carries row
+# contents, a connection string, a URL or a secret; scripts/ops/
+# check-backup-freshness.ts reads it to alert on a stale or failed backup.
+#
 # Database target: POSTGRES_HOST/DB/USER (+ PGPASSWORD) by default. When
 # BACKUP_DATABASE_URL is set (the production Compose backup service sets
 # it from the same DATABASE_URL_PROD selection the API uses, defaulting
@@ -75,6 +81,8 @@ umask 077
 
 # Configuration (overridable for the restore drills)
 BACKUP_DIR="${BACKUP_DIR:-/backups}"
+# Run status written next to the backups on every run (see write_backup_status).
+BACKUP_STATUS_FILE="${BACKUP_STATUS_FILE:-$BACKUP_DIR/backup-status.json}"
 DB_HOST="${POSTGRES_HOST:-db}"
 DB_PORT="${POSTGRES_PORT:-5432}"
 DB_NAME="${POSTGRES_DB:-terrastories}"
@@ -162,6 +170,40 @@ is_excluded_file() {
 # Escape a string for interpolation into backup_info.json.
 json_escape() {
     printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g'
+}
+
+# A JSON string for a value that may be absent (null).
+json_optional_string() {
+    if [ -n "$1" ]; then
+        printf '"%s"' "$(json_escape "$1")"
+    else
+        printf 'null'
+    fi
+}
+
+# Write this run's status next to the backups: finished_at, exit code,
+# backend and the manifest/archive hashes only. Never row contents, a
+# connection string, a URL or a secret. The file is written under a
+# temporary name in the same directory and renamed, so a reader never sees
+# a half-written file; the EXIT trap calls this on success and on failure.
+write_backup_status() {
+    local exit_code="$1"
+    local tmp="${BACKUP_STATUS_FILE}.tmp.$$"
+    if mkdir -p "$(dirname "$BACKUP_STATUS_FILE")" 2>/dev/null; then
+        if {
+            printf '{\n'
+            printf '  "schema_version": 1,\n'
+            printf '  "backend": "postgresql",\n'
+            printf '  "finished_at": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            printf '  "exit_code": %s,\n' "$exit_code"
+            printf '  "manifest_sha256": %s,\n' "$(json_optional_string "${STATUS_MANIFEST_SHA:-}")"
+            printf '  "archive_sha256": %s\n' "$(json_optional_string "${STATUS_ARCHIVE_SHA:-}")"
+            printf '}\n'
+        } > "$tmp"; then
+            mv -f "$tmp" "$BACKUP_STATUS_FILE" || true
+        fi
+    fi
+    rm -f "$tmp" 2>/dev/null || true
 }
 
 # Verify every manifest entry in a backup directory (extracted or staged)
@@ -914,6 +956,14 @@ if [ -n "${1:-}" ]; then
     exit 1
 fi
 
+# Status file (#143): from here on every run records its outcome, including a
+# failure, so an operator (or scripts/ops/check-backup-freshness.ts) can tell
+# when the last backup ran and whether it succeeded. The restore modes above
+# exit before this and write no backup status.
+STATUS_MANIFEST_SHA=""
+STATUS_ARCHIVE_SHA=""
+trap 'write_backup_status $? || true' EXIT
+
 # A missing uploads tree would silently reproduce the old DB-only backup,
 # so fail closed before dumping anything.
 if [ ! -d "$UPLOADS_DIR" ]; then
@@ -1080,6 +1130,7 @@ EOF
 # The staged archive must verify against its own manifest before it is
 # committed under a final name.
 verify_manifest_dir "$WORK_PATH"
+STATUS_MANIFEST_SHA=$(sha256_of "$WORK_PATH/manifest.tsv")
 
 mv "$WORK_PATH" "$FINAL_DIR"
 WORK_PATH=""
@@ -1087,6 +1138,7 @@ echo "Compressing backup archive..."
 tar -czf "$PARTIAL_ARCHIVE" -C "$BACKUP_DIR" "$BACKUP_NAME"
 chmod 600 "$PARTIAL_ARCHIVE"
 mv "$PARTIAL_ARCHIVE" "${FINAL_DIR}.tar.gz"
+STATUS_ARCHIVE_SHA=$(sha256_of "${FINAL_DIR}.tar.gz")
 PARTIAL_ARCHIVE=""
 rm -rf "$FINAL_DIR"
 FINAL_DIR=""

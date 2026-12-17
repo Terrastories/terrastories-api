@@ -736,7 +736,8 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
       expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
       expect(run.stdout + run.stderr).not.toContain(conn);
       expect(existsSync(recordFile)).toBe(false);
-      expect(readdirSync(backups)).toEqual([]);
+      // No backup artifact: only the run status, which records the failure.
+      expect(readdirSync(backups)).toEqual(['backup-status.json']);
     }
   });
 
@@ -763,7 +764,8 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
       expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
       // pg_dump was never called and no archive was published.
       expect(existsSync(recordFile)).toBe(false);
-      expect(readdirSync(backups)).toEqual([]);
+      // No backup artifact: only the run status, which records the failure.
+      expect(readdirSync(backups)).toEqual(['backup-status.json']);
     }
   });
 });
@@ -854,5 +856,113 @@ describe('backup.sh retention never deletes an extracted restore tree (#136 cold
           f !== path.basename(oldArchive)
       )
     ).toBe(true);
+  });
+});
+
+describe('backup.sh status file (#143 S19)', () => {
+  function backupTree() {
+    const root = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-status-'));
+    roots.push(root);
+    const backups = path.join(root, 'backups');
+    const uploads = path.join(root, 'uploads');
+    mkdirSync(backups, { recursive: true });
+    mkdirSync(uploads, { recursive: true });
+    writeFileSync(path.join(uploads, 'media.bin'), 'synthetic media');
+    return { root, backups, uploads };
+  }
+
+  const statusPath = (backups: string) =>
+    path.join(backups, 'backup-status.json');
+  const readStatus = (backups: string) =>
+    JSON.parse(readFileSync(statusPath(backups), 'utf8'));
+
+  /** The archive's manifest.tsv text and backup_info.json, from the tar. */
+  function archivedFiles(backups: string) {
+    const archive = readdirSync(backups).find((f) =>
+      /^terrastories_backup_\d{8}_\d{6}\.tar\.gz$/.test(f)
+    );
+    expect(archive, 'a backup archive was published').toBeTruthy();
+    const extract = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-status-x-'));
+    roots.push(extract);
+    const tar = spawnSync(
+      'tar',
+      ['-xzf', path.join(backups, archive as string), '-C', extract],
+      { encoding: 'utf8' }
+    );
+    expect(tar.status, tar.stderr).toBe(0);
+    const [top] = readdirSync(extract);
+    return {
+      manifest: readFileSync(path.join(extract, top, 'manifest.tsv')),
+      info: JSON.parse(
+        readFileSync(path.join(extract, top, 'backup_info.json'), 'utf8')
+      ) as { manifest_sha256: string },
+    };
+  }
+
+  it('writes an atomic, content-free status on success', () => {
+    const { backups, uploads } = backupTree();
+    const stubDir = pgStubDir();
+    const run = runScript([], {
+      BACKUP_DIR: backups,
+      UPLOADS_DIR: uploads,
+      PATH: `${stubDir}:${process.env.PATH ?? ''}`,
+      POSTGRES_PASSWORD: 'synthetic-sentinel-password',
+    });
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+
+    const text = readFileSync(statusPath(backups), 'utf8');
+    const status = JSON.parse(text);
+    // Exactly the documented fields: nothing about rows, paths, hosts or
+    // the connection.
+    expect(Object.keys(status).sort()).toEqual([
+      'archive_sha256',
+      'backend',
+      'exit_code',
+      'finished_at',
+      'manifest_sha256',
+      'schema_version',
+    ]);
+    expect(status.backend).toBe('postgresql');
+    expect(status.exit_code).toBe(0);
+    expect(Number.isFinite(Date.parse(status.finished_at))).toBe(true);
+    const archive = readdirSync(backups).find((f) =>
+      /^terrastories_backup_\d{8}_\d{6}\.tar\.gz$/.test(f)
+    ) as string;
+    expect(status.archive_sha256).toBe(
+      sha256(readFileSync(path.join(backups, archive)))
+    );
+    const archived = archivedFiles(backups);
+    expect(status.manifest_sha256).toBe(sha256(archived.manifest));
+    expect(status.manifest_sha256).toBe(archived.info.manifest_sha256);
+
+    expect(text).not.toContain('synthetic-sentinel-password');
+    expect(text).not.toContain('media.bin');
+    expect(text).not.toContain('synthetic media');
+    expect(text).not.toContain('postgresql://');
+    expect(readdirSync(backups).filter((f) => f.includes('.tmp.'))).toEqual([]);
+  });
+
+  it('records a failed dump and publishes no archive', () => {
+    const { backups, uploads } = backupTree();
+    const stubDir = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-pgfail-'));
+    roots.push(stubDir);
+    writeFileSync(path.join(stubDir, 'pg_dump'), '#!/bin/sh\nexit 1\n');
+    chmodSync(path.join(stubDir, 'pg_dump'), 0o755);
+    const run = runScript([], {
+      BACKUP_DIR: backups,
+      UPLOADS_DIR: uploads,
+      PATH: `${stubDir}:${process.env.PATH ?? ''}`,
+      POSTGRES_PASSWORD: 'synthetic',
+    });
+    expect(run.status).not.toBe(0);
+    const status = readStatus(backups);
+    expect(status.exit_code).not.toBe(0);
+    expect(status.backend).toBe('postgresql');
+    expect(status.manifest_sha256).toBeNull();
+    expect(status.archive_sha256).toBeNull();
+    expect(Number.isFinite(Date.parse(status.finished_at))).toBe(true);
+    expect(readdirSync(backups).filter((f) => f.endsWith('.tar.gz'))).toEqual(
+      []
+    );
   });
 });

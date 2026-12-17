@@ -32,8 +32,6 @@ COMPRESSION="${BACKUP_COMPRESSION:-true}"
 # CLI is used when the helper is not configured.
 SQLITE_BACKUP_HELPER="${SQLITE_BACKUP_HELPER:-}"
 
-mkdir -p "$BACKUP_DIR"
-
 BACKUP_DATE=$(date +"%Y%m%d_%H%M%S")
 BACKUP_NAME="fieldkit_backup_${BACKUP_DATE}"
 BACKUP_PATH="$BACKUP_DIR/$BACKUP_NAME"
@@ -80,8 +78,12 @@ write_backup_status() {
             printf '  "archive_sha256": %s\n' "$(json_optional_string "$STATUS_ARCHIVE_SHA")"
             printf '}\n'
         } > "$status_tmp"; then
-            mv -f "$status_tmp" "$BACKUP_STATUS_FILE" || true
+            if ! mv -f "$status_tmp" "$BACKUP_STATUS_FILE"; then
+                echo "WARNING: could not publish backup status to $BACKUP_STATUS_FILE" >&2
+            fi
         fi
+    else
+        echo "WARNING: could not create the directory for $BACKUP_STATUS_FILE" >&2
     fi
     rm -f "$status_tmp" 2>/dev/null || true
 }
@@ -93,7 +95,16 @@ on_exit() {
     if [ -d "$WORK_PATH" ]; then rm -rf "$WORK_PATH"; fi
     write_backup_status "$status_code" || true
 }
+# A run killed by a signal must be recorded as a failure: without these
+# traps sh skips or misreports the EXIT status for an interrupted run.
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 trap on_exit EXIT
+
+# Created after the EXIT trap is installed, so even this failure is recorded
+# (when BACKUP_STATUS_FILE points somewhere writable).
+mkdir -p "$BACKUP_DIR"
 
 echo "Starting field kit backup..."
 echo "Data directory: $DATA_DIR"

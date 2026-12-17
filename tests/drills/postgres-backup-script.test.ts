@@ -18,7 +18,7 @@
  * (that could open a private parent of another user): a blocking parent
  * fails preparation, naming the blocker, before anything is changed.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -965,4 +965,81 @@ describe('backup.sh status file (#143 S19)', () => {
       []
     );
   });
+
+  /** Resolve once `predicate` holds; reject after `timeoutMs` instead. */
+  async function waitFor(predicate: () => boolean, timeoutMs: number) {
+    const start = Date.now();
+    while (!predicate()) {
+      if (Date.now() - start > timeoutMs)
+        throw new Error(`condition not met within ${timeoutMs}ms`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  it('records a run killed mid-dump as a failure, replacing an earlier success', async () => {
+    const { backups, uploads } = backupTree();
+    const success = runScript([], {
+      BACKUP_DIR: backups,
+      UPLOADS_DIR: uploads,
+      PATH: `${pgStubDir()}:${process.env.PATH ?? ''}`,
+      POSTGRES_PASSWORD: 'synthetic',
+    });
+    expect(success.status, success.stdout + success.stderr).toBe(0);
+    expect(readStatus(backups).exit_code).toBe(0);
+
+    // Backup names have one-second resolution: keep the killed run from
+    // colliding with the successful one above.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+
+    // A pg_dump that blocks until killed, like Ctrl-C, `kill` or a job
+    // timeout in the middle of the dump.
+    const slowDir = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-pgslow-'));
+    roots.push(slowDir);
+    const started = path.join(slowDir, 'pg-dump-started');
+    writeFileSync(
+      path.join(slowDir, 'pg_dump'),
+      `#!/bin/sh\ntouch "${started}"\nexec sleep 60\n`
+    );
+    chmodSync(path.join(slowDir, 'pg_dump'), 0o755);
+
+    const child = spawn('bash', [SCRIPT], {
+      env: {
+        ...process.env,
+        BACKUP_DIR: backups,
+        UPLOADS_DIR: uploads,
+        PATH: `${slowDir}:${process.env.PATH ?? ''}`,
+        POSTGRES_PASSWORD: 'synthetic',
+      },
+      // Own process group, so the signal reaches the blocked pg_dump
+      // too, exactly like a terminal Ctrl-C.
+      detached: true,
+      stdio: 'ignore',
+    });
+    try {
+      await waitFor(() => existsSync(started), 10_000);
+      process.kill(-child.pid!, 'SIGTERM');
+      const exit = await new Promise<{
+        code: number | null;
+        signal: string | null;
+      }>((resolve) =>
+        child.on('exit', (code, signal) => resolve({ code, signal }))
+      );
+      // The shell records the interrupted status (128+15), not the
+      // blocked dump's eventual 0.
+      expect(exit).toEqual({ code: 143, signal: null });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          process.kill(-child.pid!, 'SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
+    }
+
+    const status = readStatus(backups);
+    expect(status.exit_code).toBe(143);
+    expect(status.manifest_sha256).toBeNull();
+    expect(status.archive_sha256).toBeNull();
+  }, 30_000);
 });

@@ -139,6 +139,7 @@ cleanup_on_error() {
     [ -f "${BACKUP_PATH}.custom" ] && rm -f "${BACKUP_PATH}.custom"
     [ -f "${BACKUP_PATH}" ] && rm -f "${BACKUP_PATH}"
     [ -f "${BACKUP_PATH}.gz" ] && rm -f "${BACKUP_PATH}.gz"
+    return 0
 }
 
 # Trap to handle errors and provide cleanup
@@ -200,8 +201,12 @@ write_backup_status() {
             printf '  "archive_sha256": %s\n' "$(json_optional_string "${STATUS_ARCHIVE_SHA:-}")"
             printf '}\n'
         } > "$tmp"; then
-            mv -f "$tmp" "$BACKUP_STATUS_FILE" || true
+            if ! mv -f "$tmp" "$BACKUP_STATUS_FILE"; then
+                echo "WARNING: could not publish backup status to $BACKUP_STATUS_FILE" >&2
+            fi
         fi
+    else
+        echo "WARNING: could not create the directory for $BACKUP_STATUS_FILE" >&2
     fi
     rm -f "$tmp" 2>/dev/null || true
 }
@@ -962,6 +967,19 @@ fi
 # exit before this and write no backup status.
 STATUS_MANIFEST_SHA=""
 STATUS_ARCHIVE_SHA=""
+# A run killed by a signal must be recorded as a failure. Without these
+# traps bash leaves the last command's status (usually 0) in $? when it dies,
+# so the EXIT trap would publish a fresh, "successful" status for an
+# interrupted backup and overwrite an earlier real failure. Clean up the
+# partial artifacts first, then exit 128+signal so the EXIT trap records the
+# interruption. Disarmed with the ERR trap once the backup is complete.
+on_signal() {
+    cleanup_on_error
+    exit "$1"
+}
+trap 'on_signal 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 129' HUP
 trap 'write_backup_status $? || true' EXIT
 
 # A missing uploads tree would silently reproduce the old DB-only backup,
@@ -1148,8 +1166,10 @@ CUSTOM_SIZE=$(du -h "${BACKUP_PATH}.custom" | cut -f1)
 SQL_SIZE=$(du -h "${BACKUP_PATH}.gz" | cut -f1)
 ARCHIVE_SIZE=$(du -h "${BACKUP_PATH%.sql}.tar.gz" | cut -f1)
 
-# Clear error trap since we've successfully completed all critical operations
+# Clear error/signal traps since we've successfully completed all critical
+# operations (a late signal must not clean up the published backup).
 trap - ERR
+trap - TERM INT HUP
 
 echo "Backup completed successfully!"
 echo "Custom format: ${BACKUP_FILE}.custom (${CUSTOM_SIZE})"

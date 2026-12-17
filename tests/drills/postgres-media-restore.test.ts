@@ -422,7 +422,14 @@ describe.skipIf(Boolean(reason))(
         });
         expect(run.status).not.toBe(0);
         expect(run.stdout + run.stderr).toContain('not in the backup uploads');
-        expect(readdirSync(dir)).toEqual([]);
+        // A failed run publishes no backup artifact, only its status file,
+        // which records the failure for the freshness checker.
+        expect(readdirSync(dir)).toEqual(['backup-status.json']);
+        const status = JSON.parse(
+          readFileSync(path.join(dir, 'backup-status.json'), 'utf8')
+        ) as { exit_code: number; manifest_sha256: string | null };
+        expect(status.exit_code).not.toBe(0);
+        expect(status.manifest_sha256).toBeNull();
       } finally {
         writeFileSync(referenced, PNG_A);
       }

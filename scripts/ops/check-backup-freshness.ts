@@ -65,6 +65,14 @@ const formatAge = (ms: number) =>
     : `${(ms / 3_600_000).toFixed(1)}h`;
 
 /**
+ * Tolerated clock skew for a finished_at slightly ahead of this checker's
+ * clock (the backup runs in another container or on another host). Beyond
+ * this the timestamp is treated as invalid: a wildly future finished_at
+ * would otherwise look fresh forever while no new backup runs.
+ */
+export const MAX_CLOCK_SKEW_MS = 5 * 60_000;
+
+/**
  * Judge one status file body. `statusText` undefined means the file is
  * missing. The reason is one line and names no content.
  */
@@ -105,6 +113,12 @@ export function checkBackupFreshness(
     };
   }
   const ageMs = options.now - finishedAt;
+  if (ageMs < -MAX_CLOCK_SKEW_MS) {
+    return {
+      ok: false,
+      reason: `status file has a finished_at in the future: ${new Date(finishedAt).toISOString()} (check the clock)`,
+    };
+  }
   if (ageMs > options.maxAgeMs) {
     return {
       ok: false,
@@ -151,7 +165,7 @@ export function runCli(
   now: number = Date.now()
 ): number {
   let statusFile =
-    env.BACKUP_STATUS_FILE ??
+    env.BACKUP_STATUS_FILE ||
     path.join(env.BACKUP_DIR ?? '/backups', 'backup-status.json');
   let maxAge = DEFAULT_MAX_AGE;
   for (let i = 0; i < argv.length; i++) {

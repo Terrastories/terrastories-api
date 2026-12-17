@@ -5,7 +5,7 @@
  * the script must be POSIX sh. These tests lint it as sh, run it under dash
  * and (when present) BusyBox ash, and prove a failed copy fails the backup.
  */
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -270,10 +270,64 @@ describe('field-kit-backup.sh status file (#143 S19)', () => {
     });
     expect(r.status).not.toBe(0);
     const status = readStatus(dirs);
-    expect(status.exit_code).not.toBe(0);
+    expect(status.exit_code).toBe(r.status);
     expect(status.backend).toBe('field-kit');
     expect(status.manifest_sha256).toBeNull();
     expect(status.archive_sha256).toBeNull();
     expect(archives(dirs)).toHaveLength(0);
   });
+
+  /** Resolve once `predicate` holds; reject after `timeoutMs` instead. */
+  async function waitFor(predicate: () => boolean, timeoutMs: number) {
+    const start = Date.now();
+    while (!predicate()) {
+      if (Date.now() - start > timeoutMs)
+        throw new Error(`condition not met within ${timeoutMs}ms`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  it('records a run killed by a signal as a failure, not a success', async () => {
+    const dirs = tree();
+    const marker = path.join(dirs.root, 'helper-started');
+    const helper = path.join(dirs.root, 'slow-helper.mjs');
+    writeFileSync(
+      helper,
+      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, '');\nsetTimeout(() => {}, 60_000);\n`
+    );
+    const child = spawn('sh', [SCRIPT], {
+      env: {
+        ...process.env,
+        BACKUP_DIR: dirs.backups,
+        DATA_DIR: dirs.data,
+        UPLOADS_DIR: dirs.uploads,
+        TILES_DIR: path.join(dirs.root, 'no-tiles'),
+        SQLITE_BACKUP_HELPER: helper,
+      },
+      // Own process group, so the signal reaches the blocked helper too.
+      detached: true,
+      stdio: 'ignore',
+    });
+    try {
+      await waitFor(() => existsSync(marker), 10_000);
+      process.kill(-child.pid!, 'SIGTERM');
+      const exit = await new Promise<{
+        code: number | null;
+        signal: string | null;
+      }>((resolve) =>
+        child.on('exit', (code, signal) => resolve({ code, signal }))
+      );
+      expect(exit).toEqual({ code: 143, signal: null });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          process.kill(-child.pid!, 'SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
+    }
+    expect(readStatus(dirs).exit_code).toBe(143);
+    expect(archives(dirs)).toHaveLength(0);
+  }, 30_000);
 });

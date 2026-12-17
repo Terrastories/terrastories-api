@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   checkBackupFreshness,
   evaluateStatusFile,
+  MAX_CLOCK_SKEW_MS,
   parseMaxAgeMs,
   runCli,
 } from '../../scripts/ops/check-backup-freshness.js';
@@ -73,6 +74,26 @@ describe('check-backup-freshness (#143 S19)', () => {
       ).ok;
     expect(at(MAX_AGE)).toBe(true);
     expect(at(MAX_AGE + 60_000)).toBe(false);
+  });
+
+  it('rejects a finished_at in the future beyond clock skew', () => {
+    const at = (offsetMs: number) =>
+      checkBackupFreshness(
+        status({ finished_at: new Date(NOW + offsetMs).toISOString() }),
+        { now: NOW, maxAgeMs: MAX_AGE }
+      );
+    // A little skew between the backup host and the checker is tolerated ...
+    expect(at(60_000)).toEqual({ ok: true });
+    expect(at(MAX_CLOCK_SKEW_MS)).toEqual({ ok: true });
+    // ... but a future timestamp must never look fresh forever.
+    for (const offset of [MAX_CLOCK_SKEW_MS + 1, 10 * 60_000, 48 * HOUR]) {
+      const result = at(offset);
+      expect(result.ok, String(offset)).toBe(false);
+      if (!result.ok) {
+        expect(result.reason).toContain('future');
+        expect(result.reason).not.toContain('\n');
+      }
+    }
   });
 
   it('rejects a recent failed backup', () => {
@@ -139,6 +160,10 @@ describe('check-backup-freshness (#143 S19)', () => {
       status({ finished_at: new Date(NOW - 48 * HOUR).toISOString() })
     );
     expect(runCli([`--status-file=${stale}`], {}, NOW)).toBe(1);
+    const future = statusFile(
+      status({ finished_at: new Date(NOW + HOUR).toISOString() })
+    );
+    expect(runCli(['--status-file', future], {}, NOW)).toBe(1);
     expect(
       runCli(['--status-file', path.join(path.dirname(fresh), 'x')], {}, NOW)
     ).toBe(1);
@@ -152,6 +177,14 @@ describe('check-backup-freshness (#143 S19)', () => {
     const file = statusFile(status());
     expect(runCli([], { BACKUP_DIR: path.dirname(file) }, NOW)).toBe(0);
     expect(runCli([], { BACKUP_STATUS_FILE: file }, NOW)).toBe(0);
+    // An empty variable means unset, exactly like ${VAR:-} in the scripts.
+    expect(
+      runCli(
+        [],
+        { BACKUP_STATUS_FILE: '', BACKUP_DIR: path.dirname(file) },
+        NOW
+      )
+    ).toBe(0);
     const empty = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-freshness-'));
     roots.push(empty);
     mkdirSync(path.join(empty, 'sub'));

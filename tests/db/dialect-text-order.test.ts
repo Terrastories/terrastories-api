@@ -43,6 +43,26 @@ describe('textOrder collation (S2)', () => {
   });
 });
 
+// S26: lower() must fold under the C collation on PostgreSQL too. Pinning only
+// the comparison leaves folding to the database locale, which turns `Álamo`
+// into `álamo` on a UTF-8 server while SQLite keeps `Álamo` and sorts the pair
+// the other way round.
+describe('orderText folding expression (S26)', () => {
+  it('folds PostgreSQL under the C collation', () => {
+    const clauses = orderText('postgresql', storiesPg.title, storiesPg.id);
+    const { sql } = new PgDialect().sqlToQuery(clauses[1]);
+    expect(sql).toContain('lower(');
+    expect(sql.match(/COLLATE "C"/g)).toHaveLength(2);
+  });
+
+  it('folds SQLite with its built-in lower() and no collation', () => {
+    const clauses = orderText('sqlite', storiesSqlite.title, storiesSqlite.id);
+    const { sql } = new SQLiteSyncDialect().sqlToQuery(clauses[1]);
+    expect(sql).toContain('lower(');
+    expect(sql).not.toContain('COLLATE');
+  });
+});
+
 // S26: orderText is the shared name/title order. The fixture below mixes case,
 // accents, duplicates and a NULL so the same expectations can run against both
 // backends.
@@ -50,8 +70,8 @@ describe('textOrder collation (S2)', () => {
 // Accent behaviour is documented, not stripped: lower() does not remove
 // accents, so letters compare by code point. `cafe` sorts before `café` (the
 // shorter prefix first) and `zebra` before `éclair` because 'z' (122) is below
-// 'é' (233). Non-ASCII case folding is the same stated limitation as
-// containsInsensitive: SQLite folds ASCII only, PostgreSQL follows its locale.
+// 'é' (233). Both backends fold ASCII only (PostgreSQL folds under COLLATE
+// "C"), so `Álamo` keeps its capital `Á` (193) and sorts before `ábaco` (225).
 const FIXTURE_ROWS: Array<{ id: number; name: string | null }> = [
   { id: 1, name: 'banana' },
   { id: 2, name: 'Apple' },
@@ -62,6 +82,8 @@ const FIXTURE_ROWS: Array<{ id: number; name: string | null }> = [
   { id: 7, name: 'zebra' },
   { id: 8, name: 'éclair' },
   { id: 9, name: 'apple' },
+  { id: 10, name: 'Álamo' },
+  { id: 11, name: 'ábaco' },
 ];
 
 // lower() order first, then the raw value (Apple before apple), then id.
@@ -75,25 +97,25 @@ const ORDER_CASES: Array<{
     label: 'ascending, NULLs last',
     direction: 'asc',
     nulls: 'last',
-    expected: [2, 4, 9, 1, 6, 5, 7, 8, 3],
+    expected: [2, 4, 9, 1, 6, 5, 7, 10, 11, 8, 3],
   },
   {
     label: 'descending, NULLs last',
     direction: 'desc',
     nulls: 'last',
-    expected: [8, 7, 5, 6, 1, 9, 4, 2, 3],
+    expected: [8, 11, 10, 7, 5, 6, 1, 9, 4, 2, 3],
   },
   {
     label: 'ascending, NULLs first',
     direction: 'asc',
     nulls: 'first',
-    expected: [3, 2, 4, 9, 1, 6, 5, 7, 8],
+    expected: [3, 2, 4, 9, 1, 6, 5, 7, 10, 11, 8],
   },
   {
     label: 'descending, NULLs first',
     direction: 'desc',
     nulls: 'first',
-    expected: [3, 8, 7, 5, 6, 1, 9, 4, 2],
+    expected: [3, 8, 11, 10, 7, 5, 6, 1, 9, 4, 2],
   },
 ];
 
@@ -155,6 +177,20 @@ const pgDecision = resolvePostgresQaTarget(
   process.env.ALLOW_POSTGRES_TEST_RESET
 );
 const pgUrl = pgDecision.status === 'ready' ? pgDecision.url : null;
+const pgUnavailableReason =
+  pgDecision.status === 'ready' ? '' : pgDecision.reason;
+// CI sets QA_REQUIRE_POSTGRES=true (npm run test:db:postgres:ordering): a
+// missing PostgreSQL target must fail the job instead of silently skipping the
+// backend-parity assertions, like DRILL_REQUIRE_POSTGRES for the restore drills.
+if (process.env.QA_REQUIRE_POSTGRES === 'true' && !pgUrl) {
+  describe('PostgreSQL text-order target (required in CI)', () => {
+    it('is configured', () => {
+      throw new Error(
+        `PostgreSQL text ordering cannot run: ${pgUnavailableReason}`
+      );
+    });
+  });
+}
 const pgTableName = `dialect_text_order_${randomBytes(6).toString('hex')}`;
 const pgFixture = pgTable(pgTableName, {
   id: pgInteger('id').primaryKey(),

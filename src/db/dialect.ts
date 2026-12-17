@@ -213,15 +213,14 @@ export function orderWithTiebreak(
  * Case-insensitive text ordering that is identical on SQLite/D1 and
  * PostgreSQL, with explicit NULL placement and a final id tie-break (#192 S26).
  *
- * - `lower(column)` folds case before comparing. Folding is ASCII-reliable on
- *   both backends; non-ASCII case follows each backend's `lower()` (SQLite
- *   folds ASCII only, PostgreSQL uses the database locale), the same stated
- *   limitation as {@link containsInsensitive}. Accents themselves are not
- *   stripped: an accented letter compares by code point, so `é` sorts after
- *   every ASCII letter at the same position.
- * - PostgreSQL compares under `COLLATE "C"` so the server locale (glibc vs
- *   musl) cannot change the order. SQLite's default BINARY collation already
- *   compares bytes.
+ * - `lower(column)` folds case before comparing. PostgreSQL folds under
+ *   `COLLATE "C"` too, so both backends fold ASCII only: a non-ASCII letter
+ *   keeps its case and compares by code point (`Álamo` before `ábaco`, both
+ *   after the ASCII letters). Accents themselves are not stripped: `é` sorts
+ *   after every ASCII letter at the same position.
+ * - The folded value compares under `COLLATE "C"` on PostgreSQL so the
+ *   server locale (glibc vs musl) cannot change the order. SQLite's default
+ *   BINARY collation already compares bytes.
  * - NULLs get an explicit rank instead of relying on the backend: SQLite
  *   treats NULL as smallest (first ascending, last descending) while
  *   PostgreSQL treats it as largest. The rank makes `nulls` authoritative in
@@ -238,13 +237,19 @@ export function orderText(
 ): SQL[] {
   const collation = dialect === 'postgresql' ? sql` COLLATE "C"` : sql``;
   const order = direction === 'desc' ? sql` DESC` : sql` ASC`;
+  // PostgreSQL lower() folds non-ASCII letters using the database locale;
+  // giving it the C collation folds ASCII only, exactly like SQLite's lower().
+  const folded =
+    dialect === 'postgresql'
+      ? sql`lower(${column} COLLATE "C") COLLATE "C"`
+      : sql`lower(${column})`;
   const nullRank =
     nulls === 'last'
       ? sql`(${column} IS NULL) ASC`
       : sql`(${column} IS NULL) DESC`;
   return [
     nullRank,
-    sql`lower(${column})${collation}${order}`,
+    sql`${folded}${order}`,
     sql`${column}${collation}${order}`,
     direction === 'desc' ? desc(idColumn) : asc(idColumn),
   ];

@@ -354,11 +354,12 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
 
   // S26: name ordering is case-insensitive (lower()) and collation-independent
   // byte order on both backends, not the server locale's alphabetical order.
-  // Accented letters compare by code point after the ASCII letters.
+  // Folding is ASCII-only on both, so accented letters compare by code point
+  // after the ASCII letters: `Álamo` (Á = 193) before `ábaco` (á = 225).
   const orderingCommunity = await communities.create({
     name: 'Byte Order Community',
   });
-  for (const name of ['cherry', 'Banana', 'Álamo', 'apple', 'Zebra']) {
+  for (const name of ['cherry', 'Banana', 'Álamo', 'apple', 'Zebra', 'ábaco']) {
     await places.create({
       name,
       communityId: orderingCommunity.id,
@@ -375,7 +376,7 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
   });
   assert.deepEqual(
     nameOrderAsc.data.map((place) => place.name),
-    ['apple', 'Banana', 'cherry', 'Zebra', 'Álamo']
+    ['apple', 'Banana', 'cherry', 'Zebra', 'Álamo', 'ábaco']
   );
   const nameOrderDesc = await places.getByCommunity(orderingCommunity.id, {
     page: 1,
@@ -386,7 +387,7 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
   });
   assert.deepEqual(
     nameOrderDesc.data.map((place) => place.name),
-    ['Álamo', 'Zebra', 'cherry', 'Banana', 'apple']
+    ['ábaco', 'Álamo', 'Zebra', 'cherry', 'Banana', 'apple']
   );
 
   // Equal names must fall back to ascending id so pages stay deterministic.
@@ -514,7 +515,8 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
 
   // S26 (V2 read path): PublicContentRepository story ordering must be
   // case-insensitive byte order on both backends, exercised through the real
-  // query, not the helper. Accented letters follow the ASCII letters.
+  // query, not the helper. ASCII-only folding keeps accented letters in code
+  // point order after the ASCII letters (`Álamo` before `ábaco`).
   const { PublicContentRepository } =
     await import('../src/repositories/public-content.repository.js');
   const { tablesFor: orderTablesFor } = await import('../src/db/dialect.js');
@@ -530,7 +532,14 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
       isActive: true,
     })
     .returning();
-  for (const title of ['cherry', 'Banana', 'Álamo', 'apple', 'Zebra']) {
+  for (const title of [
+    'cherry',
+    'Banana',
+    'Álamo',
+    'apple',
+    'Zebra',
+    'ábaco',
+  ]) {
     await (database as any).insert(orderTables.stories).values({
       title,
       slug: `order-${title.toLowerCase()}`,
@@ -543,8 +552,8 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
   }
   const publicStories = new PublicContentRepository(database as any);
   for (const [sort, expected] of [
-    ['title_asc', ['apple', 'Banana', 'cherry', 'Zebra', 'Álamo']],
-    ['title_desc', ['Álamo', 'Zebra', 'cherry', 'Banana', 'apple']],
+    ['title_asc', ['apple', 'Banana', 'cherry', 'Zebra', 'Álamo', 'ábaco']],
+    ['title_desc', ['ábaco', 'Álamo', 'Zebra', 'cherry', 'Banana', 'apple']],
   ] as const) {
     const page = await publicStories.listStories(publicOrderSlug, {
       sort,

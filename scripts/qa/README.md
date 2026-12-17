@@ -180,12 +180,14 @@ ALLOW_POSTGRES_TEST_RESET=true \
 npm run qa:personas:postgres
 ```
 
-The command runs only the three PostgreSQL wrappers
-(`tests/scripts/qa-postgres/postgres-fastify.test.ts`,
-`tests/scripts/qa-postgres/postgres-hono.test.ts` and the import staged-media
-hold race `tests/scripts/qa-postgres/postgres-import-hold.test.ts`) serially
-(`--maxWorkers=1 --no-file-parallelism`), because each wrapper resets and
-re-migrates the one shared test database through `scripts/qa/qa-database.ts`.
+The command runs the PostgreSQL wrappers listed in the
+`qa:personas:postgres` script serially (`--maxWorkers=1
+--no-file-parallelism`), because each wrapper resets and re-migrates the one
+shared test database through `scripts/qa/qa-database.ts`. They include the
+Fastify and Hono persona journeys, the revocation, outage and upload-race
+wrappers, the import staged-media hold race and role matrix A
+(`tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts`, the same cases as
+the SQLite matrix in `tests/hono/role-matrix-a.test.ts`).
 The persona journeys and expectations are identical to SQLite; only the
 backend changes, so SQLite-only behaviour (collation, timestamps, booleans,
 JSON) cannot hide a sovereignty leak. The hold-race wrapper (#282) runs two

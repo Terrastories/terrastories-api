@@ -23,6 +23,7 @@ import {
   type SqliteAppHarness,
 } from './lib/sqlite-app.js';
 import {
+  assertPerfDatabaseName,
   createPostgresAppHarness,
   type PostgresAppHarness,
 } from './lib/pg-app.js';
@@ -69,6 +70,8 @@ export interface LoadOptions {
   iterations?: number;
   concurrency?: number;
   warmup?: number;
+  /** Explicit throwaway PostgreSQL database name (postgres backend only). */
+  databaseName?: string;
   enforce?: boolean;
 }
 
@@ -218,6 +221,13 @@ function validateOptions(options: LoadOptions): void {
     throw new Error(
       `invalid --backend "${String(options.backend)}": expected "sqlite" or "postgres"`
     );
+  if (options.databaseName !== undefined) {
+    assertPerfDatabaseName(options.databaseName);
+    if ((options.backend ?? 'sqlite') !== 'postgres')
+      throw new Error(
+        `--pg-database-name requires --backend postgres (got "${options.backend ?? 'sqlite'}")`
+      );
+  }
   const profile = profileForBackend(options.backend ?? 'sqlite');
   if (options.profile !== undefined && options.profile !== profile)
     throw new Error(
@@ -271,7 +281,7 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
   try {
     harness =
       backend === 'postgres'
-        ? await createPostgresAppHarness()
+        ? await createPostgresAppHarness(undefined, options.databaseName)
         : await createSqliteAppHarness();
     if (interruptExitCode !== undefined) {
       await closeHarness().catch(() => undefined);
@@ -416,6 +426,7 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
  *   --iterations <n>     integer >= 1 (validated later)
  *   --concurrency <n>    integer >= 1 (validated later)
  *   --warmup <n>         integer >= 0 (validated later)
+ *   --pg-database-name <name>  perf_load_* identifier (postgres backend only)
  *
  * Any UNKNOWN flag, a value-taking flag with no value, a blank/whitespace-only
  * value, or a non-boolean `--enforce=` value throws. The raw string is validated
@@ -496,6 +507,12 @@ export function parseArgs(argv: readonly string[]): LoadOptions {
       case '--warmup': {
         const { raw, next } = takeValue(arg, inline, i);
         options.warmup = Number(requireNonBlank(arg, raw));
+        i = next;
+        break;
+      }
+      case '--pg-database-name': {
+        const { raw, next } = takeValue(arg, inline, i);
+        options.databaseName = requireNonBlank(arg, raw);
         i = next;
         break;
       }

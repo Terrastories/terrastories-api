@@ -38,7 +38,44 @@ import { SEEDED_STORY_COUNT } from './dataset.js';
 /** The dedicated PostgreSQL test-server variable this harness reads. */
 export const POSTGRES_URL_ENV = 'QA_POSTGRES_URL';
 
+/** Optional explicit name for the throwaway database (env or CLI flag). */
+export const DATABASE_NAME_ENV = 'PERF_PG_DATABASE_NAME';
+
+/**
+ * Accepted throwaway database names. Restricted to the `perf_load_` namespace
+ * and a conservative identifier alphabet so a caller-supplied name can never
+ * target (and later drop) an unrelated database.
+ */
+export const DATABASE_NAME_PATTERN = /^perf_load_[a-z0-9_]{1,40}$/;
+
 const POSTGRES_MIGRATIONS = 'src/db/migrations/postgres';
+
+/** A fresh random throwaway database name (the default when none is given). */
+export function defaultPerfDatabaseName(): string {
+  return `perf_load_${randomBytes(6).toString('hex')}`;
+}
+
+/** Fail closed unless `name` is a safe `perf_load_*` identifier. */
+export function assertPerfDatabaseName(name: string): string {
+  if (!DATABASE_NAME_PATTERN.test(name))
+    throw new Error(
+      `invalid PostgreSQL database name "${name}": expected --pg-database-name or ${DATABASE_NAME_ENV} to match ${DATABASE_NAME_PATTERN}`
+    );
+  return name;
+}
+
+/**
+ * The explicitly requested database name from the environment, or `undefined`.
+ * A set-but-invalid value throws instead of silently falling back to a random
+ * name, so a typo can never make a run drop the wrong database.
+ */
+export function resolvePerfDatabaseName(
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  const raw = env[DATABASE_NAME_ENV]?.trim();
+  if (!raw) return undefined;
+  return assertPerfDatabaseName(raw);
+}
 
 /**
  * The PostgreSQL server URL when it is set and actually points at
@@ -82,25 +119,38 @@ export interface PostgresAppHarness {
  * Build the app on a throwaway PostgreSQL database and seed community + admin
  * + session + the fixed story dataset. Throws (never silently falls back to
  * SQLite) when no PostgreSQL URL is configured.
+ *
+ * `requestedDatabaseName` (or `PERF_PG_DATABASE_NAME`) names the throwaway
+ * database explicitly; without one a random `perf_load_*` name is generated.
+ * The explicit name is only ever dropped when THIS call created it.
  */
 export async function createPostgresAppHarness(
-  url: string | null = resolvePerfPostgresUrl()
+  url: string | null = resolvePerfPostgresUrl(),
+  requestedDatabaseName?: string
 ): Promise<PostgresAppHarness> {
   if (!url)
     throw new Error(
       `--backend postgres requires ${POSTGRES_URL_ENV} to point at a PostgreSQL server; nothing ran`
     );
 
-  const databaseName = `perf_load_${randomBytes(6).toString('hex')}`;
+  const requested = requestedDatabaseName ?? resolvePerfDatabaseName();
+  const databaseName = requested
+    ? assertPerfDatabaseName(requested)
+    : defaultPerfDatabaseName();
   const admin = createPostgresClient(url, {
     max: 1,
     onnotice: () => undefined,
   });
   let client: postgres.Sql | null = null;
   let closed = false;
+  // Only a database this call actually created may ever be dropped: with an
+  // explicit name, a failed CREATE (the database already existed) must not
+  // take the pre-existing database down with it.
+  let created = false;
 
   try {
     await admin`CREATE DATABASE ${admin(databaseName)}`;
+    created = true;
     const target = new URL(url);
     target.pathname = `/${databaseName}`;
     const pool = createPostgresClient(target.toString(), {
@@ -216,10 +266,12 @@ export async function createPostgresAppHarness(
           // cleanup always proceeds. On the normal path no queries are in
           // flight and the drain completes long before the timeout.
           await pool.end({ timeout: 5 });
-          await admin`SELECT pg_terminate_backend(pid)
-            FROM pg_stat_activity
-            WHERE datname = ${databaseName} AND pid <> pg_backend_pid()`;
-          await admin`DROP DATABASE IF EXISTS ${admin(databaseName)}`;
+          if (created) {
+            await admin`SELECT pg_terminate_backend(pid)
+              FROM pg_stat_activity
+              WHERE datname = ${databaseName} AND pid <> pg_backend_pid()`;
+            await admin`DROP DATABASE IF EXISTS ${admin(databaseName)}`;
+          }
         } finally {
           await admin.end();
         }
@@ -227,9 +279,10 @@ export async function createPostgresAppHarness(
     };
   } catch (error) {
     if (client) await client.end().catch(() => undefined);
-    await admin`DROP DATABASE IF EXISTS ${admin(databaseName)}`.catch(
-      () => undefined
-    );
+    if (created)
+      await admin`DROP DATABASE IF EXISTS ${admin(databaseName)}`.catch(
+        () => undefined
+      );
     await admin.end().catch(() => undefined);
     throw error;
   }

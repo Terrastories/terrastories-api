@@ -9,12 +9,16 @@
  * It makes NO timing assertions.
  */
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { runLoad } from '../../../scripts/perf/load.js';
 import {
   createPostgresAppHarness,
+  DATABASE_NAME_PATTERN,
+  defaultPerfDatabaseName,
+  resolvePerfDatabaseName,
   resolvePerfPostgresUrl,
 } from '../../../scripts/perf/lib/pg-app.js';
 import { SEEDED_STORY_COUNT } from '../../../scripts/perf/lib/dataset.js';
@@ -45,6 +49,23 @@ describe('perf load PostgreSQL smoke', () => {
     await expect(createPostgresAppHarness(null)).rejects.toThrow(
       /QA_POSTGRES_URL/
     );
+  });
+
+  it('accepts only perf_load_* names for an explicit database', () => {
+    expect(defaultPerfDatabaseName()).toMatch(DATABASE_NAME_PATTERN);
+    expect(resolvePerfDatabaseName({})).toBeUndefined();
+    expect(
+      resolvePerfDatabaseName({ PERF_PG_DATABASE_NAME: '   ' })
+    ).toBeUndefined();
+    expect(
+      resolvePerfDatabaseName({
+        PERF_PG_DATABASE_NAME: 'perf_load_test_abc_123',
+      })
+    ).toBe('perf_load_test_abc_123');
+    for (const unsafe of ['postgres', 'perf_load_', 'perf_load_UPPER', 'x'])
+      expect(() =>
+        resolvePerfDatabaseName({ PERF_PG_DATABASE_NAME: unsafe })
+      ).toThrow(/invalid PostgreSQL database name/);
   });
 
   it.skipIf(pgUrl === null)(
@@ -122,13 +143,12 @@ describe('perf load PostgreSQL smoke', () => {
         max: 1,
         onnotice: () => undefined,
       });
-      const listPerfDatabases = async (): Promise<string[]> =>
-        (
-          await admin<{ datname: string }[]>`
-            SELECT datname FROM pg_database
-            WHERE datname LIKE 'perf_load_%'
-          `
-        ).map((row) => row.datname);
+      const databaseExists = async (name: string): Promise<boolean> => {
+        const rows = await admin<{ exists: boolean }[]>`
+          SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = ${name}) AS exists
+        `;
+        return rows[0]?.exists === true;
+      };
       // Drop a database the child left behind. `WITH (FORCE)` (PostgreSQL
       // 13+) terminates remaining backends itself; older servers get their
       // backends terminated explicitly first.
@@ -149,10 +169,10 @@ describe('perf load PostgreSQL smoke', () => {
         `;
         await admin.unsafe(`DROP DATABASE IF EXISTS ${identifier}`);
       };
-      // Snapshot BEFORE spawning: the child may create its database before
-      // the first admin query returns, and a database created after this
-      // point is then always recognised as the child's own.
-      const before = new Set(await listPerfDatabases());
+      // A unique name owned by THIS test: the child is told to create exactly
+      // this database, so concurrent load runs on the same server are never
+      // observed or dropped by this test's polling and cleanup.
+      const databaseName = `perf_load_test_${randomBytes(6).toString('hex')}`;
       // Spawned with `--import tsx` (as in process-kill-recovery.test.ts) so
       // the child process IS the load runner: the `tsx` CLI launcher forks a
       // separate Node process and relays signals to it on a 30ms IPC budget,
@@ -174,6 +194,8 @@ describe('perf load PostgreSQL smoke', () => {
           '2',
           '--warmup',
           '0',
+          '--pg-database-name',
+          databaseName,
         ],
         { cwd: repoRoot, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] }
       );
@@ -196,19 +218,18 @@ describe('perf load PostgreSQL smoke', () => {
       });
       try {
         // Wait until the child's throwaway database appears...
-        let databaseName: string | undefined;
+        let appeared = false;
         const deadline = Date.now() + 120_000;
-        while (!databaseName && Date.now() < deadline) {
+        while (!appeared && Date.now() < deadline) {
           if (child.exitCode !== null) break;
-          const names = await listPerfDatabases();
-          databaseName = names.find((name) => !before.has(name));
-          if (!databaseName)
+          appeared = await databaseExists(databaseName);
+          if (!appeared)
             await new Promise((resolveWait) => setTimeout(resolveWait, 100));
         }
         expect(
-          databaseName,
-          `child never created a perf_load_* database; stderr: ${stderr}`
-        ).toBeDefined();
+          appeared,
+          `child never created ${databaseName}; stderr: ${stderr}`
+        ).toBe(true);
 
         // ...and until its setup has seeded the story dataset, so the
         // SIGINT lands after setup rather than during database creation.
@@ -261,25 +282,23 @@ describe('perf load PostgreSQL smoke', () => {
         expect(exit.code).toBe(130);
         // The interrupted run's database is gone (cleanup ran before exit,
         // so this holds immediately), and no report was emitted.
-        expect(await listPerfDatabases()).not.toContain(databaseName);
+        expect(await databaseExists(databaseName)).toBe(false);
         expect(stdout.trim()).toBe('');
       } finally {
         if (child.exitCode === null && child.signalCode === null) {
           child.kill('SIGKILL');
           await exitPromise.catch(() => undefined);
         }
-        // Drop anything the child left behind on a failure path: a
+        // Drop only THIS test's database if a failure path left it behind: a
         // SIGKILLed runner cannot run its own cleanup, and a leaked
-        // perf_load_* database would poison later runs.
-        for (const name of await listPerfDatabases()) {
-          if (before.has(name)) continue;
-          await dropDatabase(name).catch((error: unknown) => {
-            console.error(
-              `[perf-load] failed to drop leftover database ${name}`,
-              error
-            );
-          });
-        }
+        // perf_load_* database would poison later runs. Other runs' databases
+        // are never touched.
+        await dropDatabase(databaseName).catch((error: unknown) => {
+          console.error(
+            `[perf-load] failed to drop leftover database ${databaseName}`,
+            error
+          );
+        });
         await admin.end({ timeout: 5 }).catch(() => undefined);
       }
     },

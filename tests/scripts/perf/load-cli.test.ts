@@ -137,6 +137,22 @@ describe('perf load CLI', () => {
     { args: ['--iterations', '0'], message: /invalid --iterations/ },
     { args: ['--iterations', '-1'], message: /invalid --iterations/ },
     { args: ['--concurrency', '0'], message: /invalid --concurrency/ },
+    {
+      args: ['--pg-database-name'],
+      message: /missing value for --pg-database-name/,
+    },
+    {
+      args: ['--pg-database-name', ''],
+      message: /empty value for --pg-database-name/,
+    },
+    {
+      args: ['--backend', 'postgres', '--pg-database-name', 'not_a_perf_name'],
+      message: /invalid PostgreSQL database name/,
+    },
+    {
+      args: ['--pg-database-name', 'perf_load_x'],
+      message: /--pg-database-name requires --backend postgres/,
+    },
   ];
 
   for (const { args, message } of malformed) {
@@ -198,6 +214,15 @@ describe('parseArgs', () => {
     expect(() => parseArgs(['--backend', 'mysql'])).toThrow(
       /invalid --backend "mysql"/
     );
+  });
+
+  it('parses --pg-database-name in both forms', () => {
+    expect(parseArgs(['--pg-database-name', 'perf_load_ci'])).toEqual({
+      databaseName: 'perf_load_ci',
+    });
+    expect(parseArgs(['--pg-database-name=perf_load_ci'])).toEqual({
+      databaseName: 'perf_load_ci',
+    });
   });
 
   it('recognizes --enforce, --enforce=true, and --enforce=false', () => {

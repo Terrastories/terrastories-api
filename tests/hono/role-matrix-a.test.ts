@@ -3,12 +3,22 @@
  * focused suites left open). Every case drives the Hono V2 app
  * (createHonoApp); denied cases assert the exact status and re-read the data
  * to prove nothing leaked or changed.
+ *
+ * The database factory below keeps the cases backend-neutral: a normal run
+ * uses in-memory SQLite, and the PostgreSQL persona gate runs the identical
+ * matrix against PostgreSQL through
+ * tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts, which imports
+ * this file inside `npm run qa:personas:postgres`.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import Sqlite from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { eq, and } from 'drizzle-orm';
+import {
+  decidePostgresPersonaQa,
+  openPersonaQaDatabase,
+} from '../../scripts/qa/qa-database.js';
 import { sha256Hex } from '../../src/shared/auth-crypto.js';
 import { tablesFor } from '../../src/db/dialect.js';
 import { createHonoApp } from '../../src/hono-app.js';
@@ -26,10 +36,46 @@ import {
   makeVerifierSalt,
 } from './auth-test-utils.js';
 
-const sqlite = new Sqlite(':memory:');
-sqlite.pragma('foreign_keys = ON');
-const db = drizzle(sqlite);
-const tables = tablesFor(db);
+// The PostgreSQL wrapper imports this file inside the persona gate, so the
+// same decision every persona wrapper makes selects the backend here. A
+// normal test run has no gate marker and always stays on in-memory SQLite.
+const personaDecision = decidePostgresPersonaQa(
+  process.env.QA_PERSONAS_POSTGRES,
+  process.env.QA_POSTGRES_URL,
+  process.env.ALLOW_POSTGRES_TEST_RESET
+);
+
+interface MatrixDatabase {
+  // Both Drizzle dialects expose the same runtime surface, but their
+  // TypeScript overloads are incompatible (as in scripts/qa/qa-database.ts).
+  db: any;
+  close: () => Promise<void>;
+}
+
+async function openMatrixDatabase(): Promise<MatrixDatabase> {
+  if (!personaDecision.run) {
+    const sqlite = new Sqlite(':memory:');
+    sqlite.pragma('foreign_keys = ON');
+    const sqliteDb = drizzle(sqlite);
+    migrate(sqliteDb, { migrationsFolder: 'src/db/migrations' });
+    return {
+      db: sqliteDb,
+      close: async () => {
+        sqlite.close();
+      },
+    };
+  }
+  const database = await openPersonaQaDatabase();
+  if (database.dialect !== 'postgresql') {
+    await database.close();
+    throw new Error('Role matrix A requires the PostgreSQL persona database');
+  }
+  return { db: database.db, close: database.close };
+}
+
+let opened: MatrixDatabase | undefined;
+let db: any;
+let tables: ReturnType<typeof tablesFor>;
 
 const KEY = makeDerivedKey();
 const T0 = new Date('2026-06-01T12:00:00.000Z');
@@ -182,7 +228,9 @@ async function allSnapshot(): Promise<string> {
 }
 
 beforeAll(async () => {
-  migrate(db, { migrationsFolder: 'src/db/migrations' });
+  opened = await openMatrixDatabase();
+  db = opened.db;
+  tables = tablesFor(db);
   seed = await argon2Seed(KEY);
   const community = (name: string, slug: string, active = true) =>
     insertRow(tables.communities, {
@@ -362,8 +410,8 @@ beforeAll(async () => {
   cookies.steward = await loginOk(users.steward.email, 'disabled-nation');
 });
 
-afterAll(() => {
-  sqlite.close();
+afterAll(async () => {
+  await opened?.close();
 });
 
 describe('rows 15-20: public community content, editor allowed', () => {

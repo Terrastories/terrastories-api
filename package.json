@@ -105,7 +105,7 @@
     "form-data": "^4.0.7",
     "husky": "^9.1.7",
     "lint-staged": "^16.1.5",
-    "miniflare": "4.20260730.0",
+    "miniflare": "5.20261210.0",
     "prettier": "^3.10.2",
     "tsx": "^4.23.15",
     "typescript": "^5.9.2",

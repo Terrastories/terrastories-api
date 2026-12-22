@@ -2400,10 +2400,11 @@ export async function createFixture(
     const ownCommunityDetailCheck = (body: unknown): boolean => {
       const projection = communityDetailCheck(communitySlug, {
         storiesCount: 2,
+        // Explore filter options sort by name (docs/EXPLORE-ADAPTER.md).
         placeIds: [
-          publicPlace.id,
           antimeridianEastPlace.id,
           antimeridianWestPlace.id,
+          publicPlace.id,
         ],
         speakerIds: [speaker.id],
         places: publicPlaceMedia,

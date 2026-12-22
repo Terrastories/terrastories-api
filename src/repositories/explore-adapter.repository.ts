@@ -47,7 +47,7 @@ import {
 import { deriveTopicNormalized } from '../shared/utils/derived-columns.js';
 import type { DrizzleD1Database } from 'drizzle-orm/d1';
 import type { Database } from '../db/index.js';
-import { dialectOf, tablesFor, textValue } from '../db/dialect.js';
+import { dialectOf, tablesFor } from '../db/dialect.js';
 import {
   communityMediaPg,
   communityMediaSqlite,
@@ -56,6 +56,7 @@ import {
   containsNormalizedKey,
   normalizeSearchText,
 } from '../shared/utils/search-normalize.js';
+import { sortByText } from '../shared/utils/text-sort.js';
 import {
   communityToPhysical,
   storyVisibilityToPhysical,
@@ -462,13 +463,11 @@ export class ExploreAdapterRepository {
   }
 
   /** The sort key of one client sort; a new sort value must get a case. */
-  private storySortExpression(sortBy: ExploreStoryQuery['sortBy']): SQL {
+  private storySortExpression(
+    sortBy: Exclude<ExploreStoryQuery['sortBy'], 'title'>
+  ): SQL {
     const { stories } = this.tables;
     switch (sortBy) {
-      case 'title':
-        return this.dialect === 'postgresql'
-          ? sql`(${stories.title} COLLATE "C")`
-          : sql`(${stories.title})`;
       case 'created_at':
         return sql`(${stories.createdAt})`;
       case 'updated_at':
@@ -487,11 +486,10 @@ export class ExploreAdapterRepository {
    * only visibly reachable stories.
    *
    * PostgreSQL requires every DISTINCT ORDER BY expression to appear in the
-   * select list, so the sort key (byte-order title via COLLATE "C" on
-   * PostgreSQL, matching `textOrder` in db/dialect.ts) is selected under the
-   * `sort_key` alias and stripped before returning; the tie-break column
-   * `stories.id` is already in the select list. Results are identical on
-   * SQLite/D1 and PostgreSQL.
+   * select list, so the sort key is selected under the `sort_key` alias and
+   * stripped before returning; the tie-break column `stories.id` is already in
+   * the select list. Title order is computed in application code instead
+   * (`publicStoryPageByTitle`).
    */
   async publicStoryPage(
     communityId: number,
@@ -499,6 +497,8 @@ export class ExploreAdapterRepository {
   ): Promise<{ rows: ExploreStoryListRow[]; total: number }> {
     const { stories, places, speakers, storyPlaces, storySpeakers } =
       this.tables;
+    if (query.sortBy === 'title')
+      return this.publicStoryPageByTitle(communityId, query);
     const where = this.storyRelationConditions(communityId, query);
     const sortExpression = this.storySortExpression(query.sortBy);
     const rows = await this.database
@@ -544,6 +544,66 @@ export class ExploreAdapterRepository {
       .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
       .where(where);
     return { rows: page, total: Number(totals[0]?.count ?? 0) };
+  }
+
+  /**
+   * The same page sorted by title, accent- and case-insensitively. No SQL both
+   * backends share can express that order, so the id and title of the whole
+   * filtered relation are sorted here and only the page's rows are then read.
+   * Two queries, like the SQL-sorted page; the key list also gives `total`.
+   */
+  private async publicStoryPageByTitle(
+    communityId: number,
+    query: ExploreStoryQuery
+  ): Promise<{ rows: ExploreStoryListRow[]; total: number }> {
+    const { stories, places, speakers, storyPlaces, storySpeakers } =
+      this.tables;
+    const keys: { id: number; title: string }[] = await this.database
+      .selectDistinct({ id: stories.id, title: stories.title })
+      .from(stories)
+      .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
+      .innerJoin(places, eq(places.id, storyPlaces.placeId))
+      .innerJoin(storySpeakers, eq(storySpeakers.storyId, stories.id))
+      .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
+      .where(this.storyRelationConditions(communityId, query));
+    const ids = sortByText(
+      keys,
+      (key) => key.title,
+      (key) => key.id,
+      query.sortDir
+    )
+      .slice(query.offset, query.offset + query.limit)
+      .map((key) => key.id);
+    if (ids.length === 0) return { rows: [], total: keys.length };
+    // The ids are integers the database just returned. They are inlined
+    // because a full page of bound ids would exceed D1's parameter limit.
+    // The whole relation is applied again, in case a row changed in between.
+    const found: ExploreStoryListRow[] = await this.database
+      .selectDistinct({
+        id: stories.id,
+        title: stories.title,
+        topic: stories.topic,
+        description: stories.description,
+        language: stories.language,
+        createdAt: stories.createdAt,
+        updatedAt: stories.updatedAt,
+      })
+      .from(stories)
+      .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
+      .innerJoin(places, eq(places.id, storyPlaces.placeId))
+      .innerJoin(storySpeakers, eq(storySpeakers.storyId, stories.id))
+      .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
+      .where(
+        and(
+          sql`${stories.id} in (${sql.raw(ids.map(Number).join(','))})`,
+          this.storyRelationConditions(communityId, query)
+        )
+      );
+    const byId = new Map(found.map((row) => [row.id, row]));
+    return {
+      rows: ids.flatMap((id) => byId.get(id) ?? []),
+      total: keys.length,
+    };
   }
 
   /**
@@ -790,7 +850,7 @@ export class ExploreAdapterRepository {
   ): Promise<Array<{ id: number; name: string }>> {
     const { places, speakers, stories, storyPlaces, storySpeakers } =
       this.tables;
-    return this.database
+    const rows: { id: number; name: string }[] = await this.database
       .selectDistinct({ id: places.id, name: places.name })
       .from(places)
       .innerJoin(storyPlaces, eq(storyPlaces.placeId, places.id))
@@ -802,8 +862,12 @@ export class ExploreAdapterRepository {
           this.visiblePlaceConditions(communityId),
           this.storyRelationConditions(communityId)
         )
-      )
-      .orderBy(asc(places.id));
+      );
+    return sortByText(
+      rows,
+      (row) => row.name,
+      (row) => row.id
+    );
   }
 
   /**
@@ -813,11 +877,8 @@ export class ExploreAdapterRepository {
   async filterRegions(communityId: number): Promise<string[]> {
     const { places, speakers, stories, storyPlaces, storySpeakers } =
       this.tables;
-    // SELECT DISTINCT requires the ORDER BY expression in the select list, so
-    // the collated value is selected (and returned) under the same alias.
-    const region = textValue<string | null>(this.dialect, places.region);
     const rows: { region: string | null }[] = await this.database
-      .selectDistinct({ region })
+      .selectDistinct({ region: places.region })
       .from(places)
       .innerJoin(storyPlaces, eq(storyPlaces.placeId, places.id))
       .innerJoin(stories, eq(stories.id, storyPlaces.storyId))
@@ -829,13 +890,15 @@ export class ExploreAdapterRepository {
           this.storyRelationConditions(communityId),
           ne(places.region, '')
         )
-      )
-      .orderBy(asc(region));
-    return rows
-      .map((row) => row.region)
-      .filter(
-        (region): region is string => region !== null && region.trim() !== ''
       );
+    return sortByText(
+      rows
+        .map((row) => row.region)
+        .filter(
+          (region): region is string => region !== null && region.trim() !== ''
+        ),
+      (region) => region
+    );
   }
 
   /**
@@ -845,15 +908,19 @@ export class ExploreAdapterRepository {
   async filterSpeakers(communityId: number): Promise<ExploreSpeakerRow[]> {
     const { places, speakers, stories, storyPlaces, storySpeakers } =
       this.tables;
-    return this.database
+    const rows: ExploreSpeakerRow[] = await this.database
       .selectDistinct({ id: speakers.id, name: speakers.name })
       .from(speakers)
       .innerJoin(storySpeakers, eq(storySpeakers.speakerId, speakers.id))
       .innerJoin(stories, eq(stories.id, storySpeakers.storyId))
       .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
       .innerJoin(places, eq(places.id, storyPlaces.placeId))
-      .where(this.storyRelationConditions(communityId))
-      .orderBy(asc(speakers.id));
+      .where(this.storyRelationConditions(communityId));
+    return sortByText(
+      rows,
+      (row) => row.name,
+      (row) => row.id
+    );
   }
 
   /**
@@ -864,9 +931,8 @@ export class ExploreAdapterRepository {
   async filterLanguages(communityId: number): Promise<string[]> {
     const { places, speakers, stories, storyPlaces, storySpeakers } =
       this.tables;
-    const language = textValue<string>(this.dialect, stories.language);
     const rows: { language: string }[] = await this.database
-      .selectDistinct({ language })
+      .selectDistinct({ language: stories.language })
       .from(stories)
       .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
       .innerJoin(places, eq(places.id, storyPlaces.placeId))
@@ -874,21 +940,21 @@ export class ExploreAdapterRepository {
       .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
       .where(
         and(ne(stories.language, ''), this.storyRelationConditions(communityId))
-      )
-      .orderBy(asc(language));
-    return rows
-      .map((row) => row.language)
-      .filter((language) => language.trim() !== '');
+      );
+    return sortByText(
+      rows
+        .map((row) => row.language)
+        .filter((language) => language.trim() !== ''),
+      (language) => language
+    );
   }
 
   /** Distinct non-blank topics of visibly qualifying stories. */
   async filterTopics(communityId: number): Promise<string[]> {
     const { places, speakers, stories, storyPlaces, storySpeakers } =
       this.tables;
-    // Byte order on every backend, selected for DISTINCT as in filterRegions.
-    const value = textValue<string | null>(this.dialect, stories.topic);
     const rows: { value: string | null }[] = await this.database
-      .selectDistinct({ value })
+      .selectDistinct({ value: stories.topic })
       .from(stories)
       .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
       .innerJoin(places, eq(places.id, storyPlaces.placeId))
@@ -896,23 +962,23 @@ export class ExploreAdapterRepository {
       .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
       .where(
         and(this.storyRelationConditions(communityId), ne(stories.topic, ''))
-      )
-      .orderBy(asc(value));
-    return rows
-      .map((row) => row.value)
-      .filter(
-        (value): value is string => value !== null && value.trim() !== ''
       );
+    return sortByText(
+      rows
+        .map((row) => row.value)
+        .filter(
+          (value): value is string => value !== null && value.trim() !== ''
+        ),
+      (value) => value
+    );
   }
 
   /** Distinct non-blank types of the places of visibly qualifying stories. */
   async filterTypesOfPlace(communityId: number): Promise<string[]> {
     const { places, speakers, stories, storyPlaces, storySpeakers } =
       this.tables;
-    // Byte order on every backend, selected for DISTINCT as in filterRegions.
-    const value = textValue<string | null>(this.dialect, places.typeOfPlace);
     const rows: { value: string | null }[] = await this.database
-      .selectDistinct({ value })
+      .selectDistinct({ value: places.typeOfPlace })
       .from(stories)
       .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
       .innerJoin(places, eq(places.id, storyPlaces.placeId))
@@ -924,23 +990,23 @@ export class ExploreAdapterRepository {
           this.storyRelationConditions(communityId),
           ne(places.typeOfPlace, '')
         )
-      )
-      .orderBy(asc(value));
-    return rows
-      .map((row) => row.value)
-      .filter(
-        (value): value is string => value !== null && value.trim() !== ''
       );
+    return sortByText(
+      rows
+        .map((row) => row.value)
+        .filter(
+          (value): value is string => value !== null && value.trim() !== ''
+        ),
+      (value) => value
+    );
   }
 
   /** Distinct non-blank affiliations of speakers of visibly qualifying stories. */
   async filterSpeakerCommunities(communityId: number): Promise<string[]> {
     const { places, speakers, stories, storyPlaces, storySpeakers } =
       this.tables;
-    // Byte order on every backend, selected for DISTINCT as in filterRegions.
-    const value = textValue<string | null>(this.dialect, speakers.affiliation);
     const rows: { value: string | null }[] = await this.database
-      .selectDistinct({ value })
+      .selectDistinct({ value: speakers.affiliation })
       .from(stories)
       .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
       .innerJoin(places, eq(places.id, storyPlaces.placeId))
@@ -951,13 +1017,15 @@ export class ExploreAdapterRepository {
           this.storyRelationConditions(communityId),
           ne(speakers.affiliation, '')
         )
-      )
-      .orderBy(asc(value));
-    return rows
-      .map((row) => row.value)
-      .filter(
-        (value): value is string => value !== null && value.trim() !== ''
       );
+    return sortByText(
+      rows
+        .map((row) => row.value)
+        .filter(
+          (value): value is string => value !== null && value.trim() !== ''
+        ),
+      (value) => value
+    );
   }
 
   /**

@@ -51,9 +51,12 @@ import { rawUploadRequest } from '../helpers/raw-upload.js';
 import {
   DRILL_ACCOUNTS,
   DRILL_KEY,
+  DRILL_ORIGIN as ORIGIN,
   DRILL_VIEWER_CODE,
   OWNERSHIP_INVARIANTS,
   diffSnapshots,
+  get,
+  login,
   migrationVersion,
   seedDrillDataset,
   snapshotSqlite,
@@ -62,7 +65,6 @@ import {
   type Snapshot,
 } from './drill-helpers.js';
 
-const ORIGIN = 'https://drill.example.test';
 const SCRIPT = path.join(process.cwd(), 'scripts/field-kit-backup.sh');
 const HELPER = path.join(process.cwd(), 'scripts/ops/sqlite-backup.mjs');
 const PNG = Uint8Array.from([
@@ -113,25 +115,6 @@ async function buildApp(db: Sqlite.Database, uploadsRoot: string) {
   });
 }
 
-async function login(
-  app: ReturnType<typeof createHonoApp>,
-  email: string,
-  slug: string,
-  key: string = DRILL_KEY
-): Promise<string> {
-  const res = await app.request(`${ORIGIN}/v2/auth/login`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      identifier: email,
-      derivedKey: key,
-      communitySlug: slug,
-    }),
-  });
-  expect(res.status).toBe(200);
-  return (res.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
-}
-
 async function upload(
   app: ReturnType<typeof createHonoApp>,
   cookie: string,
@@ -150,12 +133,6 @@ async function upload(
   expect(res.status).toBe(201);
   return ((await res.json()) as { data: { id: string } }).data.id;
 }
-
-const get = (
-  app: ReturnType<typeof createHonoApp>,
-  url: string,
-  cookie?: string
-) => app.request(`${ORIGIN}${url}`, cookie ? { headers: { cookie } } : {});
 
 beforeAll(async () => {
   live = new Sqlite(livePath);

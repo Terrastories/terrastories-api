@@ -8,8 +8,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import Database from 'better-sqlite3';
 import { resolve } from 'path';
-import { existsSync, unlinkSync, readFileSync } from 'fs';
-import { execSync } from 'child_process';
+import { existsSync, unlinkSync, readFileSync, readdirSync } from 'fs';
+import { spawnSync } from 'child_process';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { fileURLToPath } from 'node:url';
@@ -339,12 +339,98 @@ describe('Issue #106 - Database Migration Completeness', () => {
     });
 
     it('should be able to run migrations multiple times (idempotent)', () => {
-      expect(() => {
-        execSync('npm run db:migrate', {
-          env: { ...process.env, DATABASE_URL: `sqlite:${testDbPath}` },
-          stdio: 'pipe',
+      /**
+       * The project's own migration command, run against this file the way
+       * the image runs it. Production mode is what makes it open DATABASE_URL
+       * at all: under NODE_ENV=test the shared database client opens
+       * :memory: instead, and the file is never touched.
+       */
+      const runMigrationCommand = (
+        extraEnv: NodeJS.ProcessEnv = {}
+      ): { status: number | null; output: string } => {
+        const run = spawnSync('npm', ['run', 'db:migrate'], {
+          env: {
+            PATH: process.env.PATH,
+            HOME: process.env.HOME,
+            NODE_ENV: 'production',
+            JWT_SECRET: 'j'.repeat(48),
+            SESSION_SECRET: 's'.repeat(48),
+            // A plain path, as in every deployment file: outside test mode
+            // DATABASE_URL is handed to SQLite as the file name itself.
+            DATABASE_URL: testDbPath,
+            DATABASE_SSL: 'disable',
+            ...extraEnv,
+          },
+          encoding: 'utf-8',
         });
-      }).not.toThrow();
-    });
+        return { status: run.status, output: `${run.stdout}${run.stderr}` };
+      };
+
+      /** What a rerun must leave as it was: schema, history and seeded rows. */
+      interface FileState {
+        schema: unknown[];
+        history: unknown[];
+        rows: unknown;
+      }
+      const fileState = (): FileState => {
+        const file = new Database(testDbPath, { readonly: true });
+        try {
+          return {
+            schema: file
+              .prepare(
+                `SELECT type, name, tbl_name, sql FROM sqlite_master
+                  WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name`
+              )
+              .all(),
+            history: file
+              .prepare(
+                'SELECT id, hash, created_at FROM __drizzle_migrations ORDER BY id'
+              )
+              .all(),
+            rows: file
+              .prepare(
+                `SELECT (SELECT count(*) FROM communities) AS communities,
+                        (SELECT count(*) FROM users) AS users,
+                        (SELECT count(*) FROM places) AS places,
+                        (SELECT count(*) FROM stories) AS stories,
+                        (SELECT count(*) FROM speakers) AS speakers`
+              )
+              .get(),
+          };
+        } finally {
+          file.close();
+        }
+      };
+
+      const migrationFiles = readdirSync(
+        resolve(__dirname, '../../src/db/migrations')
+      ).filter((file) => file.endsWith('.sql')).length;
+      const before = fileState();
+      // One recorded migration per file: the file holds the whole history.
+      expect(before.history).toHaveLength(migrationFiles);
+
+      // Proof that the command opens this very file: kept out of it by this
+      // connection's write lock, it gives up. A memory database, which is
+      // what NODE_ENV=test would hand it, lets it through instead.
+      db.exec('BEGIN IMMEDIATE');
+      let refused: { status: number | null; output: string } | undefined;
+      try {
+        refused = runMigrationCommand({
+          DB_MIGRATION_LOCK_TIMEOUT_MS: '300',
+        });
+      } finally {
+        db.exec('ROLLBACK');
+      }
+      expect(refused?.status, refused?.output).toBe(1);
+      expect(refused?.output).toMatch(
+        /Another migration holds the database lock/
+      );
+
+      // The rerun itself: nothing left to apply, nothing changed.
+      const rerun = runMigrationCommand();
+      expect(rerun.status, rerun.output).toBe(0);
+      expect(rerun.output).toContain('Migrations completed successfully');
+      expect(fileState()).toEqual(before);
+    }, 60_000);
   });
 });

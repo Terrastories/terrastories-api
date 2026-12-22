@@ -196,6 +196,12 @@ jobs:
         # The suite skips without a target in local runs; the npm script sets
         # QA_REQUIRE_POSTGRES so a missing URL fails this job instead.
         run: npm run test:db:postgres:ordering
+      - name: Run concurrent migration start on PostgreSQL
+        # Two real migration runners against one database (#149). The SQLite
+        # half of the same file runs in the core test shard; this half skips
+        # without a target, so the npm script sets QA_REQUIRE_POSTGRES and a
+        # missing URL fails this job instead.
+        run: npm run test:db:postgres:concurrent-migration
 
   restore-drills:
     name: Restore drills (SQLite, D1, PostgreSQL 13)

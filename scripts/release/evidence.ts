@@ -15,11 +15,12 @@
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
+import { THRESHOLDS } from '../perf/thresholds.js';
 
 export const EVIDENCE_SCHEMA_VERSION = 1;
 
@@ -82,6 +83,8 @@ export const bundleSchema = z.strictObject({
   /** Whether the checkout that produced the bundle had no local changes. */
   treeClean: z.boolean(),
   releasable: z.boolean(),
+  /** Failed items that do not block: listed so they are not overlooked. */
+  failedNonBlocking: z.array(z.string()),
   items: z.array(itemSchema),
 });
 
@@ -192,24 +195,52 @@ function judgeImage(commit: string) {
   };
 }
 
-/** CI builds and scans `terrastories-api:ci-<sha>`; that tag binds the file. */
-function imageTagProblem(commit: string, text: string): Outcome | undefined {
-  const tags = [...text.matchAll(/\bci-([0-9a-f]{40})\b/g)].map((m) => m[1]!);
-  const other = tags.find((tag) => tag !== commit);
+/** CI builds, scans and lists `terrastories-api:ci-<sha>`. */
+const IMAGE_NAME = 'terrastories-api';
+const CI_TAG = /^ci-([0-9a-f]{40})$/;
+
+/** The image tag must name this commit; a mention elsewhere does not count. */
+function imageTagProblem(commit: string, tags: unknown[]): Outcome | undefined {
+  const shas = tags.flatMap((tag) =>
+    typeof tag === 'string' ? (CI_TAG.exec(tag)?.[1] ?? []) : []
+  );
+  const other = shas.find((sha) => sha !== commit);
   if (other) return otherCommit(other);
-  if (tags.length === 0)
+  if (shas.length === 0)
     return unavailable('file does not name the ci-<sha> image it describes');
   return undefined;
 }
 
+/** versionInfo and purl tag of the package(s) the SPDX document describes. */
+function sbomRootTags(json: any): unknown[] {
+  const roots = new Set<unknown>(json.documentDescribes ?? []);
+  for (const relation of json.relationships ?? [])
+    if (
+      relation?.relationshipType === 'DESCRIBES' &&
+      relation.spdxElementId === 'SPDXRef-DOCUMENT'
+    )
+      roots.add(relation.relatedSpdxElement);
+  return json.packages
+    .filter((entry: any) => roots.has(entry?.SPDXID))
+    .flatMap((entry: any) => [
+      entry.versionInfo,
+      ...(entry.externalRefs ?? []).map((ref: any) => {
+        const locator = String(ref?.referenceLocator);
+        if (!locator.startsWith('pkg:')) return undefined;
+        const query = locator.split('#')[0]!.split('?')[1];
+        return new URLSearchParams(query).get('tag');
+      }),
+    ]);
+}
+
 function judgeSbom(commit: string) {
-  return (json: any, text: string): Outcome => {
+  return (json: any): Outcome => {
     if (typeof json.spdxVersion !== 'string' || !Array.isArray(json.packages))
       return { status: 'failed', reason: 'not an SPDX SBOM' };
     if (json.packages.length === 0)
       return { status: 'failed', reason: 'SBOM lists no packages' };
     return (
-      imageTagProblem(commit, text) ?? {
+      imageTagProblem(commit, sbomRootTags(json)) ?? {
         status: 'present',
         details: { packages: json.packages.length },
       }
@@ -217,20 +248,24 @@ function judgeSbom(commit: string) {
   };
 }
 
-/** Trivy JSON. CI's policy: any HIGH or CRITICAL finding blocks. */
+/**
+ * Trivy JSON. CI's policy: any HIGH or CRITICAL finding blocks. The workflow
+ * filters the report to those severities, so no other count is known.
+ */
 function judgeVulnerabilities(commit: string) {
-  return (json: any, text: string): Outcome => {
+  return (json: any): Outcome => {
     if (!Array.isArray(json.Results) || json.Results.length === 0)
       return unavailable('report has no scan results');
-    const problem = imageTagProblem(commit, text);
+    const name = String(json.ArtifactName);
+    const prefix = `${IMAGE_NAME}:`;
+    const problem = imageTagProblem(commit, [
+      name.startsWith(prefix) ? name.slice(prefix.length) : undefined,
+    ]);
     if (problem) return problem;
-    const found = json.Results.flatMap(
+    const blocking = json.Results.flatMap(
       (result: any) => result.Vulnerabilities ?? []
-    );
-    const blocking = found.filter((v: any) =>
-      ['HIGH', 'CRITICAL'].includes(v.Severity)
-    ).length;
-    const details = { findings: found.length, highOrCritical: blocking };
+    ).filter((v: any) => ['HIGH', 'CRITICAL'].includes(v.Severity)).length;
+    const details = { highOrCritical: blocking };
     return blocking > 0
       ? {
           status: 'failed',
@@ -260,6 +295,16 @@ function judgeDrill(commit: string, profile: string, head?: string) {
   };
 }
 
+const milliseconds = z.number().min(0);
+const scenarioSchema = z.object({
+  unexpectedErrorRate: z.number().min(0).max(1),
+  duration: z.object({
+    p50: milliseconds,
+    p95: milliseconds,
+    p99: milliseconds,
+  }),
+});
+
 /** The report scripts/perf/load.ts prints. */
 function judgeLoad(commit: string, profile: string) {
   return (json: any): Outcome => {
@@ -268,13 +313,29 @@ function judgeLoad(commit: string, profile: string) {
     if (typeof json.gitSha !== 'string' || !SHA.test(json.gitSha))
       return unavailable('report does not record a commit');
     if (json.gitSha !== commit) return otherCommit(json.gitSha);
-    if (!Array.isArray(json.scenarios) || json.scenarios.length === 0)
-      return { status: 'failed', reason: 'report has no scenarios' };
+    if (typeof json.treeClean !== 'boolean')
+      return unavailable('report does not record whether the tree was clean');
+    if (!json.treeClean)
+      return { status: 'failed', reason: 'load ran on a modified tree' };
+    const scenarios = z.array(scenarioSchema).min(1).safeParse(json.scenarios);
+    if (!scenarios.success)
+      return {
+        status: 'failed',
+        reason: 'report has no scenarios or a malformed one',
+      };
+    if (scenarios.data.some((scenario) => scenario.unexpectedErrorRate > 0))
+      return { status: 'failed', reason: 'requests failed unexpectedly' };
     if (!Array.isArray(json.breaches) || json.breaches.length > 0)
       return { status: 'failed', reason: 'load thresholds were breached' };
     return {
       status: 'present',
-      details: { scenarios: json.scenarios.length, inProcess: true },
+      details: {
+        scenarios: scenarios.data.length,
+        inProcess: true,
+        latencyThresholdsEnforced: THRESHOLDS.some(
+          (row) => row.profile === profile && row.enforced && row.p95Ms !== null
+        ),
+      },
     };
   };
 }
@@ -301,6 +362,18 @@ function ciItems(
     ...REQUIRED_CHECKS,
     ...runs.map((run) => String(run.name)),
   ]);
+  // A truncated response could hide a failure, so none of it is trusted.
+  const totals: unknown[] = (Array.isArray(json) ? json : [json]).map(
+    (page) => page.total_count
+  );
+  const present = new Set(
+    runs.flatMap((run) => (Number.isInteger(run.id) ? [run.id] : []))
+  ).size;
+  const complete =
+    totals.length > 0 &&
+    totals.every(
+      (total) => Number.isInteger(total) && present >= (total as number)
+    );
   return [...names].map((name) => {
     const required = (REQUIRED_CHECKS as readonly string[]).includes(name);
     const item = (outcome: Outcome): EvidenceItem => ({
@@ -309,6 +382,10 @@ function ciItems(
       ...outcome,
       ...origin,
     });
+    if (!complete)
+      return item(
+        unavailable('CI results are incomplete: fewer runs than total_count')
+      );
     const same = runs.filter((run) => String(run.name) === name);
     if (same.length === 0)
       return item(unavailable('no run of this check was reported'));
@@ -491,6 +568,12 @@ export function buildEvidence(options: EvidenceOptions): EvidenceBundle {
     commit,
     treeClean,
     releasable: blockers(items).length === 0,
+    failedNonBlocking: items
+      .filter(
+        (item) =>
+          item.status === 'failed' && !item.required && !item.commitMismatch
+      )
+      .map((item) => item.id),
     items,
   });
 }
@@ -536,8 +619,12 @@ export function main(argv: string[], repoRoot = process.cwd()): number {
     const json = `${JSON.stringify(bundle, null, 2)}\n`;
     if (values.out) writeFileSync(values.out, json);
     else process.stdout.write(json);
-    if (!values.strict) return 0;
     const blocking = blockers(bundle.items);
+    process.stderr.write(
+      `release evidence: releasable=${bundle.releasable}, blocking=${blocking.length}, ` +
+        `failed non-required=${bundle.failedNonBlocking.join('; ') || 'none'}\n`
+    );
+    if (!values.strict) return 0;
     for (const item of blocking)
       process.stderr.write(`${item.id}: ${item.status}: ${item.reason}\n`);
     return blocking.length === 0 ? 0 : 1;
@@ -552,7 +639,7 @@ export function main(argv: string[], repoRoot = process.cwd()): number {
 
 if (
   process.argv[1] &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
+  import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
 ) {
   process.exitCode = main(process.argv.slice(2));
 }

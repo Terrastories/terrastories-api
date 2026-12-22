@@ -176,7 +176,8 @@ gh run download "$(gh run list --workflow supply-chain.yml --commit "$SHA" --eve
 gh run download "$(gh run list --workflow ci.yml --commit "$SHA" --event push --limit 1 --json databaseId --jq '.[0].databaseId')" --name restore-drill-reports --dir "$EV/drills"
 npm run --silent perf:load:sqlite > "$EV/load-sqlite.json"
 npm run --silent perf:load:postgres > "$EV/load-postgres.json" # needs QA_POSTGRES_URL
-npx --no-install tsx scripts/release/evidence.ts --strict --commit "$SHA" --gh \
+gh api --method GET --paginate --slurp "repos/{owner}/{repo}/commits/$SHA/check-runs?per_page=100" > "$EV/checks.json"
+npx --no-install tsx scripts/release/evidence.ts --strict --commit "$SHA" --ci-checks "$EV/checks.json" \
   --image-evidence "$EV/image/release-evidence.json" \
   --sbom "$EV/image/release-sbom.spdx.json" \
   --vulnerabilities "$EV/image/release-vulnerabilities.json" \
@@ -186,7 +187,7 @@ npx --no-install tsx scripts/release/evidence.ts --strict --commit "$SHA" --gh \
   --out "$EV/evidence-$SHA.json"
 ```
 
-`--gh` only reads check runs; `--ci-checks <file>` takes a saved check-runs response instead. Each item is `present`, `unavailable` (with a reason) or `failed`. `--strict` exits 1 if a required item is not `present` or any evidence belongs to another commit. The load runs are in-process and do not measure a deployment. Archive the bundle with the files it digests.
+`--ci-checks <file>` reads the saved check-runs pages; `--gh` makes the same read-only request itself. If the file holds fewer runs than `total_count`, every CI item is `unavailable`. A failed non-required check does not block, but it is listed in `failedNonBlocking` and in the summary line. Each item is `present`, `unavailable` (with a reason) or `failed`. `--strict` exits 1 if a required item is not `present` or any evidence belongs to another commit. The load runs are in-process and do not measure a deployment. A load report fails on any unexpected error. Latency thresholds are enforced for SQLite only; for PostgreSQL they are not enforced, and the bundle records that as `latencyThresholdsEnforced`. Archive the bundle with the files it digests.
 
 The bundle is not a release approval. These remain owner tasks, and the bundle records none of them:
 

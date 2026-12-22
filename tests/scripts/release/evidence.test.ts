@@ -1,9 +1,10 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -61,13 +62,44 @@ beforeAll(() => {
 });
 
 const checkRuns = (sha = commit) => ({
-  check_runs: REQUIRED_CHECKS.map((name: string) => ({
+  total_count: REQUIRED_CHECKS.length as number,
+  check_runs: REQUIRED_CHECKS.map((name: string, id) => ({
+    id,
     name,
     status: 'completed',
     conclusion: 'success' as string,
     head_sha: sha,
   })),
 });
+
+const scenario = {
+  unexpectedErrorRate: 0,
+  duration: { p50: 1, p95: 2, p99: 3 },
+};
+
+const sbomFor = (sha: string) => ({
+  spdxVersion: 'SPDX-2.3',
+  packages: [{ SPDXID: 'SPDXRef-root', versionInfo: `ci-${sha}` }],
+  relationships: [
+    {
+      spdxElementId: 'SPDXRef-DOCUMENT',
+      relationshipType: 'DESCRIBES',
+      relatedSpdxElement: 'SPDXRef-root',
+    },
+  ],
+});
+
+const loadReport = (profile: string, over: object = {}) => ({
+  profile,
+  gitSha: commit,
+  treeClean: true,
+  scenarios: [scenario],
+  breaches: [],
+  ...over,
+});
+
+const save = (file: string, value: unknown) =>
+  writeFileSync(file, JSON.stringify(value));
 
 /** A complete, passing set of inputs for `sha`, outside the repository. */
 function inputs(sha = commit): EvidenceOptions {
@@ -86,7 +118,8 @@ function inputs(sha = commit): EvidenceOptions {
     put(dir, `load-${profile}.json`, {
       profile,
       gitSha: sha,
-      scenarios: [{}],
+      treeClean: true,
+      scenarios: [scenario],
       breaches: [],
     });
   return {
@@ -99,10 +132,7 @@ function inputs(sha = commit): EvidenceOptions {
       image_digest: DIGEST,
       image_archive_sha256: DIGEST,
     }),
-    sbom: put(dir, 'release-sbom.spdx.json', {
-      spdxVersion: 'SPDX-2.3',
-      packages: [{ versionInfo: `ci-${sha}` }],
-    }),
+    sbom: put(dir, 'release-sbom.spdx.json', sbomFor(sha)),
     vulnerabilities: put(dir, 'release-vulnerabilities.json', {
       ArtifactName: `terrastories-api:ci-${sha}`,
       Results: [{}],
@@ -171,13 +201,16 @@ describe('release evidence bundle', () => {
     const runs = checkRuns();
     runs.check_runs.unshift({
       ...runs.check_runs[0]!,
+      id: 100,
       conclusion: 'failure',
     });
     runs.check_runs.push({
       ...runs.check_runs[1]!,
+      id: 101,
       name: 'optional',
       conclusion: 'timed_out',
     });
+    runs.total_count = runs.check_runs.length;
     writeFileSync(options.ciChecks!, JSON.stringify([runs]));
     expect(item(options, `ci:${REQUIRED_CHECKS[0]}`).status).toBe('failed');
     expect(item(options, 'ci:optional')).toMatchObject({
@@ -205,15 +238,7 @@ describe('release evidence bundle', () => {
         Results: [{ Vulnerabilities: [{ Severity: 'CRITICAL' }] }],
       })
     );
-    writeFileSync(
-      options.loadSqlite!,
-      JSON.stringify({
-        profile: 'node-sqlite',
-        gitSha: commit,
-        scenarios: [{}],
-        breaches: [{}],
-      })
-    );
+    save(options.loadSqlite!, loadReport('node-sqlite', { breaches: [{}] }));
     put(options.drillDir!, 'restore-drill-postgres.json', {
       profile: 'postgres',
       commit,
@@ -266,6 +291,126 @@ describe('release evidence bundle', () => {
       execFileSync('mv', [stray, path.join(root, 'stray.txt')]);
     }
   });
+
+  it('judges load scenarios itself, not only breaches', () => {
+    const options = inputs();
+    const load = (over: object) => {
+      save(options.loadPostgres!, loadReport('node-postgresql', over));
+      return item(options, 'load:node-postgresql');
+    };
+    expect(
+      load({ scenarios: [{ ...scenario, unexpectedErrorRate: 1 }] }).status
+    ).toBe('failed');
+    for (const bad of [
+      {},
+      { ...scenario, duration: null },
+      { ...scenario, unexpectedErrorRate: '0' },
+    ])
+      expect(load({ scenarios: [bad] }).status).toBe('failed');
+    expect(load({}).details?.latencyThresholdsEnforced).toBe(false);
+    expect(
+      item(options, 'load:node-sqlite').details?.latencyThresholdsEnforced
+    ).toBe(true);
+    expect(load({ treeClean: undefined }).status).toBe('unavailable');
+    expect(load({ treeClean: false }).status).toBe('failed');
+  });
+
+  it('distrusts check runs that are truncated or uncounted', () => {
+    const options = inputs();
+    const full = checkRuns();
+    for (const response of [
+      { ...full, total_count: full.total_count + 1 },
+      { check_runs: full.check_runs },
+      [{ ...full, total_count: full.total_count + 1 }, full],
+    ]) {
+      save(options.ciChecks!, response);
+      const ci = buildEvidence(options).items.filter((i) =>
+        i.id.startsWith('ci:')
+      );
+      expect(ci.map((i) => i.status)).toEqual(
+        REQUIRED_CHECKS.map(() => 'unavailable')
+      );
+    }
+    const half = (from: number, to?: number) => ({
+      total_count: full.total_count,
+      check_runs: full.check_runs.slice(from, to),
+    });
+    save(options.ciChecks!, [half(0, 5), half(5)]);
+    expect(buildEvidence(options).releasable).toBe(true);
+  });
+
+  it('binds the scan and SBOM to the image, not to any mention', () => {
+    const options = inputs();
+    save(options.vulnerabilities!, {
+      ArtifactName: 'some-other-image',
+      Metadata: { note: `ci-${commit}` },
+      Results: [{}],
+    });
+    save(options.sbom!, {
+      ...sbomFor(commit),
+      packages: [
+        { SPDXID: 'SPDXRef-root', versionInfo: 'latest' },
+        { SPDXID: 'SPDXRef-dep', versionInfo: `ci-${commit}` },
+      ],
+    });
+    expect(item(options, 'vulnerability-scan').status).toBe('unavailable');
+    expect(item(options, 'sbom').status).toBe('unavailable');
+    save(options.sbom!, {
+      ...sbomFor(commit),
+      packages: [
+        {
+          SPDXID: 'SPDXRef-root',
+          externalRefs: [
+            {
+              referenceLocator: `pkg:oci/terrastories-api@sha256%3Aaa?arch=amd64&tag=ci-${commit}`,
+            },
+          ],
+        },
+      ],
+    });
+    expect(item(options, 'sbom').status).toBe('present');
+    expect(item(inputs(), 'vulnerability-scan').details).toEqual({
+      highOrCritical: 0,
+    });
+  });
+
+  it('shows failed non-required checks without blocking on them', () => {
+    const stderr = vi
+      .spyOn(process.stderr, 'write')
+      .mockImplementation(() => true);
+    const options = inputs();
+    const runs = checkRuns();
+    runs.check_runs.push({
+      ...runs.check_runs[0]!,
+      id: 100,
+      name: 'optional',
+      conclusion: 'failure',
+    });
+    runs.total_count++;
+    save(options.ciChecks!, runs);
+    const bundle = buildEvidence(options);
+    expect(bundle).toMatchObject({
+      releasable: true,
+      failedNonBlocking: ['ci:optional'],
+    });
+    main(['--ci-checks', options.ciChecks!], repo);
+    expect(stderr.mock.calls.join('')).toContain(
+      'failed non-required=ci:optional'
+    );
+    stderr.mockRestore();
+  });
+
+  it('runs when called through an absolute symlinked path', () => {
+    const link = path.join(root, 'linked-release');
+    symlinkSync(path.join(process.cwd(), 'scripts/release'), link);
+    const run = spawnSync(
+      process.execPath,
+      ['--import', 'tsx', path.join(link, 'evidence.ts'), '--commit', 'nope'],
+      { encoding: 'utf8' }
+    );
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('could not produce a bundle');
+  }, 30_000);
 
   it('requires only checks that the workflows define', () => {
     const dir = path.join(process.cwd(), '.github/workflows');

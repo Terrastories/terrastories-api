@@ -165,6 +165,36 @@ All must be true on the final rehearsal, with evidence attached. A single NO is 
 - [ ] V2 frontend accepted (section 0), custom domain access confirmed, community approvals and custodians recorded, Mapbox notice sent.
 - [ ] Rollback rehearsed (section 9) and the Heroku DB and S3 confirmed intact.
 
+### Release evidence bundle (#147)
+
+`scripts/release/evidence.ts` writes one JSON bundle for a commit. Run it in a clean checkout of that commit, after its `main` push CI has finished. Keep the inputs outside the repository, or the tree counts as modified.
+
+```bash
+SHA="$(git rev-parse HEAD)"
+EV="$(mktemp -d)"
+gh run download "$(gh run list --workflow supply-chain.yml --commit "$SHA" --event push --limit 1 --json databaseId --jq '.[0].databaseId')" --name "release-evidence-$SHA" --dir "$EV/image"
+gh run download "$(gh run list --workflow ci.yml --commit "$SHA" --event push --limit 1 --json databaseId --jq '.[0].databaseId')" --name restore-drill-reports --dir "$EV/drills"
+npm run --silent perf:load:sqlite > "$EV/load-sqlite.json"
+npm run --silent perf:load:postgres > "$EV/load-postgres.json" # needs QA_POSTGRES_URL
+npx --no-install tsx scripts/release/evidence.ts --strict --commit "$SHA" --gh \
+  --image-evidence "$EV/image/release-evidence.json" \
+  --sbom "$EV/image/release-sbom.spdx.json" \
+  --vulnerabilities "$EV/image/release-vulnerabilities.json" \
+  --drill-dir "$EV/drills" \
+  --load-sqlite "$EV/load-sqlite.json" \
+  --load-postgres "$EV/load-postgres.json" \
+  --out "$EV/evidence-$SHA.json"
+```
+
+`--gh` only reads check runs; `--ci-checks <file>` takes a saved check-runs response instead. Each item is `present`, `unavailable` (with a reason) or `failed`. `--strict` exits 1 if a required item is not `present` or any evidence belongs to another commit. The load runs are in-process and do not measure a deployment. Archive the bundle with the files it digests.
+
+The bundle is not a release approval. These remain owner tasks, and the bundle records none of them:
+
+- [ ] Staging validation of each launch profile, including the Workers CPU gates.
+- [ ] Canary or pilot rollout with abort thresholds.
+- [ ] Rollback and restore rehearsal (section 9).
+- [ ] Reviewer sign-off, accepted risks and explicit approval of the rollout (**REQUIRES HUMAN APPROVAL**).
+
 ### Workers Paid go-live
 
 Use this checklist when deploying production on the Workers Paid profile (`SPEC-V2.md` §5, §7, §12; [`WORKERS-PAID-PROFILE.md`](./WORKERS-PAID-PROFILE.md)).

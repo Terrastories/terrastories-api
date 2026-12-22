@@ -13,6 +13,8 @@
     "scripts/openapi/**/*",
     "scripts/perf/**/*",
     "tests/openapi/**/*",
+    "scripts/release/**/*",
+    "tests/scripts/release/**/*",
     "tests/scripts/perf/**/*",
     "tests/db/schema-dialect-parity.test.ts",
     "tests/db/schema-dialect-parity-negative-controls.test.ts",

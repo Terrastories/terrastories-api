@@ -121,6 +121,8 @@ type MemEntry = { bytes: Uint8Array; contentType?: string; uploaded: Date };
 
 /** Makes `objectVersion` throw, as a failed R2 `head` does. */
 let storageDown = false;
+/** Makes `read` fail, on the call itself or partway through the body. */
+let readFault: 'call' | 'body' | null = null;
 
 function createListableMemoryStorage(): {
   store: Map<string, MemEntry>;
@@ -129,8 +131,18 @@ function createListableMemoryStorage(): {
   const store = new Map<string, MemEntry>();
   const storage: FoundationStorage = {
     async read(storageKey, range) {
+      if (readFault === 'call') throw new Error('storage unavailable');
       const entry = store.get(storageKey);
       if (!entry) return null;
+      if (readFault === 'body') {
+        return {
+          size: entry.bytes.byteLength,
+          body: new ReadableStream<Uint8Array>({
+            pull: (controller) =>
+              controller.error(new Error('storage unavailable')),
+          }),
+        };
+      }
       return {
         size: entry.bytes.byteLength,
         body: range
@@ -686,7 +698,7 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
     expect(new Uint8Array(await served.arrayBuffer())).toEqual(PNG_BYTES);
   });
 
-  it('holds a file staged through the direct-upload flow when its whole-file checksum was verified, and refuses one without a checksum', async () => {
+  it('holds a file staged through the direct-upload flow with a verified checksum, and one without a checksum only with a matching object', async () => {
     // Node api mode: the assembled digest is verified natively and stored.
     const create = await app.request(`${API_ORIGIN}/v2/media/uploads`, {
       method: 'POST',
@@ -904,6 +916,37 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
     } finally {
       storageDown = false;
     }
+  });
+
+  it('keeps a checksummed file through a read error and drops it when the object is gone', async () => {
+    const id = await stageMedia(cookies.editor, 'read-fault.png');
+    const res = await postPreview(app, {
+      cookie: cookies.editor,
+      csvText: `name,photo\nRead Fault,${id}\n`,
+      fields: { kind: 'places', ...declared([id]) },
+    });
+    expect(res.status).toBe(201);
+    const manifestId = ImportManifestDetailResponseSchema.parse(
+      await res.json()
+    ).data.id;
+    const held = await snapshotState();
+    try {
+      for (const fault of ['call', 'body'] as const) {
+        readFault = fault;
+        const failed = await commitManifest(cookies.editor, manifestId);
+        expect(failed.status).toBe(503);
+        expect(await failed.json()).toMatchObject({
+          code: 'import_storage_unavailable',
+        });
+        expect(await snapshotState()).toEqual(held);
+      }
+    } finally {
+      readFault = null;
+    }
+
+    memStore.delete((await fileRow(id))!.storageKey!);
+    expect((await commitManifest(cookies.editor, manifestId)).status).toBe(409);
+    expect(await fileRow(id)).toBeUndefined();
   });
 
   it('lets an admin hold another editor’s staging upload', async () => {
@@ -3158,6 +3201,11 @@ describe('POST /v2/imports/preview staged media on workerd D1/R2 (#282)', () => 
       {
         ENVIRONMENT: 'test',
         AUTH_SERVER_SECRET: randomBytes(24).toString('hex'),
+        // Direct uploads need R2 S3 credentials: per-run random, never literals.
+        R2_ACCOUNT_ID: randomBytes(8).toString('hex'),
+        R2_ACCESS_KEY_ID: randomBytes(10).toString('hex'),
+        R2_SECRET_ACCESS_KEY: randomBytes(20).toString('hex'),
+        R2_BUCKET_NAME: 'media-test',
       }
     );
     try {
@@ -3361,31 +3409,44 @@ describe('POST /v2/imports/preview staged media on workerd D1/R2 (#282)', () => 
       expect(await keys('communities/1/media/')).toEqual([mediaKey]);
 
       // 5. A direct upload completed on Workers: R2 multipart object, no
-      // checksum. The preview binds it by key, size and ETag.
-      const putMultipart = async (key: string, bytes: Uint8Array) => {
-        const upload = await bucket.createMultipartUpload(key);
-        await upload.complete([await upload.uploadPart(1, bytes)]);
-      };
-      const previewDirect = async (name: string) => {
-        const upload = await post(
-          `/v2/media?filename=${name}.png`,
-          {
-            'content-type': 'image/png',
-            'content-length': String(PNG_BYTES.byteLength),
-            'x-content-sha256': sha256Hex(PNG_BYTES),
-          },
-          PNG_BYTES
+      // checksum. The preview binds it by key, size and ETag. The presigned
+      // S3 host is unreachable here, so the binding plays R2's part endpoint.
+      const json = (path: string, body: unknown) =>
+        post(
+          path,
+          { 'content-type': 'application/json' },
+          new TextEncoder().encode(JSON.stringify(body))
         );
-        const id = MediaUploadResponseSchema.parse(await upload.json()).data.id;
-        const key = `communities/1/media/${id}`;
-        await putMultipart(key, PNG_BYTES);
-        await d1
-          .prepare('UPDATE files SET checksum = NULL WHERE id = ?')
-          .bind(id)
-          .run();
+      const previewDirect = async (name: string) => {
+        const create = await json('/v2/media/uploads', {
+          filename: `${name}.png`,
+          contentType: 'image/png',
+          size: PNG_BYTES.byteLength,
+          sha256: sha256Hex(PNG_BYTES),
+          partSha256: [sha256Hex(PNG_BYTES)],
+        });
+        expect(create.status).toBe(201);
+        const session = DirectUploadSessionResponseSchema.parse(
+          await create.json()
+        ).data;
+        const url = new URL(session.parts[0]!.url);
+        const key = decodeURIComponent(
+          url.pathname.slice('/media-test/'.length)
+        );
+        const part = await bucket
+          .resumeMultipartUpload(key, url.searchParams.get('uploadId')!)
+          .uploadPart(1, PNG_BYTES);
+        const done = await json(`/v2/media/uploads/${session.id}/complete`, {
+          parts: [{ partNumber: 1, etag: part.etag }],
+        });
+        expect(done.status).toBe(201);
+        const uploaded = MediaUploadResponseSchema.parse(
+          await done.json()
+        ).data;
+        expect(uploaded.checksum).toBeNull();
         const directForm = buildPreviewForm({
-          csvText: `name,photo\n${name},${id}\n`,
-          fields: { kind: 'places', ...declared([id]) },
+          csvText: `name,photo\n${name},${uploaded.id}\n`,
+          fields: { kind: 'places', ...declared([uploaded.id]) },
         });
         const res = await post(
           '/v2/imports/preview',
@@ -3396,7 +3457,7 @@ describe('POST /v2/imports/preview staged media on workerd D1/R2 (#282)', () => 
         const manifest = ImportManifestDetailResponseSchema.parse(
           await res.json()
         ).data;
-        return { id, key, manifestId: manifest.id };
+        return { id: uploaded.id, key, manifestId: manifest.id };
       };
       // One import commit per day on this profile: age out the one above.
       await d1
@@ -3406,7 +3467,8 @@ describe('POST /v2/imports/preview staged media on workerd D1/R2 (#282)', () => 
         .run();
 
       const replaced = await previewDirect('replaced');
-      await putMultipart(replaced.key, tampered);
+      const overwrite = await bucket.createMultipartUpload(replaced.key);
+      await overwrite.complete([await overwrite.uploadPart(1, tampered)]);
       expect(
         (await post(`/v2/imports/${replaced.manifestId}/commit`, {})).status
       ).toBe(409);

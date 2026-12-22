@@ -679,7 +679,21 @@ describe('Slice 13a deterministic community export manifest builder', () => {
       };
       db.insert(tables.importManifests)
         .values([
-          own,
+          {
+            ...own,
+            // Held uploads without a checksum are bound to their objects.
+            normalizedRows: {
+              ...own.normalizedRows,
+              mediaObjectBindings: [
+                {
+                  fileId: ids.attachedFileId,
+                  storageKey: 'communities/1/media/bound-object',
+                  size: 6,
+                  etag: 'bound-etag',
+                },
+              ],
+            },
+          },
           {
             ...own,
             id: 902,
@@ -698,6 +712,10 @@ describe('Slice 13a deterministic community export manifest builder', () => {
       expect(first.manifest.importManifests).toEqual([
         { ...own, sourceFilePurged: false },
       ]);
+      // The export leaves the bindings out: they hold storage keys and ETags.
+      expect(first.jsonText).not.toContain('mediaObjectBindings');
+      expect(first.jsonText).not.toContain('bound-object');
+      expect(first.jsonText).not.toContain('bound-etag');
       expect(first.manifest.files.map((file) => file.id)).toEqual(
         expect.arrayContaining([own.sourceFileId, ...own.stagedFileIds])
       );

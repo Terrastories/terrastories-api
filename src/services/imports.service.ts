@@ -2210,6 +2210,10 @@ export class ImportsService {
     return { status: 200, body: checked.data };
   }
 
+  /**
+   * False for a missing object or other bytes. Throws when storage cannot
+   * read, which says nothing about the object.
+   */
   private async verifyStagedMediaChecksum(
     storageKey: string,
     expectedByteSize: number,
@@ -2228,12 +2232,7 @@ export class ImportsService {
         held.sha256.toLowerCase() === expectedChecksum.toLowerCase()
       );
     }
-    let stored: Awaited<ReturnType<FoundationStorage['read']>>;
-    try {
-      stored = await this.storage.read(storageKey);
-    } catch {
-      return false;
-    }
+    const stored = await this.storage.read(storageKey);
     if (!stored) return false;
 
     const hasher = new StreamingSha256();
@@ -2253,9 +2252,9 @@ export class ImportsService {
             hasher.update(value);
           }
         }
-      } catch {
+      } catch (error) {
         await reader.cancel().catch(() => {});
-        return false;
+        throw error;
       } finally {
         reader.releaseLock();
       }

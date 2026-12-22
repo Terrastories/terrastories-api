@@ -2095,7 +2095,9 @@ export class CommunityExportRepository {
       cleanedUpAt: toOptionalNumber(row.cleanedUpAt),
     };
   }
-} /** Import object bindings hold storage keys, which stay out of the export. */
+}
+
+/** Import object bindings hold storage keys, which stay out of the export. */
 function withoutObjectBindings<T>(data: T): T {
   if (data && typeof data === 'object') {
     delete (data as { mediaObjectBindings?: unknown }).mediaObjectBindings;

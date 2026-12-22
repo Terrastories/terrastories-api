@@ -251,7 +251,7 @@ describe('persona QA CI release gate', () => {
     expect(stepValue(upload, 'if')).toBe('always()');
     const uploadWith = stepParent(upload, 'with');
     expect(valueOf(uploadWith, 'name')).toBe('persona-qa-report');
-    expect(valueOf(uploadWith, 'path')).toBe('qa-report.json');
+    expect(valueOf(uploadWith, 'path')).toBe('qa-report*.json');
     expect(valueOf(uploadWith, 'if-no-files-found')).toBe('error');
   });
 

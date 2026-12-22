@@ -21,14 +21,14 @@ export interface HonoJourneyContext {
   derivedKey: string;
 }
 
-export type JourneyRole = 'viewer' | 'member' | 'editor';
+export type JourneyRole = 'viewer' | 'member' | 'editor' | 'admin';
 
 export async function seedJourneyCommunity<Role extends JourneyRole>(
   context: HonoJourneyContext,
   slug: string,
   roles: readonly Role[]
 ): Promise<{ communityId: number; userIds: Record<Role, number> }> {
-  const { communities, users } = tablesFor(context.db);
+  const { communities, loginCodes, users } = tablesFor(context.db);
   // PostgreSQL deliberately has no database default for these columns.
   const now = new Date();
   const [community] = await context.db
@@ -61,6 +61,16 @@ export async function seedJourneyCommunity<Role extends JourneyRole>(
       })
       .returning();
     userIds[role] = user.id;
+    // Some served apps gate an administrator who holds no recovery code.
+    if (role === 'admin')
+      await context.db.insert(loginCodes).values({
+        communityId: community.id,
+        userId: user.id,
+        purpose: 'recovery',
+        codeHash: `seeded-recovery-journey-${user.id}`,
+        createdBy: user.id,
+        createdAt: now.getTime(),
+      });
   }
   return { communityId: community.id, userIds };
 }

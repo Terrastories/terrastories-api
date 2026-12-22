@@ -298,7 +298,8 @@ jobs:
         with:
           name: persona-qa-report
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
-          path: qa-report.json
+          # The Fastify report and its Hono siblings (-hono, -hono-http).
+          path: qa-report*.json
           if-no-files-found: error
 
   persona-qa-postgres:

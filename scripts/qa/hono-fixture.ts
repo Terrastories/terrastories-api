@@ -144,6 +144,10 @@ import {
   LIFECYCLE_CULTURAL_STRINGS,
 } from './hono-journeys/content-lifecycle.js';
 import { sessionExpiryJourney } from './hono-journeys/session-expiry.js';
+import {
+  tenantDenialsJourney,
+  TENANT_CULTURAL_STRINGS,
+} from './hono-journeys/tenant-denials.js';
 
 type Role = 'viewer' | 'member' | 'editor' | 'admin' | 'super_admin';
 
@@ -344,6 +348,7 @@ export const HONO_PERSONA_CULTURAL_STRINGS: readonly string[] = [
   'QA inactive community speaker',
   'QA private community speaker',
   ...LIFECYCLE_CULTURAL_STRINGS,
+  ...TENANT_CULTURAL_STRINGS,
 ];
 
 /**
@@ -14418,6 +14423,7 @@ export async function createFixture(
       // which on PostgreSQL resets the shared database and closes `db`.
       contentLifecycleJourney({ db, verifier, derivedKey, hasMedia }),
       sessionExpiryJourney({ db, verifier, derivedKey }),
+      tenantDenialsJourney({ db, verifier, derivedKey }),
       anonymousDeniedJourney(routes),
       {
         // Slice 11b-B (#188, SPEC-V2 §4, §7): runs on an isolated unseeded

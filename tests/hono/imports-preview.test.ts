@@ -2683,6 +2683,18 @@ describe('Slice 12 POST /v2/imports/preview (#123, #197)', () => {
       expect(rows[0].attachments).toHaveLength(2);
     });
 
+    it('reads Rails datetimes in dateInterviewed as UTC unless offset', async () => {
+      const { data, rows } = await preview(
+        'stories',
+        'title,visibility,date_interviewed\nZoneless,editors,2023-09-25 10:00:00\nOffset,editors,2023-09-25 10:00:00 -0300\n'
+      );
+      expect(data.errorCount).toBe(0);
+      expect(rows.map((r: any) => r.dateInterviewed)).toEqual([
+        '2023-09-25T10:00:00.000Z',
+        '2023-09-25T13:00:00.000Z',
+      ]);
+    });
+
     it('keeps commas inside names by default', async () => {
       const { rows } = await preview(
         'stories',

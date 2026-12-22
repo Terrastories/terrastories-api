@@ -292,7 +292,7 @@ export const ImportPreviewRequestSchema = z
     duplicateStrategy: DuplicateStrategySchema.optional(),
     listDelimiter: ImportListDelimiterSchema.meta({
       description:
-        'Separator for the placeNames, speakerNames and media columns (including photo and nameAudio). Omit to split on | and ; only; send , for legacy Rails CSV files',
+        'Separator for the placeNames, speakerNames and media columns (including photo and nameAudio). Omit to split on | and ; only; send , for legacy Rails CSV files. externalMediaLinks always splits on | and ; only, because URLs may contain commas',
     }).optional(),
     mediaFileIds: z
       .string()

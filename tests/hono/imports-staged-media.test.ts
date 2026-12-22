@@ -43,6 +43,7 @@ import {
 import { MediaWritesRepository } from '../../src/repositories/media-writes.repository.js';
 import { MediaCleanupCoordinator } from '../../src/services/media-cleanup.service.js';
 import { ImportsService } from '../../src/services/imports.service.js';
+import { createR2Storage } from '../../src/worker.js';
 import type { FoundationStorage } from '../../src/services/hono-foundation.service.js';
 import {
   ImportManifestDetailResponseSchema,
@@ -3157,6 +3158,13 @@ describe('POST /v2/imports/preview staged media on workerd D1/R2 (#282)', () => 
         return digest ? Buffer.from(digest).toString('hex') : null;
       };
       expect(await sha256Of(mediaKey)).toBe(sha256Hex(PNG_BYTES));
+      // The adapter must report it: on null, commit would silently hash the
+      // body instead and every assertion below would still pass.
+      expect(
+        await createR2Storage(
+          bucket as unknown as Parameters<typeof createR2Storage>[0]
+        ).digest!(mediaKey)
+      ).toEqual({ size: PNG_BYTES.byteLength, sha256: sha256Hex(PNG_BYTES) });
 
       // Same-size overwrites of held bytes are refused, whether the new object
       // carries its own digest or none (commit then reads the body).

@@ -483,20 +483,19 @@ function parseBirthDate(raw: string): string | null {
 }
 
 /**
- * Rails datetimes that `dateInterviewed` does not already accept: UTC ones,
- * and zoneless midnight, which is a plain date. A zoneless time of day names
- * no instant and stays invalid.
+ * Rails datetimes that `dateInterviewed` does not already accept, such as
+ * `2023-09-25 10:00:00` or `... -0300`. Rails stores and exports UTC, so a
+ * zoneless one is UTC.
  */
 function parseRailsDateInterviewed(raw: string): string | null {
   const match = LEGACY_DATETIME_PATTERN.exec(raw);
   if (!match) return null;
-  const [, date, time, zone] = match;
-  const isUtc =
-    zone === undefined
-      ? /^00:00:00(?:\.0+)?$/.test(time!)
-      : /^(?:Z|UTC|\+00:?00)$/.test(zone);
-  if (!isUtc || !isValidCalendarDate(date!)) return null;
-  return new Date(`${date}T${time}Z`).toISOString();
+  const [, date, time, zone = 'Z'] = match;
+  if (!isValidCalendarDate(date!)) return null;
+  const offset =
+    zone === 'UTC' ? 'Z' : zone.replace(/^([+-]\d{2})(\d{2})$/, '$1:$2');
+  const instant = new Date(`${date}T${time}${offset}`);
+  return Number.isNaN(instant.getTime()) ? null : instant.toISOString();
 }
 
 function computeManifestPlan(
@@ -3186,7 +3185,8 @@ export class ImportsService {
               row: row.rowNumber,
               field: 'birthDate',
               code: 'invalid_date',
-              message: 'birthDate must be a valid YYYY-MM-DD calendar date',
+              message:
+                'birthDate must be a valid YYYY-MM-DD calendar date, optionally followed by a time of day',
             });
           }
         }
@@ -3499,7 +3499,7 @@ export class ImportsService {
             field: 'dateInterviewed',
             code: 'invalid_date',
             message:
-              'dateInterviewed must be YYYY-MM-DD or ISO-8601 datetime with timezone',
+              'dateInterviewed must be YYYY-MM-DD, YYYY-MM-DD HH:MM:SS (UTC unless it has an offset), or an ISO-8601 datetime with timezone',
           });
         } else {
           dateInterviewed = parsedDate;

@@ -14746,7 +14746,7 @@
                   "listDelimiter": {
                     "type": "string",
                     "enum": [","],
-                    "description": "Separator for the placeNames, speakerNames and media columns (including photo and nameAudio). Omit to split on | and ; only; send , for legacy Rails CSV files"
+                    "description": "Separator for the placeNames, speakerNames and media columns (including photo and nameAudio). Omit to split on | and ; only; send , for legacy Rails CSV files. externalMediaLinks always splits on | and ; only, because URLs may contain commas"
                   },
                   "mediaFileIds": {
                     "type": "string",

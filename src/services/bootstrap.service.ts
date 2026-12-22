@@ -327,11 +327,12 @@ export class BootstrapService {
       community.description ?? null
     );
     const slug = community.slug ?? deriveBootstrapSlug(community.name);
+    const email = admin.email ?? null;
     const identity = deriveUserIdentityColumns({
-      email: admin.email,
+      email,
       username: admin.username,
     });
-    const emailNormalized = identity.emailNormalized as string;
+    const emailNormalized = identity.emailNormalized ?? null;
     const usernameNormalized = identity.usernameNormalized as string;
 
     const codes = Array.from({ length: RECOVERY_CODE_COUNT }, () =>
@@ -362,7 +363,7 @@ export class BootstrapService {
           admin: {
             username: admin.username,
             usernameNormalized,
-            email: admin.email,
+            email,
             emailNormalized,
             displayName: admin.displayName ?? null,
             passwordHash,
@@ -409,7 +410,7 @@ export class BootstrapService {
           },
           user: {
             id: execution.userId,
-            email: admin.email,
+            email,
             username: admin.username,
             displayName: admin.displayName ?? null,
             role: 'admin',
@@ -444,8 +445,9 @@ export class BootstrapService {
       return { status: 400, body: INVALID_REQUEST_BODY };
     }
 
-    const { token, username, email, displayName, password, deviceSession } =
+    const { token, username, displayName, password, deviceSession } =
       parsed.data;
+    const email = parsed.data.email ?? null;
     if (
       !isCanonicalArgon2idParams(password.params) ||
       !isCanonicalVerifierSalt(password.salt)
@@ -585,7 +587,7 @@ export class BootstrapService {
     };
 
     const identity = deriveUserIdentityColumns({ email, username });
-    const emailNormalized = identity.emailNormalized as string;
+    const emailNormalized = identity.emailNormalized ?? null;
     const usernameNormalized = identity.usernameNormalized as string;
 
     const codes = Array.from({ length: RECOVERY_CODE_COUNT }, () =>

@@ -296,15 +296,16 @@ export class UserManagementService {
       };
     }
     const input = parsed.data;
+    const email = input.email ?? null;
     const identity = deriveUserIdentityColumns({
-      email: input.email,
+      email,
       username: input.username,
     });
-    const emailNormalized = identity.emailNormalized as string;
+    const emailNormalized = identity.emailNormalized ?? null;
     const usernameNormalized = identity.usernameNormalized ?? null;
     const collided = await this.repository.hasIdentityCollision({
       communityId: caller.communityId,
-      emailNormalized,
+      emailNormalized: emailNormalized ?? undefined,
       usernameNormalized,
     });
     if (collided) {
@@ -352,7 +353,7 @@ export class UserManagementService {
         communityId: caller.communityId,
         username: input.username,
         usernameNormalized,
-        email: input.email,
+        email,
         emailNormalized,
         displayName: input.displayName ?? null,
         role: input.role,
@@ -433,6 +434,19 @@ export class UserManagementService {
         'viewer' | 'member' | 'editor' | 'admin',
       status: body.status ?? userStatusFromPhysical(target.isActive),
     };
+    // At least one login identifier at all times: an account without a
+    // username (migrated, email login) cannot drop its email.
+    if (body.email === null && !next.username) {
+      return {
+        status: 400,
+        body: makeValidationErrorBody([
+          {
+            path: 'email',
+            message: 'A username is required to remove the email',
+          },
+        ]),
+      };
+    }
     const identity = deriveUserIdentityColumns({
       email: next.email,
       username: next.username ?? null,
@@ -453,7 +467,7 @@ export class UserManagementService {
       usernameNormalized?: string | null;
     } = {
       ...(emailChanged
-        ? { emailNormalized: identity.emailNormalized as string }
+        ? { emailNormalized: identity.emailNormalized ?? undefined }
         : {}),
       ...(usernameChanged
         ? { usernameNormalized: identity.usernameNormalized ?? null }
@@ -467,7 +481,7 @@ export class UserManagementService {
       usernameNormalized?: string | null;
     } = {
       ...(body.email !== undefined
-        ? { emailNormalized: identity.emailNormalized as string }
+        ? { emailNormalized: identity.emailNormalized ?? undefined }
         : {}),
       ...(body.username !== undefined
         ? { usernameNormalized: identity.usernameNormalized ?? null }

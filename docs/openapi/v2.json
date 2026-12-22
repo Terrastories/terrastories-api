@@ -5216,7 +5216,7 @@
       "post": {
         "operationId": "post_v2_bootstrap",
         "summary": "Initial community + first admin setup on fresh self-hosted/field-kit install",
-        "description": "Initial community + first admin setup on fresh self-hosted/field-kit install; returns 10 recovery codes once (+ CA fingerprint on field kit); permanently closes after use",
+        "description": "Initial community + first admin setup on fresh self-hosted/field-kit install; `admin.email` is optional; returns 10 recovery codes once (+ CA fingerprint on field kit); permanently closes after use",
         "tags": ["bootstrap"],
         "security": [],
         "x-registry-caller": "Unauthenticated (first install only; 403/404 on replay)",
@@ -5297,7 +5297,7 @@
                               "maximum": 2147483647
                             },
                             "email": {
-                              "type": "string"
+                              "type": ["string", "null"]
                             },
                             "username": {
                               "type": ["string", "null"]
@@ -5521,10 +5521,17 @@
                         "maxLength": 254
                       },
                       "email": {
-                        "type": "string",
-                        "maxLength": 254,
-                        "format": "email",
-                        "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 254,
+                            "format": "email",
+                            "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       },
                       "displayName": {
                         "anyOf": [
@@ -5588,7 +5595,7 @@
                         "additionalProperties": false
                       }
                     },
-                    "required": ["username", "email", "password"],
+                    "required": ["username", "password"],
                     "additionalProperties": false
                   },
                   "bootstrapSecret": {
@@ -5612,7 +5619,7 @@
       "post": {
         "operationId": "post_v2_bootstrap_claim",
         "summary": "Redeem single-use ClaimToken",
-        "description": "Redeem single-use `ClaimToken` (≤72h) for provisioned empty hosted community; sets first admin credentials and returns 10 recovery codes once; throttled per IP and per token",
+        "description": "Redeem single-use `ClaimToken` (≤72h) for provisioned empty hosted community; sets first admin credentials (`email` optional) and returns 10 recovery codes once; throttled per IP and per token",
         "tags": ["bootstrap"],
         "security": [],
         "x-registry-caller": "Unauthenticated (token holder)",
@@ -5693,7 +5700,7 @@
                               "maximum": 2147483647
                             },
                             "email": {
-                              "type": "string"
+                              "type": ["string", "null"]
                             },
                             "username": {
                               "type": ["string", "null"]
@@ -5875,10 +5882,17 @@
                     "maxLength": 254
                   },
                   "email": {
-                    "type": "string",
-                    "maxLength": 254,
-                    "format": "email",
-                    "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 254,
+                        "format": "email",
+                        "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "displayName": {
                     "anyOf": [
@@ -5936,7 +5950,7 @@
                     "type": "boolean"
                   }
                 },
-                "required": ["token", "username", "email", "password"],
+                "required": ["token", "username", "password"],
                 "additionalProperties": false
               }
             }
@@ -27642,7 +27656,7 @@
       "post": {
         "operationId": "post_v2_users",
         "summary": "Create own-community user",
-        "description": "Create own-community user (`username` required + `usernameNormalized` global unique; `email` required **as built** — `users.email` is still `NOT NULL` until the users expand-contract migration makes it optional per this row's target contract; until then a missing email is `400`; `role` in `viewer|member|editor|admin`; optional verifier or code-only). Do **not** synthesize placeholder emails (e.g. `<uuid>@invalid`): placeholder values collide on the community-email unique index once two accounts want them, become indistinguishable from real addresses to password-reset/notifications flows, and break the \"community unique email\" semantics the login disambiguation relies on; accounts without email must wait for the expand-contract migration (users expand-contract — plan: [`docs/V2-DOMAIN-BUILD-PLAN.md`](V2-DOMAIN-BUILD-PLAN.md) Slice 7 `users` scope, legacy column drop window Slice 15; deferred target also recorded in PR #250's deviations).",
+        "description": "Create own-community user (`username` required + `usernameNormalized` global unique; `email` optional (absent or `null` stores NULL, never a synthesized address); `role` in `viewer|member|editor|admin`; optional verifier or code-only).",
         "tags": ["users"],
         "security": [
           {
@@ -27820,10 +27834,17 @@
                     "maxLength": 254
                   },
                   "email": {
-                    "type": "string",
-                    "maxLength": 254,
-                    "format": "email",
-                    "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 254,
+                        "format": "email",
+                        "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "displayName": {
                     "anyOf": [
@@ -27882,7 +27903,7 @@
                     "additionalProperties": false
                   }
                 },
-                "required": ["username", "email", "role"],
+                "required": ["username", "role"],
                 "additionalProperties": false
               }
             }
@@ -28033,7 +28054,7 @@
       "patch": {
         "operationId": "patch_v2_users_By_id",
         "summary": "Update own-community user",
-        "description": "Update own-community user (`displayName`, `username`, `email`, community `role`, `status: active|disabled`); role/status changes purge target's sessions and emit content-free audit",
+        "description": "Update own-community user (`displayName`, `username`, `email`, community `role`, `status: active|disabled`); `email: null` removes the address and is `400` for an account without a `username`; role/status changes purge target's sessions and emit content-free audit",
         "tags": ["users"],
         "security": [
           {
@@ -28233,10 +28254,17 @@
                     "maxLength": 254
                   },
                   "email": {
-                    "type": "string",
-                    "maxLength": 254,
-                    "format": "email",
-                    "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 254,
+                        "format": "email",
+                        "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "role": {
                     "type": "string",

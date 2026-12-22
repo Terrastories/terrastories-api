@@ -391,8 +391,8 @@ export class UserManagementRepository {
     communityId: number;
     username: string;
     usernameNormalized: string | null;
-    email: string;
-    emailNormalized: string;
+    email: string | null;
+    emailNormalized: string | null;
     displayName: string | null;
     role: 'viewer' | 'member' | 'editor' | 'admin';
     passwordHash: string;
@@ -438,11 +438,14 @@ export class UserManagementRepository {
           .from(this.tables.communities)
           .where(eq(this.tables.communities.id, input.communityId))
           .for('share');
-        await this.takeIdentityAdvisoryLocks(tx, input);
+        await this.takeIdentityAdvisoryLocks(tx, {
+          emailNormalized: input.emailNormalized ?? undefined,
+          usernameNormalized: input.usernameNormalized,
+        });
         const collided = await this.hasIdentityCollision(
           {
             communityId: input.communityId,
-            emailNormalized: input.emailNormalized,
+            emailNormalized: input.emailNormalized ?? undefined,
             usernameNormalized: input.usernameNormalized,
           },
           tx
@@ -458,7 +461,7 @@ export class UserManagementRepository {
 
     const collision = this.identityCollisionWhereSql({
       communityId: input.communityId,
-      emailNormalized: input.emailNormalized,
+      emailNormalized: input.emailNormalized ?? undefined,
       usernameNormalized: input.usernameNormalized,
     });
     const insertable = sql`insert into users (
@@ -499,7 +502,7 @@ export class UserManagementRepository {
     displayName?: string | null;
     username?: string | null;
     usernameNormalized?: string | null;
-    email?: string;
+    email?: string | null;
     emailNormalized?: string | null;
     /**
      * The identity fields whose normalized values actually changed — only

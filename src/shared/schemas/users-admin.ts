@@ -92,10 +92,10 @@ export type VerifierMaterial = z.infer<typeof VerifierMaterialSchema>;
 export const CreateManagedUserRequestSchema = z
   .object({
     username: z.string().trim().min(1).max(254),
-    // Registry §6 marks email optional, but the physical `users.email` column
-    // is NOT NULL until the users expand-contract migration lands, so V2
-    // requires it here and reports the deferral instead of synthesizing one.
-    email: z.string().trim().email().max(254),
+    // Optional (registry §6): a username-only account stores NULL, never a
+    // synthesized address. `username` stays required, so every new account has
+    // a login identifier.
+    email: z.string().trim().email().max(254).nullable().optional(),
     displayName: z.string().trim().min(1).max(255).nullable().optional(),
     role: ManagedUserRoleSchema,
     // Absent: a code-only account (passwordVerifier NULL); the admin issues
@@ -111,7 +111,8 @@ export const PatchManagedUserRequestSchema = z
   .object({
     displayName: z.string().trim().min(1).max(255).nullable().optional(),
     username: z.string().trim().min(1).max(254).optional(),
-    email: z.string().trim().email().max(254).optional(),
+    // null removes the address; rejected for an account without a username.
+    email: z.string().trim().email().max(254).nullable().optional(),
     role: ManagedUserRoleSchema.optional(),
     status: ManagedUserStatusSchema.optional(),
   })

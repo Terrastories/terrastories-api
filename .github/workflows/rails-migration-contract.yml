@@ -19,6 +19,8 @@ on:
       - 'tests/migration/**'
       - 'tests/fixtures/rails/**'
       - 'docs/RAILS-MIGRATION.md'
+      - 'package.json'
+      - 'package-lock.json'
       - '.github/workflows/rails-migration-contract.yml'
   pull_request:
     branches: [main]
@@ -38,6 +40,8 @@ on:
       - 'tests/migration/**'
       - 'tests/fixtures/rails/**'
       - 'docs/RAILS-MIGRATION.md'
+      - 'package.json'
+      - 'package-lock.json'
       - '.github/workflows/rails-migration-contract.yml'
   workflow_dispatch:
 

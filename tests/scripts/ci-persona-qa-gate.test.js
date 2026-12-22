@@ -324,15 +324,16 @@ describe('PostgreSQL persona QA CI release gate', () => {
   });
 
   it('installs dependencies and runs the qa:personas:postgres wrapper', () => {
-    // The gate must invoke the dedicated wrapper script, which runs the nine
+    // The gate must invoke the dedicated wrapper script, which runs the ten
     // PostgreSQL wrappers serially (they reset one shared database: the two
     // persona wrappers, the revocation wrapper, the session-outage wrapper,
     // the import staged-media hold race, the media upload race, the role
-    // matrix A wrapper, the write failure-injection wrapper and the walkthrough) and fails
+    // matrix A wrapper, the write failure-injection wrapper, the username-only
+    // users suite and the walkthrough) and fails
     // closed when the PostgreSQL target is not selected.
     const packageJson = JSON.parse(readRepo('package.json'));
     expect(packageJson.scripts['qa:personas:postgres']).toBe(
-      'QA_PERSONAS_POSTGRES=1 vitest run tests/scripts/qa-postgres/postgres-fastify.test.ts tests/scripts/qa-postgres/postgres-hono.test.ts tests/scripts/qa-postgres/postgres-revocation.test.ts tests/scripts/qa-postgres/postgres-outage.test.ts tests/scripts/qa-postgres/media-upload-race.test.ts tests/scripts/qa-postgres/postgres-import-hold.test.ts tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts tests/scripts/qa-postgres/postgres-failure-injection.test.ts tests/scripts/qa-postgres/walkthrough-postgres.test.ts --maxWorkers=1 --no-file-parallelism'
+      'QA_PERSONAS_POSTGRES=1 vitest run tests/scripts/qa-postgres/postgres-fastify.test.ts tests/scripts/qa-postgres/postgres-hono.test.ts tests/scripts/qa-postgres/postgres-revocation.test.ts tests/scripts/qa-postgres/postgres-outage.test.ts tests/scripts/qa-postgres/media-upload-race.test.ts tests/scripts/qa-postgres/postgres-import-hold.test.ts tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts tests/scripts/qa-postgres/postgres-failure-injection.test.ts tests/hono/username-only-users.test.ts tests/scripts/qa-postgres/walkthrough-postgres.test.ts --maxWorkers=1 --no-file-parallelism'
     );
 
     expect(job.steps).toHaveLength(7);

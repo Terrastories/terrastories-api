@@ -547,7 +547,7 @@ describe('POST /v2/users (create)', () => {
     expect(res.status).toBe(400);
   });
 
-  it('rejects a missing username, a missing email and unknown fields with 400', async () => {
+  it('rejects a missing username and unknown fields with 400; email is optional', async () => {
     const noUsername = await requestJson('POST', '/v2/users', {
       cookie: cookies.admin,
       body: { email: 'qa-x@own.example.test', role: 'viewer' },
@@ -557,7 +557,7 @@ describe('POST /v2/users (create)', () => {
       cookie: cookies.admin,
       body: { username: `qa_noemail_${Date.now()}`, role: 'viewer' },
     });
-    expect(noEmail.status).toBe(400);
+    expect(noEmail.status).toBe(201);
     const unknownField = await requestJson('POST', '/v2/users', {
       cookie: cookies.admin,
       body: {

@@ -312,6 +312,40 @@ describe('SpeakerRepository', () => {
       expect(nameDesc.data[0].name).toBe('Community 1 Storyteller');
       expect(nameDesc.data[1].name).toBe('Community 1 Elder');
     });
+
+    test('orders names case-insensitively, then by id for equal names', async () => {
+      const firstZebra = await repository.create({
+        name: 'Zebra Speaker',
+        communityId: testCommunityId,
+      });
+      const secondZebra = await repository.create({
+        name: 'Zebra Speaker',
+        communityId: testCommunityId,
+      });
+      await repository.create({
+        name: 'apple speaker',
+        communityId: testCommunityId,
+      });
+
+      const result = await repository.getByCommunity(testCommunityId, {
+        page: 1,
+        limit: 20,
+        sortBy: 'name',
+        sortOrder: 'asc',
+      });
+      const names = result.data.map((speaker) => speaker.name);
+
+      // lower() puts `apple speaker` before every capitalised name; byte
+      // order would put it after them.
+      expect(names.indexOf('apple speaker')).toBeLessThan(
+        names.indexOf('Community 1 Elder')
+      );
+      // Equal names keep creation (id) order.
+      const zebraIds = result.data
+        .filter((speaker) => speaker.name === 'Zebra Speaker')
+        .map((speaker) => speaker.id);
+      expect(zebraIds).toEqual([firstZebra.id, secondZebra.id]);
+    });
   });
 
   describe('update', () => {

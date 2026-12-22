@@ -13,9 +13,10 @@
  * Every scenario starts real processes, as the image does, and compares what
  * they leave behind with one runner's result. The PostgreSQL half uses the same
  * target selector and reset guard as the other PostgreSQL suites
- * (`QA_POSTGRES_URL` + `ALLOW_POSTGRES_TEST_RESET`) and skips, with the reason,
- * without a server; `QA_REQUIRE_POSTGRES=true` turns that skip into a failure
- * so the CI database job cannot pass on skips alone.
+ * (`QA_POSTGRES_URL` + `ALLOW_POSTGRES_TEST_RESET`): `npm run
+ * test:postgres:suites` finds this file through that selector and runs the half
+ * in the CI database job, failing on any skipped test. Without a target the
+ * suite is skipped and its title says why.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -418,22 +419,6 @@ const pgDecision = resolvePostgresQaTarget(
 );
 /** The selected target; empty only while the PostgreSQL suite is skipped. */
 const pgUrl = pgDecision.status === 'ready' ? pgDecision.url : '';
-
-// CI sets QA_REQUIRE_POSTGRES=true (npm run
-// test:db:postgres:concurrent-migration): a missing PostgreSQL target must
-// fail the job instead of silently skipping the backend's assertions.
-if (
-  process.env.QA_REQUIRE_POSTGRES === 'true' &&
-  pgDecision.status !== 'ready'
-) {
-  describe('PostgreSQL migration target (required in CI)', () => {
-    it('is configured', () => {
-      throw new Error(
-        `Concurrent PostgreSQL migration tests cannot run: ${pgDecision.reason}`
-      );
-    });
-  });
-}
 
 interface PostgresState {
   tables: unknown[];

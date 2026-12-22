@@ -84,7 +84,7 @@ describe(
         // deadline and writes the report before the assertions run, but only
         // if Vitest has not killed the test first.
       },
-      120000
+      300000
     );
   }
 );

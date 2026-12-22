@@ -15,23 +15,29 @@
  *   never exposed. The protomaps key is an origin-restricted public key and is
  *   exposed with the basemap style (Rails parity, online only).
  *
- * Fields the V2 schema deliberately does not carry (topic, typeOfPlace,
- * speakerCommunity, birthdate, sponsor logos, story media URLs, place
- * photo/name-audio) are emitted as Rails-shaped nulls/omitted and documented
- * in docs/EXPLORE-ADAPTER.md — never fabricated from unclassified V1 media
- * columns (SPEC Appendix A.8).
+ * Branding, map and media fields come from the same V2 relations and gates as
+ * `/v2/public/*`, and media URLs point at the canonical public media route,
+ * which re-authorizes every read (docs/EXPLORE-ADAPTER.md). Unclassified V1
+ * media columns are never projected (SPEC Appendix A.8).
  */
 import {
   ExploreAdapterRepository,
   type ExplorePlaceRow,
   type ExploreThemeRow,
+  type ExploreStoryQuery,
 } from '../repositories/explore-adapter.repository.js';
+import { PublicCommunitiesRepository } from '../repositories/public-communities.repository.js';
+import { PublicContentRepository } from '../repositories/public-content.repository.js';
+import { isBrowserRenderableMime } from '../shared/schemas/media-v2.js';
 import { MAX_DATABASE_ID } from '../shared/types/public.js';
 import {
   sanitizeMapboxStyleUrl,
   sanitizePublicMapboxToken,
 } from '../shared/utils/map-config.js';
-import { sanitizePublicStyleUrl } from './public-communities.service.js';
+import {
+  publicMediaUrl,
+  sanitizePublicStyleUrl,
+} from './public-communities.service.js';
 
 /** Rails `Community::FILTERABLE_ATTRIBUTES`, served verbatim. */
 export const EXPLORE_FILTERABLE_ATTRIBUTES = [
@@ -65,8 +71,27 @@ const communityNotFound = Object.freeze({
 
 const notFound = (): ExploreResult => ({ status: 404, body: notFoundBody });
 const iso = (value: Date) => value.toISOString();
-const mediaUrl = (origin: string, fileId: string) =>
-  `${origin}/explore/media/${fileId}`;
+
+/** Public media URLs of the place photo and place-name audio, when present. */
+interface PlaceMedia {
+  photoUrl: string | null;
+  audioUrl: string | null;
+}
+
+/**
+ * Rails `Story#media_types`: the MIME top-level type, except `application/*`
+ * which reports its subtype. The client uses these as icon names.
+ */
+function mediaContentTypes(mimeTypes: string[]): string[] {
+  return [
+    ...new Set(
+      mimeTypes.map((mime) => {
+        const [registry = '', kind = ''] = mime.split('/');
+        return registry === 'application' ? kind : registry;
+      })
+    ),
+  ];
+}
 
 /**
  * MapConfig shared by the community card and detail (Rails jbuilder shape).
@@ -93,6 +118,11 @@ function baseMapConfig(theme: ExploreThemeRow | null, offlineMode = false) {
     // Rails parity: origin-restricted public protomaps key + basemap style.
     protomapsApiKey: offlineMode ? null : (theme?.protomapsApiKey ?? null),
     protomapsBasemapStyle: theme?.protomapsBasemapStyle ?? null,
+    // The Explore client reads `pmBasemapStyle`. Omitted when unset: an
+    // explicit null would override the client's own default.
+    ...(theme?.protomapsBasemapStyle
+      ? { pmBasemapStyle: theme.protomapsBasemapStyle }
+      : {}),
     mapProjection: theme?.mapProjection ?? null,
     center: [theme?.centerLong ?? null, theme?.centerLat ?? null],
     zoom: theme?.zoom ?? null,
@@ -125,10 +155,10 @@ function detailMapConfig(theme: ExploreThemeRow | null, offlineMode = false) {
 
 /**
  * Rails `Place#public_point_feature`: a GeoJSON feature keyed by place id
- * whose properties carry the Explore popup fields. Media properties stay
- * null — V2 serves no place photo/name-audio on the public surface yet.
+ * whose properties carry the Explore popup fields. V2 stores no image
+ * variants, so `thumbnail` is the photo itself.
  */
-function pointFeature(place: ExplorePlaceRow) {
+function pointFeature(place: ExplorePlaceRow, media: PlaceMedia) {
   return {
     type: 'Feature',
     id: place.id,
@@ -139,11 +169,11 @@ function pointFeature(place: ExplorePlaceRow) {
     properties: {
       name: place.name,
       description: place.description,
-      placenameAudio: null,
-      photo: null,
-      thumbnail: null,
+      placenameAudio: media.audioUrl,
+      photo: media.photoUrl,
+      thumbnail: media.photoUrl,
       region: place.region,
-      typeOfPlace: null,
+      typeOfPlace: place.typeOfPlace,
     },
   };
 }
@@ -171,11 +201,12 @@ export interface ParsedStoriesQuery {
   regions?: string[];
   languages?: string[];
   speakerIds?: number[];
-  /** A filter category with no V2 representation: any value matches nothing. */
-  unsatisfiable: boolean;
+  topics?: string[];
+  typesOfPlace?: string[];
+  speakerCommunities?: string[];
   /** Raw filter echo carried into `meta.nextPageMeta` (Rails `Page#meta`). */
   echo: Record<string, string[] | number[]>;
-  sortBy: 'created_at' | 'title';
+  sortBy: ExploreStoryQuery['sortBy'];
   sortDir: 'asc' | 'desc';
   limit: number;
   offset: number;
@@ -272,29 +303,30 @@ export function parseStoriesQuery(
   const sortByRaw = params.get('sort_by');
   const sortDirRaw = params.get('sort_dir');
   const sortBy =
-    sortByRaw === null ? 'created_at' : (sortByRaw as 'created_at' | 'title');
+    sortByRaw === null
+      ? 'created_at'
+      : (sortByRaw as ExploreStoryQuery['sortBy']);
   const sortDir = sortDirRaw === null ? 'desc' : (sortDirRaw as 'asc' | 'desc');
-  if (sortBy !== 'created_at' && sortBy !== 'title') return { ok: false };
+  if (!['created_at', 'title', 'updated_at'].includes(sortBy))
+    return { ok: false };
   if (sortDir !== 'asc' && sortDir !== 'desc') return { ok: false };
   const echo: Record<string, string[] | number[]> = {};
   if (places.length) echo.places = places;
   if (regions.length) echo.region = regions;
   if (languages.length) echo.language = languages;
   if (speakers.length) echo.speakers = speakers;
-  const unsatisfiable =
-    topic.length > 0 || typeOfPlace.length > 0 || speakerCommunity.length > 0;
-  if (unsatisfiable) {
-    if (topic.length) echo.topic = topic;
-    if (typeOfPlace.length) echo.type_of_place = typeOfPlace;
-    if (speakerCommunity.length) echo.speaker_community = speakerCommunity;
-  }
+  if (topic.length) echo.topic = topic;
+  if (typeOfPlace.length) echo.type_of_place = typeOfPlace;
+  if (speakerCommunity.length) echo.speaker_community = speakerCommunity;
   return {
     ok: true,
     placeIds: places.length ? places : undefined,
     regions: regions.length ? regions : undefined,
     languages: languages.length ? languages : undefined,
     speakerIds: speakers.length ? speakers : undefined,
-    unsatisfiable,
+    topics: topic.length ? topic : undefined,
+    typesOfPlace: typeOfPlace.length ? typeOfPlace : undefined,
+    speakerCommunities: speakerCommunity.length ? speakerCommunity : undefined,
     echo,
     sortBy,
     sortDir,
@@ -304,31 +336,81 @@ export function parseStoriesQuery(
 }
 
 export class ExploreAdapterService {
+  private readonly communities: PublicCommunitiesRepository;
+  private readonly content: PublicContentRepository;
+
   constructor(
     readonly repository: ExploreAdapterRepository,
     private readonly options: { offlineMode?: boolean } = {}
-  ) {}
+  ) {
+    this.communities = new PublicCommunitiesRepository(repository.connection);
+    this.content = new PublicContentRepository(
+      repository.connection,
+      this.communities
+    );
+  }
+
+  /**
+   * Photo and name audio per place id. Callers pass only ids of places that
+   * already passed the public place gate; restricted or inactive files are
+   * filtered by the shared loader.
+   */
+  private async placeMedia(
+    communityId: number,
+    placeIds: number[],
+    urlFor: (fileId: string) => string
+  ): Promise<(placeId: number) => PlaceMedia> {
+    const maps = await this.content.loadPlaceMediaMaps(communityId, placeIds);
+    return (placeId) => {
+      const photo = maps.photosByPlaceId
+        .get(placeId)
+        ?.find((fileId) =>
+          isBrowserRenderableMime(maps.photoMimeByFileId.get(fileId) ?? '')
+        );
+      const audio = maps.placenameAudioByPlaceId.get(placeId);
+      return {
+        photoUrl: photo ? urlFor(photo) : null,
+        audioUrl: audio ? urlFor(audio) : null,
+      };
+    };
+  }
 
   /** GET /explore/communities — Rails api/communities#index envelope. */
   async communitiesIndex(
     search: string | undefined,
     origin: string
   ): Promise<ExploreResult> {
-    const communities = await this.repository.publicCommunities(search);
+    // A fixed number of queries however many communities there are.
+    const [communities, brandings, maps, themes] = await Promise.all([
+      this.repository.publicCommunities(search),
+      this.communities.publicCommunityBrandings(),
+      this.communities.publicCommunityMapConfigs(),
+      this.repository.activeThemes(),
+    ]);
     const cards = [];
     for (const community of communities) {
-      const [branding, theme] = await Promise.all([
-        this.repository.brandingFileForCommunity(community.id),
-        this.repository.activeTheme(community.id),
-      ]);
+      const theme = themes.get(community.id) ?? null;
+      const displayImage = brandings.get(community.id)?.displayImageFileId;
+      const staticMap = maps.get(community.id)?.staticMapFileId;
       cards.push({
         name: community.name,
         description: community.description,
         slug: community.slug,
         createdAt: iso(community.createdAt),
         updatedAt: iso(community.updatedAt),
-        ...(branding
-          ? { displayImage: mediaUrl(origin, branding.fileId) }
+        ...(displayImage
+          ? {
+              displayImage: publicMediaUrl(
+                origin,
+                community.slug,
+                displayImage
+              ),
+            }
+          : {}),
+        ...(staticMap
+          ? {
+              staticMapUrl: publicMediaUrl(origin, community.slug, staticMap),
+            }
           : {}),
         mapConfig: baseMapConfig(theme, this.options.offlineMode === true),
       });
@@ -347,40 +429,57 @@ export class ExploreAdapterService {
       places,
       filterPlaces,
       regions,
+      typesOfPlace,
+      topics,
       languages,
       speakers,
+      speakerCommunities,
     ] = await Promise.all([
-      this.repository.brandingFileForCommunity(community.id),
+      this.communities.communityBranding(community.id),
       this.repository.activeTheme(community.id),
       this.repository.publicStoriesCount(community.id),
       this.repository.publicPlacesOfCommunityStories(community.id),
       this.repository.filterPlaces(community.id),
       this.repository.filterRegions(community.id),
+      this.repository.filterTypesOfPlace(community.id),
+      this.repository.filterTopics(community.id),
       this.repository.filterLanguages(community.id),
       this.repository.filterSpeakers(community.id),
+      this.repository.filterSpeakerCommunities(community.id),
     ]);
+    const urlFor = (fileId: string) =>
+      publicMediaUrl(origin, community.slug, fileId);
+    const mediaOf = await this.placeMedia(
+      community.id,
+      places.map((place) => place.id),
+      urlFor
+    );
+    const textOptions = (
+      values: string[],
+      category: string
+    ): ExploreFilterOption[] =>
+      values.map((value) => ({ label: value, value, category }));
+    // Rails `Community#filters` order.
     const filters: ExploreFilterOption[] = [
       ...filterPlaces.map((place) => ({
         label: place.name,
         value: place.id,
         category: 'places',
       })),
-      ...regions.map((region) => ({
-        label: region,
-        value: region,
-        category: 'region',
-      })),
-      ...languages.map((language) => ({
-        label: language,
-        value: language,
-        category: 'language',
-      })),
+      ...textOptions(regions, 'region'),
+      ...textOptions(typesOfPlace, 'type_of_place'),
+      ...textOptions(topics, 'topic'),
+      ...textOptions(languages, 'language'),
       ...speakers.map((speaker) => ({
         value: speaker.id,
         label: speaker.name,
         category: 'speakers',
       })),
+      ...textOptions(speakerCommunities, 'speaker_community'),
     ];
+    const displayImage = branding.displayImageFileId
+      ? urlFor(branding.displayImageFileId)
+      : null;
     return {
       status: 200,
       body: {
@@ -391,13 +490,14 @@ export class ExploreAdapterService {
           details: {
             name: community.name,
             description: community.description,
-            sponsorLogos: [],
-            ...(branding
-              ? { displayImage: mediaUrl(origin, branding.fileId) }
-              : {}),
+            sponsorLogos: branding.sponsorLogos.map((logo) => ({
+              url: urlFor(logo.fileId),
+              blobId: logo.fileId,
+            })),
+            ...(displayImage ? { displayImage } : {}),
           },
           storiesCount,
-          points: places.map(pointFeature),
+          points: places.map((place) => pointFeature(place, mediaOf(place.id))),
           categories: [...EXPLORE_FILTERABLE_ATTRIBUTES],
           filters,
           mapConfig: detailMapConfig(theme, this.options.offlineMode === true),
@@ -409,60 +509,66 @@ export class ExploreAdapterService {
   /** GET /explore/communities/:slug/stories — Rails api/stories#index. */
   async storiesIndex(
     slug: string,
-    query: ParsedStoriesQuery
+    query: ParsedStoriesQuery,
+    origin: string
   ): Promise<ExploreResult> {
     const community = await this.repository.publicCommunityBySlug(slug);
     if (!community) return notFound();
-    const hasNext = (total: number) => query.offset + query.limit < total;
-    if (query.unsatisfiable) {
-      // topic/type_of_place/speaker_community have no V2 representation;
-      // Rails semantics for a value absent from the data: nothing matches.
-      return {
-        status: 200,
-        body: {
-          data: { points: [], stories: [] },
-          meta: {
-            total: 0,
-            hasNextPage: false,
-            nextPageMeta: {
-              ...query.echo,
-              sort_by: query.sortBy,
-              sort_dir: query.sortDir,
-              limit: query.limit,
-              offset: null,
-            },
-          },
-        },
-      };
-    }
     const [{ rows, total }, places] = await Promise.all([
       this.repository.publicStoryPage(community.id, query),
       this.repository.publicPlacesOfFilteredStories(community.id, query),
     ]);
+    const urlFor = (fileId: string) =>
+      publicMediaUrl(origin, community.slug, fileId);
+    const [attachments, mediaOf] = await Promise.all([
+      this.content.loadStoryAttachmentsMap(
+        community.id,
+        rows.map((story) => story.id)
+      ),
+      this.placeMedia(
+        community.id,
+        places.map((place) => place.id),
+        urlFor
+      ),
+    ]);
+    const hasNextPage = query.offset + query.limit < total;
     return {
       status: 200,
       body: {
         data: {
-          points: places.map(pointFeature),
-          stories: rows.map((story) => ({
-            id: story.id,
-            title: story.title,
-            topic: null,
-            desc: story.description,
-            language: story.language,
-            createdAt: iso(story.createdAt),
-            updatedAt: iso(story.updatedAt),
-          })),
+          points: places.map((place) => pointFeature(place, mediaOf(place.id))),
+          stories: rows.map((story) => {
+            const media = attachments.get(story.id) ?? [];
+            // No derived thumbnails in V2: preview the first inline image.
+            const preview = media.find(
+              (item) =>
+                item.mimeType.startsWith('image/') &&
+                isBrowserRenderableMime(item.mimeType)
+            );
+            return {
+              id: story.id,
+              title: story.title,
+              topic: story.topic,
+              desc: story.description,
+              language: story.language,
+              mediaContentTypes: mediaContentTypes(
+                media.map((item) => item.mimeType)
+              ),
+              mediaPreviewUrl: preview ? urlFor(preview.fileId) : null,
+              createdAt: iso(story.createdAt),
+              updatedAt: iso(story.updatedAt),
+            };
+          }),
         },
         meta: {
           total,
-          hasNextPage: hasNext(total),
+          hasNextPage,
           nextPageMeta: {
             ...query.echo,
             sort_by: query.sortBy,
             sort_dir: query.sortDir,
             limit: query.limit,
-            offset: hasNext(total) ? query.offset + query.limit : null,
+            offset: hasNextPage ? query.offset + query.limit : null,
           },
         },
       },
@@ -470,15 +576,20 @@ export class ExploreAdapterService {
   }
 
   /** GET /explore/communities/:slug/stories/:storyId — api/stories#show. */
-  async storyShow(slug: string, storyId: number): Promise<ExploreResult> {
+  async storyShow(
+    slug: string,
+    storyId: number,
+    origin: string
+  ): Promise<ExploreResult> {
     const community = await this.repository.publicCommunityBySlug(slug);
     if (!community) return notFound();
     // A withheld story answers the same 404 as a missing one.
     const story = await this.repository.publicStoryById(community.id, storyId);
     if (!story) return notFound();
-    const [places, speakers] = await Promise.all([
+    const [places, speakers, attachments] = await Promise.all([
       this.repository.storyPlaces(community.id, story.id),
       this.repository.storySpeakers(community.id, story.id),
+      this.content.loadStoryAttachmentsMap(community.id, [story.id]),
     ]);
     const interviewer = story.interviewerId
       ? await this.repository.interviewer(community.id, story.interviewerId)
@@ -489,6 +600,20 @@ export class ExploreAdapterService {
           story.interviewLocationId
         )
       : null;
+    const urlFor = (fileId: string) =>
+      publicMediaUrl(origin, community.slug, fileId);
+    const [mediaOf, photos, birthplaces] = await Promise.all([
+      this.placeMedia(
+        community.id,
+        places.map((place) => place.id),
+        urlFor
+      ),
+      this.content.loadSpeakerPhotosMap(
+        community.id,
+        speakers.map((speaker) => speaker.id)
+      ),
+      this.content.loadReadableBirthplacesMap(community.id, speakers),
+    ]);
     return {
       status: 200,
       body: {
@@ -496,43 +621,63 @@ export class ExploreAdapterService {
           id: story.id,
           title: story.title,
           desc: story.description,
-          topic: null,
+          topic: story.topic,
           language: story.language,
-          media: [],
+          media: (attachments.get(story.id) ?? []).map((item) => ({
+            contentType: item.mimeType,
+            blob: item.fileId,
+            url: urlFor(item.fileId),
+          })),
           ...(interviewer ? { interviewer: { name: interviewer.name } } : {}),
           ...(interviewLocation
             ? { interviewLocation: { name: interviewLocation.name } }
             : {}),
-          speakers: speakers.map((speaker) => ({
-            id: speaker.id,
-            name: speaker.name,
-            speakerCommunity: null,
-            birthdate: null,
-          })),
+          speakers: speakers.map((speaker) => {
+            const photo = photos.get(speaker.id);
+            const birthplace =
+              speaker.birthplaceId === null
+                ? undefined
+                : birthplaces.get(speaker.birthplaceId);
+            return {
+              id: speaker.id,
+              name: speaker.name,
+              speakerCommunity: speaker.affiliation,
+              birthdate: speaker.birthDate,
+              ...(photo ? { photoUrl: urlFor(photo) } : {}),
+              ...(birthplace ? { birthplace: { name: birthplace.name } } : {}),
+            };
+          }),
           places: places.map((place) => ({
             id: place.id,
             name: place.name,
             description: place.description,
             region: place.region,
-            placenameAudio: null,
-            photoUrl: null,
-            typeOfPlace: null,
+            placenameAudio: mediaOf(place.id).audioUrl,
+            photoUrl: mediaOf(place.id).photoUrl,
+            typeOfPlace: place.typeOfPlace,
             center: centerFeature(place),
           })),
-          points: places.map(pointFeature),
+          points: places.map((place) => pointFeature(place, mediaOf(place.id))),
         },
       },
     };
   }
 
   /** GET /explore/communities/:slug/places/:placeId — api/places#show. */
-  async placeShow(slug: string, placeId: number): Promise<ExploreResult> {
+  async placeShow(
+    slug: string,
+    placeId: number,
+    origin: string
+  ): Promise<ExploreResult> {
     const community = await this.repository.publicCommunityBySlug(slug);
     if (!community) return notFound();
     // Hidden per §6.4a (no readable story association) or restricted: the
     // same 404 as a missing place.
     const place = await this.repository.publicPlaceById(community.id, placeId);
     if (!place) return notFound();
+    const mediaOf = await this.placeMedia(community.id, [place.id], (fileId) =>
+      publicMediaUrl(origin, community.slug, fileId)
+    );
     return {
       status: 200,
       body: {
@@ -541,9 +686,9 @@ export class ExploreAdapterService {
           name: place.name,
           description: place.description,
           region: place.region,
-          placenameAudio: null,
-          typeOfPlace: null,
-          points: [pointFeature(place)],
+          placenameAudio: mediaOf(place.id).audioUrl,
+          typeOfPlace: place.typeOfPlace,
+          points: [pointFeature(place, mediaOf(place.id))],
         },
       },
     };

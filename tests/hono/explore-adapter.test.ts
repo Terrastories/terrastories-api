@@ -22,7 +22,7 @@ import { tablesFor } from '../../src/db/dialect.js';
 import { communityMediaSqlite } from '../../src/db/schema/sessions.js';
 import { createHonoApp } from '../../src/hono-app.js';
 import { HonoFoundationRepository } from '../../src/repositories/hono-foundation.repository.js';
-import { ExploreAdapterRepository } from '../../src/repositories/explore-adapter.repository.js';
+import { PublicCommunitiesRepository } from '../../src/repositories/public-communities.repository.js';
 
 const t = (seconds: string) => new Date(seconds);
 const T0 = t('2026-01-01T00:00:00Z');
@@ -604,7 +604,7 @@ it('serves the Rails communities index envelope for public active communities on
     slug: 'public-alpha',
     createdAt: T0.toISOString(),
     updatedAt: T4.toISOString(),
-    displayImage: `http://localhost/explore/media/${fileIds.a}`,
+    displayImage: `http://localhost/v2/public/communities/public-alpha/media/${fileIds.a}`,
     mapConfig: {
       mapboxAccessToken: null,
       mapboxStyle: 'https://tiles.example.test/style.json',
@@ -707,7 +707,7 @@ it('answers community show with the Rails detail shape', async () => {
     name: 'Public Alpha',
     description: 'Alpine stories',
     sponsorLogos: [],
-    displayImage: `http://localhost/explore/media/${fileIds.a}`,
+    displayImage: `http://localhost/v2/public/communities/public-alpha/media/${fileIds.a}`,
   });
   // All four public stories count (no place/speaker join requirement).
   expect(data.storiesCount).toBe(4);
@@ -814,6 +814,8 @@ it('serves the paginated Rails stories index with filters and sort', async () =>
       desc: null,
       language: 'es',
       createdAt: T2.toISOString(),
+      mediaContentTypes: [],
+      mediaPreviewUrl: null,
       updatedAt: T2.toISOString(),
     },
     {
@@ -823,6 +825,8 @@ it('serves the paginated Rails stories index with filters and sort', async () =>
       desc: 'River Song description',
       language: 'en',
       createdAt: T1.toISOString(),
+      mediaContentTypes: [],
+      mediaPreviewUrl: null,
       updatedAt: T3.toISOString(),
     },
   ]);
@@ -900,7 +904,7 @@ it('paginates, sorts, and filters the stories index', async () => {
   expect(bySpeaker.json.meta.total).toBe(0);
 });
 
-it('matches nothing for filter categories with no V2 representation', async () => {
+it('matches nothing for topic, type and speaker-community values absent from the data', async () => {
   for (const query of [
     'topic[]=x',
     'type_of_place[]=cave',
@@ -1014,10 +1018,12 @@ it('rejects out-of-range filter ids and oversized filter lists', async () => {
 it('withholds branding from private communities at the query level', async () => {
   // The repository gate itself (not just the 404 in front of it) refuses a
   // private community's branding file.
-  const repository = new ExploreAdapterRepository(db);
-  expect(await repository.brandingFileForCommunity(ids.c)).toBeNull();
-  expect(await repository.brandingFileForCommunity(ids.a)).toEqual({
-    fileId: fileIds.a,
+  const repository = new PublicCommunitiesRepository(db);
+  expect(await repository.communityBranding(ids.c!)).toMatchObject({
+    displayImageFileId: null,
+  });
+  expect(await repository.communityBranding(ids.a!)).toMatchObject({
+    displayImageFileId: fileIds.a,
   });
 });
 
@@ -1073,7 +1079,8 @@ it('derives filter options from the same visibility as the story relation', asyn
 it('caps unpaged map points for very large relations', async () => {
   const sqlite = new Sqlite(':memory:');
   sqlite.pragma('foreign_keys=ON');
-  const big = drizzle(sqlite);
+  let queries = 0;
+  const big = drizzle(sqlite, { logger: { logQuery: () => void queries++ } });
   migrate(big, { migrationsFolder: 'src/db/migrations' });
   const t = tablesFor(big);
 
@@ -1167,11 +1174,45 @@ it('caps unpaged map points for very large relations', async () => {
       createdAt: when,
       updatedAt: when,
     });
+    // A full page of stories, so story-keyed loaders also reach their chunks.
+    for (let i = 0; i < 99; i++) {
+      const [extra] = await big
+        .insert(t.stories)
+        .values({
+          title: `Extra ${i}`,
+          slug: `extra-${i}`,
+          communityId: community.id,
+          createdBy: user.id,
+          privacyLevel: 'public',
+          isRestricted: false,
+          language: 'en',
+          createdAt: when,
+          updatedAt: when,
+        })
+        .returning();
+      await big.insert(t.storyPlaces).values({
+        communityId: community.id,
+        storyId: extra!.id,
+        placeId: placeIds[0]!,
+        sortOrder: 0,
+        createdAt: when,
+        updatedAt: when,
+      });
+      await big.insert(t.storySpeakers).values({
+        communityId: community.id,
+        storyId: extra!.id,
+        speakerId: speaker.id,
+        sortOrder: 0,
+        createdAt: when,
+        updatedAt: when,
+      });
+    }
     const bigApp = createHonoApp({
       repository: new HonoFoundationRepository(big),
       secureCookies: false,
       storage: { read: async () => null },
     });
+    queries = 0;
     const show = await bigApp.request(
       new Request('http://localhost/explore/communities/big-map')
     );
@@ -1179,12 +1220,19 @@ it('caps unpaged map points for very large relations', async () => {
     expect(data.points).toHaveLength(2000);
     expect(data.points[0].id).toBe(placeIds[0]);
     expect(data.points[1999].id).toBe(placeIds[1999]);
+    // D1 Free allows 50 queries per request.
+    expect(queries).toBeLessThan(50);
+    queries = 0;
     const list = await bigApp.request(
-      new Request('http://localhost/explore/communities/big-map/stories')
+      new Request(
+        'http://localhost/explore/communities/big-map/stories?limit=100'
+      )
     );
+    expect(queries).toBeLessThan(50);
     const listed = (await list.json()).data;
     expect(listed.points).toHaveLength(2000);
-    expect(listed.stories.map((s: { id: number }) => s.id)).toEqual([story.id]);
+    expect(listed.stories).toHaveLength(100);
+    expect(listed.stories.at(-1).id).toBe(story.id);
   } finally {
     sqlite.close();
   }
@@ -1417,7 +1465,7 @@ it('generates media URLs from the configured public origin', async () => {
   );
   const data = (await page.json()).data;
   expect(data.details.displayImage).toBe(
-    `https://api.example.test/explore/media/${fileIds.a}`
+    `https://api.example.test/v2/public/communities/public-alpha/media/${fileIds.a}`
   );
 });
 

@@ -16,7 +16,7 @@ import { randomBytes } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { runLoad } from '../../../scripts/perf/load.js';
+import { MEASURED_MARKER, runLoad } from '../../../scripts/perf/load.js';
 import {
   createPostgresAppHarness,
   createPostgresHarnessCleanup,
@@ -280,6 +280,10 @@ describe('perf load PostgreSQL smoke', () => {
         expect(summary.errorCount).toBe(0);
         expect(summary.unexpectedErrorRate).toBe(0);
       }
+      // A failed cleanup would leave a database or a directory behind.
+      expect(pg.cleanupFailures).toEqual([]);
+      expect(sqlite.cleanupFailures).toEqual([]);
+      expect(pgWarm.cleanupFailures).toEqual([]);
       // No PostgreSQL threshold row is enforced yet (owner decision, #144).
       expect(pg.breaches).toEqual([]);
 
@@ -371,7 +375,11 @@ describe('perf load PostgreSQL smoke', () => {
           '--pg-database-name',
           `  ${databaseName}  `,
         ],
-        { cwd: repoRoot, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] }
+        {
+          cwd: repoRoot,
+          env: { ...process.env, PERF_ANNOUNCE_MEASURED: '1' },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
       );
       let stderr = '';
       let stdout = '';
@@ -405,34 +413,20 @@ describe('perf load PostgreSQL smoke', () => {
           `child never created ${databaseName}; stderr: ${stderr}`
         ).toBe(true);
 
-        // ...and until its setup has seeded the story dataset, so the
-        // SIGINT lands after setup rather than during database creation.
-        const target = new URL(pgUrl!);
-        target.pathname = `/${databaseName}`;
-        const probe = createPostgresClient(target.toString(), {
-          max: 1,
-          onnotice: () => undefined,
-        });
-        try {
-          let seeded = false;
-          const seedDeadline = Date.now() + 120_000;
-          while (!seeded && Date.now() < seedDeadline) {
-            if (child.exitCode !== null) break;
-            seeded = await probe<{ count: string }[]>`
-              SELECT count(*)::text AS count FROM stories
-            `
-              .then((rows) => Number(rows[0]?.count) >= SEEDED_STORY_COUNT)
-              .catch(() => false);
-            if (!seeded)
-              await new Promise((resolveWait) => setTimeout(resolveWait, 100));
-          }
-          expect(
-            seeded,
-            `child database was never seeded; stderr: ${stderr}`
-          ).toBe(true);
-        } finally {
-          await probe.end({ timeout: 5 }).catch(() => undefined);
-        }
+        // ...and until a measured request has started. Seeded rows are not
+        // enough: they exist before the harness returns, so a signal then
+        // would only exercise the setup path.
+        const measuredDeadline = Date.now() + 120_000;
+        while (
+          !stderr.includes(MEASURED_MARKER) &&
+          child.exitCode === null &&
+          Date.now() < measuredDeadline
+        )
+          await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+        expect(
+          stderr,
+          `child never started a measured request; stderr: ${stderr}`
+        ).toContain(MEASURED_MARKER);
 
         child.kill('SIGINT');
         let timer: ReturnType<typeof setTimeout> | undefined;

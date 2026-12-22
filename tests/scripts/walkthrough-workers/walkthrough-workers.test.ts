@@ -7,7 +7,7 @@ import { startWorkersApp } from '../../../scripts/walkthrough/workers-app.js';
 import type { Config } from '../../../scripts/walkthrough/context.js';
 import { runWalkthrough } from '../../../scripts/walkthrough/run.js';
 import { expectAllMediaPlayed } from '../walkthrough/playback.js';
-import { expectNoSecrets } from '../walkthrough/secrets.js';
+import { expectNoSecrets } from '../walkthrough/transcript-scan.js';
 
 // Only `npm run walkthrough:workers` (WALKTHROUGH_WORKERS=1) pays for a
 // workerd runtime; every other invocation skips with this reason.

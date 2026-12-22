@@ -1,5 +1,5 @@
 import { expect } from 'vitest';
-import { scanAndBlank } from '../../../scripts/walkthrough/scan-secrets.mjs';
+import { scanAndBlank } from '../../../scripts/walkthrough/transcript-scan.mjs';
 
 /**
  * No credential may be left in a transcript folder that CI uploads. A file that

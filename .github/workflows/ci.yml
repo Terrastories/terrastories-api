@@ -366,7 +366,7 @@ jobs:
         # a file with a hit is blanked and the folder is not uploaded.
         id: scan-transcripts
         if: always()
-        run: node scripts/walkthrough/scan-secrets.mjs walkthrough-out-postgres
+        run: node scripts/walkthrough/transcript-scan.mjs walkthrough-out-postgres
       - name: Upload walkthrough transcripts (PostgreSQL)
         # Synthetic stand-in data only; the recorder redacts credentials. A run
         # that dies before writing has no folder, so this only warns.

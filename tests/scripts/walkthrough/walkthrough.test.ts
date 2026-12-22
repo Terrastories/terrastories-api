@@ -17,7 +17,7 @@ import {
 import { Walk } from '../../../scripts/walkthrough/walk.js';
 import { expectAllMediaPlayed } from './playback.js';
 import { randomPassword } from '../../../scripts/walkthrough/kdf.js';
-import { scanAndBlank } from '../../../scripts/walkthrough/scan-secrets.mjs';
+import { scanAndBlank } from '../../../scripts/walkthrough/transcript-scan.mjs';
 
 const everythingSteps = (records: Array<{ actor: string }>) =>
   records.map((r) => r.actor).join('\n');

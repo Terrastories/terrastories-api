@@ -3,7 +3,7 @@
  * with a hit is blanked and the exit code is 1. CI runs this before it uploads
  * the folder, so it also covers a run that died before its own checks.
  *
- *   node scripts/walkthrough/scan-secrets.mjs <dir>
+ *   node scripts/walkthrough/transcript-scan.mjs <dir>
  */
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -36,7 +36,7 @@ export function scanAndBlank(dir, secrets = []) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  if (!process.argv[2]) throw new Error('usage: scan-secrets.mjs <dir>');
+  if (!process.argv[2]) throw new Error('usage: transcript-scan.mjs <dir>');
   const leaked = scanAndBlank(process.argv[2]);
   if (leaked.length) {
     console.error(`files holding a secret: ${leaked.join(', ')}`);

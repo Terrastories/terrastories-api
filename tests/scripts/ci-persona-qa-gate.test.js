@@ -366,7 +366,7 @@ describe('PostgreSQL persona QA CI release gate', () => {
     expect(stepValue(scan, 'id')).toBe('scan-transcripts');
     expect(stepValue(scan, 'if')).toBe('always()');
     expect(stepValue(scan, 'run')).toBe(
-      'node scripts/walkthrough/scan-secrets.mjs walkthrough-out-postgres'
+      'node scripts/walkthrough/transcript-scan.mjs walkthrough-out-postgres'
     );
     expect(job.steps.indexOf(scan)).toBeLessThan(
       job.steps.indexOf(transcripts)

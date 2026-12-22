@@ -6,7 +6,7 @@ import { decidePostgresPersonaQa } from '../../../scripts/qa/qa-database.js';
 import { startLocalApp } from '../../../scripts/walkthrough/local-app.js';
 import { runWalkthrough } from '../../../scripts/walkthrough/run.js';
 import { expectAllMediaPlayed } from '../walkthrough/playback.js';
-import { expectNoSecrets } from '../walkthrough/secrets.js';
+import { expectNoSecrets } from '../walkthrough/transcript-scan.js';
 
 // Module scope, like the persona wrappers: only the dedicated gate
 // (npm run qa:personas:postgres) runs this.

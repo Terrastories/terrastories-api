@@ -58,5 +58,5 @@ describe('Hono V2 persona acceptance', () => {
     // and writes the report before the assertions run, but only if Vitest
     // has not killed the test first — keep the test timeout well above the
     // request deadline so slow-but-failing runs still surface the report.
-  }, 120000);
+  }, 300000);
 });

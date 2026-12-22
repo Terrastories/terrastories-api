@@ -144,6 +144,10 @@ import {
   LIFECYCLE_CULTURAL_STRINGS,
 } from './hono-journeys/content-lifecycle.js';
 import { sessionExpiryJourney } from './hono-journeys/session-expiry.js';
+import {
+  tenantDenialsJourney,
+  TENANT_CULTURAL_STRINGS,
+} from './hono-journeys/tenant-denials.js';
 
 type Role = 'viewer' | 'member' | 'editor' | 'admin' | 'super_admin';
 
@@ -344,6 +348,7 @@ export const HONO_PERSONA_CULTURAL_STRINGS: readonly string[] = [
   'QA inactive community speaker',
   'QA private community speaker',
   ...LIFECYCLE_CULTURAL_STRINGS,
+  ...TENANT_CULTURAL_STRINGS,
 ];
 
 /**
@@ -369,6 +374,7 @@ export interface HonoQaBackend {
   serverSecret: string;
   putMedia: (key: string, bytes: Uint8Array) => Promise<void>;
   hasMedia?: (key: string) => Promise<boolean>;
+  readMedia: (key: string) => Promise<Uint8Array | null>;
   runErasureSweep?: () => Promise<void>;
   /**
    * The served app enforces the recovery-code gate (#254), so the backend
@@ -505,6 +511,9 @@ export async function createFixture(
   const hasMedia: (key: string) => Promise<boolean> = backend?.hasMedia
     ? backend.hasMedia
     : async (key) => storage.has(key);
+  const readMedia: (key: string) => Promise<Uint8Array | null> = backend
+    ? backend.readMedia
+    : async (key) => storage.get(key) ?? null;
   const isD1Backend = typeof (db as { batch?: unknown }).batch === 'function';
   const {
     attachments,
@@ -4790,6 +4799,76 @@ export async function createFixture(
               (!canReadCommunity ||
                 (restrictedSpk?.birthplace === null &&
                   commSpk?.birthplace?.id === communityPlace.id))
+            );
+          },
+        },
+        {
+          name: `v2 places search stays within readable rows (${role})`,
+          method: 'GET',
+          path: '/v2/places?search=qa%20&limit=100',
+          expected: 200,
+          check: (body) => {
+            const parsed = PublicPlacesListResponseSchema.safeParse(body);
+            const expected = expectedPlaceIds.filter(
+              (id) => !communityBaselinePlaceIds.includes(id)
+            );
+            return (
+              parsed.success &&
+              parsed.data.meta.total === expected.length &&
+              parsed.data.data.map((row) => row.id).join(',') ===
+                expected.join(',')
+            );
+          },
+        },
+        {
+          name: `v2 places search never counts foreign rows (${role})`,
+          method: 'GET',
+          path: '/v2/places?search=qa%20foreign',
+          expected: 200,
+          check: (body) => {
+            const parsed = PublicPlacesListResponseSchema.safeParse(body);
+            return parsed.success && parsed.data.meta.total === 0;
+          },
+        },
+        {
+          name: `v2 speakers search stays within readable rows (${role})`,
+          method: 'GET',
+          path: '/v2/speakers?search=qa%20&limit=100',
+          expected: 200,
+          check: (body) => {
+            const parsed = PublicSpeakersListResponseSchema.safeParse(body);
+            const expected = expectedSpeakerIds;
+            return (
+              parsed.success &&
+              parsed.data.meta.total === expected.length &&
+              parsed.data.data.map((row) => row.id).join(',') ===
+                expected.join(',')
+            );
+          },
+        },
+        {
+          name: `v2 speakers search never counts foreign rows (${role})`,
+          method: 'GET',
+          path: '/v2/speakers?search=qa%20foreign',
+          expected: 200,
+          check: (body) => {
+            const parsed = PublicSpeakersListResponseSchema.safeParse(body);
+            return parsed.success && parsed.data.meta.total === 0;
+          },
+        },
+        {
+          name: `v2 places search with near filter (${role})`,
+          method: 'GET',
+          path: '/v2/places?near=-3.05,-60.05,2&search=qa%20',
+          expected: 200,
+          check: (body) => {
+            const parsed = PublicPlacesListResponseSchema.safeParse(body);
+            const expected = canReadCommunity ? [communityPlace.id] : [];
+            return (
+              parsed.success &&
+              parsed.data.meta.total === expected.length &&
+              parsed.data.data.map((row) => row.id).join(',') ===
+                expected.join(',')
             );
           },
         },
@@ -14581,6 +14660,7 @@ export async function createFixture(
       // which on PostgreSQL resets the shared database and closes `db`.
       contentLifecycleJourney({ db, verifier, derivedKey, hasMedia }),
       sessionExpiryJourney({ db, verifier, derivedKey }),
+      tenantDenialsJourney({ db, verifier, derivedKey, readMedia }),
       anonymousDeniedJourney(routes),
       {
         // Slice 11b-B (#188, SPEC-V2 §4, §7): runs on an isolated unseeded

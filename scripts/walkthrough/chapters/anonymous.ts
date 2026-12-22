@@ -151,26 +151,12 @@ export async function anonymousChapter(ctx: Ctx): Promise<void> {
         ),
       ],
     });
-    const media = ((dig(story, 'data', 'attachments') as Array<{
-      url?: string;
-      id?: number;
-      fileId?: string;
-    }>) ?? [])[0];
-    if (media?.url) {
-      await w.step({
-        who: pia,
-        say: 'plays the media; the browser asks for the first bytes',
-        method: 'GET',
-        path: media.url,
-        headers: { range: 'bytes=0-7' },
-        expect: [200, 206],
-        covers: ['M09'],
-        show: (r) => [
-          field('status', r.status),
-          field('content type', r.headers.get('content-type')),
-        ],
-      });
-    }
+    await w.play({
+      who: pia,
+      say: 'plays the media; the browser asks for the first bytes',
+      attachments: dig(story, 'data', 'attachments'),
+      covers: ['M09'],
+    });
     await w.step({
       who: pia,
       say: 'opens the public speakers list',

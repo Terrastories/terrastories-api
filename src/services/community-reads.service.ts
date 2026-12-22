@@ -120,6 +120,14 @@ export function parseCommunityStoriesQuery(
   if (!base) {
     return null;
   }
+  return withSearchParam(params, base);
+}
+
+/** At most one `search` value of bounded length; `null` means a 400. */
+function withSearchParam<T extends object>(
+  params: URLSearchParams,
+  query: T
+): (T & { search?: string }) | null {
   const searchValues = params.getAll('search');
   if (searchValues.length > 1) {
     return null;
@@ -128,7 +136,7 @@ export function parseCommunityStoriesQuery(
   if (search !== undefined && search.length > MAX_SEARCH_LENGTH) {
     return null;
   }
-  return search !== undefined ? { ...base, search } : base;
+  return search !== undefined ? { ...query, search } : query;
 }
 
 export interface CommunityReadsServiceOptions {
@@ -468,7 +476,8 @@ export class CommunityReadsService {
       return auth.denial;
     }
 
-    const query = parseCommunityPlacesQuery(searchParams);
+    const spatial = parseCommunityPlacesQuery(searchParams);
+    const query = spatial && withSearchParam(searchParams, spatial);
     if (!query) {
       return badRequestJson();
     }
@@ -565,7 +574,8 @@ export class CommunityReadsService {
       return auth.denial;
     }
 
-    const pagination = parsePublicPaginationQuery(searchParams);
+    const paging = parsePublicPaginationQuery(searchParams);
+    const pagination = paging && withSearchParam(searchParams, paging);
     if (!pagination) {
       return badRequestJson();
     }

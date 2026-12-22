@@ -177,10 +177,6 @@ jobs:
         run: npm ci --legacy-peer-deps
       - name: Run PostgreSQL migration and integration gate
         run: npm run test:db:postgres
-      - name: Run cross-dialect text ordering on PostgreSQL
-        # The suite skips without a target in local runs; the npm script sets
-        # QA_REQUIRE_POSTGRES so a missing URL fails this job instead.
-        run: npm run test:db:postgres:ordering
       - name: Run perf load PostgreSQL smoke
         # The PostgreSQL twin of the offline load runner (#144): the scenarios
         # of `npm run perf:load:sqlite`, run in-process on a tiny load against
@@ -196,6 +192,10 @@ jobs:
           # Without a server the PostgreSQL suites skip. Fail (never skip)
           # when they cannot run, so this step can never pass on skips alone.
           QA_REQUIRE_POSTGRES: 'true'
+      - name: Run cross-dialect text ordering on PostgreSQL
+        # The suite skips without a target in local runs; the npm script sets
+        # QA_REQUIRE_POSTGRES so a missing URL fails this job instead.
+        run: npm run test:db:postgres:ordering
 
   restore-drills:
     name: Restore drills (SQLite, D1, PostgreSQL 13)

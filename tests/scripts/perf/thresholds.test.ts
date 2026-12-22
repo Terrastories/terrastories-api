@@ -8,6 +8,7 @@ import {
   THRESHOLDS,
   type ScenarioResult,
 } from '../../../scripts/perf/thresholds.js';
+import { enforceWarning } from '../../../scripts/perf/load.js';
 
 describe('listBreaches', () => {
   it('flags a p95 breach', () => {
@@ -217,5 +218,12 @@ describe('listAdvisories', () => {
       ['spatial', 'place-near', 'p95'],
       ['spatial', 'place-bounds', 'p95'],
     ]);
+  });
+});
+
+describe('enforceWarning', () => {
+  it('warns only for a backend with no enforced rows', () => {
+    expect(enforceWarning('postgres')).toMatch(/node-postgresql/);
+    expect(enforceWarning('sqlite')).toBeUndefined();
   });
 });

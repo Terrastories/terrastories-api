@@ -422,7 +422,13 @@ export async function createPostgresAppHarness(
     if (client) await client.end().catch(() => undefined);
     if (created)
       await admin`DROP DATABASE IF EXISTS ${admin(databaseName)}`.catch(
-        () => undefined
+        (dropError: unknown) => {
+          const reason =
+            dropError instanceof Error ? dropError.message : String(dropError);
+          process.stderr.write(
+            `perf-load: cleanup failed, PostgreSQL database "${databaseName}" may be left behind: ${reason}\n`
+          );
+        }
       );
     await admin.end().catch(() => undefined);
     throw error;

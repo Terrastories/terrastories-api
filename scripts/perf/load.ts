@@ -52,8 +52,10 @@ import {
 import {
   listAdvisories,
   listBreaches,
+  THRESHOLDS,
   type Breach,
   type ScenarioResult,
+  type ThresholdRow,
 } from './thresholds.js';
 
 /**
@@ -266,6 +268,17 @@ function validateOptions(options: LoadOptions): void {
     );
 }
 
+/** What `--enforce` must say when nothing can fail for the chosen backend. */
+export function enforceWarning(
+  backend: Backend,
+  rows: readonly ThresholdRow[] = THRESHOLDS
+): string | undefined {
+  const profile = profileForBackend(backend);
+  if (rows.some((row) => row.enforced && row.profile === profile))
+    return undefined;
+  return `perf-load: WARNING: --enforce has no effect: no threshold row is enforced for profile "${profile}", so this run cannot fail on a breach`;
+}
+
 /** Execute the full warm-up + measured load and return the JSON report. */
 export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
   validateOptions(options);
@@ -283,14 +296,32 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
   let cleanupPromise: Promise<void> | undefined;
   // Run the harness cleanup at most once, whether the finally below or a
   // signal handler gets there first (the PostgreSQL close drops its
-  // throwaway `perf_load_*` database; a second close must be a no-op).
+  // throwaway `perf_load_*` database; a second close must be a no-op). It never
+  // rejects: a failed cleanup is reported on stderr, so it can neither replace
+  // the load's own error nor discard a completed report.
   const closeHarness = (): Promise<void> => {
     if (!harness) return Promise.resolve();
     cleanupPromise ??= (async () => {
+      const report = (left: string, error: unknown): void => {
+        const reason = error instanceof Error ? error.message : String(error);
+        process.stderr.write(
+          `perf-load: cleanup failed, ${left} may be left behind: ${reason}\n`
+        );
+      };
       try {
         await scenarioApp?.close();
-      } finally {
+      } catch (error) {
+        report(`media directory "${scenarioApp!.storageRoot}"`, error);
+      }
+      try {
         await harness!.close();
+      } catch (error) {
+        report(
+          'databaseName' in harness!
+            ? `PostgreSQL database "${harness.databaseName}"`
+            : 'the in-memory SQLite database',
+          error
+        );
       }
     })();
     return cleanupPromise;
@@ -309,9 +340,7 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
     if (interruptExitCode !== undefined) return;
     interruptExitCode = exitCode;
     if (!harness) return; // honoured right after creation, below
-    void closeHarness()
-      .catch(() => undefined)
-      .then(() => process.exit(exitCode));
+    void closeHarness().then(() => process.exit(exitCode));
   };
   const onSigint = (): void => onSignal(130);
   const onSigterm = (): void => onSignal(143);
@@ -324,7 +353,7 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
         ? await createPostgresAppHarness(undefined, options.databaseName)
         : await createSqliteAppHarness();
     if (interruptExitCode !== undefined) {
-      await closeHarness().catch(() => undefined);
+      await closeHarness();
       process.exit(interruptExitCode);
     }
     const seedStarted = performance.now();
@@ -477,14 +506,16 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
     // database), so exit with the interrupted status instead of letting
     // the database leak or a misleading report/error surface.
     if (interruptExitCode !== undefined) {
-      await closeHarness().catch(() => undefined);
+      await closeHarness();
       process.exit(interruptExitCode);
     }
     throw error;
   } finally {
+    // The handlers stay until cleanup is done: a signal during the database
+    // drop must not kill the process halfway through it.
+    await closeHarness();
     process.removeListener('SIGINT', onSigint);
     process.removeListener('SIGTERM', onSigterm);
-    await closeHarness();
   }
 }
 
@@ -603,6 +634,10 @@ async function main(): Promise<void> {
   // Validate before building the fixture/app so an invalid numeric option or an
   // unsupported profile exits non-zero WITHOUT running any load.
   validateOptions(options);
+  if (options.enforce) {
+    const warning = enforceWarning(options.backend ?? 'sqlite');
+    if (warning) process.stderr.write(`${warning}\n`);
+  }
   const report = await runLoad(options);
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   if (options.enforce && report.breaches.length > 0) process.exitCode = 1;

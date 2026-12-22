@@ -39,10 +39,21 @@ const ADMIN = 2;
 const OTHER_ADMIN = 3;
 const HOUR = 3_600_000;
 
+/** The two gates both answer 403; only the body tells them apart. */
+const SERVED = { status: 200 };
+const ERASURE_REFUSAL = { status: 403, body: { error: 'Forbidden' } };
+const RECOVERY_CODE_REFUSAL = {
+  status: 403,
+  body: { error: 'Recovery codes required', code: 'recovery_codes_required' },
+};
+
 interface Backend {
   /** Drizzle handle; the dialects' overloads are incompatible. */
   db: any;
-  request: (path: string, init: RequestInit) => Promise<{ status: number }>;
+  request: (
+    path: string,
+    init: RequestInit
+  ) => Promise<{ status: number; json: () => Promise<unknown> }>;
   close: () => Promise<void>;
 }
 
@@ -107,14 +118,21 @@ async function openWorkerd(): Promise<Backend> {
     ),
     { ENVIRONMENT: 'test', AUTH_SERVER_SECRET: randomBytes(24).toString('hex') }
   );
-  const d1 = await mf.getD1Database('DB');
-  await applyD1Migrations(d1);
-  return {
-    db: drizzleD1(d1 as any),
-    request: (path, init) =>
-      mf.dispatchFetch('https://api.test' + path, init as any),
-    close: () => mf.dispose(),
-  };
+  const close = () => mf.dispose();
+  try {
+    const d1 = await mf.getD1Database('DB');
+    await applyD1Migrations(d1);
+    return {
+      db: drizzleD1(d1 as any),
+      request: (path, init) =>
+        mf.dispatchFetch('https://api.test' + path, init as any),
+      close,
+    };
+  } catch (error) {
+    // The setup error is the one to report, even if the cleanup fails too.
+    await close().catch(() => undefined);
+    throw error;
+  }
 }
 
 function suite(open: () => Promise<Backend>) {
@@ -189,7 +207,7 @@ function suite(open: () => Promise<Backend>) {
 
   /** One request on a stale session, proven to have touched the row. */
   const touch = async (userId: number) => {
-    const { status } = await backend.request('/v2/stories', {
+    const response = await backend.request('/v2/stories', {
       headers: { cookie: `ts_session=${tokens.get(userId)}` },
     });
     const [row] = await backend.db
@@ -197,7 +215,10 @@ function suite(open: () => Promise<Backend>) {
       .from(sessions)
       .where(eq(sessions.userId, userId));
     expect(row.lastSeenAt).toBeGreaterThan(staleMs);
-    return status;
+    const { status } = response;
+    return status === 200
+      ? { status }
+      : { status, body: await response.json() };
   };
 
   const requestErasure = (communityId: number) =>
@@ -231,28 +252,28 @@ function suite(open: () => Promise<Backend>) {
 
   it('serves a member while another community is being erased', async () => {
     await requestErasure(OTHER);
-    expect(await touch(MEMBER)).toBe(200);
+    expect(await touch(MEMBER)).toEqual(SERVED);
   });
 
   it('refuses a member while the own community is being erased', async () => {
     await requestErasure(OWN);
-    expect(await touch(MEMBER)).toBe(403);
+    expect(await touch(MEMBER)).toEqual(ERASURE_REFUSAL);
   });
 
   it('refuses an admin without codes when another code id equals its user id', async () => {
     await addRecoveryCode(OTHER_ADMIN, OTHER_ADMIN);
-    expect(await touch(ADMIN)).toBe(403);
+    expect(await touch(ADMIN)).toEqual(RECOVERY_CODE_REFUSAL);
   });
 
   it('refuses an admin whose codes are all used or superseded', async () => {
     await addRecoveryCode(ADMIN, ADMIN, { usedAt: 2 });
     await addRecoveryCode(101, ADMIN, { supersededAt: 2 });
-    expect(await touch(ADMIN)).toBe(403);
+    expect(await touch(ADMIN)).toEqual(RECOVERY_CODE_REFUSAL);
   });
 
   it('serves an admin with a code when no code id equals its user id', async () => {
     await addRecoveryCode(101, ADMIN);
-    expect(await touch(ADMIN)).toBe(200);
+    expect(await touch(ADMIN)).toEqual(SERVED);
   });
 }
 

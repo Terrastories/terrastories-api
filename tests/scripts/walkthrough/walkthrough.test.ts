@@ -445,6 +445,40 @@ describe('walkthrough safety and options', () => {
       expect(everything).not.toContain(secret);
   });
 
+  it('fails a playback step whose content type is not the file record', async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(206, { 'content-type': 'text/html' });
+      res.end('<html>');
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    try {
+      const walk = new Walk(
+        `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        { quiet: true }
+      );
+      walk.chapter('Anonymous visitor', 'play');
+      await expect(
+        walk.play({
+          who: walk.actor('X', 'anonymous visitor'),
+          say: 'presses play',
+          attachments: [{ url: '/m', mimeType: 'image/png' }],
+        })
+      ).rejects.toThrow(/content type text\/html differs/);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('writes transcripts as the run goes, redacting secrets registered later', async () => {
+    const dir = await outDir();
+    const walk = new Walk('http://127.0.0.1:1', { quiet: true, outDir: dir });
+    walk.chapter('Anonymous visitor', 'partial');
+    walk.narrate('seen before it was known: late-secret-value');
+    expect(await readAll(dir)).toContain('seen before it was known');
+    walk.secret('late-secret-value');
+    expect(await readAll(dir)).not.toContain('late-secret-value');
+  });
+
   it('never sends a Secure cookie over plain HTTP except to localhost', () => {
     const jar = new CookieJar();
     jar.absorb(

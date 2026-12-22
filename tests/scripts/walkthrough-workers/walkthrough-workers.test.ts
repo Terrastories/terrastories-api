@@ -7,6 +7,7 @@ import { startWorkersApp } from '../../../scripts/walkthrough/workers-app.js';
 import type { Config } from '../../../scripts/walkthrough/context.js';
 import { runWalkthrough } from '../../../scripts/walkthrough/run.js';
 import { expectAllMediaPlayed } from '../walkthrough/playback.js';
+import { expectNoSecrets } from '../walkthrough/secrets.js';
 
 // Only `npm run walkthrough:workers` (WALKTHROUGH_WORKERS=1) pays for a
 // workerd runtime; every other invocation skips with this reason.
@@ -21,8 +22,8 @@ describe(
       'passes every handoff row on D1 semantics, including the daily import limit',
       async () => {
         const app = await startWorkersApp({ adminRecoveryCode: true });
+        const dir = await mkdtemp(join(tmpdir(), 'tsapi-walkthrough-wk-'));
         try {
-          const dir = await mkdtemp(join(tmpdir(), 'tsapi-walkthrough-wk-'));
           const cfg: Config = {
             baseUrl: app.baseUrl,
             community: app.community,
@@ -89,7 +90,16 @@ describe(
             expect(line).not.toContain('**none**');
           }
         } finally {
-          await app.close();
+          try {
+            await expectNoSecrets(dir, [
+              app.admin.identifier,
+              app.admin.password,
+              app.superAdmin.password,
+              app.bootstrapSecret,
+            ]);
+          } finally {
+            await app.close();
+          }
         }
       },
       540_000

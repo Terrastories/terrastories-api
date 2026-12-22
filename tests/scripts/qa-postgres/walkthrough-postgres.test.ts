@@ -6,6 +6,7 @@ import { decidePostgresPersonaQa } from '../../../scripts/qa/qa-database.js';
 import { startLocalApp } from '../../../scripts/walkthrough/local-app.js';
 import { runWalkthrough } from '../../../scripts/walkthrough/run.js';
 import { expectAllMediaPlayed } from '../walkthrough/playback.js';
+import { expectNoSecrets } from '../walkthrough/secrets.js';
 
 // Module scope, like the persona wrappers: only the dedicated gate
 // (npm run qa:personas:postgres) runs this.
@@ -27,6 +28,10 @@ describe(
           throw new Error(
             `qa:personas:postgres requires a PostgreSQL target: ${decision.target.reason}`
           );
+        // CI names the folder so it can upload the transcripts
+        const dir =
+          process.env.WALKTHROUGH_OUT_DIR ??
+          (await mkdtemp(join(tmpdir(), 'tsapi-walkthrough-pg-')));
         const app = await startLocalApp({ adminRecoveryCode: true });
         try {
           const result = await runWalkthrough(
@@ -44,10 +49,7 @@ describe(
             },
             {
               persona: 'all',
-              // CI names the folder so it can upload the transcripts
-              outDir:
-                process.env.WALKTHROUGH_OUT_DIR ??
-                (await mkdtemp(join(tmpdir(), 'tsapi-walkthrough-pg-'))),
+              outDir: dir,
               quiet: true,
               authSpacingMs: 0,
             }
@@ -70,7 +72,16 @@ describe(
             )
           ).toBe(true);
         } finally {
-          await app.close();
+          try {
+            await expectNoSecrets(dir, [
+              app.admin.identifier,
+              app.admin.password,
+              app.superAdmin.password,
+              app.bootstrapSecret,
+            ]);
+          } finally {
+            await app.close();
+          }
         }
       },
       540_000

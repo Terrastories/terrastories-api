@@ -4,6 +4,7 @@
  * results. A secret registered with secret() is replaced in everything
  * printed or written.
  */
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Actor, type CallOptions, type Reply } from './client.js';
@@ -112,13 +113,30 @@ export class Walk {
       onLine?: (line: string) => void;
       /** Pause before each deliberate failed auth attempt (the server throttles 10 per 15 minutes per IP). */
       authSpacingMs?: number;
+      /** Write the persona transcripts here as the run goes, so a run that times out still leaves evidence. */
+      outDir?: string;
     } = {}
   ) {
     this.runId = `wt-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
   }
 
   secret(value: string | undefined | null): void {
-    if (value && value.length >= 6) this.secrets.add(value);
+    if (!value || value.length < 6 || this.secrets.has(value)) return;
+    this.secrets.add(value);
+    // already written lines may carry it
+    for (const persona of this.personaLog.keys()) this.flush(persona);
+  }
+
+  private transcript(persona: string): string {
+    return this.redact(this.personaLog.get(persona)!.join('\n') + '\n');
+  }
+
+  private flush(persona: string): void {
+    const { outDir } = this.options;
+    if (!outDir) return;
+    const slug = persona.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, `${slug}.md`), this.transcript(persona));
   }
 
   redact(text: string): string {
@@ -140,6 +158,7 @@ export class Walk {
     const log = this.personaLog.get(persona) ?? [];
     for (const line of lines) log.push(this.redact(line));
     this.personaLog.set(persona, log);
+    this.flush(persona);
   }
 
   private console(line: string): void {
@@ -334,8 +353,11 @@ export class Walk {
     attachments: unknown;
     covers?: string[];
   }): Promise<Reply> {
-    const url = (spec.attachments as Array<{ url?: string }> | undefined)?.[0]
-      ?.url;
+    const { url, mimeType } =
+      (
+        spec.attachments as
+          Array<{ url?: string; mimeType?: string }> | undefined
+      )?.[0] ?? {};
     if (!url)
       this.fail(
         spec.who,
@@ -350,6 +372,12 @@ export class Walk {
       path: url,
       headers: { range: 'bytes=0-7' },
       expect: 206,
+      check: (r) => {
+        const type = (r.headers.get('content-type') ?? '').split(';')[0];
+        return type && type === mimeType
+          ? undefined
+          : `content type ${type || 'missing'} differs from the file record ${mimeType ?? 'missing'}`;
+      },
       covers: spec.covers,
       show: (r) => [
         'status: 206 partial content (seekable)',
@@ -441,14 +469,11 @@ export class Walk {
     meta: Record<string, unknown>
   ): Promise<{ uncovered: string[]; failures: number }> {
     await mkdir(outDir, { recursive: true });
-    for (const [persona, lines] of this.personaLog) {
+    for (const persona of this.personaLog.keys()) {
       const slug = persona.toLowerCase().replace(/[^a-z0-9]+/g, '-');
       // redacted again here: a secret may have been registered after the line
       // that carries it was recorded
-      await writeFile(
-        join(outDir, `${slug}.md`),
-        this.redact(lines.join('\n') + '\n')
-      );
+      await writeFile(join(outDir, `${slug}.md`), this.transcript(persona));
     }
     const coverage = this.coverage();
     const uncovered = coverage.filter((c) => !c.ok).map((c) => c.row.id);

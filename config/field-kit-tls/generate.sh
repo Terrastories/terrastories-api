@@ -20,6 +20,9 @@ fail() {
   exit 1
 }
 
+command -v openssl >/dev/null 2>&1 ||
+  fail 'this image has no openssl; rebuild it (up -d --build) or load the current terrastories-api:field-kit image'
+
 # Plain HTTP needs both halves of the opt-in (the flag and an http:// origin), so
 # a flag inherited from an older env file cannot keep port 80 open behind https.
 scheme=$(printf '%s' "${origin%%://*}" | tr 'A-Z' 'a-z')
@@ -39,7 +42,7 @@ floor=1796083200 # 2026-12-01, when this script was written
 issued=$(cat "${CA_DIR}/last-issued" 2>/dev/null || echo 0)
 [ "$issued" -le "$floor" ] || floor=$issued
 [ "$now" -ge $((floor - 86400)) ] ||
-  fail 'the system clock is behind; set the date and time on this device, then run again'
+  fail "the system clock is behind $(date -u -d "@$floor" +%Y-%m-%d), the latest date this kit has recorded; set the date and time on this device, then run again. If an earlier run used a wrong future date, see runbook R4 in docs/OPERATIONS-GOVERNANCE.md"
 
 # Certificates start a day early to tolerate devices whose clocks lag the kit.
 stamp() { date -u -d "@$1" +%Y%m%d%H%M%SZ; }

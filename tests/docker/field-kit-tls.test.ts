@@ -131,6 +131,30 @@ describe('field-kit device-local CA', () => {
     }
   });
 
+  it('recovers from a future-dated issue without replacing the CA', () => {
+    const env = { HONO_PUBLIC_ORIGIN: 'https://kit.local' };
+    expect(generate(env).status).toBe(0);
+    const ca = readFileSync(at('tls/ca.crt'), 'utf8');
+    const future = Math.floor(Date.now() / 1000) + 2 * 365 * 86400;
+    expect(
+      generate({
+        HONO_PUBLIC_ORIGIN: 'https://other.local',
+        FIELD_KIT_NOW: String(future),
+      }).status
+    ).toBe(0);
+
+    const blocked = generate(env);
+    expect(blocked.status).not.toBe(0);
+    expect(blocked.stderr).toContain(
+      new Date(future * 1000).toISOString().slice(0, 10)
+    );
+
+    rmSync(at('ca/last-issued'));
+    const run = generate(env);
+    expect(run.status, run.stderr).toBe(0);
+    expect(readFileSync(at('tls/ca.crt'), 'utf8')).toBe(ca);
+  });
+
   it('backdates certificates by a day', () => {
     expect(generate({ HONO_PUBLIC_ORIGIN: 'https://kit.local' }).status).toBe(
       0

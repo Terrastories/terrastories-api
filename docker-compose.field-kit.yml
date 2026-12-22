@@ -1,7 +1,8 @@
 # =============================================================================
 # TERRASTORIES API - FIELD KIT OVERRIDE
 # Offline-optimized configuration for remote Indigenous community deployment
-# Usage: docker-compose -f docker-compose.yml -f docker-compose.field-kit.yml up -d
+# Usage: docker-compose -f docker-compose.yml -f docker-compose.field-kit.yml up -d --build
+# (--build so an upgrade does not reuse an older image; offline, load the new one)
 # =============================================================================
 
 services:
@@ -235,6 +236,9 @@ services:
     working_dir: /app
     depends_on:
       - api
+    # The image's HEALTHCHECK probes the API port, which this job never serves.
+    healthcheck:
+      disable: true
     volumes:
       - field_kit_data:/data:ro
       - uploads_data:/uploads:ro

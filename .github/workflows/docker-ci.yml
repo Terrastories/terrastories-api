@@ -62,30 +62,21 @@ jobs:
             echo "Testing field-kit offline start: same image with --network none, /ready and bootstrap over container loopback..."
             MODE=field-kit IMAGE="terrastories-api:${{ matrix.target }}-test" bash scripts/ci/container-runtime-gate.sh
 
-            echo "Testing field-kit TLS: generator in this image, nginx -t, verified HTTPS..."
-            docker run --rm --network none --user root --entrypoint sh \
-              -e HONO_PUBLIC_ORIGIN=https://kit.local \
-              -v "$PWD/config/field-kit-tls/generate.sh:/generate.sh:ro" \
-              -v kit-ca:/ca -v kit-tls:/tls \
-              terrastories-api:${{ matrix.target }}-test /generate.sh
-            docker run -d --name terrastories-kit-nginx -p 127.0.0.1:8443:443 \
-              --add-host api:127.0.0.1 --add-host tileserver:127.0.0.1 \
-              -v "$PWD/config/nginx/nginx.field-kit.conf:/etc/nginx/nginx.conf:ro" \
-              -v kit-tls:/etc/nginx/tls:ro nginx:1.21-alpine
-            sleep 3
-            docker exec terrastories-kit-nginx nginx -t
-            docker cp terrastories-kit-nginx:/etc/nginx/tls/ca.crt kit-ca.crt
-            curl -fsS --cacert kit-ca.crt --resolve kit.local:8443:127.0.0.1 \
-              https://kit.local:8443/ca.crt -o /dev/null
-
             echo "Testing full media disk: failed upload leaves no row or partial bytes, reads keep working, recovery succeeds..."
             IMAGE="terrastories-api:${{ matrix.target }}-test" bash scripts/ci/full-disk-check.sh
           fi
 
+      - name: Field-kit Compose start, HTTPS login and Explore read
+        if: matrix.target == 'production'
+        timeout-minutes: 12
+        run: |
+          docker tag terrastories-api:${{ matrix.target }}-test terrastories-api:field-kit
+          bash scripts/ci/field-kit-compose-check.sh
+
       - name: Cleanup Docker image test
         if: always() && matrix.target == 'production'
         run: |
-          for container in test-container missing-secret-container terrastories-gate-production terrastories-gate-field-kit terrastories-full-disk terrastories-kit-nginx; do
+          for container in test-container missing-secret-container terrastories-gate-production terrastories-gate-field-kit terrastories-full-disk; do
             if docker container inspect "$container" >/dev/null 2>&1; then
               docker rm -f "$container" > /dev/null
             fi

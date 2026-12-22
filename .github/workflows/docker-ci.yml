@@ -66,6 +66,12 @@ jobs:
             IMAGE="terrastories-api:${{ matrix.target }}-test" bash scripts/ci/full-disk-check.sh
           fi
 
+      - name: Field-kit Compose start, HTTPS login and Explore read
+        if: matrix.target == 'production'
+        timeout-minutes: 20
+        run: |
+          bash scripts/ci/field-kit-compose-check.sh
+
       - name: Cleanup Docker image test
         if: always() && matrix.target == 'production'
         run: |
@@ -139,6 +145,19 @@ jobs:
           fi
 
           if [ "${{ matrix.compose-file }}" = "docker-compose.field-kit.yml" ]; then
+            # The default start (no profile): no PostgreSQL, and nothing waits for it.
+            # Interpolated on purpose: --no-interpolate keeps inactive profiles.
+            set -o pipefail
+            docker compose -f docker-compose.yml -f docker-compose.field-kit.yml \
+              config --format json |
+            node --input-type=module -e '
+              import assert from "node:assert/strict";
+              import { readFileSync } from "node:fs";
+              const { services } = JSON.parse(readFileSync(0, "utf8"));
+              assert.ok(!("db" in services), "db must be inactive by default");
+              assert.ok(!services.api.depends_on?.db, "api must not wait for db");
+            '
+
             # Include inactive profiles so a broken optional sync service cannot hide.
             # Keep unresolved placeholders out of logs/artifacts; pass JSON via stdin.
             set -o pipefail
@@ -162,7 +181,7 @@ jobs:
               assert.equal(env.OFFLINE_MODE, "true");
               assert.equal(env.DATABASE_URL, "./data/field-kit.db", "upgrade keeps the existing database path");
               assert.equal(env.ERASURE_RECORDS_ROOT, "/app/erasure-records");
-              assert.equal(env.HONO_ALLOW_PLAIN_HTTP, "${HONO_ALLOW_PLAIN_HTTP:-true}", "plain-HTTP LAN exception matches the HTTP nginx entry");
+              assert.equal(env.HONO_ALLOW_PLAIN_HTTP, "${HONO_ALLOW_PLAIN_HTTP:-false}", "HTTPS by default; plain HTTP is opt-in");
               assert.equal(env.HONO_PORT, "3001", "field-kit must run the V2 Hono server");
               assert.equal(env.HONO_STORAGE_ROOT, "/app/uploads");
               assert.ok(env.AUTH_SERVER_SECRET && env.BOOTSTRAP_SECRET, "V2 secrets are required");

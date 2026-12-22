@@ -38,6 +38,7 @@ import {
   gte,
   inArray,
   type AnyColumn,
+  type SQL,
   isNull,
   lte,
   ne,
@@ -460,6 +461,25 @@ export class ExploreAdapterRepository {
     return Number(rows[0]?.count ?? 0);
   }
 
+  /** The sort key of one client sort; a new sort value must get a case. */
+  private storySortExpression(sortBy: ExploreStoryQuery['sortBy']): SQL {
+    const { stories } = this.tables;
+    switch (sortBy) {
+      case 'title':
+        return this.dialect === 'postgresql'
+          ? sql`(${stories.title} COLLATE "C")`
+          : sql`(${stories.title})`;
+      case 'created_at':
+        return sql`(${stories.createdAt})`;
+      case 'updated_at':
+        return sql`(${stories.updatedAt})`;
+      default: {
+        const unknown: never = sortBy;
+        throw new Error(`Unsupported story sort: ${String(unknown)}`);
+      }
+    }
+  }
+
   /**
    * One page of the Rails-shaped story relation (Rails `joins(:places,
    * :speakers)` with §6.4a-hardened joins), sorted with a stable id
@@ -480,14 +500,7 @@ export class ExploreAdapterRepository {
     const { stories, places, speakers, storyPlaces, storySpeakers } =
       this.tables;
     const where = this.storyRelationConditions(communityId, query);
-    const sortExpression =
-      query.sortBy === 'title'
-        ? this.dialect === 'postgresql'
-          ? sql`(${stories.title} COLLATE "C")`
-          : sql`(${stories.title})`
-        : query.sortBy === 'updated_at'
-          ? sql`(${stories.updatedAt})`
-          : sql`(${stories.createdAt})`;
+    const sortExpression = this.storySortExpression(query.sortBy);
     const rows = await this.database
       .selectDistinct({
         id: stories.id,

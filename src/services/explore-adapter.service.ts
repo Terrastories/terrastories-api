@@ -24,6 +24,7 @@ import {
   ExploreAdapterRepository,
   type ExplorePlaceRow,
   type ExploreThemeRow,
+  type ExploreStoryQuery,
 } from '../repositories/explore-adapter.repository.js';
 import { PublicCommunitiesRepository } from '../repositories/public-communities.repository.js';
 import { PublicContentRepository } from '../repositories/public-content.repository.js';
@@ -205,7 +206,7 @@ export interface ParsedStoriesQuery {
   speakerCommunities?: string[];
   /** Raw filter echo carried into `meta.nextPageMeta` (Rails `Page#meta`). */
   echo: Record<string, string[] | number[]>;
-  sortBy: 'created_at' | 'title';
+  sortBy: ExploreStoryQuery['sortBy'];
   sortDir: 'asc' | 'desc';
   limit: number;
   offset: number;
@@ -304,7 +305,7 @@ export function parseStoriesQuery(
   const sortBy =
     sortByRaw === null
       ? 'created_at'
-      : (sortByRaw as 'created_at' | 'title' | 'updated_at');
+      : (sortByRaw as ExploreStoryQuery['sortBy']);
   const sortDir = sortDirRaw === null ? 'desc' : (sortDirRaw as 'asc' | 'desc');
   if (!['created_at', 'title', 'updated_at'].includes(sortBy))
     return { ok: false };

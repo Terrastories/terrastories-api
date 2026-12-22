@@ -69,7 +69,8 @@ ENV NODE_ENV=production
 RUN apk upgrade --no-cache && \
     apk add --no-cache \
       sqlite \
-      dumb-init && \
+      dumb-init \
+      openssl && \
     rm -rf \
       /usr/local/lib/node_modules/npm \
       /usr/local/lib/node_modules/corepack \

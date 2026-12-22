@@ -15,6 +15,7 @@ import {
   selectPersonas,
 } from '../../../scripts/walkthrough/run.js';
 import { Walk } from '../../../scripts/walkthrough/walk.js';
+import { expectAllMediaPlayed } from './playback.js';
 
 const everythingSteps = (records: Array<{ actor: string }>) =>
   records.map((r) => r.actor).join('\n');
@@ -55,6 +56,7 @@ describe('walkthrough runner', () => {
       expect(failed.map((r) => `${r.label} ${r.text}: ${r.error}`)).toEqual([]);
       expect(result.uncovered, 'handoff rows with no step').toEqual([]);
       expect(result.ok).toBe(true);
+      expectAllMediaPlayed(result.walk.records);
 
       // every handoff row appears in the summary table with at least one step
       const summary = await readFile(join(dir, 'summary.md'), 'utf8');
@@ -399,6 +401,26 @@ describe('walkthrough safety and options', () => {
       expect(rec.serverAt).toBe('2026-01-01T23:59:59.900Z');
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('fails a playback step when there is no media URL', async () => {
+    for (const attachments of [undefined, [], [{}], [{ url: null }]]) {
+      const walk = new Walk('http://127.0.0.1:1', { quiet: true });
+      walk.chapter('Anonymous visitor', 'play');
+      await expect(
+        walk.play({
+          who: walk.actor('X', 'anonymous visitor'),
+          say: 'presses play',
+          attachments,
+          covers: ['M09'],
+        })
+      ).rejects.toThrow(/no media URL/);
+      expect(walk.failed).toBe(true);
+      expect(walk.records.map((r) => r.outcome)).toEqual(['fail']);
+      expect(walk.coverage().find((c) => c.row.id === 'M09')?.executed).toEqual(
+        []
+      );
     }
   });
 

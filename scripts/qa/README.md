@@ -187,7 +187,9 @@ shared test database through `scripts/qa/qa-database.ts`. They include the
 Fastify and Hono persona journeys, the revocation, outage and upload-race
 wrappers, the import staged-media hold race and role matrix A
 (`tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts`, the same cases as
-the SQLite matrix in `tests/hono/role-matrix-a.test.ts`).
+the SQLite matrix in `tests/hono/role-matrix-a.test.ts`). The persona
+walkthrough (`scripts/walkthrough`, `docs/WALKTHROUGHS.md`) runs here too
+(`tests/scripts/qa-postgres/walkthrough-postgres.test.ts`).
 The persona journeys and expectations are identical to SQLite; only the
 backend changes, so SQLite-only behaviour (collation, timestamps, booleans,
 JSON) cannot hide a sovereignty leak. The hold-race wrapper (#282) runs two
@@ -272,7 +274,8 @@ reason. It needs no services, no secrets and no network; when
 `-workers-hono.json`.
 
 The `persona-qa-workers` job in `.github/workflows/ci.yml`, with check name
-**Persona QA gate (Workers D1)**, runs this command on Node 22.20.0 with
+**Persona QA gate (Workers D1)**, runs this command and then the persona
+walkthrough (`npm run walkthrough:workers`) on Node 22.20.0 with
 the same SHA-pinned actions as the SQLite gate. The job uses no secrets and
 fails closed: any failed assertion or unreached endpoint exits nonzero.
 The report is uploaded as the `persona-qa-report-workers` artifact on every

@@ -391,3 +391,9 @@ jobs:
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           path: qa-report-workers-hono.json
           if-no-files-found: error
+      - name: Run persona walkthrough (Workers D1)
+        # The end-to-end persona walkthrough (scripts/walkthrough) on the same
+        # Workers build. The SQLite run is part of the test suite and the
+        # PostgreSQL run is part of qa:personas:postgres.
+        if: ${{ !cancelled() }}
+        run: npm run walkthrough:workers

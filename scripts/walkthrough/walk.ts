@@ -284,6 +284,75 @@ export class Walk {
     return reply!;
   }
 
+  /**
+   * A step that cannot run because the API did not give it what it needs (for
+   * example a media URL): recorded as a failure, never as a skip.
+   */
+  fail(who: Actor, say: string, reason: string, covers: string[] = []): never {
+    const label = this.nextLabel();
+    this.records.push({
+      label,
+      chapter: this.chapterNo,
+      persona: this.persona,
+      actor: `${who.name} (${who.role})`,
+      text: say,
+      outcome: 'fail',
+      error: this.redact(reason),
+      negative: false,
+      covers,
+      partial: [],
+      authFailure: false,
+      ui: [],
+      ms: 0,
+      at: new Date().toISOString(),
+    });
+    this.failed = true;
+    this.console(`${label} ${who.name} ${say} -> FAIL ${this.redact(reason)}`);
+    this.emit(
+      this.persona,
+      `### ${label} ${who.name} (${who.role}) ${say}`,
+      '',
+      `- Result: FAILED: ${this.redact(reason)}`,
+      ...(covers.length ? [`- Covers: ${covers.join(', ')}`] : []),
+      ''
+    );
+    throw new StepError(`${label}: ${reason}`);
+  }
+
+  /**
+   * Press play: request the first bytes of the first attachment. A missing
+   * attachment or URL fails the run.
+   */
+  async play(spec: {
+    who: Actor;
+    say: string;
+    attachments: unknown;
+    covers?: string[];
+  }): Promise<Reply> {
+    const url = (spec.attachments as Array<{ url?: string }> | undefined)?.[0]
+      ?.url;
+    if (!url)
+      this.fail(
+        spec.who,
+        spec.say,
+        'there is no media URL to play',
+        spec.covers
+      );
+    return this.step({
+      who: spec.who,
+      say: spec.say,
+      method: 'GET',
+      path: url,
+      headers: { range: 'bytes=0-7' },
+      expect: 206,
+      covers: spec.covers,
+      show: (r) => [
+        'status: 206 partial content (seekable)',
+        `content type: ${r.headers.get('content-type') ?? '(empty)'}`,
+      ],
+    });
+  }
+
   /** A step that is not run, with the reason a human can read. */
   skip(
     covers: string[],

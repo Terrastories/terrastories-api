@@ -324,15 +324,15 @@ describe('PostgreSQL persona QA CI release gate', () => {
   });
 
   it('installs dependencies and runs the qa:personas:postgres wrapper', () => {
-    // The gate must invoke the dedicated wrapper script, which runs the eight
+    // The gate must invoke the dedicated wrapper script, which runs the nine
     // PostgreSQL wrappers serially (they reset one shared database: the two
     // persona wrappers, the revocation wrapper, the session-outage wrapper,
     // the import staged-media hold race, the media upload race, the role
-    // matrix A wrapper and the write failure-injection wrapper) and fails
+    // matrix A wrapper, the write failure-injection wrapper and the walkthrough) and fails
     // closed when the PostgreSQL target is not selected.
     const packageJson = JSON.parse(readRepo('package.json'));
     expect(packageJson.scripts['qa:personas:postgres']).toBe(
-      'QA_PERSONAS_POSTGRES=1 vitest run tests/scripts/qa-postgres/postgres-fastify.test.ts tests/scripts/qa-postgres/postgres-hono.test.ts tests/scripts/qa-postgres/postgres-revocation.test.ts tests/scripts/qa-postgres/postgres-outage.test.ts tests/scripts/qa-postgres/media-upload-race.test.ts tests/scripts/qa-postgres/postgres-import-hold.test.ts tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts tests/scripts/qa-postgres/postgres-failure-injection.test.ts --maxWorkers=1 --no-file-parallelism'
+      'QA_PERSONAS_POSTGRES=1 vitest run tests/scripts/qa-postgres/postgres-fastify.test.ts tests/scripts/qa-postgres/postgres-hono.test.ts tests/scripts/qa-postgres/postgres-revocation.test.ts tests/scripts/qa-postgres/postgres-outage.test.ts tests/scripts/qa-postgres/media-upload-race.test.ts tests/scripts/qa-postgres/postgres-import-hold.test.ts tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts tests/scripts/qa-postgres/postgres-failure-injection.test.ts tests/scripts/qa-postgres/walkthrough-postgres.test.ts --maxWorkers=1 --no-file-parallelism'
     );
 
     expect(job.steps).toHaveLength(5);
@@ -436,7 +436,7 @@ describe('Workers persona QA CI release gate', () => {
       'QA_PERSONAS_WORKERS=1 vitest run tests/scripts/qa-workers/workers-hono.test.ts --maxWorkers=1'
     );
 
-    expect(job.steps).toHaveLength(5);
+    expect(job.steps).toHaveLength(6);
 
     const install = stepNamed(job.steps, 'Install dependencies');
     expect(stepValue(install, 'run')).toBe('npm ci --legacy-peer-deps');
@@ -450,6 +450,17 @@ describe('Workers persona QA CI release gate', () => {
     expect(valueOf(gateEnv, 'QA_REPORT_PATH')).toBe(
       '${{ github.workspace }}/qa-report.json'
     );
+
+    const walkthrough = stepNamed(
+      job.steps,
+      'Run persona walkthrough (Workers D1)'
+    );
+    expect(stepValue(walkthrough, 'run')).toBe('npm run walkthrough:workers');
+    expect(packageJson.scripts['walkthrough:workers']).toBe(
+      'WALKTHROUGH_WORKERS=1 vitest run tests/scripts/walkthrough-workers/ --maxWorkers=1'
+    );
+    // A failed persona step must not hide the walkthrough result.
+    expect(stepValue(walkthrough, 'if')).toBe('${{ !cancelled() }}');
 
     const setupNode = stepUsing(job.steps, 'actions/setup-node');
     const setupNodeWith = stepParent(setupNode, 'with');

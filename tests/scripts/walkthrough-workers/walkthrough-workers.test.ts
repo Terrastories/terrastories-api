@@ -6,6 +6,7 @@ import { COVERAGE_ROWS } from '../../../scripts/walkthrough/coverage.js';
 import { startWorkersApp } from '../../../scripts/walkthrough/workers-app.js';
 import type { Config } from '../../../scripts/walkthrough/context.js';
 import { runWalkthrough } from '../../../scripts/walkthrough/run.js';
+import { expectAllMediaPlayed } from '../walkthrough/playback.js';
 
 // Only `npm run walkthrough:workers` (WALKTHROUGH_WORKERS=1) pays for a
 // workerd runtime; every other invocation skips with this reason.
@@ -49,6 +50,7 @@ describe(
           ).toEqual([]);
           expect(result.uncovered, 'handoff rows with no step').toEqual([]);
           expect(result.ok).toBe(true);
+          expectAllMediaPlayed(records);
           expect(COVERAGE_ROWS.length - result.uncovered.length).toBe(
             COVERAGE_ROWS.length
           );

@@ -63,7 +63,7 @@ export async function authenticatedMedia(
       method: 'GET',
       path: `/v2/media/${a.fileId}`,
       headers: { range: 'bytes=0-7' },
-      expect: [200, 206],
+      expect: 206,
       check: (r) => {
         const type = (r.headers.get('content-type') ?? '').split(';')[0];
         if (type !== a.mimeType)
@@ -161,18 +161,14 @@ export async function targetCheckChapter(ctx: Ctx): Promise<void> {
           expect: 200,
           show: (r) => [field('title', val(r, 'data', 'title'))],
         });
-        const media = (
-          (dig(story, 'data', 'attachments') as Array<{ url?: string }>) ?? []
-        ).find((a) => a.url);
-        if (media?.url)
-          await w.step({
+        const attachments = dig(story, 'data', 'attachments') as
+          unknown[] | undefined;
+        // A story without media has nothing to play; media without a URL fails.
+        if (attachments?.length)
+          await w.play({
             who: visitor,
             say: 'plays its media (first bytes only)',
-            method: 'GET',
-            path: media.url,
-            headers: { range: 'bytes=0-7' },
-            expect: [200, 206],
-            show: (r) => [field('content type', r.headers.get('content-type'))],
+            attachments,
           });
         else w.narrate('The first public story has no media to serve.');
       } else {

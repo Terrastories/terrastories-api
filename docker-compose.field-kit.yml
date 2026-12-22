@@ -30,6 +30,8 @@ services:
       - ERASURE_RECORDS_ROOT=/app/erasure-records
       - HONO_PUBLIC_ORIGIN=${HONO_PUBLIC_ORIGIN:?HONO_PUBLIC_ORIGIN is required}
       - HONO_CORS_ORIGINS=${HONO_CORS_ORIGINS:-}
+      # Optional: the CA fingerprint `tls-init` logs, for the recovery sheet.
+      - FIELD_KIT_CA_FINGERPRINT=${FIELD_KIT_CA_FINGERPRINT:-}
       - HONO_ALLOW_PLAIN_HTTP=${HONO_ALLOW_PLAIN_HTTP:-false}
       - AUTH_SERVER_SECRET=${AUTH_SERVER_SECRET:?AUTH_SERVER_SECRET is required}
       - BOOTSTRAP_SECRET=${BOOTSTRAP_SECRET:?BOOTSTRAP_SECRET is required}
@@ -55,7 +57,7 @@ services:
       # Same path as before the V2 switch, so an upgrade reopens the existing
       # database instead of silently creating an empty one with bootstrap open.
       - DATABASE_URL=./data/field-kit.db
-    # No host port: nginx (:80) is the only entry. TRUSTED_PROXY=true makes the
+    # No host port: nginx (:443, and :80) is the only entry. TRUSTED_PROXY=true makes the
     # API believe X-Real-IP, so a directly reachable API port would let LAN
     # clients spoof it and bypass the per-IP throttles.
     ports: !reset []
@@ -135,8 +137,11 @@ services:
   # certificate when the configured hosts change or it is close to expiry.
   # =============================================================================
   tls-init:
-    build: ./config/field-kit-tls
-    image: terrastories-field-kit-tls:local
+    # The API image (it carries openssl), so an offline kit needs no second build.
+    image: terrastories-api:field-kit
+    user: root # writes the root-owned CA and TLS volumes
+    entrypoint: ['sh', '/generate.sh']
+    command: []
     network_mode: none
     environment:
       - HONO_PUBLIC_ORIGIN=${HONO_PUBLIC_ORIGIN:?HONO_PUBLIC_ORIGIN is required}
@@ -144,6 +149,7 @@ services:
       # Extra host names / IPs for the certificate, comma separated.
       - FIELD_KIT_TLS_HOSTS=${FIELD_KIT_TLS_HOSTS:-}
     volumes:
+      - ./config/field-kit-tls/generate.sh:/generate.sh:ro
       # The CA private key: mounted here only, never backed up.
       - field_kit_ca:/ca
       - field_kit_tls:/tls
@@ -155,6 +161,11 @@ services:
   # =============================================================================
   nginx:
     image: nginx:1.21-alpine
+    # Reload so a certificate renewed by `tls-init` is picked up.
+    command:
+      - sh
+      - -c
+      - "(while sleep 21600; do nginx -s reload; done) & exec nginx -g 'daemon off;'"
     ports:
       - '80:80'
       - '443:443'

@@ -17,8 +17,10 @@
  *    identical counts, per-table checksums and the ownership invariants;
  *  - replayed into the empty D1 binding of the bundled Worker and served, but
  *    only after the post-restore credential purge: on D1 that is the R1a
- *    emergency global session revocation the runbook gives an operator, read
- *    from the runbook itself so the drill runs exactly what it says.
+ *    emergency global session revocation the runbook gives an operator,
+ *    followed by its restore-only block (export tokens and the password-reset
+ *    and remember-me columns of users), both read from the runbook itself so
+ *    the drill runs exactly what it says.
  *
  * No Cloudflare call is made. The export is the local exporter's: a remote
  * Cloudflare export has not been compared with it.
@@ -140,6 +142,22 @@ const count = (db: Sqlite.Database, sql: string) =>
 /** The failure an operator meets importing the export as it stands. */
 const FOREIGN_KEY_MISMATCH = /foreign key mismatch - "\w+" referencing "\w+"/;
 
+/** The runbook, docs/OPERATIONS-GOVERNANCE.md. */
+const runbook = () =>
+  readFileSync(
+    path.join(process.cwd(), 'docs/OPERATIONS-GOVERNANCE.md'),
+    'utf8'
+  );
+
+/** An SQL block of the runbook: the one that starts with `first`. */
+function runbookSqlBlock(first: string): string {
+  const block = [...runbook().matchAll(/```sql\n([\s\S]*?)```/g)]
+    .map((match) => match[1])
+    .find((text) => text.startsWith(first));
+  if (!block) throw new Error(`runbook: no SQL block starts with ${first}`);
+  return block;
+}
+
 /**
  * The D1 credential revocation the runbook gives an operator after a restore
  * (docs/OPERATIONS-GOVERNANCE.md 6.4 step 2 and section 3, R1a): on D1 there
@@ -148,18 +166,28 @@ const FOREIGN_KEY_MISMATCH = /foreign key mismatch - "\w+" referencing "\w+"/;
  * Read from the document, so the drill runs exactly what the operator is told.
  */
 function revokeAllSqlFromRunbook(runId: string): string[] {
-  const doc = readFileSync(
-    path.join(process.cwd(), 'docs/OPERATIONS-GOVERNANCE.md'),
-    'utf8'
-  );
-  const block = [...doc.matchAll(/```sql\n([\s\S]*?)```/g)]
-    .map((match) => match[1])
-    .find((text) => text.startsWith('UPDATE login_codes'));
-  if (!block) throw new Error('runbook: the R1a D1 SQL block was not found');
+  const block = runbookSqlBlock('UPDATE login_codes');
   expect(block).toContain('@RUN_ID@');
   expect(block).not.toMatch(/BEGIN|COMMIT/); // D1 rejects them
   return splitSqlStatements(block.replaceAll('@RUN_ID@', runId));
 }
+
+/**
+ * The rest of the D1 post-restore purge (docs/OPERATIONS-GOVERNANCE.md 6.5,
+ * the restore-only block): R1a leaves the export tokens and the
+ * password-reset and remember-me columns of users as the backup held them.
+ * `post-restore-d1.sql` is this SQL, run the same way, after R1a.
+ */
+function restoreOnlyPurgeFromRunbook(): string[] {
+  const block = runbookSqlBlock('DELETE FROM export_tokens');
+  expect(block).not.toMatch(/BEGIN|COMMIT/); // D1 rejects them
+  return splitSqlStatements(block);
+}
+
+/** The two checks of that block, as the runbook words them: both must be 0. */
+const EXPORT_TOKENS_LEFT = 'SELECT count(*) FROM export_tokens';
+const USER_CREDENTIALS_LEFT =
+  'SELECT count(*) FROM users WHERE reset_password_token IS NOT NULL OR reset_password_sent_at IS NOT NULL OR remember_created_at IS NOT NULL';
 
 /**
  * The contract's answer to a hidden row, a missing id and a cross-community
@@ -337,6 +365,50 @@ describe('D1 export/import restore drill (#136)', () => {
         kind: 'standard',
         createdAt: Date.now(),
       });
+      // Credentials R1a does not purge (governance 6.5, the restore-only
+      // block): an export job with its download token (built at run time,
+      // never a literal), and the password-reset and remember-me columns of
+      // users. One account holds all three columns and three others one each,
+      // so a block that clears or selects fewer than the three leaves a row
+      // behind.
+      const nowMs = Date.now();
+      const resetToken = randomBytes(16).toString('hex');
+      await source
+        .prepare(
+          "INSERT INTO export_jobs (id, community_id, requested_by, status, created_at, expires_at) VALUES ('drill-export-job', ?, ?, 'ready', ?, ?)"
+        )
+        .bind(ids.alpha, ids.adminAlpha, nowMs, nowMs + 3600_000)
+        .run();
+      await source
+        .prepare(
+          "INSERT INTO export_tokens (job_id, community_id, requested_by, artifact, token_hash, created_at, expires_at) VALUES ('drill-export-job', ?, ?, 'manifest', ?, ?, ?)"
+        )
+        .bind(
+          ids.alpha,
+          ids.adminAlpha,
+          createHash('sha256').update(randomBytes(16)).digest('hex'),
+          nowMs,
+          nowMs + 3600_000
+        )
+        .run();
+      await source
+        .prepare(
+          'UPDATE users SET reset_password_token = ?, reset_password_sent_at = ?, remember_created_at = ? WHERE id = ?'
+        )
+        .bind(resetToken, nowMs, nowMs, ids.viewerAlpha)
+        .run();
+      await source
+        .prepare('UPDATE users SET remember_created_at = ? WHERE id = ?')
+        .bind(nowMs, ids.adminAlpha)
+        .run();
+      await source
+        .prepare('UPDATE users SET reset_password_sent_at = ? WHERE id = ?')
+        .bind(nowMs, ids.adminBeta)
+        .run();
+      await source
+        .prepare('UPDATE users SET reset_password_token = ? WHERE id = ?')
+        .bind(resetToken, ids.editorAlpha)
+        .run();
       before = await snapshotD1(source);
       exported = await exportD1(source);
     } finally {
@@ -371,6 +443,13 @@ describe('D1 export/import restore drill (#136)', () => {
       expect(
         (await d1.prepare('PRAGMA foreign_key_check').all()).results
       ).toEqual([]);
+      const countIn = async (sql: string, ...values: unknown[]) =>
+        Object.values(
+          (await d1
+            .prepare(sql)
+            .bind(...values)
+            .first<Record<string, number>>()) ?? {}
+        )[0];
 
       // Miniflare takes and returns its runtime's own request and response types.
       const app: DrillApp = {
@@ -390,6 +469,11 @@ describe('D1 export/import restore drill (#136)', () => {
       expect(await revived.json()).toMatchObject({
         user: { id: ids.editorAlpha },
       });
+      // It also still holds what R1a does not purge (governance 6.5, the
+      // restore-only block): the download token of the export job, and the
+      // password-reset and remember-me columns of four accounts.
+      expect(await countIn(EXPORT_TOKENS_LEFT)).toBe(1);
+      expect(await countIn(USER_CREDENTIALS_LEFT)).toBe(4);
 
       // Post-restore step, the runbook's for D1: the R1a file, statement by
       // statement as `wrangler d1 execute --file` runs it, before serving.
@@ -397,13 +481,6 @@ describe('D1 export/import restore drill (#136)', () => {
       for (const statement of revokeAllSqlFromRunbook(runId))
         await d1.prepare(statement).run();
       // ...and its three checks, as the runbook words them.
-      const countIn = async (sql: string, ...values: unknown[]) =>
-        Object.values(
-          (await d1
-            .prepare(sql)
-            .bind(...values)
-            .first<Record<string, number>>()) ?? {}
-        )[0];
       expect(await countIn('SELECT count(*) FROM sessions')).toBe(0);
       expect(
         await countIn(
@@ -421,6 +498,26 @@ describe('D1 export/import restore drill (#136)', () => {
           JSON.stringify([runId])
         )
       ).toBe(1);
+      // R1a is also the emergency revocation and stops there: both counts
+      // are what they were.
+      expect(await countIn(EXPORT_TOKENS_LEFT)).toBe(1);
+      expect(await countIn(USER_CREDENTIALS_LEFT)).toBe(4);
+
+      // The rest of the post-restore step (governance 6.5): the restore-only
+      // block, the same way, after R1a and before a request is served...
+      for (const statement of restoreOnlyPurgeFromRunbook())
+        await d1.prepare(statement).run();
+      // ...and its two checks, as the runbook words them.
+      expect(await countIn(EXPORT_TOKENS_LEFT)).toBe(0);
+      expect(await countIn(USER_CREDENTIALS_LEFT)).toBe(0);
+      // The runbook states these two checks beside the block it gives.
+      expect(runbook()).toContain(`\`${EXPORT_TOKENS_LEFT}\``);
+      expect(runbook()).toContain(`\`${USER_CREDENTIALS_LEFT}\``);
+      // Nothing else moved: the export job keeps its row, so does every account.
+      expect(await countIn('SELECT count(*) FROM export_jobs')).toBe(1);
+      expect(await countIn('SELECT count(*) FROM users')).toBe(
+        before.users!.count
+      );
 
       // The session from before the backup no longer authenticates...
       expect((await get(app, '/v2/auth/me', held)).status).toBe(401);

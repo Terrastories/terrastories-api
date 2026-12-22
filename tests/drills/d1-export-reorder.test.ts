@@ -9,7 +9,9 @@
  *
  * The export text here is written the way the local exporter writes it, with
  * the hard literals a community's places and stories can hold; the real
- * exporter's output is exercised by tests/drills/d1-restore.test.ts.
+ * exporter's output is exercised by tests/drills/d1-restore.test.ts and, for
+ * a database with planner statistics, by the real exporter at the end of
+ * this file.
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -26,11 +28,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import Sqlite from 'better-sqlite3';
+import { drizzle as drizzleD1 } from 'drizzle-orm/d1';
+import { Miniflare } from 'miniflare';
 import {
   D1ExportRefusal,
   reorderD1Export,
   splitSqlStatements,
 } from '../../scripts/ops/d1-export-reorder.js';
+import { applyD1Migrations } from '../helpers/worker-runtime.js';
+import { seedDrillDataset } from './drill-helpers.js';
 
 const CLI = path.join(process.cwd(), 'scripts/ops/d1-export-reorder.ts');
 const NL = String.fromCharCode(10);
@@ -326,9 +332,9 @@ describe('d1-export-reorder: fail closed', () => {
         /statement 1 is a PRAGMA other than the export header/,
       ],
       [
-        'ANALYZE',
-        ['ANALYZE sqlite_schema;', row],
-        /statement 1 is an ANALYZE statement/,
+        'an ANALYZE other than the one the exporter writes',
+        ['ANALYZE;', row],
+        /statement 1 is an ANALYZE statement other than ANALYZE sqlite_schema;/,
       ],
       [
         'a virtual table',
@@ -476,6 +482,163 @@ describe('d1-export-reorder: fail closed', () => {
       'inserts into table places, which no CREATE TABLE'
     );
   });
+});
+
+describe('d1-export-reorder: planner statistics', () => {
+  /** A row of `sqlite_stat1`, as the exporter writes it. */
+  const STAT_ROW = `INSERT INTO "sqlite_stat1" ("tbl","idx","stat") VALUES('places','places_community_id_id_unique','2 1');`;
+  /** What carries statistics: the exporter's ANALYZE and a statistics table's rows. */
+  const isStatistics = (statement: string) =>
+    statement === 'ANALYZE sqlite_schema;' ||
+    statement.startsWith('INSERT INTO "sqlite_stat');
+  /** The statistics rows of a database, as both runtimes return them. */
+  const STAT_ROWS =
+    "SELECT tbl, idx, stat FROM sqlite_stat1 WHERE tbl NOT LIKE 'sqlite_%' ORDER BY tbl, idx";
+
+  it('takes ANALYZE sqlite_schema as a row, right before the statistics rows it creates the table for, and no other ANALYZE', () => {
+    // A database that was analyzed exports the rows of sqlite_stat1, a table
+    // no CREATE TABLE in the export creates: the exporter writes ANALYZE
+    // sqlite_schema in its place, as SQLite's own dump does.
+    const analyzed = [...EXPORT, 'ANALYZE sqlite_schema;', STAT_ROW];
+    const result = reorderD1Export(file(analyzed));
+    expect(result.statementsIn).toBe(analyzed.length);
+    // Where the exporter puts them: after the last table's rows, which is
+    // after the sequence rows here, and so inside the rows of the restorable
+    // file: the ANALYZE right before the row that needs its table.
+    const at = result.statements.indexOf('ANALYZE sqlite_schema;');
+    expect(result.statements.slice(at - 1, at + 3)).toEqual([
+      EXPORT[13], // the last sqlite_sequence row
+      'ANALYZE sqlite_schema;',
+      STAT_ROW,
+      TRIGGER,
+    ]);
+    expect(result.counts.row).toBe(12);
+    expect([...result.statements].sort()).toEqual([...analyzed].sort());
+    const db = importSql(result.text);
+    try {
+      // The rows arrive once the ANALYZE has created their table.
+      expect(db.prepare(STAT_ROWS).all()).toEqual([
+        { tbl: 'places', idx: 'places_community_id_id_unique', stat: '2 1' },
+      ]);
+    } finally {
+      db.close();
+    }
+    // Every other ANALYZE is refused, naming the one that is taken.
+    for (const other of [
+      'ANALYZE places;',
+      'ANALYZE sqlite_master;',
+      'ANALYZE sqlite_schema, places;',
+      'ANALYZE main.sqlite_schema;',
+      'ANALYZE "sqlite_schema";',
+    ])
+      expect(refusalOf([other, secretRow(1)]), other).toMatch(
+        /statement 1 is an ANALYZE statement other than ANALYZE sqlite_schema;/
+      );
+  });
+
+  it.each(['PRAGMA optimize', 'ANALYZE'])(
+    'takes the export of a database that ran %s: the real local exporter, reordered, imported into SQLite and into an empty D1 database',
+    async (run) => {
+      const runtime = new Miniflare({
+        modules: true,
+        script: `export default { fetch() { return new Response('ok'); } };`,
+        // Same date as tests/helpers/worker-runtime.ts.
+        compatibilityDate: '2026-04-26',
+        d1Databases: ['SOURCE', 'EMPTY'],
+      });
+      try {
+        const source = await runtime.getD1Database('SOURCE');
+        await applyD1Migrations(source);
+        await seedDrillDataset(
+          drizzleD1(source as unknown as Parameters<typeof drizzleD1>[0])
+        );
+        await source.prepare(run).run();
+        const statRows = (
+          await source
+            .prepare(STAT_ROWS)
+            .all<{ tbl: string; idx: string; stat: string }>()
+        ).results;
+        // The database holds planner statistics now.
+        expect(statRows.length).toBeGreaterThan(0);
+        const exported = (
+          await source
+            .prepare('PRAGMA miniflare_d1_export(?,?,?);')
+            .bind(0, 0)
+            .raw<string[]>()
+        )[0]!;
+        const dump = exported.join(NL) + NL;
+        // What the exporter writes for them: ANALYZE sqlite_schema in place
+        // of sqlite_stat1's CREATE TABLE, then that table's rows right after
+        // it. This runtime has no other statistics table (sqlite_stat4): its
+        // rows would be refused, so none may appear.
+        const analyzeAt = exported.indexOf('ANALYZE sqlite_schema;');
+        const statStatements = exported.filter((statement) =>
+          statement.startsWith('INSERT INTO "sqlite_stat')
+        );
+        expect(analyzeAt).toBeGreaterThan(0);
+        expect(statStatements).toHaveLength(statRows.length);
+        expect(
+          statStatements.every((s) =>
+            s.startsWith('INSERT INTO "sqlite_stat1"')
+          )
+        ).toBe(true);
+        expect(
+          exported.slice(analyzeAt + 1, analyzeAt + 1 + statStatements.length)
+        ).toEqual(statStatements);
+        expect(
+          exported.filter((statement) => /^analyze\b/i.test(statement))
+        ).toEqual(['ANALYZE sqlite_schema;']);
+
+        // As written, the export still stops at its first dependent row.
+        expect(() => importSql(dump)).toThrow('foreign key mismatch');
+        const restorable = reorderD1Export(dump);
+        expect(restorable.statementsIn).toBe(exported.length);
+        expect([...restorable.statements].sort()).toEqual([...exported].sort());
+        // The ANALYZE kept its place right before the rows that need the
+        // table it creates.
+        expect(restorable.statements.filter(isStatistics)).toEqual(
+          exported.filter(isStatistics)
+        );
+        const restored = importSql(restorable.text);
+        try {
+          expect(restored.pragma('foreign_key_check')).toEqual([]);
+          expect(restored.prepare(STAT_ROWS).all()).toEqual(statRows);
+          // Every table's rows arrived, statistics or not. (The exporter's
+          // own filter: no table of the runtime's own.)
+          const { results } = await source
+            .prepare(
+              "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name"
+            )
+            .all<{ name: string }>();
+          for (const { name } of results) {
+            const rows = (
+              await source
+                .prepare(`SELECT count(*) AS n FROM "${name}"`)
+                .first<{ n: number }>()
+            )?.n;
+            expect(
+              restored.prepare(`SELECT count(*) AS n FROM "${name}"`).get(),
+              name
+            ).toEqual({ n: rows });
+          }
+        } finally {
+          restored.close();
+        }
+        // ...and into an empty database of the D1 runtime, in one batch as
+        // the drill replays an export: the ANALYZE is taken there as well.
+        const empty = await runtime.getD1Database('EMPTY');
+        await empty.batch(
+          restorable.statements.map((statement) => empty.prepare(statement))
+        );
+        expect((await empty.prepare(STAT_ROWS).all()).results).toEqual(
+          statRows
+        );
+      } finally {
+        await runtime.dispose();
+      }
+    },
+    120_000
+  );
 });
 
 const sha256 = (file: string) =>

@@ -112,9 +112,12 @@ and roadmap Phase 9; this document does not declare a release ready.
    credentials; account and authority changes since the backup are then
    reconciled by hand against the frozen pre-restore database before it
    serves. On D1 there is no `post-restore.ts`;
-   the equivalent credential revocation is the R1a emergency global
+   the equivalent credential purge is the R1a emergency global
    session/code/token revocation (OPERATIONS-GOVERNANCE §3, R1a) run against
-   the restored database, and account changes since the backup are reconciled by
+   the restored database, followed by the restore-only block of
+   OPERATIONS-GOVERNANCE §6.5 (export tokens and the password-reset and
+   remember-me columns of `users`), which a Time Travel restore needs as much
+   as a retained export does; account changes since the backup are reconciled by
    hand against the frozen pre-restore copy before it serves traffic. Reconcile
    against the out-of-band erasure records,
    and lift the hold only after the restored D1 and R2 agree with each other.

@@ -23,10 +23,19 @@
  * comments, and the `BEGIN ... END` body of a trigger), never by counting
  * semicolons. Anything this cannot place is refused and nothing is written:
  * transaction control (BEGIN/COMMIT), another PRAGMA, a DELETE of another
- * table, a CREATE that is not a table, index, trigger or view, an INSERT into
- * a table the export does not create, and text it cannot read (a quote, a
+ * table than sqlite_sequence, an ANALYZE other than `ANALYZE sqlite_schema;`,
+ * a CREATE that is not a table, index, trigger or view, an INSERT into a
+ * table the export does not create, and text it cannot read (a quote, a
  * comment or a trigger that never closes). The output must hold every input
  * statement exactly once; that is checked before anything is written.
+ *
+ * A database that was analyzed (ANALYZE, or PRAGMA optimize) exports with
+ * planner statistics. For a statistics table the exporter writes
+ * `ANALYZE sqlite_schema;` where another table gets its CREATE TABLE (as
+ * SQLite's own dump does), then that table's rows: the ANALYZE creates
+ * `sqlite_stat1`. It is a row statement, so it keeps its place before the
+ * rows that need the table it creates; and `sqlite_stat1` needs no CREATE
+ * TABLE of the export, no more than `sqlite_sequence` does.
  *
  * Checked against the local exporter (Miniflare), not against a remote
  * Cloudflare export (docs/OPERATIONS-GOVERNANCE.md 6.5).
@@ -238,6 +247,17 @@ function classify(
       return { kind: 'row' };
     refuse(statement, 'is a DELETE of another table than sqlite_sequence');
   }
+  if (/^analyze\b/i.test(head)) {
+    // What the exporter writes for a statistics table, in place of its CREATE
+    // TABLE (dumpSql, as SQLite's own dump does): ANALYZE sqlite_schema
+    // creates sqlite_stat1, so it must run before the rows that fill it. A
+    // row keeps it right before them.
+    if (/^ANALYZE\s+sqlite_schema\s*;$/i.test(head)) return { kind: 'row' };
+    refuse(
+      statement,
+      'is an ANALYZE statement other than ANALYZE sqlite_schema;, which a D1 export does not contain'
+    );
+  }
   if (/^create\b/i.test(head)) {
     if (/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(head)) return { kind: 'index' };
     if (/^CREATE\s+VIEW\b/i.test(head)) return { kind: 'view' };
@@ -255,9 +275,7 @@ function classify(
       'is transaction control (BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT or RELEASE), which a D1 export does not contain and D1 rejects'
     );
   const known =
-    /^(analyze|update|select|drop|alter|attach|detach|replace|vacuum)\b/i.exec(
-      head
-    );
+    /^(update|select|drop|alter|attach|detach|replace|vacuum)\b/i.exec(head);
   if (known)
     refuse(
       statement,
@@ -265,7 +283,7 @@ function classify(
     );
   refuse(
     statement,
-    'does not start with a statement this script handles: the header pragma, CREATE TABLE, CREATE INDEX, CREATE TRIGGER, CREATE VIEW, INSERT or DELETE FROM sqlite_sequence'
+    'does not start with a statement this script handles: the header pragma, CREATE TABLE, CREATE INDEX, CREATE TRIGGER, CREATE VIEW, INSERT, DELETE FROM sqlite_sequence or ANALYZE sqlite_schema'
   );
 }
 
@@ -287,11 +305,15 @@ export function reorderD1Export(sql: string): ReorderedD1Export {
   const created = new Set(
     parsed.flatMap((p) => (p.kind === 'table' ? [p.table] : []))
   );
+  // sqlite_sequence is created with the first AUTOINCREMENT table, and
+  // sqlite_stat1 by the exporter's ANALYZE sqlite_schema: the export holds no
+  // CREATE TABLE for either.
   for (const [i, p] of parsed.entries())
     if (
       p.kind === 'row' &&
       p.table !== undefined &&
       p.table !== 'sqlite_sequence' &&
+      p.table !== 'sqlite_stat1' &&
       !created.has(p.table)
     )
       throw new D1ExportRefusal(

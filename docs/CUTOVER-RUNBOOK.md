@@ -147,6 +147,30 @@ The search, deep place list, spatial (`near`, `bbox`) and media upload scenarios
 
 The v2 login route answers `401` for every rejected attempt, including throttled ones, so this successful-login scenario expects only `200`; a `401` (bad credentials) counts as an unexpected error. A `429` only appears behind an HTTP/edge rate limiter in a later slice. The harness never bypasses the throttle with `X-Forwarded-For`.
 
+#### Measured runs (not thresholds)
+
+**Measured on a shared VPS under heavy contention. These numbers are not thresholds, not a baseline for comparison, and not field-kit hardware.** Other agents' jobs ran on the same host: the 1-minute load average was 24.7 before and 22.0 after the SQLite run, and 19.9 before and 19.3 after the PostgreSQL run, on 3 cores. The latency and throughput figures therefore show neither what the code can do nor how the two backends compare. No threshold changed.
+
+- Date: 2026-12-22. Commit: `a9c8cd6` (tracked tree clean). Scenarios: `scripts/perf/scenarios/v1.ts`, in-process (no network between client and app).
+- Hardware: VPS with 3 shared AMD EPYC cores and 8 GB RAM. Node 24.22.2. PostgreSQL 13.23 (`postgres:13-alpine`) in a disposable Docker container on the same host.
+- Data size: 200 places and 400 stories in the dataset community, plus 10 seeded stories for `story-read`.
+- Load: 200 requests per scenario, concurrency 4, 20 warm-up requests. One run per backend. With 200 samples, p99 rests on the slowest two or three requests.
+- Commands: `npm run perf:load:sqlite -- --iterations 200 --concurrency 4 --warmup 20`, and the same options with `perf:load:postgres`.
+
+| Scenario              | SQLite p50 / p95 / p99 (ms) | SQLite req/s | SQLite errors | PostgreSQL p50 / p95 / p99 (ms) | PostgreSQL req/s | PostgreSQL errors |
+| --------------------- | --------------------------- | ------------ | ------------- | ------------------------------- | ---------------- | ----------------- |
+| public-read           | 96 / 374 / 900              | 30.8         | 0             | 403 / 808 / 1193                | 8.7              | 0                 |
+| story-read            | 311 / 810 / 1675            | 10.5         | 0             | 1298 / 2741 / 3490              | 2.8              | 0                 |
+| story-write           | 197 / 778 / 999             | 14.5         | 0             | 986 / 1780 / 2282               | 3.8              | 0                 |
+| login (concurrency 2) | 98 / 308 / 606              | 16.7         | 0             | 595 / 1413 / 1899               | 2.9              | 0                 |
+| story-search          | 200 / 414 / 812             | 16.5         | 0             | 2396 / 4109 / 5826              | 1.7              | 0                 |
+| place-list-deep       | 199 / 803 / 1212            | 15.1         | 0             | 902 / 1604 / 1923               | 4.2              | 0                 |
+| place-near            | 106 / 390 / 1089            | 24.3         | 0             | 1518 / 3109 / 5309              | 2.3              | 0                 |
+| place-bounds          | 188 / 498 / 800             | 19.4         | 0             | 1195 / 2328 / 2903              | 3.0              | 0                 |
+| media-upload          | 106 / 201 / 398             | 30.7         | 0             | 1210 / 3028 / 4192              | 2.7              | 0                 |
+
+Every request returned its expected status, and no cleanup failed. The SQLite report listed p95/p99 breaches for `public-read`, `story-read` and `story-write`; `--enforce` was not passed. PostgreSQL exceeded the proposed read, story write and login limits too, but its report does not say so: the runner lists neither breaches nor advisories for those rows. SQLite `media-upload` stayed within its limits. Resident memory at the end of each run was 175 MiB (SQLite) and 231 MiB (PostgreSQL, app process only); peak memory was not measured. Repeat on an idle host, ideally the field-kit hardware, before using any figure for a decision.
+
 ## 5. Go/no-go checklist
 
 All must be true on the final rehearsal, with evidence attached. A single NO is a NO-GO. One exception: on Workers Paid with claim option (a), the claim evidence is checked inside the window, before the traffic switch (section 7 step 7).

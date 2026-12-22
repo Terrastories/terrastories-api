@@ -53,6 +53,7 @@
     "migrate:rails:load": "tsx scripts/migrate-rails-load.ts",
     "test:migration": "vitest run tests/migration --reporter=dot --maxWorkers=1",
     "perf:load:sqlite": "tsx scripts/perf/load.ts",
+    "perf:load:postgres": "tsx scripts/perf/load.ts --backend postgres",
     "scope": "node scripts/scope/scope-guard.mjs"
   },
   "dependencies": {

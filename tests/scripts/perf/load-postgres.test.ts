@@ -1,12 +1,15 @@
 /**
  * PostgreSQL smoke test for the offline load runner (#144).
  *
- * Skips unless QA_POSTGRES_URL points at a PostgreSQL server. The harness
- * creates its OWN throwaway database on that server, migrates and seeds it,
- * and drops it again, so nothing else is touched. With a server it runs a tiny
- * load and asserts the report has the SAME schema as the SQLite report (same
- * top-level keys, same scenarios in the same order) and no unexpected status.
- * It makes NO timing assertions.
+ * The server suites skip unless QA_POSTGRES_URL points at a PostgreSQL
+ * server, EXCEPT under QA_REQUIRE_POSTGRES=true (the CI database gate): then
+ * a missing server FAILS this file instead, so a gate that must run them can
+ * never pass on skips alone. The harness creates its OWN throwaway database on
+ * that server, migrates and seeds it, and drops it again, so nothing else is
+ * touched. With a server it runs a tiny load and asserts the report has the
+ * SAME schema as the SQLite report (the same key shape at every depth, the
+ * same scenarios in the same order) and no unexpected status. It makes NO
+ * timing assertions.
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -16,19 +19,115 @@ import { describe, expect, it } from 'vitest';
 import { runLoad } from '../../../scripts/perf/load.js';
 import {
   createPostgresAppHarness,
+  createPostgresHarnessCleanup,
   DATABASE_NAME_PATTERN,
   defaultPerfDatabaseName,
+  perfPostgresSkipReason,
+  PRODUCTION_POOL_SIZE,
   resolvePerfDatabaseName,
   resolvePerfPostgresUrl,
+  resolvePerfPostgresSuiteGate,
+  type PostgresHarnessCleanupActions,
 } from '../../../scripts/perf/lib/pg-app.js';
 import { SEEDED_STORY_COUNT } from '../../../scripts/perf/lib/dataset.js';
 import { scenarios } from '../../../scripts/perf/scenarios/v1.js';
 import { createPostgresClient } from '../../../src/db/index.js';
+import { DatabaseConfigSchema } from '../../../src/shared/config/schema.js';
 
+const gate = resolvePerfPostgresSuiteGate();
 const pgUrl = resolvePerfPostgresUrl();
+// A skip is stated in the log, never silent.
+if (gate.mode === 'skip')
+  console.warn(`[perf-load:postgres] skipped: ${gate.reason}`);
+// CI sets QA_REQUIRE_POSTGRES=true: a missing PostgreSQL server must FAIL this
+// file instead of silently skipping the suites that need one.
+if (gate.mode === 'fail') {
+  describe('perf load PostgreSQL prerequisites (required in CI)', () => {
+    it('are present', () => {
+      throw new Error(`perf load PostgreSQL smoke cannot run: ${gate.reason}`);
+    });
+  });
+}
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '../../..');
 const cli = resolve(repoRoot, 'scripts/perf/load.ts');
+
+/** The JSON type of a value: `null`, `array`, `object`, or its JS type. */
+function jsonType(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  return typeof value;
+}
+
+/**
+ * Paths at which the key shapes of two reports differ. Objects must have the
+ * same keys at every depth and a value must have the same JSON type in both;
+ * values themselves are never compared. An array's length depends on values
+ * (`breaches`, for one), so only the shape of its items counts: each item must
+ * have a same-shaped item in the other array, and an empty array has no item
+ * whose shape could differ.
+ */
+function keyShapeDifferences(
+  left: unknown,
+  right: unknown,
+  leftName = 'left',
+  rightName = 'right',
+  path = '$'
+): string[] {
+  const leftType = jsonType(left);
+  const rightType = jsonType(right);
+  if (leftType !== rightType)
+    return [
+      `${path} is ${leftType} in the ${leftName} but ${rightType} in the ${rightName}`,
+    ];
+
+  if (leftType === 'array') {
+    const leftItems = left as unknown[];
+    const rightItems = right as unknown[];
+    if (leftItems.length === 0 || rightItems.length === 0) return [];
+    const unmatched = (items: unknown[], others: unknown[], name: string) =>
+      items.flatMap((item, index) =>
+        others.some((other) => keyShapeDifferences(item, other).length === 0)
+          ? []
+          : [
+              `${path}[${index}] of the ${name} has no same-shaped item in the other report`,
+            ]
+      );
+    return [
+      ...unmatched(leftItems, rightItems, leftName),
+      ...unmatched(rightItems, leftItems, rightName),
+    ];
+  }
+
+  if (leftType !== 'object') return [];
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const onlyIn = (
+    record: Record<string, unknown>,
+    other: Record<string, unknown>,
+    name: string
+  ) =>
+    Object.keys(record)
+      .filter((key) => !(key in other))
+      .sort()
+      .map((key) => `${path}.${key} exists only in the ${name}`);
+  return [
+    ...onlyIn(leftRecord, rightRecord, leftName),
+    ...onlyIn(rightRecord, leftRecord, rightName),
+    ...Object.keys(leftRecord)
+      .filter((key) => key in rightRecord)
+      .sort()
+      .flatMap((key) =>
+        keyShapeDifferences(
+          leftRecord[key],
+          rightRecord[key],
+          leftName,
+          rightName,
+          `${path}.${key}`
+        )
+      ),
+  ];
+}
 
 describe('perf load PostgreSQL smoke', () => {
   it('reads only a PostgreSQL QA_POSTGRES_URL', () => {
@@ -68,7 +167,71 @@ describe('perf load PostgreSQL smoke', () => {
       ).toThrow(/invalid PostgreSQL database name/);
   });
 
-  it.skipIf(pgUrl === null)(
+  it('names why the server suites would skip', () => {
+    expect(perfPostgresSkipReason({})).toBe('QA_POSTGRES_URL is not set');
+    expect(perfPostgresSkipReason({ QA_POSTGRES_URL: '  ' })).toBe(
+      'QA_POSTGRES_URL is not set'
+    );
+    expect(perfPostgresSkipReason({ QA_POSTGRES_URL: 'sqlite::memory:' })).toBe(
+      'QA_POSTGRES_URL does not point at PostgreSQL'
+    );
+    expect(
+      perfPostgresSkipReason({ QA_POSTGRES_URL: ' postgresql://u@h/db ' })
+    ).toBeUndefined();
+  });
+
+  it('fails closed when a gate requires the server and it is missing', () => {
+    // Without the require flag a missing server only skips...
+    expect(resolvePerfPostgresSuiteGate({})).toEqual({
+      mode: 'skip',
+      reason: 'QA_POSTGRES_URL is not set',
+    });
+    expect(
+      resolvePerfPostgresSuiteGate({ QA_POSTGRES_URL: 'sqlite::memory:' })
+    ).toEqual({
+      mode: 'skip',
+      reason: 'QA_POSTGRES_URL does not point at PostgreSQL',
+    });
+    // ...but the CI gate that exists to run these suites (QA_REQUIRE_POSTGRES
+    // =true) must FAIL instead of passing on their skips, for either reason.
+    expect(
+      resolvePerfPostgresSuiteGate({ QA_REQUIRE_POSTGRES: 'true' })
+    ).toEqual({
+      mode: 'fail',
+      reason: 'QA_POSTGRES_URL is not set',
+    });
+    expect(
+      resolvePerfPostgresSuiteGate({
+        QA_POSTGRES_URL: 'sqlite::memory:',
+        QA_REQUIRE_POSTGRES: 'true',
+      })
+    ).toEqual({
+      mode: 'fail',
+      reason: 'QA_POSTGRES_URL does not point at PostgreSQL',
+    });
+    // With a server the suites always run, and only the exact flag requires
+    // it (as with DRILL_REQUIRE_POSTGRES).
+    expect(
+      resolvePerfPostgresSuiteGate({
+        QA_POSTGRES_URL: 'postgresql://u@h/db',
+        QA_REQUIRE_POSTGRES: 'true',
+      })
+    ).toEqual({ mode: 'run', reason: '' });
+    expect(
+      resolvePerfPostgresSuiteGate({ QA_REQUIRE_POSTGRES: '1' }).mode
+    ).toBe('skip');
+  });
+
+  it('sizes the application pool like the production runtime', () => {
+    // `getDb()` hands postgres.js `config.database.poolSize`. No environment
+    // variable overrides it, so production always runs the schema default; a
+    // smaller benchmark-specific pool (the harness used 5) would understate
+    // what the production runtime sustains.
+    expect(DatabaseConfigSchema.parse({}).poolSize).toBe(10);
+    expect(PRODUCTION_POOL_SIZE).toBe(DatabaseConfigSchema.parse({}).poolSize);
+  });
+
+  it.skipIf(gate.mode !== 'run')(
     'produces the same report schema as SQLite with no unexpected statuses',
     async () => {
       const pg = await runLoad({
@@ -96,8 +259,12 @@ describe('perf load PostgreSQL smoke', () => {
 
       expect(pg.profile).toBe('node-postgresql');
       expect(sqlite.profile).toBe('node-sqlite');
-      // Same JSON schema: identical top-level keys...
-      expect(Object.keys(pg).sort()).toEqual(Object.keys(sqlite).sort());
+      // Same key shape at every depth: identical keys on the report and on
+      // every nested object, and the same item shape for every array (not
+      // only the same top-level keys).
+      expect(
+        keyShapeDifferences(pg, sqlite, 'PostgreSQL report', 'SQLite report')
+      ).toEqual([]);
       expect(pg.scenarioVersion).toBe(sqlite.scenarioVersion);
       expect(pg.transport).toBe('in-process');
       // ...and the same scenarios in the same order.
@@ -132,11 +299,15 @@ describe('perf load PostgreSQL smoke', () => {
         expect(summary.unexpectedErrorRate).toBe(0);
       }
       expect(pgWarm.breaches).toEqual([]);
+      // The warm-up setting changes values, never the report's structure.
+      expect(
+        keyShapeDifferences(pgWarm, pg, 'warm-up report', 'report')
+      ).toEqual([]);
     },
     180_000
   );
 
-  it.skipIf(pgUrl === null)(
+  it.skipIf(gate.mode !== 'run')(
     'drops its perf_load_* database and exits 130 on SIGINT',
     async () => {
       const admin = createPostgresClient(pgUrl!, {
@@ -194,8 +365,11 @@ describe('perf load PostgreSQL smoke', () => {
           '2',
           '--warmup',
           '0',
+          // Padded on purpose: the flag is trimmed like the
+          // PERF_PG_DATABASE_NAME value, so the child creates exactly
+          // `databaseName` (it rejects an untrimmed name and creates nothing).
           '--pg-database-name',
-          databaseName,
+          `  ${databaseName}  `,
         ],
         { cwd: repoRoot, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] }
       );
@@ -304,4 +478,167 @@ describe('perf load PostgreSQL smoke', () => {
     },
     180_000
   );
+});
+
+describe('report key shape', () => {
+  const differences = (left: unknown, right: unknown) =>
+    keyShapeDifferences(left, right, 'left', 'right');
+
+  it('ignores values, key order and array lengths that carry no item shape', () => {
+    const left = { a: 1, b: [{ c: 'x', d: null }], e: { f: 2 } };
+    const right = { e: { f: 3 }, b: [{ d: null, c: 'y' }], a: 0 };
+    expect(differences(left, right)).toEqual([]);
+
+    // `breaches` is empty on one backend and populated on the other.
+    expect(
+      differences({ breaches: [] }, { breaches: [{ metric: 'p95' }] })
+    ).toEqual([]);
+    expect(
+      differences({ breaches: [{ metric: 'p95' }] }, { breaches: [] })
+    ).toEqual([]);
+  });
+
+  it('reports a key missing at any depth and a different JSON type', () => {
+    expect(differences({ a: { b: 1 } }, { a: { c: 1 } })).toEqual([
+      '$.a.b exists only in the left',
+      '$.a.c exists only in the right',
+    ]);
+    expect(differences({ a: 1, b: 2 }, { a: 1 })).toEqual([
+      '$.b exists only in the left',
+    ]);
+    expect(differences({ a: 1 }, { a: '1' })).toEqual([
+      '$.a is number in the left but string in the right',
+    ]);
+    expect(differences({ a: null }, { a: { b: 1 } })).toEqual([
+      '$.a is null in the left but object in the right',
+    ]);
+  });
+
+  it('reports an array whose items have a different shape', () => {
+    expect(differences({ a: [{ b: 1 }] }, { a: [{}] })).toEqual([
+      '$.a[0] of the left has no same-shaped item in the other report',
+      '$.a[0] of the right has no same-shaped item in the other report',
+    ]);
+    expect(differences({ a: [1, 'x'] }, { a: [1] })).toEqual([
+      '$.a[1] of the left has no same-shaped item in the other report',
+    ]);
+  });
+});
+
+describe('PostgreSQL harness cleanup', () => {
+  /** Fake cleanup actions that record every call in `calls`, in order. */
+  function fakeActions(failures: Partial<PostgresHarnessCleanupActions> = {}) {
+    const calls: string[] = [];
+    const record =
+      (name: keyof PostgresHarnessCleanupActions) =>
+      async (): Promise<void> => {
+        calls.push(name);
+        await failures[name]?.();
+      };
+    const actions: PostgresHarnessCleanupActions = {
+      endPool: record('endPool'),
+      terminateBackends: record('terminateBackends'),
+      dropDatabase: record('dropDatabase'),
+      endAdmin: record('endAdmin'),
+    };
+    return { actions, calls };
+  }
+
+  /** The rejection of a `close()` that must reject. */
+  async function rejection(
+    close: () => Promise<void>
+  ): Promise<AggregateError> {
+    try {
+      await close();
+    } catch (error) {
+      return error as AggregateError;
+    }
+    throw new Error('close() resolved although a cleanup step failed');
+  }
+
+  it('drops the database even when draining the application pool fails', async () => {
+    const drainFailed = new Error('drain failed');
+    const { actions, calls } = fakeActions({
+      endPool: async () => {
+        throw drainFailed;
+      },
+    });
+    const close = createPostgresHarnessCleanup(actions);
+
+    const error = await rejection(close);
+    expect(error).toBeInstanceOf(AggregateError);
+    expect(error.errors).toEqual([drainFailed]);
+    // The failure skipped nothing that came after it.
+    expect(calls).toEqual([
+      'endPool',
+      'terminateBackends',
+      'dropDatabase',
+      'endAdmin',
+    ]);
+  });
+
+  it('drops the database even when terminating backends fails', async () => {
+    const { actions, calls } = fakeActions({
+      terminateBackends: async () => {
+        throw new Error('connection lost');
+      },
+    });
+    const close = createPostgresHarnessCleanup(actions);
+
+    // The drop alone decides whether the database is gone, so this resolves.
+    await expect(close()).resolves.toBeUndefined();
+    expect(calls).toEqual([
+      'endPool',
+      'terminateBackends',
+      'dropDatabase',
+      'endAdmin',
+    ]);
+  });
+
+  it('retries a failed drop instead of becoming a no-op', async () => {
+    const dropFailed = new Error('database is being accessed by other users');
+    let failNextDrop = true;
+    const { actions, calls } = fakeActions({
+      dropDatabase: async () => {
+        if (!failNextDrop) return;
+        failNextDrop = false;
+        throw dropFailed;
+      },
+    });
+    const close = createPostgresHarnessCleanup(actions);
+
+    expect((await rejection(close)).errors).toEqual([dropFailed]);
+    expect(calls).toEqual([
+      'endPool',
+      'terminateBackends',
+      'dropDatabase',
+      'endAdmin',
+    ]);
+
+    // The retry repeats only what has not succeeded, and closes the admin
+    // client it used on the way.
+    await expect(close()).resolves.toBeUndefined();
+    expect(calls.slice(4)).toEqual([
+      'terminateBackends',
+      'dropDatabase',
+      'endAdmin',
+    ]);
+
+    // A cleanup that fully succeeded stays a no-op.
+    await close();
+    expect(calls).toHaveLength(7);
+  });
+
+  it('shares one attempt between concurrent callers', async () => {
+    const { actions, calls } = fakeActions();
+    const close = createPostgresHarnessCleanup(actions);
+
+    await Promise.all([close(), close()]);
+    expect(calls).toEqual([
+      'endPool',
+      'terminateBackends',
+      'dropDatabase',
+      'endAdmin',
+    ]);
+  });
 });

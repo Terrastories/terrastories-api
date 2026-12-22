@@ -3,18 +3,18 @@
  *
  *   npm run perf:load:sqlite                 # report only, never fails CI
  *   npm run perf:load:sqlite -- --enforce    # exit non-zero on a breach
- *   npx tsx scripts/perf/load.ts --backend postgres   # needs QA_POSTGRES_URL
+ *   npm run perf:load:postgres               # needs QA_POSTGRES_URL
  *   npm run perf:load:sqlite -- --iterations 200 --concurrency 8 --warmup 20
  *
  * Runs entirely in-process (no network, no staging): a warm-up pass, then each
  * versioned scenario with C parallel loops. `--backend sqlite` (the default)
- * uses an in-memory SQLite app; `--backend postgres` builds the same app on a
- * throwaway PostgreSQL database created from QA_POSTGRES_URL and dropped
- * afterwards (see `lib/pg-app.ts`). Both emit the SAME JSON report shape
- * (scenarioVersion, profile, git SHA, `transport: 'in-process'`, per-scenario
- * percentiles/throughput/error rate, CPU/memory) to stdout. Exits non-zero
- * ONLY when `--enforce` is passed AND a threshold breaks; thresholds are not
- * enforced in CI yet.
+ * uses an in-memory SQLite app; `--backend postgres` (`npm run
+ * perf:load:postgres`) builds the same app on a throwaway PostgreSQL database
+ * created from QA_POSTGRES_URL and dropped afterwards (see `lib/pg-app.ts`).
+ * Both emit the SAME JSON report shape (scenarioVersion, profile, git SHA,
+ * `transport: 'in-process'`, per-scenario percentiles/throughput/error rate,
+ * CPU/memory) to stdout. Exits non-zero ONLY when `--enforce` is passed AND a
+ * threshold breaks; thresholds are not enforced in CI yet.
  */
 import { execSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -426,7 +426,9 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
  *   --iterations <n>     integer >= 1 (validated later)
  *   --concurrency <n>    integer >= 1 (validated later)
  *   --warmup <n>         integer >= 0 (validated later)
- *   --pg-database-name <name>  perf_load_* identifier (postgres backend only)
+ *   --pg-database-name <name>  perf_load_* identifier (postgres backend only;
+ *                             surrounding whitespace is ignored, as it is for
+ *                             PERF_PG_DATABASE_NAME)
  *
  * Any UNKNOWN flag, a value-taking flag with no value, a blank/whitespace-only
  * value, or a non-boolean `--enforce=` value throws. The raw string is validated
@@ -512,7 +514,7 @@ export function parseArgs(argv: readonly string[]): LoadOptions {
       }
       case '--pg-database-name': {
         const { raw, next } = takeValue(arg, inline, i);
-        options.databaseName = requireNonBlank(arg, raw);
+        options.databaseName = requireNonBlank(arg, raw).trim();
         i = next;
         break;
       }

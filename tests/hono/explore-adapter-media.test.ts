@@ -369,8 +369,8 @@ function suite(backend: 'sqlite' | 'postgresql') {
       { label: 'river', value: 'river', category: 'type_of_place' },
       { label: 'water', value: 'water', category: 'topic' },
       { label: 'en', value: 'en', category: 'language' },
-      { value: ids.speaker, label: 'Elder Ana', category: 'speakers' },
       { value: ids.secretive, label: 'Born Away', category: 'speakers' },
+      { value: ids.speaker, label: 'Elder Ana', category: 'speakers' },
       {
         label: 'River People',
         value: 'River People',
@@ -510,7 +510,7 @@ function suite(backend: 'sqlite' | 'postgresql') {
     await setTopic('water');
   });
 
-  it('orders text filter options in byte order on every backend', async () => {
+  it('orders text filter options ignoring accents and case on every backend', async () => {
     const tables = tablesFor(db);
     const insert = async (table: unknown, values: Record<string, unknown>) => {
       const [row] = await db
@@ -520,8 +520,8 @@ function suite(backend: 'sqlite' | 'postgresql') {
       return (row as { id: number }).id;
     };
     const communityId = ids.community!;
-    // A locale collation orders these apple, Árvore, Zebra. Whitespace-only
-    // values are never options.
+    // Byte order would give Zebra, apple, Árvore. Whitespace-only values are
+    // never options.
     for (const value of ['apple', 'Árvore', 'Zebra', '  \t']) {
       const placeId = await insert(tables.places, {
         name: `Order ${value}`,
@@ -561,22 +561,22 @@ function suite(backend: 'sqlite' | 'postgresql') {
       (filters as { category: string; value: string }[])
         .filter((option) => option.category === category)
         .map((option) => option.value);
-    expect(values('topic')).toEqual(['Zebra', 'apple', 'water', 'Árvore']);
+    expect(values('topic')).toEqual(['apple', 'Árvore', 'water', 'Zebra']);
     for (const category of ['region', 'language'])
       expect(values(category).filter((value) => value.trim() === '')).toEqual(
         []
       );
     expect(values('type_of_place')).toEqual([
-      'Zebra',
       'apple',
-      'river',
       'Árvore',
+      'river',
+      'Zebra',
     ]);
     expect(values('speaker_community')).toEqual([
-      'River People',
-      'Zebra',
       'apple',
       'Árvore',
+      'River People',
+      'Zebra',
     ]);
   });
 
@@ -659,8 +659,8 @@ function suite(backend: 'sqlite' | 'postgresql') {
     expect(await walk({})).toEqual([d, c, b, a]);
     expect(await sort('created_at', 'desc')).toEqual([d, c, b, a]);
     expect(await sort('created_at', 'asc')).toEqual([a, b, c, d]);
-    expect(await sort('title', 'asc')).toEqual([d, b, c, a]);
-    expect(await sort('title', 'desc')).toEqual([a, c, b, d]);
+    expect(await sort('title', 'asc')).toEqual([b, c, a, d]);
+    expect(await sort('title', 'desc')).toEqual([d, a, c, b]);
     expect(await sort('updated_at', 'desc')).toEqual([c, b, a, d]);
     expect(await sort('updated_at', 'asc')).toEqual([d, a, b, c]);
   });

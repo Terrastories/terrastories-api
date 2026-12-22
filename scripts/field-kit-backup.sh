@@ -51,8 +51,10 @@ PARTIAL_ARCHIVE="$BACKUP_DIR/.partial-${BACKUP_NAME}.tar.gz"
 STATUS_MANIFEST_SHA=""
 STATUS_ARCHIVE_SHA=""
 
+# No pipe: sh has no pipefail, so a failed read must be caught here.
 sha256_of() {
-    sha256sum "$1" | cut -d ' ' -f 1
+    sha256_line=$(sha256sum "$1") || return 1
+    printf '%s\n' "${sha256_line%% *}"
 }
 
 # A JSON string for a value that may be absent (null).

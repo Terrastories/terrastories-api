@@ -1142,16 +1142,23 @@ rm -f "$KEYS_FILE"
 # Manifest: one sha256/size/path line per archived payload file (the
 # database dump first, then uploads in path order).
 {
-    printf '%s\t%s\t%s\n' "$(sha256_of "$WORK_PATH/database.dump")" "$(size_of "$WORK_PATH/database.dump")" "database.dump"
+    # Assign first: a failed substitution inside printf arguments is ignored.
+    hash=$(sha256_of "$WORK_PATH/database.dump")
+    size=$(size_of "$WORK_PATH/database.dump")
+    printf '%s\t%s\t%s\n' "$hash" "$size" "database.dump"
     find "$WORK_PATH/uploads" -type f | LC_ALL=C sort > "$LIST_FILE"
     while IFS= read -r f; do
         rel="${f#"$WORK_PATH"/}"
-        printf '%s\t%s\t%s\n' "$(sha256_of "$f")" "$(size_of "$f")" "$rel"
+        hash=$(sha256_of "$f")
+        size=$(size_of "$f")
+        printf '%s\t%s\t%s\n' "$hash" "$size" "$rel"
     done < "$LIST_FILE"
 } > "$WORK_PATH/manifest.tsv"
 rm -f "$LIST_FILE"
 
 # Metadata (not manifest-covered: it describes the manifest itself).
+# Hashed before the here-document, where a failed substitution is ignored.
+STATUS_MANIFEST_SHA=$(sha256_of "$WORK_PATH/manifest.tsv")
 cat > "$WORK_PATH/backup_info.json" << EOF
 {
   "backup_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
@@ -1159,7 +1166,7 @@ cat > "$WORK_PATH/backup_info.json" << EOF
   "database": "$(json_escape "$DB_NAME_DISPLAY")",
   "dump_file": "database.dump",
   "manifest_file": "manifest.tsv",
-  "manifest_sha256": "$(sha256_of "$WORK_PATH/manifest.tsv")",
+  "manifest_sha256": "$STATUS_MANIFEST_SHA",
   "uploads_files": $UPLOAD_COUNT,
   "hostname": "$(json_escape "$(hostname)")"
 }
@@ -1168,7 +1175,6 @@ EOF
 # The staged archive must verify against its own manifest before it is
 # committed under a final name.
 verify_manifest_dir "$WORK_PATH"
-STATUS_MANIFEST_SHA=$(sha256_of "$WORK_PATH/manifest.tsv")
 
 mv "$WORK_PATH" "$FINAL_DIR"
 WORK_PATH=""

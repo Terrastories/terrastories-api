@@ -1145,4 +1145,24 @@ describe('backup.sh status file (#143 S19)', () => {
     expect(run.stderr).toContain('could not publish backup status');
     expect(readdirSync(statusPath(tree.backups))).toEqual([]);
   });
+
+  it('records no success when sha256sum fails on the dump', () => {
+    const tree = backupTree();
+    const stubs = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-sha-'));
+    const real = spawnSync('sh', ['-c', 'command -v sha256sum'], {
+      encoding: 'utf8',
+    }).stdout.trim();
+    writeFileSync(
+      path.join(stubs, 'sha256sum'),
+      `#!/bin/sh\ncase "$1" in */database.dump) exit 1 ;; esac\nexec ${real} "$@"\n`
+    );
+    chmodSync(path.join(stubs, 'sha256sum'), 0o755);
+    roots.push(stubs);
+    const run = runBackup(tree, {}, [stubs]);
+    expect(run.status, run.stdout + run.stderr).not.toBe(0);
+    expect(readStatus(tree.backups).exit_code).toBe(run.status);
+    expect(
+      readdirSync(tree.backups).filter((f) => f.endsWith('.tar.gz'))
+    ).toEqual([]);
+  });
 });

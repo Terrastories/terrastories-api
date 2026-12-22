@@ -454,4 +454,25 @@ describe('field-kit-backup.sh status file (#143 S19)', () => {
     expect(status.archive_sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(existsSync(path.join(dirs.backups, 'status.json'))).toBe(false);
   });
+
+  it('records no success when sha256sum fails on the archive', () => {
+    const dirs = treeWithEarlierSuccess();
+    const stubs = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-sha-'));
+    const real = spawnSync('sh', ['-c', 'command -v sha256sum'], {
+      encoding: 'utf8',
+    }).stdout.trim();
+    writeFileSync(
+      path.join(stubs, 'sha256sum'),
+      `#!/bin/sh\ncase "$1" in *.tar.gz) exit 1 ;; esac\nexec ${real} "$@"\n`
+    );
+    chmodSync(path.join(stubs, 'sha256sum'), 0o755);
+    const r = run(['sh'], dirs, {
+      PATH: `${stubs}:${process.env.PATH ?? ''}`,
+    });
+    expect(r.status, r.stderr).not.toBe(0);
+    const status = JSON.parse(
+      readFileSync(path.join(dirs.backups, 'backup-status.json'), 'utf8')
+    );
+    expect(status.exit_code).toBe(r.status);
+  });
 });

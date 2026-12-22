@@ -76,7 +76,7 @@ Field kits are deployed rarely, update slowly, and often run offline. An old cli
 
 ### Legacy shapes are not the baseline
 
-The baseline is released V2 contracts only. Rails and Fastify V1 response shapes are migration evidence, not compatibility promises ([SPEC-V2.md §9](SPEC-V2.md#9-api-contract)). Matching a legacy shape is not a reason to keep it, and diverging from it is not a breaking change.
+The baseline is released V2 contracts only. Rails and Fastify V1 response shapes are migration evidence, not compatibility promises ([SPEC-V2.md §9](SPEC-V2.md#9-api-contract)). Matching a legacy shape is not a reason to keep it, and diverging from it is not a breaking change. The one exception is `/explore/*`: SPEC-V2 §9 requires it to keep the Rails-shaped JSON that the existing Explore client reads until that client moves to the canonical API.
 
 ## Where legacy differences get their disposition
 

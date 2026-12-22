@@ -210,28 +210,16 @@ describe('container runtime gate (#142 S11)', () => {
     expect(docs).toContain('--cpus=0.5 --memory=256m');
     expect(docs).toContain('begun refusing new connections');
 
-    // The merged field-kit profile inherits the base `db` service: the
-    // commented-out `db:` block does not remove it, it has no limits, and
-    // `api` waits for it healthy even though the app uses SQLite. The
-    // docs must say so, and the CI-gate paragraph must list every extra
-    // container the field-kit Compose profile runs.
-    expect(docs).not.toContain('there is no database service');
-    expect(docs).toContain(
-      'inherits the base `db` service (`postgis/postgis:13-master`'
-    );
-    expect(docs).toContain('does not remove the merged base service');
-    expect(docs).toContain(
-      'no CPU or memory limits and the base `5432:5432` port mapping'
-    );
-    expect(docs).toContain('does not start until PostgreSQL is healthy');
-    expect(docs).toContain('`condition: service_healthy`');
-    expect(docs).toContain('Field kit inherited `db`');
+    // The field kit runs no PostgreSQL; the docs must say so, and the CI-gate
+    // paragraph must list every extra container the field-kit profile runs.
+    expect(fieldKitApi).toContain('depends_on: !reset []');
+    expect(docs).toContain('The field-kit profile runs no PostgreSQL');
     const ciGateParagraph = sectionBetween(
       docs,
       '**CI gate.**',
       '## 2. Secrets inventory'
     );
-    expect(ciGateParagraph).toContain('inherited `db`');
+    expect(ciGateParagraph).toContain('`tls-init`');
     expect(ciGateParagraph).toContain('`field-backup`');
     expect(ciGateParagraph).toContain('`tileserver`');
     expect(ciGateParagraph).toContain('`nginx`');

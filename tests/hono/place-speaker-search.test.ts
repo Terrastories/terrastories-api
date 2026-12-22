@@ -32,7 +32,7 @@ type Role = (typeof ROLES)[number];
 const RIVER_NFD = 'Río São'.normalize('NFD');
 const TREE_NFC = 'Árvore'.normalize('NFC');
 
-const BULK = Array.from({ length: 210 }, (_, i) => `Bulk ${1000 + i}`);
+const BULK = Array.from({ length: 1050 }, (_, i) => `Bulk ${1000 + i}`);
 
 const pgDecision = resolvePostgresQaTarget(
   process.env.QA_POSTGRES_URL,
@@ -361,9 +361,9 @@ function registerSuite(getDb: () => Database, statements?: Statement[]) {
   it('pages across scan batches and reload chunks', async () => {
     for (const kind of ['places', 'speakers'] as const) {
       statements?.splice(0);
-      const res = await search(kind, 'bulk', 'editor', '&limit=100&offset=150');
+      const res = await search(kind, 'bulk', 'editor', '&limit=100&offset=960');
       expect(res.meta.total).toBe(BULK.length);
-      expect(res.names).toEqual(BULK.slice(150));
+      expect(res.names).toEqual(BULK.slice(960));
       // D1 rejects a statement with more than 100 bound parameters.
       for (const { sql } of statements ?? []) {
         expect(sql.split('?').length - 1).toBeLessThanOrEqual(100);

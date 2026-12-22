@@ -95,7 +95,7 @@ const IN_CHUNK_SIZE = 80;
 /** Smaller chunk for id reloads, leaving D1 room for visibility parameters. */
 const PAGE_CHUNK_SIZE = 50;
 /** Candidate rows per search query; D1 allows few queries per request. */
-const SCAN_BATCH_SIZE = 200;
+const SCAN_BATCH_SIZE = 1000;
 const ANON_PUBLIC: ReadRuleViewer = 'anonymous-public';
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

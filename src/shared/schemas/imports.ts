@@ -186,9 +186,37 @@ export const IMPORT_HEADER_ALIASES: Record<
 };
 
 /**
- * Headers of the legacy Rails sample CSVs (`export_sample_csv`). Auto-mapping
- * applies one only when no `IMPORT_HEADER_ALIASES` header of the same file
- * already filled that field, so a CSV that mapped before maps the same way.
+ * Current `IMPORT_HEADER_ALIASES` headers that Rails CSVs use too. Any other
+ * current header (`title`, `latitude`, `interviewer_id`, ...) marks a file
+ * as written for V2, and auto-mapping then applies no legacy alias to it: a
+ * column such a file has had ignored stays ignored.
+ */
+export const LEGACY_SHARED_IMPORT_HEADERS: Record<
+  ImportManifestKind,
+  ReadonlySet<string>
+> = {
+  places: new Set([
+    'name',
+    'type_of_place',
+    'description',
+    'region',
+    'photo',
+    'name_audio',
+  ]),
+  speakers: new Set(['name', 'birthplace', 'photo']),
+  stories: new Set([
+    'description',
+    'topic',
+    'language',
+    'date_interviewed',
+    'media',
+  ]),
+};
+
+/**
+ * Headers of the legacy Rails sample CSVs (`export_sample_csv`), for files
+ * with no V2-only header (`LEGACY_SHARED_IMPORT_HEADERS`). A shared header
+ * that already filled a field wins over its legacy alias.
  */
 export const LEGACY_IMPORT_HEADER_ALIASES: Record<
   ImportManifestKind,

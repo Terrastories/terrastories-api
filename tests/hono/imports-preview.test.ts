@@ -2686,7 +2686,12 @@ describe('Slice 12 POST /v2/imports/preview (#123, #197)', () => {
     it('keeps commas inside names by default', async () => {
       const { rows } = await preview(
         'stories',
-        'title,visibility,places,speakers\nDefault Split,editors,"Rio Verde, GO","Smith, Jr."\n'
+        'name,permission_level,places,speakers\nDefault Split,editor_only,"Rio Verde, GO","Smith, Jr."\n',
+        {
+          fields: {
+            audienceMapping: JSON.stringify({ editor_only: 'editors' }),
+          },
+        }
       );
       expect(rows[0].placeRefs.map((r: any) => r.name)).toEqual([
         'Rio Verde, GO',
@@ -2712,6 +2717,33 @@ describe('Slice 12 POST /v2/imports/preview (#123, #197)', () => {
       );
       expect(rows[0].title).toBe('Canonical Title');
       expect(data.unmappedHeaders).toEqual(['name']);
+    });
+
+    it('applies no legacy alias to a file that has a V2-only header', async () => {
+      const stories = await preview(
+        'stories',
+        'title,visibility,interviewer_id,interviewer,place_ids,places,speaker_ids,speakers,interview_location_id,interview_location,desc\n' +
+          `Current Story,editors,${existingOwnSpeakerId},A Reader,${existingOwnPlaceId},"North, South",${existingOwnSpeakerId},"Rui, Sam",${existingOwnPlaceId},The Hall,note\n`
+      );
+      expect(stories.data.errorCount).toBe(0);
+      expect(stories.data.unmappedHeaders).toEqual([
+        'interviewer',
+        'places',
+        'speakers',
+        'interview_location',
+        'desc',
+      ]);
+      expect(stories.data.relatedRecords).toMatchObject({
+        placesToCreateCount: 0,
+        speakersToCreateCount: 0,
+      });
+
+      const places = await preview(
+        'places',
+        'name,latitude,longitude,lat,media\nCurrent Place,1,2,3,unstaged.png\n'
+      );
+      expect(places.data.errorCount).toBe(0);
+      expect(places.data.unmappedHeaders).toEqual(['lat', 'media']);
     });
 
     it('rejects any other listDelimiter', async () => {

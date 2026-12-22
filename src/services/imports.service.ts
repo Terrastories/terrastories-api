@@ -24,6 +24,7 @@ import {
   IMPORT_ALLOWED_FIELDS,
   IMPORT_HEADER_ALIASES,
   LEGACY_IMPORT_HEADER_ALIASES,
+  LEGACY_SHARED_IMPORT_HEADERS,
   ImportListDelimiterSchema,
   IMPORT_REQUIRED_FIELDS,
   IMPORT_STAGED_MEDIA_FIELD,
@@ -835,7 +836,14 @@ export class ImportsService {
         usedHeaders.add(header);
         headerMappings[canonicalField] = header;
       }
-      const legacyAliases = LEGACY_IMPORT_HEADER_ALIASES[kind];
+      const writtenForV2 = csvHeaders.some(
+        (header) =>
+          Object.hasOwn(aliases, header) &&
+          !LEGACY_SHARED_IMPORT_HEADERS[kind].has(header)
+      );
+      const legacyAliases = writtenForV2
+        ? {}
+        : LEGACY_IMPORT_HEADER_ALIASES[kind];
       for (const header of csvHeaders) {
         if (!Object.hasOwn(legacyAliases, header)) continue;
         const canonicalField = legacyAliases[header]!;

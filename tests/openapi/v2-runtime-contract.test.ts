@@ -1697,6 +1697,7 @@ describe('V2 OpenAPI runtime contract', () => {
         'duplicateStrategy',
         'file',
         'kind',
+        'listDelimiter',
         'mappings',
         'media',
         'mediaFileIds',

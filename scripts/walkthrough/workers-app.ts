@@ -8,15 +8,13 @@
  */
 import { randomBytes } from 'node:crypto';
 import { drizzle } from 'drizzle-orm/d1';
-import { eq, sql } from 'drizzle-orm';
-import { tablesFor } from '../../src/db/dialect.js';
 import {
   applyD1Migrations,
   bundleWorkerModule,
   startWorkerRuntime,
 } from '../../tests/helpers/worker-runtime.js';
 import { WORKER_GATEWAY } from '../qa/workers-fixture.js';
-import { seedStandIn } from './local-app.js';
+import { seedStandIn, seedStandInMedia } from './local-app.js';
 
 export interface WorkersApp {
   baseUrl: string;
@@ -51,65 +49,16 @@ export async function startWorkersApp(
     await applyD1Migrations(d1);
     const db = drizzle(d1);
     const seeded = await seedStandIn(db);
-    if (options.adminRecoveryCode)
-      await db.run(
-        sql`INSERT INTO login_codes (community_id, user_id, purpose, code_hash, created_by, created_at)
-            SELECT community_id, id, 'recovery', 'seeded-recovery-' || id, id, 0
-            FROM users WHERE role = 'admin' AND community_id IS NOT NULL`
-      );
-    // A migrated file: a story with a PNG whose D1 row and R2 object exist, so
-    // the check can serve it publicly and, as the admin, through /v2/media/:id.
-    const { communities, users, stories, files, attachments } = tablesFor(db);
-    const [community] = await db
-      .select()
-      .from(communities)
-      .where(eq(communities.slug, seeded.slug));
-    const [adminRow] = await db
-      .select()
-      .from(users)
-      .where(eq(users.username, seeded.admin.identifier));
-    const [story] = await db
-      .insert(stories)
-      .values({
-        title: 'Migrated story with media',
-        slug: 'migrated-story-with-media',
-        communityId: community.id,
-        createdBy: adminRow.id,
-      })
-      .returning();
-    const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-    const fileId = crypto.randomUUID();
-    const key = `communities/${community.id}/${fileId}.png`;
-    await db.insert(files).values({
-      id: fileId,
-      filename: `${fileId}.png`,
-      originalName: 'migrated.png',
-      path: key,
-      storageKey: key,
-      url: `/v2/media/${fileId}`,
-      mimeType: 'image/png',
-      size: png.length,
-      byteSize: png.length,
-      uploadedBy: adminRow.id,
-      communityId: community.id,
-      culturalRestrictions: null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
-    await db.insert(attachments).values({
-      communityId: community.id,
-      fileId,
-      ownerType: 'story',
-      ownerId: story.id,
-      role: 'story_media',
-      ordinal: 0,
-      createdAt: new Date(),
-    });
-    await (
-      await mf.getR2Bucket('MEDIA')
-    ).put(key, png, {
-      httpMetadata: { contentType: 'image/png' },
-    });
+    const bucket = await mf.getR2Bucket('MEDIA');
+    await seedStandInMedia(
+      db,
+      seeded,
+      (key, bytes) =>
+        bucket.put(key, bytes, {
+          httpMetadata: { contentType: 'image/png' },
+        }),
+      { adminRecoveryCode: options.adminRecoveryCode }
+    );
     const url = await mf.ready;
     return {
       baseUrl: url.origin,

@@ -186,7 +186,7 @@ describe('persona QA CI release gate', () => {
       'vitest run tests/scripts/qa/ --maxWorkers=2'
     );
 
-    expect(job.steps).toHaveLength(5);
+    expect(job.steps).toHaveLength(6);
 
     const install = stepNamed(job.steps, 'Install dependencies');
     expect(stepValue(install, 'run')).toBe('npm ci --legacy-peer-deps');
@@ -253,6 +253,7 @@ describe('persona QA CI release gate', () => {
     expect(valueOf(uploadWith, 'name')).toBe('persona-qa-report');
     expect(valueOf(uploadWith, 'path')).toBe('qa-report.json');
     expect(valueOf(uploadWith, 'if-no-files-found')).toBe('error');
+    expect(job.text).toContain('path: qa-report-hono*.json');
   });
 
   it('documents the check name for the required status check', () => {
@@ -324,18 +325,19 @@ describe('PostgreSQL persona QA CI release gate', () => {
   });
 
   it('installs dependencies and runs the qa:personas:postgres wrapper', () => {
-    // The gate must invoke the dedicated wrapper script, which runs the eight
+    // The gate must invoke the dedicated wrapper script, which runs the ten
     // PostgreSQL wrappers serially (they reset one shared database: the two
     // persona wrappers, the revocation wrapper, the session-outage wrapper,
     // the import staged-media hold race, the media upload race, the role
-    // matrix A wrapper and the write failure-injection wrapper) and fails
+    // matrix A wrapper, the write failure-injection wrapper, the username-only
+    // users suite and the walkthrough) and fails
     // closed when the PostgreSQL target is not selected.
     const packageJson = JSON.parse(readRepo('package.json'));
     expect(packageJson.scripts['qa:personas:postgres']).toBe(
-      'QA_PERSONAS_POSTGRES=1 vitest run tests/scripts/qa-postgres/postgres-fastify.test.ts tests/scripts/qa-postgres/postgres-hono.test.ts tests/scripts/qa-postgres/postgres-revocation.test.ts tests/scripts/qa-postgres/postgres-outage.test.ts tests/scripts/qa-postgres/media-upload-race.test.ts tests/scripts/qa-postgres/postgres-import-hold.test.ts tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts tests/scripts/qa-postgres/postgres-failure-injection.test.ts tests/hono/username-only-users.test.ts --maxWorkers=1 --no-file-parallelism'
+      'QA_PERSONAS_POSTGRES=1 vitest run tests/scripts/qa-postgres/postgres-fastify.test.ts tests/scripts/qa-postgres/postgres-hono.test.ts tests/scripts/qa-postgres/postgres-revocation.test.ts tests/scripts/qa-postgres/postgres-outage.test.ts tests/scripts/qa-postgres/media-upload-race.test.ts tests/scripts/qa-postgres/postgres-import-hold.test.ts tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts tests/scripts/qa-postgres/postgres-failure-injection.test.ts tests/hono/username-only-users.test.ts tests/scripts/qa-postgres/walkthrough-postgres.test.ts --maxWorkers=1 --no-file-parallelism'
     );
 
-    expect(job.steps).toHaveLength(5);
+    expect(job.steps).toHaveLength(7);
 
     const install = stepNamed(job.steps, 'Install dependencies');
     expect(stepValue(install, 'run')).toBe('npm ci --legacy-peer-deps');
@@ -348,6 +350,33 @@ describe('PostgreSQL persona QA CI release gate', () => {
     const gateEnv = stepParent(gate, 'env');
     expect(valueOf(gateEnv, 'QA_REPORT_PATH')).toBe(
       '${{ github.workspace }}/qa-report.json'
+    );
+
+    expect(valueOf(gateEnv, 'WALKTHROUGH_OUT_DIR')).toBe(
+      '${{ github.workspace }}/walkthrough-out-postgres'
+    );
+    const transcripts = stepNamed(
+      job.steps,
+      'Upload walkthrough transcripts (PostgreSQL)'
+    );
+    // Nothing is uploaded unless the scan step passed first.
+    const scan = stepNamed(
+      job.steps,
+      'Scan walkthrough transcripts for secrets'
+    );
+    expect(stepValue(scan, 'id')).toBe('scan-transcripts');
+    expect(stepValue(scan, 'if')).toBe('always()');
+    expect(stepValue(scan, 'run')).toBe(
+      'node scripts/walkthrough/transcript-scan.mjs walkthrough-out-postgres'
+    );
+    expect(job.steps.indexOf(scan)).toBeLessThan(
+      job.steps.indexOf(transcripts)
+    );
+    expect(stepValue(transcripts, 'if')).toBe(
+      "${{ always() && steps.scan-transcripts.outcome == 'success' }}"
+    );
+    expect(valueOf(stepParent(transcripts, 'with'), 'path')).toBe(
+      'walkthrough-out-postgres/'
     );
 
     const setupNode = stepUsing(job.steps, 'actions/setup-node');
@@ -385,7 +414,10 @@ describe('PostgreSQL persona QA CI release gate', () => {
     // fails, and a missing report fails the upload instead of passing
     // silently. The parser flattens `path: |`, so the two report names are
     // pinned in the raw job text.
-    const upload = stepUsing(job.steps, 'actions/upload-artifact');
+    const upload = stepNamed(
+      job.steps,
+      'Upload persona QA report (PostgreSQL)'
+    );
     expect(stepValue(upload, 'if')).toBe('always()');
     const uploadWith = stepParent(upload, 'with');
     expect(valueOf(uploadWith, 'name')).toBe('persona-qa-report-postgres');
@@ -436,7 +468,7 @@ describe('Workers persona QA CI release gate', () => {
       'QA_PERSONAS_WORKERS=1 vitest run tests/scripts/qa-workers/workers-hono.test.ts --maxWorkers=1'
     );
 
-    expect(job.steps).toHaveLength(5);
+    expect(job.steps).toHaveLength(6);
 
     const install = stepNamed(job.steps, 'Install dependencies');
     expect(stepValue(install, 'run')).toBe('npm ci --legacy-peer-deps');
@@ -450,6 +482,17 @@ describe('Workers persona QA CI release gate', () => {
     expect(valueOf(gateEnv, 'QA_REPORT_PATH')).toBe(
       '${{ github.workspace }}/qa-report.json'
     );
+
+    const walkthrough = stepNamed(
+      job.steps,
+      'Run persona walkthrough (Workers D1)'
+    );
+    expect(stepValue(walkthrough, 'run')).toBe('npm run walkthrough:workers');
+    expect(packageJson.scripts['walkthrough:workers']).toBe(
+      'WALKTHROUGH_WORKERS=1 vitest run tests/scripts/walkthrough-workers/ --maxWorkers=1'
+    );
+    // A failed persona step must not hide the walkthrough result.
+    expect(stepValue(walkthrough, 'if')).toBe('${{ !cancelled() }}');
 
     const setupNode = stepUsing(job.steps, 'actions/setup-node');
     const setupNodeWith = stepParent(setupNode, 'with');

@@ -4,7 +4,7 @@
  * results. A secret registered with secret() is replaced in everything
  * printed or written.
  */
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Actor, type CallOptions, type Reply } from './client.js';
 import { COVERAGE_ROWS, type CoverageRow } from './coverage.js';
@@ -104,6 +104,7 @@ export class Walk {
   /** Set by a signal handler: no further request starts; the one in flight still records its result. */
   stopping = false;
   private lastAuthFailure = 0;
+  private writeFailed = false;
 
   constructor(
     readonly baseUrl: string,
@@ -112,17 +113,58 @@ export class Walk {
       onLine?: (line: string) => void;
       /** Pause before each deliberate failed auth attempt (the server throttles 10 per 15 minutes per IP). */
       authSpacingMs?: number;
+      /** Write the persona transcripts here as the run goes, so a run that times out still leaves evidence. */
+      outDir?: string;
     } = {}
   ) {
     this.runId = `wt-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
   }
 
   secret(value: string | undefined | null): void {
-    if (value && value.length >= 6) this.secrets.add(value);
+    if (!value || value.length < 6 || this.secrets.has(value)) return;
+    this.secrets.add(value);
+    // already written lines may carry it
+    for (const persona of this.personaLog.keys()) this.flush(persona);
+  }
+
+  private transcript(persona: string): string {
+    return this.redact(this.personaLog.get(persona)!.join('\n') + '\n');
+  }
+
+  private flush(persona: string): void {
+    const { outDir } = this.options;
+    if (!outDir) return;
+    const slug = persona.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    this.save(outDir, `${slug}.md`, this.transcript(persona));
+  }
+
+  /**
+   * Write one output file. A failure (disk full) must never stop the run, or
+   * the cleanup on the server would not happen: warn once, fail the run.
+   */
+  private save(outDir: string, name: string, content: string): void {
+    try {
+      mkdirSync(outDir, { recursive: true });
+      writeFileSync(join(outDir, name), content);
+    } catch (error) {
+      this.failed = true;
+      if (this.writeFailed) return;
+      this.writeFailed = true;
+      console.warn(
+        this.redact(
+          `Could not write the walkthrough output, the run will fail: ${error instanceof Error ? error.message : String(error)}`
+        )
+      );
+    }
   }
 
   redact(text: string): string {
-    let out = text;
+    // by shape too, so nothing credential-like reaches an uploaded transcript
+    // even if it was never registered
+    let out = text
+      .replace(/ts_session=[^;\s"]+/g, 'ts_session=***')
+      .replace(/\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}/g, '***')
+      .replace(/\b[a-f0-9]{64}\b/g, '***');
     for (const s of this.secrets) out = out.split(s).join('***');
     return out;
   }
@@ -135,6 +177,7 @@ export class Walk {
     const log = this.personaLog.get(persona) ?? [];
     for (const line of lines) log.push(this.redact(line));
     this.personaLog.set(persona, log);
+    this.flush(persona);
   }
 
   private console(line: string): void {
@@ -284,6 +327,84 @@ export class Walk {
     return reply!;
   }
 
+  /**
+   * A step that cannot run because the API did not give it what it needs (for
+   * example a media URL): recorded as a failure, never as a skip.
+   */
+  fail(who: Actor, say: string, reason: string, covers: string[] = []): never {
+    const label = this.nextLabel();
+    this.records.push({
+      label,
+      chapter: this.chapterNo,
+      persona: this.persona,
+      actor: `${who.name} (${who.role})`,
+      text: say,
+      outcome: 'fail',
+      error: this.redact(reason),
+      negative: false,
+      covers,
+      partial: [],
+      authFailure: false,
+      ui: [],
+      ms: 0,
+      at: new Date().toISOString(),
+    });
+    this.failed = true;
+    this.console(`${label} ${who.name} ${say} -> FAIL ${this.redact(reason)}`);
+    this.emit(
+      this.persona,
+      `### ${label} ${who.name} (${who.role}) ${say}`,
+      '',
+      `- Result: FAILED: ${this.redact(reason)}`,
+      ...(covers.length ? [`- Covers: ${covers.join(', ')}`] : []),
+      ''
+    );
+    throw new StepError(`${label}: ${reason}`);
+  }
+
+  /**
+   * Press play: request the first bytes of the first attachment. A missing
+   * attachment or URL fails the run.
+   */
+  async play(spec: {
+    who: Actor;
+    say: string;
+    attachments: unknown;
+    covers?: string[];
+  }): Promise<Reply> {
+    const { url, mimeType } =
+      (
+        spec.attachments as
+          Array<{ url?: string; mimeType?: string }> | undefined
+      )?.[0] ?? {};
+    if (!url)
+      this.fail(
+        spec.who,
+        spec.say,
+        'there is no media URL to play',
+        spec.covers
+      );
+    return this.step({
+      who: spec.who,
+      say: spec.say,
+      method: 'GET',
+      path: url,
+      headers: { range: 'bytes=0-7' },
+      expect: 206,
+      check: (r) => {
+        const type = (r.headers.get('content-type') ?? '').split(';')[0];
+        return type && type === mimeType
+          ? undefined
+          : `content type ${type || 'missing'} differs from the file record ${mimeType ?? 'missing'}`;
+      },
+      covers: spec.covers,
+      show: (r) => [
+        'status: 206 partial content (seekable)',
+        `content type: ${r.headers.get('content-type') ?? '(empty)'}`,
+      ],
+    });
+  }
+
   /** A step that is not run, with the reason a human can read. */
   skip(
     covers: string[],
@@ -366,10 +487,11 @@ export class Walk {
     outDir: string,
     meta: Record<string, unknown>
   ): Promise<{ uncovered: string[]; failures: number }> {
-    await mkdir(outDir, { recursive: true });
-    for (const [persona, lines] of this.personaLog) {
+    for (const persona of this.personaLog.keys()) {
       const slug = persona.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-      await writeFile(join(outDir, `${slug}.md`), lines.join('\n') + '\n');
+      // redacted again here: a secret may have been registered after the line
+      // that carries it was recorded
+      this.save(outDir, `${slug}.md`, this.transcript(persona));
     }
     const coverage = this.coverage();
     const uncovered = coverage.filter((c) => !c.ok).map((c) => c.row.id);
@@ -401,9 +523,10 @@ export class Walk {
       }),
       '',
     ].join('\n');
-    await writeFile(join(outDir, 'summary.md'), this.redact(summary));
-    await writeFile(
-      join(outDir, 'results.json'),
+    this.save(outDir, 'summary.md', this.redact(summary));
+    this.save(
+      outDir,
+      'results.json',
       this.redact(
         JSON.stringify(
           {

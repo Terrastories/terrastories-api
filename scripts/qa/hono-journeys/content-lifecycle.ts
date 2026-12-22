@@ -165,14 +165,24 @@ export function contentLifecycleJourney(
     auth: Pick<Step, 'headers' | 'useSavedCookie'>,
     expected: 401 | 404 = 404
   ): Step[] =>
-    MEDIA.map((media) => ({
-      name: `${who} is refused the ${media.kind} bytes`,
-      method: 'GET',
-      path: pattern,
-      expected,
-      prepare: () => pathFor(fileIds[media.kind]!),
-      ...auth,
-    }));
+    MEDIA.flatMap((media): Step[] => {
+      const whole: Step = {
+        name: `${who} is refused the ${media.kind} bytes`,
+        method: 'GET',
+        path: pattern,
+        expected,
+        prepare: () => pathFor(fileIds[media.kind]!),
+        ...auth,
+      };
+      return [
+        whole,
+        {
+          ...whole,
+          name: `${who} is refused a range of the ${media.kind}`,
+          headers: { ...auth.headers, range: 'bytes=8-19' },
+        },
+      ];
+    });
 
   const publicMedia = (fileId: string) =>
     `/v2/public/communities/${SLUG}/media/${fileId}`;
@@ -390,6 +400,59 @@ export function contentLifecycleJourney(
       as('editor')
     ),
     {
+      name: 'editor republishes the story',
+      method: 'PATCH',
+      path: '/v2/stories/:id',
+      expected: 200,
+      prepare: () => `/v2/stories/${storyId}`,
+      ...as('editor'),
+      body: { visibility: 'public' },
+      check: (body) =>
+        (body as { data?: { visibility?: unknown } }).data?.visibility ===
+        'public',
+    },
+    {
+      name: 'anonymous reads the republished story with its three media',
+      method: 'GET',
+      path: '/v2/public/communities/:slug/stories/:storyId',
+      expected: 200,
+      prepare: () => publicPaths[0]!.path(),
+      ...anonymous(),
+      check: (body) =>
+        dataId(body) === storyId && attachedFileIds(body) === attachedIds(),
+    },
+    ...readSteps(
+      'anonymous after republishing',
+      PUBLIC_MEDIA,
+      publicMedia,
+      anonymous()
+    ),
+    ...publicPaths.slice(1).map(({ label, path }) => ({
+      name: `anonymous reads the republished ${label}`,
+      method: 'GET',
+      path: `/v2/public/communities/:slug/${label}s/:id`,
+      expected: 200,
+      prepare: path,
+      ...anonymous(),
+    })),
+    ...(['viewer', 'member'] as const).flatMap((role): Step[] => [
+      {
+        name: `${role} reads the republished story`,
+        method: 'GET',
+        path: '/v2/stories/:id',
+        expected: 200,
+        prepare: () => `/v2/stories/${storyId}`,
+        ...as(role),
+        check: (body) => dataId(body) === storyId,
+      },
+      ...readSteps(
+        `${role} after republishing`,
+        '/v2/media/:id',
+        sessionMedia,
+        as(role)
+      ),
+    ]),
+    {
       name: 'editor deletes the story',
       method: 'DELETE',
       path: '/v2/stories/:id',
@@ -449,6 +512,15 @@ export function contentLifecycleJourney(
       prepare: () => `/v2/speakers/${speakerId}`,
       ...as('editor'),
     },
+    ...sessionPaths.slice(1).map(({ label, path }) => ({
+      name: `the deleted ${label} is gone`,
+      method: 'GET',
+      path: `/v2/${label}s/:id`,
+      expected: 404,
+      prepare: path,
+      ...as('editor'),
+      check: notFound,
+    })),
   ];
   return { persona: 'content_lifecycle', steps };
 }

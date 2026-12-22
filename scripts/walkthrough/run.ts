@@ -105,6 +105,7 @@ export async function runWalkthrough(
     quiet: options.quiet,
     onLine: options.onLine,
     authSpacingMs: options.authSpacingMs,
+    outDir: options.outDir,
   });
   walk.secret(cfg.adminPassword);
   walk.secret(cfg.adminIdentifier);

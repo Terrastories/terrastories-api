@@ -9,7 +9,7 @@ import { once } from 'node:events';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { serve } from '@hono/node-server';
 import { eq, getTableColumns } from 'drizzle-orm';
 import bcrypt from 'bcrypt';
@@ -129,8 +129,86 @@ export async function seedStandIn(
   return { slug, admin, superAdmin };
 }
 
+/**
+ * A migrated file in the stand-in community: one public story with a PNG,
+ * written as a database row plus a stored object, so the read-only check can
+ * play it publicly and, as the admin, through /v2/media/:id. With
+ * `adminRecoveryCode` the admin also gets an active recovery code, so the
+ * recovery-code gate (SPEC-V2 §7) lets a --login-real-admin run through.
+ */
+export async function seedStandInMedia(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  db: any,
+  seeded: { slug: string; admin: { identifier: string } },
+  put: (key: string, bytes: Uint8Array) => Promise<unknown>,
+  options: { adminRecoveryCode?: boolean } = {}
+): Promise<void> {
+  const { communities, users, stories, files, attachments, loginCodes } =
+    tablesFor(db);
+  const [community] = await db
+    .select()
+    .from(communities)
+    .where(eq(communities.slug, seeded.slug));
+  const [admin] = await db
+    .select()
+    .from(users)
+    .where(eq(users.username, seeded.admin.identifier));
+  if (options.adminRecoveryCode)
+    await db.insert(loginCodes).values({
+      communityId: community.id,
+      userId: admin.id,
+      purpose: 'recovery',
+      codeHash: `seeded-recovery-${admin.id}`,
+      createdBy: admin.id,
+      createdAt: 0,
+    });
+  const [story] = await db
+    .insert(stories)
+    .values({
+      title: 'Migrated story with media',
+      slug: 'migrated-story-with-media',
+      communityId: community.id,
+      createdBy: admin.id,
+    })
+    .returning();
+  const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const fileId = randomUUID();
+  const key = `communities/${community.id}/${fileId}.png`;
+  await db.insert(files).values({
+    id: fileId,
+    filename: `${fileId}.png`,
+    originalName: 'migrated.png',
+    path: key,
+    storageKey: key,
+    url: `/v2/media/${fileId}`,
+    mimeType: 'image/png',
+    size: png.length,
+    byteSize: png.length,
+    uploadedBy: admin.id,
+    communityId: community.id,
+    culturalRestrictions: null,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  await db.insert(attachments).values({
+    communityId: community.id,
+    fileId,
+    ownerType: 'story',
+    ownerId: story.id,
+    role: 'story_media',
+    ordinal: 0,
+    createdAt: new Date(),
+  });
+  await put(key, png);
+}
+
 export async function startLocalApp(
-  options: { fresh?: boolean; withSuperAdmin?: boolean } = {}
+  options: {
+    fresh?: boolean;
+    withSuperAdmin?: boolean;
+    /** See seedStandInMedia: let a --login-real-admin run past the gate. */
+    adminRecoveryCode?: boolean;
+  } = {}
 ): Promise<LocalApp> {
   const qa = await openPersonaQaDatabase();
   const db = await qa.openFresh();
@@ -140,6 +218,13 @@ export async function startLocalApp(
   const storageDir = mkdtempSync(join(tmpdir(), 'tsapi-walk-store-'));
   const erasureDir = mkdtempSync(join(tmpdir(), 'tsapi-walk-erasure-'));
   const storage = await createLocalStorage(storageDir);
+  if (!options.fresh)
+    await seedStandInMedia(
+      db,
+      { slug, admin },
+      (key, bytes) => storage.put!(key, bytes),
+      { adminRecoveryCode: options.adminRecoveryCode }
+    );
   const erasureStore = await createNodeErasureRecordStore(erasureDir);
   const bootstrapSecret = randomBytes(24).toString('hex');
   const app = createHonoApp({

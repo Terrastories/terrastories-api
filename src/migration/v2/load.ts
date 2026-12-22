@@ -35,6 +35,7 @@ import { fsyncPath } from '../rails/fsync.js';
 import { sha256OfFile, MEDIA_DIRECTORY } from './media.js';
 import { V2_DATABASE_FILENAME, type TransformManifest } from './transform.js';
 
+import { validStorageKey } from '../../services/hono-foundation.service.js';
 import { loadPostgres } from './load-postgres.js';
 import { parseWorkersPlan, type WorkersPlan } from '../../config/v2-runtime.js';
 
@@ -175,6 +176,11 @@ export async function verifyTransformOutput(
     ).map((row) => {
       if (!row.storage_key || !row.checksum || row.byte_size === null) {
         throw new Error('A files row has no storage key, checksum or size');
+      }
+      // The key is joined to the storage root: no traversal, and only keys
+      // the server will serve.
+      if (!validStorageKey(row.storage_key)) {
+        throw new Error('A files row has an invalid storage key');
       }
       return {
         fileId: row.id,
@@ -1387,12 +1393,14 @@ async function loadR2(
 export async function loadTransformOutput(
   options: LoadOptions
 ): Promise<LoadReport> {
-  const { objects } = await verifyTransformOutput(options.transformDir);
+  const { manifest, objects } = await verifyTransformOutput(
+    options.transformDir
+  );
   switch (options.target) {
     case 'node-sqlite':
       return loadNodeSqlite(options, objects);
     case 'postgres':
-      return loadPostgres(options, objects);
+      return loadPostgres(options, objects, manifest);
     case 'd1':
       return loadD1(options, objects);
     case 'r2':

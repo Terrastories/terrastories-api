@@ -2,13 +2,17 @@
  * Stage-3 PostgreSQL target (SPEC-V2 10.4). The verified v2.sqlite is copied
  * into a freshly migrated, empty PostgreSQL database in one transaction, and
  * its media into the local storage root. The connection string comes only from
- * DATABASE_URL. Errors and reports never carry it, or row values.
+ * DATABASE_URL, with the server's DATABASE_SSL policy. Errors and reports never
+ * carry it, or row values. Rows are streamed, so memory does not grow with the
+ * size of a table.
  */
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import { Client, DatabaseError } from 'pg';
+import { readMigrationFiles } from 'drizzle-orm/migrator';
+import { Client, DatabaseError, type ClientConfig } from 'pg';
+import { postgresSessionSettings, resolvePostgresSsl } from '../../db/index.js';
 import { canonicalJsonStringify } from '../../shared/utils/canonical-json.js';
 import {
   copyMedia,
@@ -17,12 +21,16 @@ import {
   type LoadReport,
   type MediaObject,
 } from './load.js';
-import { V2_DATABASE_FILENAME } from './transform.js';
+import { V2_DATABASE_FILENAME, type TransformManifest } from './transform.js';
 
-const JOURNAL = new URL(
-  '../../db/migrations/postgres/meta/_journal.json',
-  import.meta.url
+const MIGRATIONS = fileURLToPath(
+  new URL('../../db/migrations/postgres', import.meta.url)
 );
+const SOURCE_MIGRATIONS = fileURLToPath(
+  new URL('../../db/migrations', import.meta.url)
+);
+/** Target rows fetched per round trip while verifying. */
+const FETCH_ROWS = 500;
 /** Bound parameters per INSERT (the protocol allows 65535). */
 const MAX_PARAMETERS = 10_000;
 
@@ -34,52 +42,89 @@ const quote = (name: string): string => '"' + name.replace(/"/g, '""') + '"';
 interface SourceTable {
   name: string;
   columns: string[];
-  rows: Array<Record<string, unknown>>;
+  count: number;
+  /** Streams the rows; nothing is retained. */
+  rows: () => IterableIterator<Record<string, unknown>>;
 }
 
 interface Source {
   tables: SourceTable[];
+  /** Hashes of the migrations that built v2.sqlite. */
+  migrations: string[];
   sequences: Map<string, bigint>;
+  close: () => void;
 }
 
-function readSource(dir: string): Source {
+/** v2.sqlite must be this release's schema and hold what the manifest counted. */
+function assertSource(source: Source, manifest: TransformManifest): void {
+  const expected = readMigrationFiles({
+    migrationsFolder: SOURCE_MIGRATIONS,
+  }).map((migration) => migration.hash);
+  if (source.migrations.join() !== expected.join()) {
+    throw new LoadError(
+      'The transform output was not built by this release; run the transform again'
+    );
+  }
+  const counts = new Map(source.tables.map((t) => [t.name, t.count]));
+  for (const [table, count] of Object.entries(manifest.canonicalCounts)) {
+    if ((counts.get(table) ?? 0) !== count) {
+      throw new LoadError(
+        'Row count of v2.sqlite does not match the manifest for table ' + table
+      );
+    }
+  }
+}
+
+function openSource(dir: string): Source {
   const database = new Database(join(dir, V2_DATABASE_FILENAME), {
     readonly: true,
     fileMustExist: true,
   });
   database.defaultSafeIntegers(true);
-  try {
-    const names = (
-      database
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%drizzle%' AND name NOT LIKE 'd1_%' ORDER BY name"
-        )
-        .all() as Array<{ name: string }>
-    ).map((row) => row.name);
-    const tables = names.map((name) => ({
-      name,
-      columns: (
-        database
-          .prepare('PRAGMA table_info(' + quote(name) + ')')
-          .all() as Array<{ name: string }>
-      ).map((column) => column.name),
-      rows: database
-        .prepare('SELECT * FROM ' + quote(name) + ' ORDER BY rowid')
-        .all() as Array<Record<string, unknown>>,
-    }));
-    const sequences = new Map(
-      (
-        database
-          .prepare('SELECT name, seq FROM sqlite_sequence')
-          .all() as Array<{ name: string; seq: bigint | number }>
+  const names = (
+    database
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%drizzle%' AND name NOT LIKE 'd1_%' ORDER BY name"
       )
-        // A sequence raised with a bound JavaScript number is stored as REAL.
-        .map((row) => [row.name, BigInt(row.seq)])
-    );
-    return { tables, sequences };
-  } finally {
-    database.close();
-  }
+      .all() as Array<{ name: string }>
+  ).map((row) => row.name);
+  const tables = names.map((name) => ({
+    name,
+    columns: (
+      database
+        .prepare('PRAGMA table_info(' + quote(name) + ')')
+        .all() as Array<{
+        name: string;
+      }>
+    ).map((column) => column.name),
+    count: Number(
+      (
+        database.prepare('SELECT count(*) AS n FROM ' + quote(name)).get() as {
+          n: bigint;
+        }
+      ).n
+    ),
+    rows: () =>
+      database
+        .prepare('SELECT * FROM ' + quote(name))
+        .iterate() as IterableIterator<Record<string, unknown>>,
+  }));
+  const sequences = new Map(
+    (
+      database.prepare('SELECT name, seq FROM sqlite_sequence').all() as Array<{
+        name: string;
+        seq: bigint | number;
+      }>
+    )
+      // A sequence raised with a bound JavaScript number is stored as REAL.
+      .map((row) => [row.name, BigInt(row.seq)])
+  );
+  const migrations = (
+    database
+      .prepare('SELECT hash FROM __drizzle_migrations ORDER BY created_at')
+      .all() as Array<{ hash: string }>
+  ).map((row) => row.hash);
+  return { tables, migrations, sequences, close: () => database.close() };
 }
 
 /** information_schema data_type of every column, by table. */
@@ -95,6 +140,13 @@ async function readTargetSchema(client: Client): Promise<TargetSchema> {
        FROM information_schema.columns c
        JOIN information_schema.tables t USING (table_schema, table_name)
       WHERE c.table_schema = current_schema() AND t.table_type = 'BASE TABLE'
+        -- Tables an extension owns (PostGIS spatial_ref_sys, for one) are not
+        -- application data: not required empty, locked or written.
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_depend d
+           WHERE d.classid = 'pg_class'::regclass AND d.deptype = 'e'
+             AND d.objid = format('%I.%I', c.table_schema, c.table_name)::regclass
+        )
       ORDER BY c.table_name, c.ordinal_position`
   );
   const schema: TargetSchema = new Map();
@@ -111,29 +163,34 @@ async function assertMigrated(
   schema: TargetSchema,
   source: Source
 ): Promise<void> {
-  const journal = JSON.parse(await readFile(JOURNAL, 'utf8')) as {
-    entries: unknown[];
-  };
+  const expected = readMigrationFiles({ migrationsFolder: MIGRATIONS }).map(
+    (migration) => migration.hash
+  );
   const exists = await client.query<{ found: boolean }>(
     "SELECT to_regclass('drizzle.__drizzle_migrations') IS NOT NULL AS found"
   );
-  let applied = 0;
+  let applied: string[] = [];
   if (exists.rows[0]?.found) {
-    const count = await client.query<{ n: string }>(
-      'SELECT count(*) AS n FROM drizzle.__drizzle_migrations'
+    const result = await client.query<{ hash: string }>(
+      'SELECT hash FROM drizzle.__drizzle_migrations ORDER BY created_at'
     );
-    applied = Number(count.rows[0]?.n);
+    applied = result.rows.map((row) => row.hash);
   }
-  if (applied !== journal.entries.length) {
+  if (applied.join() !== expected.join()) {
     throw new LoadError(
       'The target PostgreSQL database is not migrated to this release; run the migrations on an empty database first'
     );
   }
   for (const table of source.tables) {
     const columns = schema.get(table.name);
-    if (!columns || table.columns.some((column) => !columns.has(column))) {
+    // Both directions: a column only one side has would be lost or defaulted.
+    if (
+      !columns ||
+      columns.size !== table.columns.length ||
+      table.columns.some((column) => !columns.has(column))
+    ) {
       throw new LoadError(
-        'The target lacks a table or column of the transform output: ' +
+        'The target and the transform output disagree on the columns of table ' +
           table.name
       );
     }
@@ -190,6 +247,15 @@ async function orderTables(
  * value, and (through targetExpression) reads back.
  */
 function convert(value: unknown, type: string, where: string): string | null {
+  // Neither text nor jsonb can hold these; SQLite and D1 can.
+  const storable = (text: string): void => {
+    if (/\0|\p{Surrogate}/u.test(text)) {
+      throw new LoadError(
+        'PostgreSQL cannot store a NUL or unpaired surrogate character in ' +
+          where
+      );
+    }
+  };
   if (value === null || value === undefined) return null;
   const invalid = (): never => {
     throw new LoadError('A value cannot be converted for ' + where);
@@ -206,8 +272,13 @@ function convert(value: unknown, type: string, where: string): string | null {
     case 'jsonb':
     case 'json':
       try {
-        JSON.parse(value as string);
-      } catch {
+        JSON.parse(value as string, (key, item: unknown) => {
+          storable(key);
+          if (typeof item === 'string') storable(item);
+          return item;
+        });
+      } catch (error) {
+        if (error instanceof LoadError) throw error;
         return invalid();
       }
       return value as string;
@@ -222,6 +293,7 @@ function convert(value: unknown, type: string, where: string): string | null {
       if (typeof value !== 'string' && typeof value !== 'bigint') {
         return invalid();
       }
+      if (typeof value === 'string') storable(value);
       return String(value);
   }
 }
@@ -246,13 +318,23 @@ function canonical(value: string | null, type: string): string | null {
   return value;
 }
 
-/** Order-independent checksum of a table's canonical rows. */
-function checksum(rows: Array<Array<string | null>>): string {
-  const hash = createHash('sha256');
-  for (const line of rows.map((row) => JSON.stringify(row)).sort()) {
-    hash.update(line + '\n', 'utf8');
-  }
-  return hash.digest('hex');
+/**
+ * Order-independent digest of a table's canonical rows: the row hashes summed
+ * modulo 2^256, so no row is retained.
+ */
+function addRow(sum: bigint, row: Array<string | null>): bigint {
+  const digest = createHash('sha256').update(JSON.stringify(row)).digest('hex');
+  return BigInt.asUintN(256, sum + BigInt('0x' + digest));
+}
+
+function typedColumns(
+  table: SourceTable,
+  types: Map<string, string>
+): Array<{ name: string; type: string }> {
+  return table.columns.map((name) => ({
+    name,
+    type: types.get(name) as string,
+  }));
 }
 
 async function loadTable(
@@ -260,16 +342,7 @@ async function loadTable(
   table: SourceTable,
   types: Map<string, string>
 ): Promise<void> {
-  if (table.rows.length === 0) return;
-  const columns = table.columns.map((name) => ({
-    name,
-    type: types.get(name) as string,
-  }));
-  const values = table.rows.map((row) =>
-    columns.map(({ name, type }) =>
-      convert(row[name], type, table.name + '.' + name)
-    )
-  );
+  const columns = typedColumns(table, types);
   const size = Math.max(1, Math.floor(MAX_PARAMETERS / columns.length));
   const insert =
     'INSERT INTO ' +
@@ -277,14 +350,31 @@ async function loadTable(
     ' (' +
     columns.map((column) => quote(column.name)).join(', ') +
     ') VALUES ';
-  for (let start = 0; start < values.length; start += size) {
-    const chunk = values.slice(start, start + size);
+  let chunk: Array<Array<string | null>> = [];
+  const flush = async (): Promise<void> => {
+    if (chunk.length === 0) return;
     let parameter = 0;
     const tuples = chunk.map(
       () => '(' + columns.map(() => '$' + ++parameter).join(', ') + ')'
     );
-    await client.query(insert + tuples.join(', '), chunk.flat());
+    try {
+      await client.query(insert + tuples.join(', '), chunk.flat());
+    } catch (error) {
+      // Type-input errors name no table.
+      if (error instanceof DatabaseError) error.table ??= table.name;
+      throw error;
+    }
+    chunk = [];
+  };
+  for (const row of table.rows()) {
+    chunk.push(
+      columns.map(({ name, type }) =>
+        convert(row[name], type, table.name + '.' + name)
+      )
+    );
+    if (chunk.length >= size) await flush();
   }
+  await flush();
 }
 
 async function verifyTable(
@@ -292,34 +382,47 @@ async function verifyTable(
   table: SourceTable,
   types: Map<string, string>
 ): Promise<void> {
-  const columns = table.columns.map((name) => ({
-    name,
-    type: types.get(name) as string,
-  }));
-  const loaded = await client.query<Array<string | null>>({
-    text:
-      'SELECT ' +
+  const columns = typedColumns(table, types);
+  let expected = 0n;
+  for (const row of table.rows()) {
+    expected = addRow(
+      expected,
+      columns.map(({ name, type }) =>
+        canonical(convert(row[name], type, table.name + '.' + name), type)
+      )
+    );
+  }
+  await client.query(
+    'DECLARE verify_rows NO SCROLL CURSOR FOR SELECT ' +
       columns.map((c) => targetExpression(c.name, c.type)).join(', ') +
       ' FROM ' +
-      quote(table.name),
-    rowMode: 'array',
-  });
-  if (loaded.rows.length !== table.rows.length) {
+      quote(table.name)
+  );
+  let actual = 0n;
+  let count = 0;
+  for (;;) {
+    const batch = await client.query<Array<string | null>>({
+      text: 'FETCH ' + String(FETCH_ROWS) + ' FROM verify_rows',
+      rowMode: 'array',
+    });
+    if (batch.rows.length === 0) break;
+    count += batch.rows.length;
+    for (const row of batch.rows) {
+      actual = addRow(
+        actual,
+        row.map((value, index) => {
+          const type = columns[index]?.type as string;
+          // Timestamps already come back as epoch milliseconds.
+          return type.startsWith('timestamp') ? value : canonical(value, type);
+        })
+      );
+    }
+  }
+  await client.query('CLOSE verify_rows');
+  if (count !== table.count) {
     throw new LoadError('Row count mismatch in table ' + table.name);
   }
-  const expected = table.rows.map((row) =>
-    columns.map(({ name, type }) =>
-      canonical(convert(row[name], type, table.name + '.' + name), type)
-    )
-  );
-  const actual = loaded.rows.map((row) =>
-    row.map((value, index) => {
-      const type = columns[index]?.type as string;
-      // Timestamps already come back as epoch milliseconds.
-      return type.startsWith('timestamp') ? value : canonical(value, type);
-    })
-  );
-  if (checksum(actual) !== checksum(expected)) {
+  if (actual !== expected) {
     throw new LoadError('Checksum mismatch in table ' + table.name);
   }
 }
@@ -337,20 +440,25 @@ async function raiseSequences(
   const serial = await client.query<{
     table_name: string;
     column_name: string;
-    sequence: string;
+    sequence: string | null;
   }>(
     `SELECT table_name, column_name,
-            pg_get_serial_sequence(quote_ident(table_name), column_name) AS sequence
+            pg_get_serial_sequence(format('%I.%I', table_schema, table_name), column_name) AS sequence
        FROM information_schema.columns
-      WHERE table_schema = current_schema() AND column_default LIKE 'nextval(%'`
+      WHERE table_schema = current_schema()
+        AND (column_default LIKE 'nextval(%' OR is_identity = 'YES')`
   );
-  const covered = new Set(serial.rows.map((row) => row.table_name));
+  const owned = serial.rows.filter((row) => schema.has(row.table_name));
+  const covered = new Set(owned.map((row) => row.table_name));
   for (const name of source.sequences.keys()) {
     if (schema.has(name) && !covered.has(name)) {
       throw new LoadError('No PostgreSQL sequence for table ' + name);
     }
   }
-  for (const { table_name, column_name, sequence } of serial.rows) {
+  for (const { table_name, column_name, sequence } of owned) {
+    if (!sequence) {
+      throw new LoadError('No owned sequence for table ' + table_name);
+    }
     const top = await client.query<{ top: string | null }>(
       'SELECT max(' + quote(column_name) + ') AS top FROM ' + quote(table_name)
     );
@@ -363,8 +471,12 @@ async function raiseSequences(
   }
 }
 
-/** PostgreSQL messages can quote row values: keep only codes and names. */
+/**
+ * Only our own messages, SQLSTATE and error codes, and schema names reach the
+ * operator: library messages can quote row values or parts of the URL.
+ */
 function safeError(error: unknown): Error {
+  if (error instanceof LoadError) return error;
   if (error instanceof DatabaseError) {
     return new Error(
       'PostgreSQL load failed (SQLSTATE ' +
@@ -374,84 +486,203 @@ function safeError(error: unknown): Error {
         '); nothing was committed'
     );
   }
-  const code = (error as NodeJS.ErrnoException).code;
-  if (error instanceof LoadError || !code) return error as Error;
-  return new Error('PostgreSQL load failed (' + code + ')');
+  const { code, message } = error as NodeJS.ErrnoException;
+  const reason =
+    code && /^[A-Z][A-Z0-9_]*$/.test(code)
+      ? code
+      : message === 'The server does not support SSL connections'
+        ? message
+        : 'connection, protocol or configuration error';
+  return new Error('PostgreSQL load failed (' + reason + ')');
 }
 
-export async function loadPostgres(
-  options: LoadOptions,
-  objects: MediaObject[]
-): Promise<LoadReport> {
-  const url = (options.env ?? process.env).DATABASE_URL;
+/**
+ * The server's PostgreSQL TLS policy: DATABASE_SSL, and when unset "require"
+ * in production (the default NODE_ENV), "disable" otherwise. TLS settings in
+ * the URL would silently win over it in node-postgres, so a different sslmode
+ * and every other TLS parameter are refused.
+ */
+export function postgresConnection(
+  env: Record<string, string | undefined>
+): Pick<ClientConfig, 'connectionString' | 'ssl'> {
+  const url = env.DATABASE_URL;
   if (!url || !/^postgres(ql)?:\/\//.test(url)) {
     throw new Error(
       'DATABASE_URL must be set to a postgresql:// URL for the postgres target'
     );
   }
+  const raw = env.DATABASE_SSL?.trim().toLowerCase() || undefined;
+  if (
+    raw !== undefined &&
+    raw !== 'disable' &&
+    raw !== 'require' &&
+    raw !== 'verify-full'
+  ) {
+    throw new Error('DATABASE_SSL must be disable, require or verify-full');
+  }
+  const mode = resolvePostgresSsl({
+    ssl: (env.NODE_ENV ?? 'production') === 'production',
+    sslMode: raw,
+  });
+  const query = url.indexOf('?');
+  const parameters = new URLSearchParams(query < 0 ? '' : url.slice(query + 1));
+  for (const name of parameters.keys()) {
+    if (name !== 'sslmode' && /^(ssl|uselibpqcompat)/i.test(name)) {
+      throw new Error(
+        'Remove TLS parameters from DATABASE_URL; DATABASE_SSL sets the policy'
+      );
+    }
+  }
+  const effective = mode === false ? 'disable' : mode;
+  if (parameters.getAll('sslmode').some((value) => value !== effective)) {
+    throw new Error(
+      'sslmode in DATABASE_URL conflicts with DATABASE_SSL (' + effective + ')'
+    );
+  }
+  parameters.delete('sslmode');
+  const rest = parameters.toString();
+  return {
+    connectionString:
+      query < 0 ? url : url.slice(0, query) + (rest ? '?' + rest : ''),
+    // "require" encrypts without verifying the certificate, as the server does.
+    ssl:
+      mode === false
+        ? false
+        : mode === 'require'
+          ? { rejectUnauthorized: false }
+          : true,
+  };
+}
+
+/** Storage failures are not database failures: say which one it was. */
+async function mediaStep<T>(step: () => Promise<T>): Promise<T> {
+  try {
+    return await step();
+  } catch (error) {
+    const { code, message } = error as NodeJS.ErrnoException;
+    // Without a code the message is one of the copy helpers' own.
+    throw new LoadError(
+      code
+        ? 'Media copy to the storage root failed (' +
+            code +
+            '); nothing was committed'
+        : message
+    );
+  }
+}
+
+/** One connection, pinned to UTC; closing it rolls back anything uncommitted. */
+async function withClient<T>(
+  connection: ClientConfig,
+  use: (client: Client) => Promise<T>
+): Promise<T> {
+  let client: Client | undefined;
+  try {
+    client = new Client(connection);
+    // A dropped connection surfaces through the pending query.
+    client.on('error', () => undefined);
+    await client.connect();
+    await client.query("SELECT set_config('TimeZone', $1, false)", [
+      postgresSessionSettings.TimeZone,
+    ]);
+    return await use(client);
+  } catch (error) {
+    throw safeError(error);
+  } finally {
+    await client?.end().catch(() => undefined);
+  }
+}
+
+/** The target must be migrated by this release and hold no application row. */
+async function checkTarget(
+  client: Client,
+  source: Source
+): Promise<TargetSchema> {
+  // Foreign keys are enforced by triggers, which a replica role skips.
+  const role = await client.query<{ role: string }>(
+    "SELECT current_setting('session_replication_role') AS role"
+  );
+  if (role.rows[0]?.role !== 'origin') {
+    throw new LoadError(
+      'session_replication_role must be origin so foreign keys are enforced'
+    );
+  }
+  const schema = await readTargetSchema(client);
+  await assertMigrated(client, schema, source);
+  await assertEmpty(client, schema);
+  return schema;
+}
+
+/** Refuse an unconvertible value before any media is copied. */
+function assertConvertible(source: Source, schema: TargetSchema): void {
+  for (const table of source.tables) {
+    const columns = typedColumns(table, schema.get(table.name)!);
+    for (const row of table.rows()) {
+      for (const { name, type } of columns) {
+        convert(row[name], type, table.name + '.' + name);
+      }
+    }
+  }
+}
+
+export async function loadPostgres(
+  options: LoadOptions,
+  objects: MediaObject[],
+  manifest: TransformManifest
+): Promise<LoadReport> {
+  const connection = postgresConnection(options.env ?? process.env);
   if (!options.storageRoot) {
     throw new Error('--storage-root is required for postgres');
   }
   const dir = resolve(options.transformDir);
   const storageRoot = resolve(options.storageRoot);
-  const source = readSource(dir);
-  const loaded = source.tables.filter((table) => table.rows.length > 0);
-  const report: LoadReport = {
-    target: 'postgres',
-    dryRun: options.dryRun === true,
-    objects: objects.length,
-    bytes: objects.reduce((sum, o) => sum + o.byteSize, 0),
-    tables: loaded.length,
-    rows: loaded.reduce((sum, table) => sum + table.rows.length, 0),
-  };
-
-  let client: Client | undefined;
+  const source = openSource(dir);
   try {
-    client = new Client({ connectionString: url });
-    // A dropped connection surfaces through the pending query.
-    client.on('error', () => undefined);
-    await client.connect();
-    await client.query('BEGIN');
-    // Foreign keys are enforced by triggers, which a replica role skips.
-    const role = await client.query<{ role: string }>(
-      "SELECT current_setting('session_replication_role') AS role"
-    );
-    if (role.rows[0]?.role !== 'origin') {
-      throw new LoadError(
-        'session_replication_role must be origin so foreign keys are enforced'
-      );
-    }
-    const schema = await readTargetSchema(client);
-    await assertMigrated(client, schema, source);
-    if (!options.dryRun) {
-      // Block writers until commit, so "empty" stays true.
-      await client.query(
-        'LOCK TABLE ' +
-          [...schema.keys()].map(quote).join(', ') +
-          ' IN EXCLUSIVE MODE NOWAIT'
-      );
-    }
-    await assertEmpty(client, schema);
-    const present = await presentObjects(storageRoot, objects);
+    assertSource(source, manifest);
+    const loaded = source.tables.filter((table) => table.count > 0);
+    const report: LoadReport = {
+      target: 'postgres',
+      dryRun: options.dryRun === true,
+      objects: objects.length,
+      bytes: objects.reduce((sum, o) => sum + o.byteSize, 0),
+      tables: loaded.length,
+      rows: loaded.reduce((sum, table) => sum + table.count, 0),
+    };
+
+    await withClient(connection, async (client) => {
+      assertConvertible(source, await checkTarget(client, source));
+    });
+    const present = await mediaStep(() => presentObjects(storageRoot, objects));
     report.alreadyPresent = present.size;
     if (options.dryRun) return report;
 
     // Objects first, commit last: no committed row references a missing one.
-    await copyMedia(dir, storageRoot, objects, present);
-    const ordered = await orderTables(client, source.tables);
-    for (const table of ordered) {
-      await loadTable(client, table, schema.get(table.name)!);
-    }
-    for (const table of ordered) {
-      await verifyTable(client, table, schema.get(table.name)!);
-    }
-    await raiseSequences(client, schema, source);
-    await client.query('COMMIT');
+    // No connection is open meanwhile: a long copy inside a transaction would
+    // hit idle_in_transaction_session_timeout.
+    await mediaStep(() => copyMedia(dir, storageRoot, objects, present));
+
+    await withClient(connection, async (client) => {
+      await client.query('BEGIN');
+      const tables = [...(await readTargetSchema(client)).keys()];
+      // Block writers until commit, so "empty" stays true.
+      await client.query(
+        'LOCK TABLE ' +
+          tables.map(quote).join(', ') +
+          ' IN EXCLUSIVE MODE NOWAIT'
+      );
+      const schema = await checkTarget(client, source);
+      const ordered = await orderTables(client, loaded);
+      for (const table of ordered) {
+        await loadTable(client, table, schema.get(table.name)!);
+      }
+      for (const table of ordered) {
+        await verifyTable(client, table, schema.get(table.name)!);
+      }
+      await raiseSequences(client, schema, source);
+      await client.query('COMMIT');
+    });
     return report;
-  } catch (error) {
-    throw safeError(error);
   } finally {
-    // Closing the connection rolls back anything uncommitted.
-    await client?.end().catch(() => undefined);
+    source.close();
   }
 }

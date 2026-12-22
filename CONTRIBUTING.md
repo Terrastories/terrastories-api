@@ -54,6 +54,7 @@ Use the repository `spec-guard` skill when scope or architecture could drift.
 - Run Vitest in terminating mode for autonomous/CI work.
 - Do not weaken tests to make a build green.
 - Shared database behavior needs evidence on D1/SQLite-compatible and PostgreSQL paths.
+- A `QA_POSTGRES_URL`-gated suite under `tests/{hono,repositories,services,db}` runs in CI through `npm run test:postgres:suites`. Its PostgreSQL `describe` title must end with `PostgreSQL)`, or the step fails.
 - PostGIS is not part of the V2 product contract.
 - Auth, files, migrations, exports, and community boundaries require negative/adversarial tests.
 

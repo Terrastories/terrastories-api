@@ -154,7 +154,7 @@ describeWithPostgres('Explore adapter on Rails -> V2 migrated output', () => {
       expect.objectContaining({
         name: 'Maria da Silva',
         speakerCommunity: 'Comunidade Vizinha',
-        birthdate: expect.stringContaining('1950-06-15'),
+        birthdate: '1950-06-15',
         photoUrl: urlFor(104),
         birthplace: { name: 'Aldeia Rio Verde' },
       }),

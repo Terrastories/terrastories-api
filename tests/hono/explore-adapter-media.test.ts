@@ -526,6 +526,7 @@ function suite(backend: 'sqlite' | 'postgresql') {
       const placeId = await insert(tables.places, {
         name: `Order ${value}`,
         typeOfPlace: value,
+        region: value.trim() === '' ? value : undefined,
         communityId,
         latitude: 1,
         longitude: 2,
@@ -545,7 +546,7 @@ function suite(backend: 'sqlite' | 'postgresql') {
         createdBy: user.id,
         privacyLevel: 'public',
         isRestricted: false,
-        language: 'en',
+        language: value.trim() === '' ? value : 'en',
       });
       await db
         .insert(tables.storyPlaces)
@@ -561,6 +562,10 @@ function suite(backend: 'sqlite' | 'postgresql') {
         .filter((option) => option.category === category)
         .map((option) => option.value);
     expect(values('topic')).toEqual(['Zebra', 'apple', 'water', 'Árvore']);
+    for (const category of ['region', 'language'])
+      expect(values(category).filter((value) => value.trim() === '')).toEqual(
+        []
+      );
     expect(values('type_of_place')).toEqual([
       'Zebra',
       'apple',
@@ -573,6 +578,109 @@ function suite(backend: 'sqlite' | 'postgresql') {
       'apple',
       'Árvore',
     ]);
+  });
+
+  it('accepts every sort and pages it stably, as the Explore client asks', async () => {
+    const tables = tablesFor(db);
+    const insert = async (table: unknown, values: Record<string, unknown>) => {
+      const [row] = await db
+        .insert(table as never)
+        .values(values as never)
+        .returning();
+      return (row as { id: number }).id;
+    };
+    const communityId = ids.community!;
+    const placeId = await insert(tables.places, {
+      name: 'Sort Bend',
+      region: 'Upper River',
+      communityId,
+      latitude: 1,
+      longitude: 2,
+    });
+    const speakerId = await insert(tables.speakers, {
+      name: 'Sort Speaker',
+      communityId,
+    });
+    const [user] = await db.select().from(tables.users).limit(1);
+    const day = (n: number) => new Date(Date.UTC(2020, 0, n));
+    const story = async (title: string, created: number, updated: number) => {
+      const storyId = await insert(tables.stories, {
+        title,
+        slug: `sort-${title}-${created}-${updated}-${Math.random()}`,
+        communityId,
+        createdBy: user.id,
+        privacyLevel: 'public',
+        isRestricted: false,
+        language: 'en',
+        createdAt: day(created),
+        updatedAt: day(updated),
+      });
+      await db
+        .insert(tables.storyPlaces)
+        .values({ communityId, storyId, placeId });
+      await db
+        .insert(tables.storySpeakers)
+        .values({ communityId, storyId, speakerId });
+      return storyId;
+    };
+    // b and c tie on every key, so only the id orders them.
+    const a = await story('beta', 1, 2);
+    const b = await story('alpha', 2, 3);
+    const c = await story('alpha', 2, 3);
+    const d = await story('Gamma', 3, 1);
+
+    /** Follow meta.nextPageMeta one story at a time, like the client. */
+    const walk = async (sort: Record<string, string>) => {
+      const seen: number[] = [];
+      let params: Record<string, unknown> = {
+        ...sort,
+        places: [placeId],
+        limit: 1,
+      };
+      for (let page = 0; page < 6; page++) {
+        const query = new URLSearchParams();
+        for (const [key, value] of Object.entries(params)) {
+          if (Array.isArray(value))
+            for (const item of value) query.append(`${key}[]`, String(item));
+          else if (value !== null) query.set(key, String(value));
+        }
+        const { status, json } = await get(
+          `/explore/communities/alpha/stories?${query}`
+        );
+        expect(status, String(query)).toBe(200);
+        seen.push(...json.data.stories.map((row: { id: number }) => row.id));
+        if (!json.meta.hasNextPage) return seen;
+        params = json.meta.nextPageMeta;
+      }
+      return seen;
+    };
+    const sort = (sort_by: string, sort_dir: string) =>
+      walk({ sort_by, sort_dir });
+    expect(await walk({})).toEqual([d, c, b, a]);
+    expect(await sort('created_at', 'desc')).toEqual([d, c, b, a]);
+    expect(await sort('created_at', 'asc')).toEqual([a, b, c, d]);
+    expect(await sort('title', 'asc')).toEqual([d, b, c, a]);
+    expect(await sort('title', 'desc')).toEqual([a, c, b, d]);
+    expect(await sort('updated_at', 'desc')).toEqual([c, b, a, d]);
+    expect(await sort('updated_at', 'asc')).toEqual([d, a, b, c]);
+  });
+
+  it('accepts every filter category and option the detail offers', async () => {
+    const { data } = (await get('/explore/communities/alpha')).json;
+    const offered = data.filters as { category: string; value: unknown }[];
+    expect([...new Set(offered.map((o) => o.category))].sort()).toEqual(
+      [...(data.categories as string[])].sort()
+    );
+    for (const { category, value } of offered) {
+      const query = new URLSearchParams([[`${category}[]`, String(value)]]);
+      const { status, json } = await get(
+        `/explore/communities/alpha/stories?${query}`
+      );
+      expect(status, String(query)).toBe(200);
+      expect(json.meta.total, String(query)).toBeGreaterThan(0);
+    }
+    expect((await get('/explore/communities?search=alp')).status).toBe(200);
+    expect((await get('/explore/communities?search=')).status).toBe(200);
   });
 
   it('withdraws every media URL once the community turns private', async () => {

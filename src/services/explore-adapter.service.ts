@@ -302,9 +302,12 @@ export function parseStoriesQuery(
   const sortByRaw = params.get('sort_by');
   const sortDirRaw = params.get('sort_dir');
   const sortBy =
-    sortByRaw === null ? 'created_at' : (sortByRaw as 'created_at' | 'title');
+    sortByRaw === null
+      ? 'created_at'
+      : (sortByRaw as 'created_at' | 'title' | 'updated_at');
   const sortDir = sortDirRaw === null ? 'desc' : (sortDirRaw as 'asc' | 'desc');
-  if (sortBy !== 'created_at' && sortBy !== 'title') return { ok: false };
+  if (!['created_at', 'title', 'updated_at'].includes(sortBy))
+    return { ok: false };
   if (sortDir !== 'asc' && sortDir !== 'desc') return { ok: false };
   const echo: Record<string, string[] | number[]> = {};
   if (places.length) echo.places = places;

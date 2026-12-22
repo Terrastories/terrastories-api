@@ -155,7 +155,7 @@ export const ExploreStoriesListResponseSchema = z.object({
       topic: z.array(z.string()).optional(),
       type_of_place: z.array(z.string()).optional(),
       speaker_community: z.array(z.string()).optional(),
-      sort_by: z.enum(['created_at', 'title']),
+      sort_by: z.enum(['created_at', 'title', 'updated_at']),
       sort_dir: z.enum(['asc', 'desc']),
       limit: z.number().int(),
       offset: z.number().int().nullable(),

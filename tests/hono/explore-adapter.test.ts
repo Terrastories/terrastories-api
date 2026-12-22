@@ -1079,7 +1079,8 @@ it('derives filter options from the same visibility as the story relation', asyn
 it('caps unpaged map points for very large relations', async () => {
   const sqlite = new Sqlite(':memory:');
   sqlite.pragma('foreign_keys=ON');
-  const big = drizzle(sqlite);
+  let queries = 0;
+  const big = drizzle(sqlite, { logger: { logQuery: () => void queries++ } });
   migrate(big, { migrationsFolder: 'src/db/migrations' });
   const t = tablesFor(big);
 
@@ -1173,11 +1174,45 @@ it('caps unpaged map points for very large relations', async () => {
       createdAt: when,
       updatedAt: when,
     });
+    // A full page of stories, so story-keyed loaders also reach their chunks.
+    for (let i = 0; i < 99; i++) {
+      const [extra] = await big
+        .insert(t.stories)
+        .values({
+          title: `Extra ${i}`,
+          slug: `extra-${i}`,
+          communityId: community.id,
+          createdBy: user.id,
+          privacyLevel: 'public',
+          isRestricted: false,
+          language: 'en',
+          createdAt: when,
+          updatedAt: when,
+        })
+        .returning();
+      await big.insert(t.storyPlaces).values({
+        communityId: community.id,
+        storyId: extra!.id,
+        placeId: placeIds[0]!,
+        sortOrder: 0,
+        createdAt: when,
+        updatedAt: when,
+      });
+      await big.insert(t.storySpeakers).values({
+        communityId: community.id,
+        storyId: extra!.id,
+        speakerId: speaker.id,
+        sortOrder: 0,
+        createdAt: when,
+        updatedAt: when,
+      });
+    }
     const bigApp = createHonoApp({
       repository: new HonoFoundationRepository(big),
       secureCookies: false,
       storage: { read: async () => null },
     });
+    queries = 0;
     const show = await bigApp.request(
       new Request('http://localhost/explore/communities/big-map')
     );
@@ -1185,12 +1220,19 @@ it('caps unpaged map points for very large relations', async () => {
     expect(data.points).toHaveLength(2000);
     expect(data.points[0].id).toBe(placeIds[0]);
     expect(data.points[1999].id).toBe(placeIds[1999]);
+    // D1 Free allows 50 queries per request.
+    expect(queries).toBeLessThan(50);
+    queries = 0;
     const list = await bigApp.request(
-      new Request('http://localhost/explore/communities/big-map/stories')
+      new Request(
+        'http://localhost/explore/communities/big-map/stories?limit=100'
+      )
     );
+    expect(queries).toBeLessThan(50);
     const listed = (await list.json()).data;
     expect(listed.points).toHaveLength(2000);
-    expect(listed.stories.map((s: { id: number }) => s.id)).toEqual([story.id]);
+    expect(listed.stories).toHaveLength(100);
+    expect(listed.stories.at(-1).id).toBe(story.id);
   } finally {
     sqlite.close();
   }

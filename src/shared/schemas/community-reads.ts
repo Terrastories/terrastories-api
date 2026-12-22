@@ -191,4 +191,9 @@ export interface CommunityNearFilter {
 export interface CommunityPlacesQuery extends PublicPaginationQuery {
   bbox?: CommunityBoundingBox;
   near?: CommunityNearFilter;
+  search?: string;
+}
+
+export interface CommunitySpeakersQuery extends PublicPaginationQuery {
+  search?: string;
 }

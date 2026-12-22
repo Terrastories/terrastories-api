@@ -87,10 +87,10 @@ describe.each(['nginx.conf', 'nginx.field-kit.conf'])('%s', (file) => {
         expect(b.addHeaders, `add_header at ${b.name}`).toEqual([]);
     });
   });
-  it('adds no headers on proxied /v2 locations', () => {
+  it('adds no headers on proxied /v2 and /explore locations', () => {
     let seen = 0;
     walk(root, (b) => {
-      if (/^location \/v2/.test(b.name)) {
+      if (/^location \/(v2|explore)/.test(b.name)) {
         seen++;
         expect(b.addHeaders, b.name).toEqual([]);
       }
@@ -104,7 +104,7 @@ describe.each(['nginx.conf', 'nginx.field-kit.conf'])('%s', (file) => {
     });
     let checked = 0;
     walk(root, (b) => {
-      if (!/^location \/v2/.test(b.name)) return;
+      if (!/^location \/(v2|explore)/.test(b.name)) return;
       checked++;
       // Exact status list; each keeps its own code (502 stays 502, ...).
       expect(
@@ -124,7 +124,7 @@ describe.each(['nginx.conf', 'nginx.field-kit.conf'])('%s', (file) => {
           expect(handler!.addHeaders, `${page.target} ${h}`).toContain(h);
       }
     });
-    expect(checked).toBe(2);
+    expect(checked).toBe(3);
   });
 
   it('proxies /health with the forwarded scheme so the API owns HSTS', () => {

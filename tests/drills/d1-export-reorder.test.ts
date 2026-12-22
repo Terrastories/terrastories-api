@@ -33,7 +33,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import Sqlite from 'better-sqlite3';
 import { drizzle as drizzleD1 } from 'drizzle-orm/d1';
-import { Miniflare } from 'miniflare';
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import {
   D1ExportRefusal,
   reorderD1Export,
@@ -545,13 +545,15 @@ describe('d1-export-reorder: planner statistics', () => {
   it.each(['PRAGMA optimize', 'ANALYZE'])(
     'takes the export of a database that ran %s: the real local exporter, reordered, imported into SQLite and into an empty D1 database',
     async (run) => {
-      const runtime = new Miniflare({
-        modules: true,
-        script: `export default { fetch() { return new Response('ok'); } };`,
-        // Same date as tests/helpers/worker-runtime.ts.
-        compatibilityDate: '2026-04-26',
-        d1Databases: ['SOURCE', 'EMPTY'],
-      });
+      const runtime = new Miniflare(
+        convertV4MiniflareOptions({
+          modules: true,
+          script: `export default { fetch() { return new Response('ok'); } };`,
+          // Same date as tests/helpers/worker-runtime.ts.
+          compatibilityDate: '2026-04-26',
+          d1Databases: ['SOURCE', 'EMPTY'],
+        })
+      );
       try {
         const source = await runtime.getD1Database('SOURCE');
         await applyD1Migrations(source);

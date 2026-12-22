@@ -190,7 +190,7 @@ it('validates WORKERS_PLAN independently in scheduled() without requiring HTTP-o
     });
     try {
       const res = await mf.dispatchFetch(
-        'http://localhost/cdn-cgi/handler/scheduled?cron=*/1+*+*+*+*',
+        'http://localhost/cdn-cgi/local/scheduled?cron=*/1+*+*+*+*',
         { method: 'POST' }
       );
       expect(res.status).toBe(200);
@@ -223,7 +223,7 @@ it('validates WORKERS_PLAN independently in scheduled() without requiring HTTP-o
         .bind(requestId, now, now, now),
     ]);
     const res = await badMf.dispatchFetch(
-      `http://localhost/cdn-cgi/handler/scheduled?cron=*/1+*+*+*+*&time=${now}`,
+      `http://localhost/cdn-cgi/local/scheduled?cron=*/1+*+*+*+*&time=${now}`,
       { method: 'POST' }
     );
     expect(res.status).toBe(200);

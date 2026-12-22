@@ -31,7 +31,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import Sqlite from 'better-sqlite3';
 import { drizzle as drizzleD1 } from 'drizzle-orm/d1';
-import { Miniflare } from 'miniflare';
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { tablesFor } from '../../src/db/dialect.js';
 import { applyPostRestoreSqlite } from '../../scripts/ops/post-restore.js';
 import {
@@ -71,13 +71,15 @@ afterEach(() => {
 
 /** A D1 runtime with no Worker code: its databases start empty. */
 const startD1Runtime = (databases: string[]) =>
-  new Miniflare({
-    modules: true,
-    script: `export default { fetch() { return new Response('ok'); } };`,
-    // Same date as tests/helpers/worker-runtime.ts.
-    compatibilityDate: '2026-04-26',
-    d1Databases: databases,
-  });
+  new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script: `export default { fetch() { return new Response('ok'); } };`,
+      // Same date as tests/helpers/worker-runtime.ts.
+      compatibilityDate: '2026-04-26',
+      d1Databases: databases,
+    })
+  );
 
 /**
  * The local exporter's dump of a D1 database, one statement per entry, in the

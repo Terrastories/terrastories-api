@@ -775,7 +775,7 @@ it('runs the orphan sweep from the scheduled() cron handler', async () => {
     // the orphan is swept and the referenced object is kept.
     const scheduledTime = Date.now() + 48 * 60 * 60 * 1000;
     const res = await mf.dispatchFetch(
-      `http://localhost/cdn-cgi/handler/scheduled?cron=0+*+*+*+*&time=${scheduledTime}`,
+      `http://localhost/cdn-cgi/local/scheduled?cron=0+*+*+*+*&time=${scheduledTime}`,
       { method: 'POST' }
     );
     expect(res.status).toBe(200);
@@ -877,7 +877,7 @@ it('runs the maintenance sweeps from the scheduled() cron handler', async () => 
     await bucket.put(heldKey, 'abc');
 
     const res = await mf.dispatchFetch(
-      `http://localhost/cdn-cgi/handler/scheduled?cron=0+*+*+*+*&time=${nowMs}`,
+      `http://localhost/cdn-cgi/local/scheduled?cron=0+*+*+*+*&time=${nowMs}`,
       { method: 'POST' }
     );
     expect(res.status).toBe(200);
@@ -977,7 +977,7 @@ it('reclaims unreferenced staged uploads from the scheduled() cron handler behin
     }
     const dispatch = () =>
       mf.dispatchFetch(
-        `http://localhost/cdn-cgi/handler/scheduled?cron=0+*+*+*+*&time=${scheduledTime}`,
+        `http://localhost/cdn-cgi/local/scheduled?cron=0+*+*+*+*&time=${scheduledTime}`,
         { method: 'POST' }
       );
     const fileIds = async () =>
@@ -1118,7 +1118,7 @@ it('keeps an upload an open import preview names by UUID, and the bytes an attac
     }
     const dispatch = () =>
       mf.dispatchFetch(
-        `http://localhost/cdn-cgi/handler/scheduled?cron=0+*+*+*+*&time=${scheduledTime}`,
+        `http://localhost/cdn-cgi/local/scheduled?cron=0+*+*+*+*&time=${scheduledTime}`,
         { method: 'POST' }
       );
     const fileIds = async () =>
@@ -1219,7 +1219,7 @@ it('resumes the scheduled R2 sweep past live objects across multiple runs', asyn
     const scheduledTime = Date.now() + 48 * 60 * 60 * 1000;
     const dispatch = () =>
       mf.dispatchFetch(
-        `http://localhost/cdn-cgi/handler/scheduled?cron=0+*+*+*+*&time=${scheduledTime}`,
+        `http://localhost/cdn-cgi/local/scheduled?cron=0+*+*+*+*&time=${scheduledTime}`,
         { method: 'POST' }
       );
 
@@ -1365,7 +1365,7 @@ it('streams community export via R2 multipart upload, serves authenticated downl
     // Advance scheduled cron past token TTL so scheduled cleanup deletes objects.
     const futureMs = new Date(exportPayload.data.expiresAt).getTime() + 60_000;
     const schedRes = await mf.dispatchFetch(
-      `http://localhost/cdn-cgi/handler/scheduled?cron=*+*+*+*+*&time=${futureMs}`,
+      `http://localhost/cdn-cgi/local/scheduled?cron=*+*+*+*+*&time=${futureMs}`,
       { method: 'POST' }
     );
     expect(schedRes.status).toBe(200);
@@ -1569,7 +1569,7 @@ it('creates, completes and sweeps direct multipart uploads in workerd (#286)', a
       await bucket.head(`communities/1/.multipart/${abandoned.id}.json`)
     ).not.toBeNull();
     const sweep = await mf.dispatchFetch(
-      `http://localhost/cdn-cgi/handler/scheduled?cron=0+*+*+*+*&time=${Date.now() + 48 * 3_600_000}`,
+      `http://localhost/cdn-cgi/local/scheduled?cron=0+*+*+*+*&time=${Date.now() + 48 * 3_600_000}`,
       { method: 'POST' }
     );
     expect(sweep.status).toBe(200);

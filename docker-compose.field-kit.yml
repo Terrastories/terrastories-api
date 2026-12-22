@@ -161,7 +161,8 @@ services:
   # HTTPS on :443; :80 redirects unless plain HTTP is opted in.
   # =============================================================================
   nginx:
-    image: nginx:1.21-alpine
+    # Stable branch; upstream `resolve` in the config needs 1.27.3 or later.
+    image: nginx:1.30-alpine
     # Reload so a certificate renewed by `tls-init` is picked up.
     command:
       - sh

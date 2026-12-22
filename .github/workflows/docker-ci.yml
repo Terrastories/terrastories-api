@@ -68,7 +68,7 @@ jobs:
 
       - name: Field-kit Compose start, HTTPS login and Explore read
         if: matrix.target == 'production'
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: |
           bash scripts/ci/field-kit-compose-check.sh
 

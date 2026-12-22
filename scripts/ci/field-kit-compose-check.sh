@@ -41,6 +41,7 @@ cleanup() {
     compose ps -a || true
     compose logs --no-color --tail 40 || true
   fi
+  docker rm -f "${PROJECT}-ip-holder" >/dev/null 2>&1 || true
   timeout 120 docker compose --env-file /dev/null -p "$PROJECT" \
     -f docker-compose.yml -f docker-compose.field-kit.yml \
     down -v --remove-orphans --timeout 20 >/dev/null 2>&1 || true
@@ -71,6 +72,19 @@ request() {
     --resolve "${HOST}:443:127.0.0.1" "$@"
 }
 
+# Status of a plain-HTTP request to :80.
+status_80() {
+  curl -sS --max-time 30 --resolve "${HOST}:80:127.0.0.1" \
+    -o /dev/null -w '%{http_code}' "http://${HOST}$1"
+}
+
+# Default: :80 only redirects, apart from the public CA for enrolling devices.
+[ "$(status_80 /v2/bootstrap)" = 301 ] || fail ':80 did not redirect to HTTPS'
+curl -fsS --max-time 30 --resolve "${HOST}:80:127.0.0.1" \
+  -o "$WORK/ca-80.crt" "http://${HOST}/ca.crt"
+request -o "$WORK/ca-443.crt" "${BASE}/ca.crt"
+cmp -s "$WORK/ca-80.crt" "$WORK/ca-443.crt" || fail '/ca.crt differs between :80 and :443'
+
 # Random verifier material: the server stores only its hash.
 derived="$(openssl rand -hex 32)"
 salt="$(openssl rand -base64 16)"
@@ -91,10 +105,50 @@ request -b "$WORK/cookies" -o /dev/null "${BASE}/v2/auth/me"
 request -o "$WORK/explore.json" "${BASE}/explore/communities"
 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$WORK/explore.json"
 
-# Runbook R4, wrong future date: same CA, and nginx serves a certificate again.
+# Runbook R4, wrong future date. Create the fault: a certificate issued while the
+# clock ran ten days fast, already loaded by nginx.
+compose run --rm -T --entrypoint rm tls-init /tls/server.crt
+compose run --rm -T -e FIELD_KIT_NOW="$(($(date -u +%s) + 864000))" tls-init
+compose exec -T nginx nginx -s reload
+sleep 3
+if request -o /dev/null "${BASE}/explore/communities" 2>/dev/null; then
+  fail 'the not-yet-valid certificate was not served'
+fi
+refusal="$(compose run --rm -T tls-init 2>&1)" && fail 'tls-init accepted a clock behind the last issue'
+case $refusal in
+  *'clock is behind'*) ;;
+  *) fail "tls-init refused for another reason: ${refusal}" ;;
+esac
+
 recovery="$(documented field-kit-clock-recovery docs/OPERATIONS-GOVERNANCE.md)"
 [ -n "$recovery" ] || fail 'the runbook has no field-kit-clock-recovery block'
 eval "$recovery"
+# Same CA: the copy saved above must still verify the new certificate.
 request -o /dev/null "${BASE}/explore/communities"
 
-echo 'field-kit compose check: HTTPS login, Explore read and clock recovery passed'
+# A recreated api with a new address: hold the old one so it cannot be reused.
+network="${PROJECT}_terrastories-network"
+api_ip() {
+  docker inspect -f "{{(index .NetworkSettings.Networks \"${network}\").IPAddress}}" \
+    "$(compose ps -q api)"
+}
+old_ip="$(api_ip)"
+nginx_id="$(compose ps -q nginx)"
+compose rm -sf api
+docker run -d --name "${PROJECT}-ip-holder" --network "$network" --ip "$old_ip" \
+  --entrypoint sleep nginx:1.30-alpine 600 >/dev/null
+compose up -d --no-deps --wait --wait-timeout 240 api
+[ "$(api_ip)" != "$old_ip" ] || fail 'api kept its address; nothing was proved'
+for attempt in $(seq 1 30); do
+  request -o /dev/null "${BASE}/v2/bootstrap" 2>/dev/null && break
+  [ "$attempt" -lt 30 ] || fail 'nginx did not follow the recreated api'
+  sleep 1
+done
+[ "$(compose ps -q nginx)" = "$nginx_id" ] || fail 'nginx was recreated; nothing was proved'
+
+# The explicit plain-HTTP opt-in serves the API on :80.
+export HONO_PUBLIC_ORIGIN="http://${HOST}" HONO_ALLOW_PLAIN_HTTP=true
+compose up -d --wait --wait-timeout 240
+[ "$(status_80 /v2/bootstrap)" = 200 ] || fail 'the plain-HTTP opt-in did not answer on :80'
+
+echo 'field-kit compose check: HTTPS, redirect, login, Explore read, clock recovery, new api address and plain-HTTP opt-in passed'

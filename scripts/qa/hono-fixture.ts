@@ -2673,6 +2673,7 @@ export async function createFixture(
             id: foreignStory.id,
             title: 'QA foreign story',
             desc: 'QA foreign story description',
+            mediaContentTypes: [],
           }) &&
           (body as { meta?: { total?: number } }).meta?.total === 1,
       },

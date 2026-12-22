@@ -5,6 +5,7 @@
  * media answers 404. Runs on SQLite and, when QA_POSTGRES_URL is set with
  * ALLOW_POSTGRES_TEST_RESET, on PostgreSQL.
  */
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import Sqlite from 'better-sqlite3';
 import { drizzle as drizzleSqlite } from 'drizzle-orm/better-sqlite3';
@@ -15,6 +16,7 @@ import { eq } from 'drizzle-orm';
 import { resolvePostgresQaTarget } from '../../scripts/qa/qa-database.js';
 import { createPostgresClient } from '../../src/db/index.js';
 import { tablesFor } from '../../src/db/dialect.js';
+import { deriveTopicNormalized } from '../../src/shared/utils/derived-columns.js';
 import { createHonoApp } from '../../src/hono-app.js';
 import { HonoFoundationRepository } from '../../src/repositories/hono-foundation.repository.js';
 
@@ -65,18 +67,29 @@ function suite(backend: 'sqlite' | 'postgresql') {
       migrateSqlite(db, { migrationsFolder: 'src/db/migrations' });
       close = async () => void sqlite.close();
     } else {
-      const client = createPostgresClient(pg.url!, {
+      // A private database per run: other PostgreSQL suites drop and
+      // recreate the shared schema.
+      const name = `explore_media_${randomBytes(6).toString('hex')}`;
+      const admin = createPostgresClient(pg.url!, {
+        max: 1,
+        onnotice: () => undefined,
+      });
+      await admin.unsafe(`CREATE DATABASE "${name}"`);
+      const url = new URL(pg.url!);
+      url.pathname = `/${name}`;
+      const client = createPostgresClient(url.toString(), {
         max: 5,
         onnotice: () => undefined,
       });
-      await client`DROP SCHEMA IF EXISTS drizzle CASCADE`;
-      await client`DROP SCHEMA IF EXISTS public CASCADE`;
-      await client`CREATE SCHEMA public`;
+      close = async () => {
+        await client.end();
+        await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+        await admin.end();
+      };
       db = drizzlePostgres(client, { logger });
       await migratePostgres(db, {
         migrationsFolder: 'src/db/migrations/postgres',
       });
-      close = () => client.end();
     }
     await seed();
     app = createHonoApp({
@@ -92,7 +105,7 @@ function suite(backend: 'sqlite' | 'postgresql') {
         },
       },
     });
-  });
+  }, 300000);
 
   afterAll(async () => {
     await close();
@@ -215,15 +228,21 @@ function suite(backend: 'sqlite' | 'postgresql') {
         language: 'en',
         ...values,
       }).then((id) => void (ids[key] = id));
-    await story('story', { title: 'River Song', topic: 'water' });
+    await story('story', {
+      title: 'River Song',
+      topic: 'water',
+      topicNormalized: 'water',
+    });
     await story('restricted', {
       title: 'Restricted Tale',
       topic: 'hidden-topic',
+      topicNormalized: 'hidden-topic',
       isRestricted: true,
     });
     await story('members', {
       title: 'Community Tale',
       topic: 'hidden-topic',
+      topicNormalized: 'hidden-topic',
       privacyLevel: 'members_only',
     });
 
@@ -465,6 +484,32 @@ function suite(backend: 'sqlite' | 'postgresql') {
     }
   });
 
+  it('filters topics on the normalized column, across case and Unicode forms', async () => {
+    const { stories } = tablesFor(db);
+    const setTopic = (topic: string) =>
+      db
+        .update(stories)
+        .set({ topic, topicNormalized: deriveTopicNormalized(topic) })
+        .where(eq(stories.id, ids.story!));
+    const total = async (topic: string) => {
+      const query = `topic[]=${encodeURIComponent(topic)}`;
+      const { json } = await get(`/explore/communities/alpha/stories?${query}`);
+      return json.meta.total;
+    };
+    await setTopic('Água Viva');
+    for (const variant of [
+      'Água Viva',
+      'água viva',
+      'ÁGUA VIVA',
+      '  água viva ',
+      'A\u{301}gua Viva',
+    ])
+      expect(await total(variant), variant).toBe(1);
+    for (const other of ['agua viva', 'água', '   '])
+      expect(await total(other), other).toBe(0);
+    await setTopic('water');
+  });
+
   it('orders text filter options in byte order on every backend', async () => {
     const tables = tablesFor(db);
     const insert = async (table: unknown, values: Record<string, unknown>) => {
@@ -495,6 +540,7 @@ function suite(backend: 'sqlite' | 'postgresql') {
         title: `Order ${value}`,
         slug: `order-${placeId}`,
         topic: value,
+        topicNormalized: deriveTopicNormalized(value),
         communityId,
         createdBy: user.id,
         privacyLevel: 'public',

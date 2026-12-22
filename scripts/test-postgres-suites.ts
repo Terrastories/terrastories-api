@@ -88,6 +88,7 @@ const run = spawnSync(
     'run',
     ...files,
     '--maxWorkers=1',
+    '--no-file-parallelism',
     // Each suite migrates a fresh schema; slow disks exceed the default.
     '--hookTimeout=300000',
     '--reporter=default',

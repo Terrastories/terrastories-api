@@ -37,11 +37,13 @@ import {
   eq,
   gte,
   inArray,
+  type AnyColumn,
   isNull,
   lte,
   ne,
   sql,
 } from 'drizzle-orm';
+import { deriveTopicNormalized } from '../shared/utils/derived-columns.js';
 import type { DrizzleD1Database } from 'drizzle-orm/d1';
 import type { Database } from '../db/index.js';
 import { dialectOf, tablesFor, textValue } from '../db/dialect.js';
@@ -274,7 +276,7 @@ export class ExploreAdapterRepository {
     communityId?: number
   ): Promise<Map<number, ExploreThemeRow>> {
     const { communities, communityMapConfigs, themes } = this.tables;
-    const scope = (column: typeof communities.id) =>
+    const scope = (column: AnyColumn) =>
       communityId === undefined
         ? this.publicCommunityGate()
         : eq(column, communityId);
@@ -429,8 +431,18 @@ export class ExploreAdapterRepository {
       conditions.push(inArray(speakers.id, query.speakerIds));
     if (query?.languages?.length)
       conditions.push(inArray(stories.language, query.languages));
-    if (query?.topics?.length)
-      conditions.push(inArray(stories.topic, query.topics));
+    if (query?.topics?.length) {
+      // SPEC-V2 6.3: topics match on topicNormalized, as on /v2/public.
+      const normalized = query.topics
+        .map((topic) => deriveTopicNormalized(topic))
+        .filter((topic): topic is string => topic !== null);
+      // A blank-only filter matches nothing; it must not widen the result.
+      conditions.push(
+        normalized.length
+          ? inArray(stories.topicNormalized, normalized)
+          : sql`1 = 0`
+      );
+    }
     if (query?.typesOfPlace?.length)
       conditions.push(inArray(places.typeOfPlace, query.typesOfPlace));
     if (query?.speakerCommunities?.length)

@@ -53,6 +53,22 @@ describe('persona runner fail-closed mechanics', () => {
       ).pass
     ).toBe(false);
   });
+  it('does not count a coverage:false step as reaching its route', async () => {
+    const report = await runJourneys({
+      contract: 'canonical-v2',
+      routes,
+      journeys: [
+        {
+          persona: 'sweep',
+          steps: [{ ...journeys[0].steps[0], coverage: false as const }],
+        },
+      ],
+      handler: async () => new Response('{}'),
+    });
+    expect(report.results[0]?.pass).toBe(true);
+    expect(report.uncovered).toEqual(routes);
+    expect(report.pass).toBe(false);
+  });
   it('fails for uncovered routes and never counts skips', async () => {
     const report = await runJourneys({
       contract: 'canonical-v2',

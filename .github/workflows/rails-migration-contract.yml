@@ -9,6 +9,11 @@ on:
       - 'scripts/migrate-rails.ts'
       - 'scripts/migrate-rails-transform.ts'
       - 'scripts/migrate-rails-load.ts'
+      - 'src/db/schema/**'
+      - 'src/db/migrations/**'
+      - 'src/db/index.ts'
+      - 'src/shared/utils/canonical-json.ts'
+      - 'src/services/hono-foundation.service.ts'
       - 'src/shared/schemas/media-v2.ts'
       - 'src/explore-adapter.ts'
       - 'src/services/explore-adapter.service.ts'
@@ -18,6 +23,8 @@ on:
       - 'tests/migration/**'
       - 'tests/fixtures/rails/**'
       - 'docs/RAILS-MIGRATION.md'
+      - 'package.json'
+      - 'package-lock.json'
       - '.github/workflows/rails-migration-contract.yml'
   pull_request:
     branches: [main]
@@ -27,6 +34,11 @@ on:
       - 'scripts/migrate-rails.ts'
       - 'scripts/migrate-rails-transform.ts'
       - 'scripts/migrate-rails-load.ts'
+      - 'src/db/schema/**'
+      - 'src/db/migrations/**'
+      - 'src/db/index.ts'
+      - 'src/shared/utils/canonical-json.ts'
+      - 'src/services/hono-foundation.service.ts'
       - 'src/shared/schemas/media-v2.ts'
       - 'src/explore-adapter.ts'
       - 'src/services/explore-adapter.service.ts'
@@ -36,6 +48,8 @@ on:
       - 'tests/migration/**'
       - 'tests/fixtures/rails/**'
       - 'docs/RAILS-MIGRATION.md'
+      - 'package.json'
+      - 'package-lock.json'
       - '.github/workflows/rails-migration-contract.yml'
   workflow_dispatch:
 
@@ -88,5 +102,7 @@ jobs:
 
       - run: npm ci --legacy-peer-deps
 
+      # Includes the Stage-3 PostgreSQL load on this PostgreSQL 13 service
+      # (tests/migration/load-postgres.integration.test.ts).
       - name: Run Rails migration source contract
         run: npm run test:migration

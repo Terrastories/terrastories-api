@@ -89,6 +89,16 @@ Skipped personas do not count toward route coverage. Any failed assertion or
 unreached route makes the command exit nonzero. A nonempty reason is required for
 each explicitly excluded endpoint.
 
+### Lifecycle, expiry and anonymous-denial journeys
+
+These live in `scripts/qa/hono-journeys/` and run on every backend just before
+`fresh_bootstrap`, which resets the database on PostgreSQL.
+`content_lifecycle` takes image, audio and video from upload through publish,
+exact and ranged reads, restriction and deletion. `session_expiry` ages the
+stored session row (idle, absolute, renewal). `anonymous_denied` expects 401
+from every `/v2` route that is not in its explicit public list; those steps set
+`coverage: false`, so they never count a route as reached.
+
 ### Field-kit persona (API level)
 
 The Hono `field-kit` journey runs after `fresh_bootstrap` on the same fresh
@@ -102,9 +112,9 @@ CSV import with a local photo, and reads the imported media back through
 credentials and secrets are generated at runtime.
 
 Not covered here, and still owned by #147 (with #185): the browser,
-offline/disconnected behaviour and network-block proof. There is also no
-fixture-restart step: the fresh install is an in-memory database the harness
-cannot close and reopen. On Workers the same journey runs against
+offline/disconnected behaviour and network-block proof. The separate
+`field-kit-restart` journey closes and reopens the fresh install on SQLite only;
+it is reported as skipped on PostgreSQL and Workers. On Workers `field-kit` runs against
 the fresh workerd runtime (D1 `DB`, R2 `MEDIA`) through the fresh handler.
 SQLite results do not establish PostgreSQL or Workers readiness.
 
@@ -260,8 +270,8 @@ table's only evidence: the bundled worker's own route table is not
 independently checked, and a worker-only route registered outside
 `createHonoApp` would escape coverage. The in-process SQLite and PostgreSQL
 runs, by contrast, derive coverage from the app they actually serve. Every
-endpoint must be reached with zero exclusions — today all 13 endpoints are,
-by 152 steps across the same personas.
+endpoint must be reached with zero exclusions — today all 93 endpoints are,
+by about 1,600 steps across the same personas.
 
 The wrapper `tests/scripts/qa-workers/workers-hono.test.ts` lives outside
 `tests/scripts/qa/`, so `qa:personas:sqlite` never collects it, and runs

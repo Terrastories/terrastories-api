@@ -980,7 +980,7 @@
                             },
                             "sort_by": {
                               "type": "string",
-                              "enum": ["created_at", "title"]
+                              "enum": ["created_at", "title", "updated_at"]
                             },
                             "sort_dir": {
                               "type": "string",

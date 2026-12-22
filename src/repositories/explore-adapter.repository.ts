@@ -144,7 +144,7 @@ export interface ExploreStoryQuery {
   topics?: string[];
   typesOfPlace?: string[];
   speakerCommunities?: string[];
-  sortBy: 'created_at' | 'title';
+  sortBy: 'created_at' | 'title' | 'updated_at';
   sortDir: 'asc' | 'desc';
   limit: number;
   offset: number;
@@ -485,7 +485,9 @@ export class ExploreAdapterRepository {
         ? this.dialect === 'postgresql'
           ? sql`(${stories.title} COLLATE "C")`
           : sql`(${stories.title})`
-        : sql`(${stories.createdAt})`;
+        : query.sortBy === 'updated_at'
+          ? sql`(${stories.updatedAt})`
+          : sql`(${stories.createdAt})`;
     const rows = await this.database
       .selectDistinct({
         id: stories.id,
@@ -811,7 +813,9 @@ export class ExploreAdapterRepository {
       .orderBy(asc(region));
     return rows
       .map((row) => row.region)
-      .filter((region): region is string => region !== null);
+      .filter(
+        (region): region is string => region !== null && region.trim() !== ''
+      );
   }
 
   /**
@@ -852,7 +856,9 @@ export class ExploreAdapterRepository {
         and(ne(stories.language, ''), this.storyRelationConditions(communityId))
       )
       .orderBy(asc(language));
-    return rows.map((row) => row.language);
+    return rows
+      .map((row) => row.language)
+      .filter((language) => language.trim() !== '');
   }
 
   /** Distinct non-blank topics of visibly qualifying stories. */

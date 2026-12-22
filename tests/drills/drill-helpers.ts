@@ -2,15 +2,17 @@
  * Shared helpers for the backup/restore drills (#136).
  *
  * The drills run offline: SQLite files on disk, the real field-kit backup
- * script, a wrangler-d1-export-shaped SQL dump, and (only when configured)
- * pg_dump/pg_restore against the CI PostgreSQL 13 service. Each drill writes a
- * JSON report that records the schema/migration version it exercised.
+ * script, the local D1 exporter's dump (reordered before it is replayed),
+ * and (only when configured) pg_dump/pg_restore against the CI PostgreSQL 13
+ * service. Each drill writes a JSON report that records the schema/migration
+ * version it exercised.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
+import { expect } from 'vitest';
 import { tablesFor } from '../../src/db/dialect.js';
 import { deriveUserIdentityColumns } from '../../src/shared/utils/derived-columns.js';
 import { argon2Seed, makeDerivedKey } from '../hono/auth-test-utils.js';
@@ -419,3 +421,43 @@ export function writeDrillReport(
   console.info(`[restore-drill:${profile}] report ${file}`);
   return file;
 }
+
+// ---------------------------------------------------------------------------
+// App smoke on a restored database (sqlite-restore.test.ts, d1-restore.test.ts)
+// ---------------------------------------------------------------------------
+
+/** The origin every smoke request is sent to; the apps are configured for it. */
+export const DRILL_ORIGIN = 'https://drill.example.test';
+
+/**
+ * What the smoke helpers send a request through: the Hono app's own
+ * `request` (Node profiles) or the same call on a Worker runtime (Miniflare's
+ * `dispatchFetch`).
+ */
+export interface DrillApp {
+  request(url: string, init?: RequestInit): Response | Promise<Response>;
+}
+
+/** Log in with the drill password; returns the session cookie pair. */
+export async function login(
+  app: DrillApp,
+  email: string,
+  slug: string,
+  key: string = DRILL_KEY
+): Promise<string> {
+  const res = await app.request(`${DRILL_ORIGIN}/v2/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      identifier: email,
+      derivedKey: key,
+      communitySlug: slug,
+    }),
+  });
+  expect(res.status).toBe(200);
+  return (res.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+}
+
+/** GET `url` (a path) as the holder of `cookie`, or anonymously without one. */
+export const get = (app: DrillApp, url: string, cookie?: string) =>
+  app.request(`${DRILL_ORIGIN}${url}`, cookie ? { headers: { cookie } } : {});

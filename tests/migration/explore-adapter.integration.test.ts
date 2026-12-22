@@ -82,8 +82,6 @@ describeWithPostgres('Explore adapter on Rails -> V2 migrated output', () => {
   const json = async (path: string) => {
     const response = await app.request('http://localhost' + path);
     expect(response.status, path).toBe(200);
-    // Parsed test payloads are asserted field by field below.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return ((await response.json()) as any).data;
   };
 

@@ -262,9 +262,25 @@ export class ExploreAdapterRepository {
    * rows yield null (an all-null mapConfig).
    */
   async activeTheme(communityId: number): Promise<ExploreThemeRow | null> {
-    const { communityMapConfigs, themes } = this.tables;
+    return (await this.activeThemes(communityId)).get(communityId) ?? null;
+  }
+
+  /**
+   * The same resolution for one community, or for every public active
+   * community at once. The list uses a fixed number of queries: D1 caps the
+   * queries of one request, and an id list would hit its parameter limit.
+   */
+  async activeThemes(
+    communityId?: number
+  ): Promise<Map<number, ExploreThemeRow>> {
+    const { communities, communityMapConfigs, themes } = this.tables;
+    const scope = (column: typeof communities.id) =>
+      communityId === undefined
+        ? this.publicCommunityGate()
+        : eq(column, communityId);
     const mapConfigRows = await this.database
       .select({
+        communityId: communityMapConfigs.communityId,
         styleUrl: communityMapConfigs.styleUrl,
         mapboxStyleUrl: communityMapConfigs.mapboxStyleUrl,
         mapboxAccessToken: communityMapConfigs.mapboxAccessToken,
@@ -284,12 +300,16 @@ export class ExploreAdapterRepository {
         bearing: communityMapConfigs.bearing,
       })
       .from(communityMapConfigs)
-      .where(eq(communityMapConfigs.communityId, communityId))
-      .limit(1);
-    const row = mapConfigRows[0];
-    let fromRow: ExploreThemeRow | null = null;
-    if (row) {
-      fromRow = {
+      .innerJoin(
+        communities,
+        eq(communities.id, communityMapConfigs.communityId)
+      )
+      .where(scope(communityMapConfigs.communityId));
+    const resolved = new Map<number, ExploreThemeRow>();
+    // Rows with a canonical style are final; the rest may borrow a legacy one.
+    const unstyled = new Set<number>();
+    for (const row of mapConfigRows) {
+      resolved.set(row.communityId, {
         styleUrl: row.styleUrl,
         mapboxStyleUrl: row.mapboxStyleUrl,
         mapboxAccessToken: row.mapboxAccessToken,
@@ -307,14 +327,16 @@ export class ExploreAdapterRepository {
         zoom: row.zoom,
         pitch: row.pitch,
         bearing: row.bearing,
-      };
+      });
       // A canonical style on the row wins; otherwise fall back to the legacy
       // theme style below (null mapboxStyleUrl/styleUrl rows keep other fields).
-      if (row.styleUrl !== null || row.mapboxStyleUrl !== null) return fromRow;
+      if (row.styleUrl === null && row.mapboxStyleUrl === null)
+        unstyled.add(row.communityId);
     }
 
     const rows = await this.database
       .select({
+        communityId: themes.communityId,
         mapboxStyleUrl: themes.mapboxStyleUrl,
         centerLat: themes.centerLat,
         centerLong: themes.centerLong,
@@ -324,33 +346,41 @@ export class ExploreAdapterRepository {
         neBoundaryLong: themes.neBoundaryLong,
       })
       .from(themes)
-      .where(and(eq(themes.communityId, communityId), eq(themes.active, true)))
-      .orderBy(asc(themes.id))
-      .limit(1);
-    const legacy = rows[0];
-    if (fromRow) {
-      return legacy ? { ...fromRow, styleUrl: legacy.mapboxStyleUrl } : fromRow;
+      .innerJoin(communities, eq(communities.id, themes.communityId))
+      .where(and(scope(themes.communityId), eq(themes.active, true)))
+      .orderBy(asc(themes.id));
+    const seen = new Set<number>();
+    for (const legacy of rows) {
+      // Lowest theme id wins.
+      if (seen.has(legacy.communityId)) continue;
+      seen.add(legacy.communityId);
+      const fromRow = resolved.get(legacy.communityId);
+      if (fromRow) {
+        if (unstyled.has(legacy.communityId))
+          fromRow.styleUrl = legacy.mapboxStyleUrl;
+        continue;
+      }
+      resolved.set(legacy.communityId, {
+        styleUrl: legacy.mapboxStyleUrl,
+        mapboxStyleUrl: null,
+        mapboxAccessToken: null,
+        exposeMapboxCredentials: false,
+        mapbox3d: false,
+        protomapsApiKey: null,
+        protomapsBasemapStyle: null,
+        mapProjection: null,
+        centerLat: legacy.centerLat,
+        centerLong: legacy.centerLong,
+        swBoundaryLat: legacy.swBoundaryLat,
+        swBoundaryLong: legacy.swBoundaryLong,
+        neBoundaryLat: legacy.neBoundaryLat,
+        neBoundaryLong: legacy.neBoundaryLong,
+        zoom: null,
+        pitch: null,
+        bearing: null,
+      });
     }
-    if (!legacy) return null;
-    return {
-      styleUrl: legacy.mapboxStyleUrl,
-      mapboxStyleUrl: null,
-      mapboxAccessToken: null,
-      exposeMapboxCredentials: false,
-      mapbox3d: false,
-      protomapsApiKey: null,
-      protomapsBasemapStyle: null,
-      mapProjection: null,
-      centerLat: legacy.centerLat,
-      centerLong: legacy.centerLong,
-      swBoundaryLat: legacy.swBoundaryLat,
-      swBoundaryLong: legacy.swBoundaryLong,
-      neBoundaryLat: legacy.neBoundaryLat,
-      neBoundaryLong: legacy.neBoundaryLong,
-      zoom: null,
-      pitch: null,
-      bearing: null,
-    };
+    return resolved;
   }
 
   /** Publicly readable stories of the community (Rails `anonymous` audience). */
@@ -817,8 +847,10 @@ export class ExploreAdapterRepository {
   async filterTopics(communityId: number): Promise<string[]> {
     const { places, speakers, stories, storyPlaces, storySpeakers } =
       this.tables;
+    // Byte order on every backend, selected for DISTINCT as in filterRegions.
+    const value = textValue<string | null>(this.dialect, stories.topic);
     const rows: { value: string | null }[] = await this.database
-      .selectDistinct({ value: stories.topic })
+      .selectDistinct({ value })
       .from(stories)
       .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
       .innerJoin(places, eq(places.id, storyPlaces.placeId))
@@ -827,18 +859,22 @@ export class ExploreAdapterRepository {
       .where(
         and(this.storyRelationConditions(communityId), ne(stories.topic, ''))
       )
-      .orderBy(asc(stories.topic));
+      .orderBy(asc(value));
     return rows
       .map((row) => row.value)
-      .filter((value): value is string => value !== null);
+      .filter(
+        (value): value is string => value !== null && value.trim() !== ''
+      );
   }
 
   /** Distinct non-blank types of the places of visibly qualifying stories. */
   async filterTypesOfPlace(communityId: number): Promise<string[]> {
     const { places, speakers, stories, storyPlaces, storySpeakers } =
       this.tables;
+    // Byte order on every backend, selected for DISTINCT as in filterRegions.
+    const value = textValue<string | null>(this.dialect, places.typeOfPlace);
     const rows: { value: string | null }[] = await this.database
-      .selectDistinct({ value: places.typeOfPlace })
+      .selectDistinct({ value })
       .from(stories)
       .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
       .innerJoin(places, eq(places.id, storyPlaces.placeId))
@@ -851,18 +887,22 @@ export class ExploreAdapterRepository {
           ne(places.typeOfPlace, '')
         )
       )
-      .orderBy(asc(places.typeOfPlace));
+      .orderBy(asc(value));
     return rows
       .map((row) => row.value)
-      .filter((value): value is string => value !== null);
+      .filter(
+        (value): value is string => value !== null && value.trim() !== ''
+      );
   }
 
   /** Distinct non-blank affiliations of speakers of visibly qualifying stories. */
   async filterSpeakerCommunities(communityId: number): Promise<string[]> {
     const { places, speakers, stories, storyPlaces, storySpeakers } =
       this.tables;
+    // Byte order on every backend, selected for DISTINCT as in filterRegions.
+    const value = textValue<string | null>(this.dialect, speakers.affiliation);
     const rows: { value: string | null }[] = await this.database
-      .selectDistinct({ value: speakers.affiliation })
+      .selectDistinct({ value })
       .from(stories)
       .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
       .innerJoin(places, eq(places.id, storyPlaces.placeId))
@@ -874,10 +914,12 @@ export class ExploreAdapterRepository {
           ne(speakers.affiliation, '')
         )
       )
-      .orderBy(asc(speakers.affiliation));
+      .orderBy(asc(value));
     return rows
       .map((row) => row.value)
-      .filter((value): value is string => value !== null);
+      .filter(
+        (value): value is string => value !== null && value.trim() !== ''
+      );
   }
 
   /**

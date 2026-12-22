@@ -376,14 +376,16 @@ export class ExploreAdapterService {
     search: string | undefined,
     origin: string
   ): Promise<ExploreResult> {
-    const [communities, brandings, maps] = await Promise.all([
+    // A fixed number of queries however many communities there are.
+    const [communities, brandings, maps, themes] = await Promise.all([
       this.repository.publicCommunities(search),
       this.communities.publicCommunityBrandings(),
       this.communities.publicCommunityMapConfigs(),
+      this.repository.activeThemes(),
     ]);
     const cards = [];
     for (const community of communities) {
-      const theme = await this.repository.activeTheme(community.id);
+      const theme = themes.get(community.id) ?? null;
       const displayImage = brandings.get(community.id)?.displayImageFileId;
       const staticMap = maps.get(community.id)?.staticMapFileId;
       cards.push({

@@ -2021,6 +2021,8 @@ export async function createFixture(
       'desc',
       'id',
       'language',
+      'mediaContentTypes',
+      'mediaPreviewUrl',
       'title',
       'topic',
       'updatedAt',
@@ -2037,6 +2039,8 @@ export async function createFixture(
       'topic',
     ];
     const STORY_SPEAKER_KEYS = ['birthdate', 'id', 'name', 'speakerCommunity'];
+    // A speaker with a publicly served photo carries photoUrl; no other does.
+    const STORY_SPEAKER_PHOTO_KEYS = [...STORY_SPEAKER_KEYS, 'photoUrl'];
     const STORY_PLACE_KEYS = [
       'center',
       'description',
@@ -2048,6 +2052,60 @@ export async function createFixture(
       'typeOfPlace',
     ];
     const POINT_FEATURE_KEYS = ['geometry', 'id', 'properties', 'type'];
+    const POINT_PROPERTY_KEYS = [
+      'description',
+      'name',
+      'photo',
+      'placenameAudio',
+      'region',
+      'thumbnail',
+      'typeOfPlace',
+    ];
+    /**
+     * Exactly the canonical public media URL of this file in this community
+     * (no other route, id, query or fragment), or exactly null when the row
+     * has no publicly served file.
+     */
+    const isMediaUrl = (
+      value: unknown,
+      slug: string,
+      fileId: string | null
+    ): boolean => {
+      if (fileId === null) return value === null;
+      if (typeof value !== 'string' || !URL.canParse(value)) return false;
+      const { origin } = new URL(value);
+      return (
+        value ===
+        `${origin}/v2/public/communities/${encodeURIComponent(slug)}/media/${fileId}`
+      );
+    };
+    /** The only files and type a public place may surface; default: none. */
+    interface PlaceMediaExpectation {
+      photo?: string;
+      audio?: string;
+      type?: string;
+    }
+    type PlaceExpectations = Record<number, PlaceMediaExpectation>;
+    const pointCarries = (
+      row: unknown,
+      slug: string,
+      places: PlaceExpectations
+    ): boolean => {
+      const point = row as {
+        id: number;
+        properties?: Record<string, unknown>;
+      };
+      const expected = places[point.id] ?? {};
+      const properties = point.properties;
+      return (
+        keysExactly(point, POINT_FEATURE_KEYS) &&
+        keysExactly(properties, POINT_PROPERTY_KEYS) &&
+        isMediaUrl(properties?.photo, slug, expected.photo ?? null) &&
+        isMediaUrl(properties?.thumbnail, slug, expected.photo ?? null) &&
+        isMediaUrl(properties?.placenameAudio, slug, expected.audio ?? null) &&
+        properties?.typeOfPlace === (expected.type ?? null)
+      );
+    };
     const keysExactly = (value: unknown, expected: string[]): boolean => {
       if (!value || typeof value !== 'object' || Array.isArray(value))
         return false;
@@ -2073,7 +2131,12 @@ export async function createFixture(
      */
     const storyListCarries = (
       rows: ({ id?: number } & Record<string, unknown>)[] | undefined,
-      populated: { id: number; title: string; desc: string }
+      populated: {
+        id: number;
+        title: string;
+        desc: string;
+        mediaContentTypes: string[];
+      }
     ): boolean => {
       const list = rows ?? [];
       return (
@@ -2081,13 +2144,17 @@ export async function createFixture(
           (row) =>
             keysExactly(row, STORY_LIST_ROW_KEYS) &&
             typeof row.createdAt === 'string' &&
-            typeof row.language === 'string'
+            typeof row.language === 'string' &&
+            // No seeded story has a previewable image.
+            row.mediaPreviewUrl === null
         ) &&
         list.some(
           (row) =>
             row.id === populated.id &&
             row.title === populated.title &&
-            row.desc === populated.desc
+            row.desc === populated.desc &&
+            JSON.stringify(row.mediaContentTypes) ===
+              JSON.stringify(populated.mediaContentTypes)
         )
       );
     };
@@ -2103,6 +2170,7 @@ export async function createFixture(
         id: publicStory.id,
         title: 'QA public story',
         desc: 'QA public story description',
+        mediaContentTypes: ['audio'],
       }) &&
       (body as { meta?: { total?: number } }).meta?.total === 1;
     /**
@@ -2118,7 +2186,14 @@ export async function createFixture(
         storyId: number,
         placeIds: number[],
         speakerIds: number[],
-        populated: { title: string; desc: string }
+        populated: { title: string; desc: string },
+        media: {
+          slug: string;
+          /** The story's publicly served audio files, in order. */
+          storyAudio: string[];
+          speakerPhotos: Record<number, string>;
+          places: PlaceExpectations;
+        }
       ) =>
       (body: unknown): boolean => {
         const data = (
@@ -2141,30 +2216,71 @@ export async function createFixture(
           data?.desc === populated.desc &&
           data?.topic === null &&
           Array.isArray(data?.media) &&
-          data.media.length === 0 &&
+          data.media.length === media.storyAudio.length &&
+          media.storyAudio.every((fileId, index) => {
+            const item = (data.media as Record<string, unknown>[])[index];
+            return (
+              keysExactly(item, ['blob', 'contentType', 'url']) &&
+              item!.contentType === 'audio/mpeg' &&
+              item!.blob === fileId &&
+              isMediaUrl(item!.url, media.slug, fileId)
+            );
+          }) &&
           keysExactly(data, STORY_DETAIL_KEYS) &&
           idsExactlyAsSet(data?.places, placeIds) &&
           idsExactlyAsSet(data?.speakers, speakerIds) &&
           idsExactlyAsSet(data?.points, placeIds) &&
-          (data?.speakers ?? []).every((row) =>
-            keysExactly(row, STORY_SPEAKER_KEYS)
-          ) &&
-          (data?.places ?? []).every((row) =>
-            keysExactly(row, STORY_PLACE_KEYS)
-          ) &&
+          (data?.speakers ?? []).every((row) => {
+            const photo = media.speakerPhotos[row.id!];
+            return (
+              keysExactly(
+                row,
+                photo ? STORY_SPEAKER_PHOTO_KEYS : STORY_SPEAKER_KEYS
+              ) &&
+              row.speakerCommunity === null &&
+              row.birthdate === null &&
+              (!photo || isMediaUrl(row.photoUrl, media.slug, photo))
+            );
+          }) &&
+          (data?.places ?? []).every((row) => {
+            const expected = media.places[row.id!] ?? {};
+            return (
+              keysExactly(row, STORY_PLACE_KEYS) &&
+              isMediaUrl(row.photoUrl, media.slug, expected.photo ?? null) &&
+              isMediaUrl(
+                row.placenameAudio,
+                media.slug,
+                expected.audio ?? null
+              ) &&
+              row.typeOfPlace === (expected.type ?? null)
+            );
+          }) &&
           (data?.points ?? []).every((row) =>
-            keysExactly(row, POINT_FEATURE_KEYS)
+            pointCarries(row, media.slug, media.places)
           )
         );
       };
     // Shared by the anonymous and session'd journeys so both assert the same
     // exact projection: the public places (incl. the S8 antimeridian pair
     // the public story evidences), one visible speaker.
+    const publicPlaceMedia: PlaceExpectations = {
+      [publicPlace.id]: {
+        photo: readablePlacePhotoFileId,
+        audio: readablePlaceAudioFileId,
+        type: 'QA public place type',
+      },
+    };
     const publicStoryDetailCheck = storyDetailCheck(
       publicStory.id,
       [publicPlace.id, antimeridianEastPlace.id, antimeridianWestPlace.id],
       [speaker.id],
-      { title: 'QA public story', desc: 'QA public story description' }
+      { title: 'QA public story', desc: 'QA public story description' },
+      {
+        slug: communitySlug,
+        storyAudio: [readableStoryMediaFileId],
+        speakerPhotos: { [speaker.id]: readableSpeakerPhotoFileId },
+        places: publicPlaceMedia,
+      }
     );
     /**
      * Community detail embeds a story count and projection collections; each
@@ -2179,6 +2295,9 @@ export async function createFixture(
           storiesCount: number;
           placeIds: number[];
           speakerIds: number[];
+          places: PlaceExpectations;
+          displayImage: string;
+          sponsorLogos: string[];
         }
       ) =>
       (body: unknown): boolean => {
@@ -2188,6 +2307,7 @@ export async function createFixture(
               slug?: string;
               storiesCount?: number;
               points?: { id?: number }[];
+              details?: Record<string, unknown>;
               filters?: { category?: string; value?: number | string }[];
             };
           }
@@ -2196,7 +2316,29 @@ export async function createFixture(
           (data?.filters ?? [])
             .filter((option) => option.category === category)
             .map((option) => option.value);
+        const details = data?.details;
+        const logos = details?.sponsorLogos;
         return (
+          keysExactly(details, [
+            'description',
+            'displayImage',
+            'name',
+            'sponsorLogos',
+          ]) &&
+          isMediaUrl(details?.displayImage, slug, expected.displayImage) &&
+          Array.isArray(logos) &&
+          logos.length === expected.sponsorLogos.length &&
+          expected.sponsorLogos.every((fileId, index) => {
+            const logo = logos[index] as Record<string, unknown>;
+            return (
+              keysExactly(logo, ['blobId', 'url']) &&
+              logo.blobId === fileId &&
+              isMediaUrl(logo.url, slug, fileId)
+            );
+          }) &&
+          (data?.points ?? []).every((row) =>
+            pointCarries(row, slug, expected.places)
+          ) &&
           data?.slug === slug &&
           data?.storiesCount === expected.storiesCount &&
           idsExactlyAsSet(data?.points, expected.placeIds) &&
@@ -2234,8 +2376,8 @@ export async function createFixture(
     };
     /**
      * Shared by the anonymous and session'd journeys: the exact community
-     * projection plus a positive displayImage — the community's readable
-     * branding file must surface as /explore/media/<readableFileId> — and
+     * projection including a positive displayImage — the community's readable
+     * branding file at its canonical public media URL — and
      * the restricted file id must never appear anywhere in the serialized
      * body.
      */
@@ -2248,17 +2390,13 @@ export async function createFixture(
           antimeridianWestPlace.id,
         ],
         speakerIds: [speaker.id],
+        places: publicPlaceMedia,
+        displayImage: readableFileId,
+        sponsorLogos: [sponsorLogoFileId],
       })(body);
       const text = JSON.stringify(body) ?? '';
-      // Null-safe read: a missing or non-string displayImage fails the check
-      // below instead of throwing.
-      const displayImage = (
-        body as { data?: { details?: { displayImage?: unknown } } }
-      ).data?.details?.displayImage;
       return (
         projection &&
-        typeof displayImage === 'string' &&
-        displayImage.endsWith(`/explore/media/${readableFileId}`) &&
         !text.includes(String(restrictedFileId)) &&
         // #191: the members-only story's own edges stay out even as filter
         // labels — the id-level leak is already pinned by the exact sets in
@@ -2494,21 +2632,14 @@ export async function createFixture(
         path: `/explore/communities/${foreignCommunitySlug}`,
         expected: 200,
         check: (body) => {
-          const projection = communityDetailCheck(foreignCommunitySlug, {
+          return communityDetailCheck(foreignCommunitySlug, {
             storiesCount: 1,
             placeIds: [foreignPlace.id],
             speakerIds: [foreignSpeaker.id],
+            places: {},
+            displayImage: foreignFileId,
+            sponsorLogos: [],
           })(body);
-          // Null-safe like the own-community check: a non-string
-          // displayImage fails instead of throwing.
-          const displayImage = (
-            body as { data?: { details?: { displayImage?: unknown } } }
-          ).data?.details?.displayImage;
-          return (
-            projection &&
-            typeof displayImage === 'string' &&
-            displayImage.endsWith(`/explore/media/${foreignFileId}`)
-          );
         },
       },
       {
@@ -2643,7 +2774,13 @@ export async function createFixture(
           foreignStory.id,
           [foreignPlace.id],
           [foreignSpeaker.id],
-          { title: 'QA foreign story', desc: 'QA foreign story description' }
+          { title: 'QA foreign story', desc: 'QA foreign story description' },
+          {
+            slug: foreignCommunitySlug,
+            storyAudio: [],
+            speakerPhotos: {},
+            places: {},
+          }
         ),
       },
       {
@@ -2657,11 +2794,36 @@ export async function createFixture(
         expected: explorePlaceStatus('via-readable-story', 'clear'),
         check: (body) => {
           const data = (
-            body as { data?: { id?: number; points?: { id?: number }[] } }
+            body as {
+              data?: {
+                id?: number;
+                placenameAudio?: unknown;
+                typeOfPlace?: unknown;
+                points?: { id?: number }[];
+              };
+            }
           ).data;
           return (
+            keysExactly(data, [
+              'description',
+              'id',
+              'name',
+              'placenameAudio',
+              'points',
+              'region',
+              'typeOfPlace',
+            ]) &&
             data?.id === publicPlace.id &&
-            idsExactlyAsSet(data?.points, [publicPlace.id])
+            data.typeOfPlace === 'QA public place type' &&
+            isMediaUrl(
+              data.placenameAudio,
+              communitySlug,
+              readablePlaceAudioFileId
+            ) &&
+            idsExactlyAsSet(data.points, [publicPlace.id]) &&
+            (data.points ?? []).every((row) =>
+              pointCarries(row, communitySlug, publicPlaceMedia)
+            )
           );
         },
       },

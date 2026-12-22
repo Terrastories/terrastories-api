@@ -181,6 +181,9 @@ jobs:
         # The suite skips without a target in local runs; the npm script sets
         # QA_REQUIRE_POSTGRES so a missing URL fails this job instead.
         run: npm run test:db:postgres:ordering
+      - name: Run the dual-backend suites on PostgreSQL
+        # Discovers every QA_POSTGRES_URL-gated suite and fails on any skip.
+        run: npm run test:postgres:suites
 
   restore-drills:
     name: Restore drills (SQLite, D1, PostgreSQL 13)

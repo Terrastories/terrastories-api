@@ -38,13 +38,13 @@ const HIDDEN = [
 ];
 
 function suite(backend: 'sqlite' | 'postgresql') {
-  // One seed for both drivers, whose Drizzle types have no common overload.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let db: any;
   let close: () => Promise<void>;
   let app: ReturnType<typeof createHonoApp>;
   const ids: Record<string, number> = {};
   const files: Record<string, string> = {};
+  let queries = 0;
+  const logger = { logQuery: () => void queries++ };
   const visibleFiles = [
     'display',
     'sponsor',
@@ -61,7 +61,7 @@ function suite(backend: 'sqlite' | 'postgresql') {
     if (backend === 'sqlite') {
       const sqlite = new Sqlite(':memory:');
       sqlite.pragma('foreign_keys=ON');
-      db = drizzleSqlite(sqlite);
+      db = drizzleSqlite(sqlite, { logger });
       migrateSqlite(db, { migrationsFolder: 'src/db/migrations' });
       close = async () => void sqlite.close();
     } else {
@@ -72,7 +72,7 @@ function suite(backend: 'sqlite' | 'postgresql') {
       await client`DROP SCHEMA IF EXISTS drizzle CASCADE`;
       await client`DROP SCHEMA IF EXISTS public CASCADE`;
       await client`CREATE SCHEMA public`;
-      db = drizzlePostgres(client);
+      db = drizzlePostgres(client, { logger });
       await migratePostgres(db, {
         migrationsFolder: 'src/db/migrations/postgres',
       });
@@ -465,6 +465,70 @@ function suite(backend: 'sqlite' | 'postgresql') {
     }
   });
 
+  it('orders text filter options in byte order on every backend', async () => {
+    const tables = tablesFor(db);
+    const insert = async (table: unknown, values: Record<string, unknown>) => {
+      const [row] = await db
+        .insert(table as never)
+        .values(values as never)
+        .returning();
+      return (row as { id: number }).id;
+    };
+    const communityId = ids.community!;
+    // A locale collation orders these apple, Árvore, Zebra. Whitespace-only
+    // values are never options.
+    for (const value of ['apple', 'Árvore', 'Zebra', '  \t']) {
+      const placeId = await insert(tables.places, {
+        name: `Order ${value}`,
+        typeOfPlace: value,
+        communityId,
+        latitude: 1,
+        longitude: 2,
+      });
+      const speakerId = await insert(tables.speakers, {
+        name: `Order ${value}`,
+        affiliation: value,
+        communityId,
+      });
+      const [user] = await db.select().from(tables.users).limit(1);
+      const storyId = await insert(tables.stories, {
+        title: `Order ${value}`,
+        slug: `order-${placeId}`,
+        topic: value,
+        communityId,
+        createdBy: user.id,
+        privacyLevel: 'public',
+        isRestricted: false,
+        language: 'en',
+      });
+      await db
+        .insert(tables.storyPlaces)
+        .values({ communityId, storyId, placeId });
+      await db
+        .insert(tables.storySpeakers)
+        .values({ communityId, storyId, speakerId });
+    }
+
+    const { filters } = (await get('/explore/communities/alpha')).json.data;
+    const values = (category: string) =>
+      (filters as { category: string; value: string }[])
+        .filter((option) => option.category === category)
+        .map((option) => option.value);
+    expect(values('topic')).toEqual(['Zebra', 'apple', 'water', 'Árvore']);
+    expect(values('type_of_place')).toEqual([
+      'Zebra',
+      'apple',
+      'river',
+      'Árvore',
+    ]);
+    expect(values('speaker_community')).toEqual([
+      'River People',
+      'Zebra',
+      'apple',
+      'Árvore',
+    ]);
+  });
+
   it('withdraws every media URL once the community turns private', async () => {
     const { communities } = tablesFor(db);
     await db
@@ -476,6 +540,38 @@ function suite(backend: 'sqlite' | 'postgresql') {
       expect((await get(path)).status, path).toBe(404);
     for (const name of visibleFiles)
       expect((await app.request(url(name))).status, name).toBe(404);
+  });
+
+  // Runs last: it adds communities the earlier exact lists do not expect.
+  it('lists communities with a query count that does not grow', async () => {
+    const tables = tablesFor(db);
+    const add = async (index: number) => {
+      const [community] = await db
+        .insert(tables.communities)
+        .values({
+          name: `Counted ${index}`,
+          slug: `counted-${index}`,
+          publicStories: true,
+          isActive: true,
+        })
+        .returning();
+      await db.insert(tables.communityMapConfigs).values({
+        communityId: community.id,
+        protomapsBasemapStyle: 'light',
+      });
+    };
+    const count = async (expected: number) => {
+      queries = 0;
+      const { json } = await get('/explore/communities');
+      expect(json.data).toHaveLength(expected);
+      return queries;
+    };
+    await add(0);
+    const one = await count(1);
+    for (let index = 1; index <= 30; index++) await add(index);
+    expect(await count(31)).toBe(one);
+    // Well under the 50 queries D1 Free allows per request.
+    expect(one).toBeLessThanOrEqual(10);
   });
 }
 

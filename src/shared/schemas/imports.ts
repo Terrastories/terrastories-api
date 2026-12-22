@@ -112,6 +112,13 @@ export const IMPORT_ALLOWED_FIELDS: Record<
 };
 
 /**
+ * Opt-in separator for the name-list and media columns of a preview. Absent,
+ * those columns split on `|` and `;` only, because names may contain commas.
+ */
+export const ImportListDelimiterSchema = z.enum([',']);
+export type ImportListDelimiter = z.infer<typeof ImportListDelimiterSchema>;
+
+/**
  * Canonical auto-mapping header lookup per import kind (camelCase and
  * snake_case variants only — never removed V1 cultural/elder fields or
  * tenant-overriding `communityId`).
@@ -178,6 +185,65 @@ export const IMPORT_HEADER_ALIASES: Record<
   },
 };
 
+/**
+ * Current `IMPORT_HEADER_ALIASES` headers that Rails CSVs use too. Any other
+ * current header (`title`, `latitude`, `interviewer_id`, ...) marks a file
+ * as written for V2, and auto-mapping then applies no legacy alias to it: a
+ * column such a file has had ignored stays ignored.
+ */
+export const LEGACY_SHARED_IMPORT_HEADERS: Record<
+  ImportManifestKind,
+  ReadonlySet<string>
+> = {
+  places: new Set([
+    'name',
+    'type_of_place',
+    'description',
+    'region',
+    'photo',
+    'name_audio',
+  ]),
+  speakers: new Set(['name', 'birthplace', 'photo']),
+  stories: new Set([
+    'description',
+    'topic',
+    'language',
+    'date_interviewed',
+    'media',
+  ]),
+};
+
+/**
+ * Headers of the legacy Rails sample CSVs (`export_sample_csv`), for files
+ * with no V2-only header (`LEGACY_SHARED_IMPORT_HEADERS`). A shared header
+ * that already filled a field wins over its legacy alias.
+ */
+export const LEGACY_IMPORT_HEADER_ALIASES: Record<
+  ImportManifestKind,
+  Readonly<Record<string, string>>
+> = {
+  places: {
+    lat: 'latitude',
+    long: 'longitude',
+    media: 'photo',
+  },
+  speakers: {
+    birthdate: 'birthDate',
+    speaker_community: 'affiliation',
+    media: 'photo',
+  },
+  stories: {
+    name: 'title',
+    desc: 'description',
+    speakers: 'speakerNames',
+    places: 'placeNames',
+    interview_location: 'interviewLocationName',
+    interviewer: 'interviewerName',
+    // Values still need an explicit `audienceMapping`.
+    permission_level: 'visibility',
+  },
+};
+
 export const AudienceMappingSchema = z.record(
   z.string().min(1).max(120),
   CommunityStoryVisibilitySchema
@@ -224,6 +290,10 @@ export const ImportPreviewRequestSchema = z
       })
       .optional(),
     duplicateStrategy: DuplicateStrategySchema.optional(),
+    listDelimiter: ImportListDelimiterSchema.meta({
+      description:
+        'Separator for the placeNames, speakerNames and media columns (including photo and nameAudio). Omit to split on | and ; only; send , for legacy Rails CSV files. externalMediaLinks always splits on | and ; only, because URLs may contain commas',
+    }).optional(),
     mediaFileIds: z
       .string()
       .meta({

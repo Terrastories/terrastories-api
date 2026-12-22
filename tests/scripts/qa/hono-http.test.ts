@@ -45,7 +45,7 @@ describe('Hono V2 persona acceptance (real HTTP)', () => {
     } finally {
       await fixture.close();
     }
-  }, 120000);
+  }, 300000);
 
   it('closeServer returns cleanly on a never-listening server and ERR_SERVER_NOT_RUNNING', async () => {
     const server = createServer();

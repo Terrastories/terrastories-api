@@ -123,7 +123,7 @@ services:
   # NGINX REVERSE PROXY - SSL termination and security
   # =============================================================================
   nginx:
-    image: nginx:1.21-alpine
+    image: nginx:1.30-alpine
     ports:
       - '80:80'
       - '443:443'

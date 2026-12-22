@@ -16,7 +16,7 @@ export function usage(): string {
     'Usage:',
     '  npm run migrate:rails:load -- \\',
     '    --transform-output <stage-2-output-directory> \\',
-    '    --target <node-sqlite|d1|r2> [--dry-run] [target options]',
+    '    --target <node-sqlite|postgres|d1|r2> [--dry-run] [target options]',
     '',
     'Every target first re-verifies the output (files table vs manifest ledger,',
     'and the size and SHA-256 of every media object) and fails closed.',
@@ -26,6 +26,11 @@ export function usage(): string {
     '              SHA-256 verified; an identical existing object is kept, a',
     '              different one aborts) and then v2.sqlite into the data dir.',
     '              Never overwrites an existing database.',
+    'postgres      --storage-root <dir>, DATABASE_URL in the environment',
+    '              Loads a freshly migrated, empty PostgreSQL database in one',
+    '              transaction (FK order, row counts, checksums, sequences) after',
+    '              copying v2-media into the storage root. Refuses a database',
+    '              with any row. The URL is never accepted as an argument.',
     'd1            --sql-out <new-dir> [--max-file-bytes <n>]',
     '              Writes a data-only SQL dump in foreign-key order (statements',
     '              under the D1 100 KB limit, files chunked), a sequences file,',
@@ -89,8 +94,13 @@ export function parseArgs(argv: string[]): ParsedLoadArgs {
   const transformDir = values['--transform-output'];
   if (!transformDir) throw new Error('--transform-output is required');
   const target = values['--target'];
-  if (target !== 'node-sqlite' && target !== 'd1' && target !== 'r2') {
-    throw new Error('--target must be node-sqlite, d1 or r2');
+  if (
+    target !== 'node-sqlite' &&
+    target !== 'postgres' &&
+    target !== 'd1' &&
+    target !== 'r2'
+  ) {
+    throw new Error('--target must be node-sqlite, postgres, d1 or r2');
   }
   const positive = (flag: string): number | undefined => {
     const raw = values[flag];
@@ -158,10 +168,17 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
-  main().catch((error: unknown) => {
-    const message =
-      error instanceof Error ? error.message : 'Unknown migration error';
-    process.stderr.write('Rails load failed: ' + message + '\n');
-    process.exitCode = 1;
-  });
+  // Failure until proven otherwise: Node exits with this code if a promise
+  // never settles.
+  process.exitCode = 1;
+  main().then(
+    () => {
+      process.exitCode = 0;
+    },
+    (error: unknown) => {
+      const message =
+        error instanceof Error ? error.message : 'Unknown migration error';
+      process.stderr.write('Rails load failed: ' + message + '\n');
+    }
+  );
 }

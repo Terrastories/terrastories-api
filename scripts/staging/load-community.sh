@@ -9,6 +9,9 @@
 #   1. migrate:rails:load --target d1 --dry-run   (row budget check)
 #   2. [apply] migrate:rails:load --target d1 --sql-out DIR (new dir; reused on rerun)
 #   3. [apply] wrangler d1 export (backup) + time-travel info (bookmark)
+#      (to restore d1-backup-*.sql into an empty database, reorder it first:
+#       npx tsx scripts/ops/d1-export-reorder.ts <export.sql> <output.sql>;
+#       as written the export fails with "foreign key mismatch")
 #   4. [apply] wrangler d1 migrations apply --remote
 #   5. [apply] execute SQL files in d1-import.json order, skipping files already
 #      in the _rails_migration_load ledger

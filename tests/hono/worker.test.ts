@@ -49,7 +49,12 @@ it('serves the foundation through workerd D1/R2 without Node compatibility', asy
          },
        };`
     ),
-    { ENVIRONMENT: 'test', AUTH_SERVER_SECRET: authSecret }
+    {
+      ENVIRONMENT: 'test',
+      AUTH_SERVER_SECRET: authSecret,
+      // Ignored on Workers: /ready must still report plainHttp: false.
+      HONO_ALLOW_PLAIN_HTTP: 'true',
+    }
   );
   try {
     const db = await mf.getD1Database('DB');
@@ -99,7 +104,9 @@ it('serves the foundation through workerd D1/R2 without Node compatibility', asy
         headers: authenticated ? { Cookie: `ts_session=${token}` } : {},
       });
     expect((await request('/health')).status).toBe(200);
-    expect((await request('/ready')).status).toBe(200);
+    const ready = await request('/ready');
+    expect(ready.status).toBe(200);
+    expect(await ready.json()).toEqual({ status: 'ready', plainHttp: false });
     expect((await request('/v2/auth/me')).status).toBe(200);
     const media = await request(`/v2/media/${own}`);
     expect(media.status).toBe(200);

@@ -5,13 +5,15 @@
  * the script must be POSIX sh. These tests lint it as sh, run it under dash
  * and (when present) BusyBox ash, and prove a failed copy fails the backup.
  */
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -218,4 +220,259 @@ describe('field-kit-backup.sh is POSIX sh (#136)', () => {
       }
     }
   );
+});
+
+describe('field-kit-backup.sh status file (#143 S19)', () => {
+  const readStatus = (dirs: ReturnType<typeof tree>) =>
+    JSON.parse(
+      readFileSync(path.join(dirs.backups, 'backup-status.json'), 'utf8')
+    );
+
+  it('writes an atomic, content-free status on success', () => {
+    const dirs = tree();
+    const r = run(['sh'], dirs);
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(
+      path.join(dirs.backups, 'backup-status.json'),
+      'utf8'
+    );
+    const status = JSON.parse(text);
+    expect(Object.keys(status).sort()).toEqual([
+      'archive_sha256',
+      'backend',
+      'exit_code',
+      'finished_at',
+      'manifest_sha256',
+      'schema_version',
+    ]);
+    expect(status.backend).toBe('field-kit');
+    expect(status.exit_code).toBe(0);
+    expect(Number.isFinite(Date.parse(status.finished_at))).toBe(true);
+    const archive = archives(dirs)[0] as string;
+    expect(status.archive_sha256).toBe(
+      createHash('sha256')
+        .update(readFileSync(path.join(dirs.backups, archive)))
+        .digest('hex')
+    );
+    expect(status.manifest_sha256).toMatch(/^[0-9a-f]{64}$/);
+    // No storage key, upload path or content reaches the status.
+    expect(text).not.toContain('a.bin');
+    expect(text).not.toContain(dirs.uploads);
+    expect(
+      readdirSync(dirs.backups).filter((f) => f.includes('.tmp.'))
+    ).toEqual([]);
+  });
+
+  it('records a failed run with the failing exit code', () => {
+    const dirs = tree();
+    const r = run(['sh'], dirs, {
+      SQLITE_BACKUP_HELPER: path.join(dirs.root, 'missing-helper.mjs'),
+    });
+    expect(r.status).not.toBe(0);
+    const status = readStatus(dirs);
+    expect(status.exit_code).toBe(r.status);
+    expect(status.backend).toBe('field-kit');
+    expect(status.manifest_sha256).toBeNull();
+    expect(status.archive_sha256).toBeNull();
+    expect(archives(dirs)).toHaveLength(0);
+  });
+
+  /** Resolve once `predicate` holds; reject after `timeoutMs` instead. */
+  async function waitFor(predicate: () => boolean, timeoutMs: number) {
+    const start = Date.now();
+    while (!predicate()) {
+      if (Date.now() - start > timeoutMs)
+        throw new Error(`condition not met within ${timeoutMs}ms`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  it('records a run killed by a signal as a failure, not a success', async () => {
+    const dirs = tree();
+    const marker = path.join(dirs.root, 'helper-started');
+    const helper = path.join(dirs.root, 'slow-helper.mjs');
+    writeFileSync(
+      helper,
+      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, '');\nsetTimeout(() => {}, 60_000);\n`
+    );
+    const child = spawn('sh', [SCRIPT], {
+      env: {
+        ...process.env,
+        BACKUP_DIR: dirs.backups,
+        DATA_DIR: dirs.data,
+        UPLOADS_DIR: dirs.uploads,
+        TILES_DIR: path.join(dirs.root, 'no-tiles'),
+        SQLITE_BACKUP_HELPER: helper,
+      },
+      // Own process group, so the signal reaches the blocked helper too.
+      detached: true,
+      stdio: 'ignore',
+    });
+    try {
+      await waitFor(() => existsSync(marker), 10_000);
+      process.kill(-child.pid!, 'SIGTERM');
+      const exit = await new Promise<{
+        code: number | null;
+        signal: string | null;
+      }>((resolve) =>
+        child.on('exit', (code, signal) => resolve({ code, signal }))
+      );
+      expect(exit).toEqual({ code: 143, signal: null });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          process.kill(-child.pid!, 'SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
+    }
+    expect(readStatus(dirs).exit_code).toBe(143);
+    expect(archives(dirs)).toHaveLength(0);
+  }, 30_000);
+
+  /**
+   * A PATH directory whose `mv` (and optionally `rm`) fail when they target
+   * the status file, like a full or read-only volume. It works as root too.
+   */
+  function brokenVolume(commands: Array<'mv' | 'rm'>) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-broken-'));
+    for (const command of commands) {
+      const real = spawnSync('sh', ['-c', `command -v ${command}`], {
+        encoding: 'utf8',
+      }).stdout.trim();
+      writeFileSync(
+        path.join(dir, command),
+        `#!/bin/sh\nfor a; do case "$a" in */backup-status.json) exit 1 ;; esac; done\nexec ${real} "$@"\n`
+      );
+      chmodSync(path.join(dir, command), 0o755);
+    }
+    return dir;
+  }
+
+  const withPath = (stubs: string) => ({
+    PATH: `${stubs}:${process.env.PATH ?? ''}`,
+  });
+
+  /** A tree holding a successful status from an earlier run. */
+  function treeWithEarlierSuccess() {
+    const dirs = tree();
+    mkdirSync(dirs.backups, { recursive: true });
+    writeFileSync(
+      path.join(dirs.backups, 'backup-status.json'),
+      JSON.stringify({ exit_code: 0, finished_at: new Date().toISOString() })
+    );
+    return dirs;
+  }
+  const hasStatus = (dirs: ReturnType<typeof tree>) =>
+    existsSync(path.join(dirs.backups, 'backup-status.json'));
+
+  it('exits non-zero and drops the old success when publication fails', () => {
+    const dirs = treeWithEarlierSuccess();
+    const r = run(['sh'], dirs, withPath(brokenVolume(['mv'])));
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain('WARNING: could not publish backup status');
+    expect(hasStatus(dirs)).toBe(false);
+    expect(
+      readdirSync(dirs.backups).filter((f) => f.includes('.tmp.'))
+    ).toEqual([]);
+  });
+
+  it('warns that an unremovable old status is not to be trusted', () => {
+    const dirs = treeWithEarlierSuccess();
+    const r = run(['sh'], dirs, withPath(brokenVolume(['mv', 'rm'])));
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain('could not publish backup status');
+    expect(r.stderr).toContain('could not remove the previous backup status');
+  });
+
+  it('keeps the backup failure code when publication also fails', () => {
+    const dirs = treeWithEarlierSuccess();
+    const helper = path.join(dirs.root, 'failing-helper.mjs');
+    writeFileSync(helper, 'process.exit(7);\n');
+    const r = run(['sh'], dirs, {
+      ...withPath(brokenVolume(['mv'])),
+      SQLITE_BACKUP_HELPER: helper,
+    });
+    expect(r.status, r.stderr).toBe(7);
+    expect(r.stderr).toContain('could not publish backup status');
+    expect(hasStatus(dirs)).toBe(false);
+  });
+
+  it('treats a directory at the status path as a failed publication', () => {
+    const dirs = tree();
+    const statusDir = path.join(dirs.backups, 'backup-status.json');
+    mkdirSync(statusDir, { recursive: true });
+    const r = run(['sh'], dirs);
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain('could not publish backup status');
+    expect(readdirSync(statusDir)).toEqual([]);
+  });
+
+  it('removes the previous success before the run does any work', () => {
+    const dirs = treeWithEarlierSuccess();
+    const statusFile = path.join(dirs.backups, 'backup-status.json');
+    const marker = path.join(dirs.root, 'no-status-mid-run');
+    const helper = path.join(dirs.root, 'probing-helper.mjs');
+    writeFileSync(
+      helper,
+      [
+        "import { spawnSync } from 'node:child_process';",
+        "import { existsSync, writeFileSync } from 'node:fs';",
+        `if (!existsSync(${JSON.stringify(statusFile)}))`,
+        `  writeFileSync(${JSON.stringify(marker)}, '');`,
+        `const args = [${JSON.stringify(HELPER)}, ...process.argv.slice(2)];`,
+        "const r = spawnSync(process.execPath, args, { stdio: 'inherit' });",
+        'process.exit(r.status ?? 1);',
+      ].join('\n')
+    );
+    const r = run(['sh'], dirs, { SQLITE_BACKUP_HELPER: helper });
+    expect(r.status, r.stderr).toBe(0);
+    expect(existsSync(marker)).toBe(true);
+    expect(hasStatus(dirs)).toBe(true);
+  });
+
+  it('resolves relative backup and status paths from the start directory', () => {
+    const dirs = treeWithEarlierSuccess();
+    const statusFile = path.join(dirs.root, 'status.json');
+    writeFileSync(statusFile, '{"exit_code":0}');
+    const r = spawnSync('sh', [SCRIPT], {
+      cwd: dirs.root,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        BACKUP_DIR: path.relative(dirs.root, dirs.backups),
+        BACKUP_STATUS_FILE: 'status.json',
+        DATA_DIR: dirs.data,
+        UPLOADS_DIR: dirs.uploads,
+        TILES_DIR: path.join(dirs.root, 'no-tiles'),
+        SQLITE_BACKUP_HELPER: HELPER,
+      },
+    });
+    expect(r.status, r.stderr).toBe(0);
+    const status = JSON.parse(readFileSync(statusFile, 'utf8'));
+    expect(status.archive_sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(existsSync(path.join(dirs.backups, 'status.json'))).toBe(false);
+  });
+
+  it('records no success when sha256sum fails on the archive', () => {
+    const dirs = treeWithEarlierSuccess();
+    const stubs = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-sha-'));
+    const real = spawnSync('sh', ['-c', 'command -v sha256sum'], {
+      encoding: 'utf8',
+    }).stdout.trim();
+    writeFileSync(
+      path.join(stubs, 'sha256sum'),
+      `#!/bin/sh\ncase "$1" in *.tar.gz) exit 1 ;; esac\nexec ${real} "$@"\n`
+    );
+    chmodSync(path.join(stubs, 'sha256sum'), 0o755);
+    const r = run(['sh'], dirs, {
+      PATH: `${stubs}:${process.env.PATH ?? ''}`,
+    });
+    expect(r.status, r.stderr).not.toBe(0);
+    const status = JSON.parse(
+      readFileSync(path.join(dirs.backups, 'backup-status.json'), 'utf8')
+    );
+    expect(status.exit_code).toBe(r.status);
+  });
 });

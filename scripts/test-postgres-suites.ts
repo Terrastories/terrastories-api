@@ -4,9 +4,15 @@
  * QA_POSTGRES_URL, and the general test jobs do not set it, so this runs every
  * one of them against PostgreSQL and fails if anything was skipped.
  *
+ * NAMING RULE for a suite picked up here: put its PostgreSQL tests in a
+ * `describe` whose title ends with "PostgreSQL)", for example
+ * `describe.skipIf(...)('my feature (PostgreSQL)', ...)`. Every discovered file
+ * needs at least one passed test under such a title, so PostgreSQL tests that
+ * were never registered cannot leave the step green.
+ *
  * Suites are discovered, not listed: a test file under SEARCH_DIRS that reads
  * the PostgreSQL target is picked up, unless another step of the CI job
- * already names it.
+ * already names it or EXCLUDED states why not.
  */
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
@@ -23,12 +29,21 @@ const SEARCH_DIRS = [
   'tests/db',
 ];
 const GATE = /QA_POSTGRES_URL|resolvePostgresQaTarget/;
+const POSTGRES_TITLE = /PostgreSQL\)$/;
+const EXCLUDED: Record<string, string> = {
+  'tests/hono/role-matrix-a.test.ts':
+    'selects PostgreSQL only under QA_PERSONAS_POSTGRES=1; npm run qa:personas:postgres runs it there',
+};
 
 interface Report {
   testResults: {
     name: string;
     status: string;
-    assertionResults: { fullName: string; status: string }[];
+    assertionResults: {
+      ancestorTitles: string[];
+      fullName: string;
+      status: string;
+    }[];
   }[];
 }
 
@@ -62,7 +77,7 @@ function discover(): string[] {
       .filter((file) => /\.(test|spec)\.[jt]s$/.test(file))
       .map((file) => path.posix.join(dir, file.split(path.sep).join('/')))
   )
-    .filter((file) => !covered.has(file))
+    .filter((file) => !covered.has(file) && !(file in EXCLUDED))
     .filter((file) => GATE.test(readFileSync(file, 'utf8')))
     .sort();
 }
@@ -76,6 +91,8 @@ if (target.status !== 'ready') fail(target.reason);
 const files = discover();
 if (files.length === 0) fail('no PostgreSQL-gated test files found');
 console.log(`${SCRIPT}: ${files.length} files\n${files.join('\n')}`);
+for (const [file, reason] of Object.entries(EXCLUDED))
+  console.log(`excluded: ${file}: ${reason}`);
 
 const reportPath = path.join(
   mkdtempSync(path.join(tmpdir(), 'postgres-suites-')),
@@ -109,6 +126,13 @@ for (const file of files) {
     continue;
   }
   if (result.status !== 'passed') problems.push(`failed: ${file}`);
+  const onPostgres = result.assertionResults.some(
+    (test) =>
+      test.status === 'passed' &&
+      test.ancestorTitles.some((title) => POSTGRES_TITLE.test(title))
+  );
+  if (!onPostgres)
+    problems.push(`no passed test under a "PostgreSQL)" describe: ${file}`);
   for (const test of result.assertionResults)
     if (test.status !== 'passed')
       problems.push(`${test.status}: ${file} > ${test.fullName}`);

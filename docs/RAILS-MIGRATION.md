@@ -234,12 +234,20 @@ Bytes are written into `v2-media/` and `archive-media/` (owner-only, fsynced) in
 ## Stage-3 load (`migrate:rails:load`)
 
 ```bash
-npm run migrate:rails:load -- --transform-output <dir> --target <node-sqlite|d1|r2> [--dry-run] ...
+npm run migrate:rails:load -- --transform-output <dir> --target <node-sqlite|postgres|d1|r2> [--dry-run] ...
 ```
 
 Every target first re-verifies the output (files table, manifest ledger, size and SHA-256 of every object) and fails closed. `--dry-run` prints counts only.
 
 - **node-sqlite** (`--data-dir`, `--storage-root`): objects are copied first, each through a `<key>.loading` temporary that is SHA-256 verified and then renamed (an identical existing object is kept, a different one aborts before anything is written), then `v2.sqlite` the same way. A stale `.loading` file from an interrupted run is overwritten; a final path never holds a partial object, and an existing database is never overwritten. The storage root is the directory the Node server uses for media. Point the server at the result with `DATABASE_URL=<data-dir>/v2.sqlite` and `HONO_STORAGE_ROOT=<storage-root>` (it defaults to `./data.db` and `./uploads`, so skipping this serves an old or empty database) (the `.db`, `.sqlite` and `.sqlite3` extensions are accepted).
+- **postgres** (`--storage-root`, `DATABASE_URL` in the environment only): for the Node + PostgreSQL deployment. Create an empty database, run this release's migrations on it (`npm run db:migrate`), keep the server stopped, then load. The loader refuses an unmigrated database and any database where a table holds a row. In one transaction it locks the tables, copies the media into the storage root (same verified copy rules as node-sqlite), inserts in foreign-key order with timestamps (UTC), booleans and JSON converted, verifies every table's row count and canonical-value checksum, and restarts every id sequence above the highest loaded id and the source's `sqlite_sequence` floor. Foreign keys are enforced on each insert. Any failure rolls the database back; media already copied stays and a rerun reuses it. Then point the server at it with the same `DATABASE_URL` and `HONO_STORAGE_ROOT=<storage-root>`. `--dry-run` runs the database checks and writes nothing.
+
+  ```bash
+  export DATABASE_URL   # postgresql://..., set outside shell history
+  npm run db:migrate
+  npm run migrate:rails:load -- --transform-output <dir> --target postgres --storage-root <dir>
+  ```
+
 - **d1** (`--sql-out <new-dir>`): writes a data-only SQL dump (foreign-key ordered, `PRAGMA defer_foreign_keys`, statements below the 100 KB D1 limit, files chunked by `--max-file-bytes`), plus `d1-import.json`, `r2-upload-manifest.json`, `verify.sql` and `wipe-and-retry.sql`. Apply the V2 migrations to D1 first, then `wrangler d1 execute <db> --remote --file <file>` for each file listed in `d1-import.json` in order.
   - `0000-preflight.sql` creates the ledger table `_rails_migration_load(file, sha256, applied_at)` and fails (CHECK violation) unless every table the dump writes is empty and the ledger has no rows. Every file ends by recording itself in the ledger, so `SELECT file FROM _rails_migration_load ORDER BY file` lists what was applied.
   - The `sqlite_sequence` file is required, not optional: the dump fails if an AUTOINCREMENT table has rows and no sequence at or above its highest id. After the last file run `verify.sql`; it fails when a row count, the applied-file count or a sequence floor (for example `attachments`) does not match.

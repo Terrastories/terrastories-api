@@ -5,6 +5,8 @@
  *
  *   node-sqlite  copy v2.sqlite + v2-media into a data directory / storage
  *                root (objects first, database last; never overwrites)
+ *   postgres     load a freshly migrated, empty PostgreSQL database in one
+ *                transaction and copy v2-media into the storage root
  *   d1           write a data-only, FK-ordered, chunked SQL dump for
  *                "wrangler d1 execute --file" plus an R2 upload manifest
  *   r2           upload each object to R2 over the S3-compatible API (SigV4,
@@ -33,11 +35,12 @@ import { fsyncPath } from '../rails/fsync.js';
 import { sha256OfFile, MEDIA_DIRECTORY } from './media.js';
 import { V2_DATABASE_FILENAME, type TransformManifest } from './transform.js';
 
+import { loadPostgres } from './load-postgres.js';
 import { parseWorkersPlan, type WorkersPlan } from '../../config/v2-runtime.js';
 
 type BodyInit = NonNullable<RequestInit['body']>;
 
-export type LoadTarget = 'node-sqlite' | 'd1' | 'r2';
+export type LoadTarget = 'node-sqlite' | 'postgres' | 'd1' | 'r2';
 
 export interface LoadOptions {
   transformDir: string;
@@ -45,7 +48,7 @@ export interface LoadOptions {
   dryRun?: boolean;
   /** node-sqlite: directory that receives v2.sqlite. */
   dataDir?: string;
-  /** node-sqlite: storage root that receives the media objects. */
+  /** node-sqlite, postgres: storage root that receives the media objects. */
   storageRoot?: string;
   /** d1: output directory for the SQL dump and the R2 manifest. */
   sqlOut?: string;
@@ -71,7 +74,7 @@ export interface LoadOptions {
   rowBudget?: number;
   /** Workers plan ('free' default | 'paid') selecting the default D1 rows-written budget. */
   workersPlan?: WorkersPlan;
-  /** Environment source for R2 credentials and WORKERS_PLAN (default process.env). */
+  /** Source of DATABASE_URL, R2 credentials, WORKERS_PLAN (default process.env). */
   env?: Record<string, string | undefined>;
   /** Test seam replacing fetch. */
   fetchImpl?: typeof fetch;
@@ -268,6 +271,63 @@ async function copyExclusive(
   await rename(temporary, destination);
 }
 
+// ---- media into a local storage root (node-sqlite, postgres) ----------------
+
+/** Keys already holding the identical object; a different object aborts. */
+export async function presentObjects(
+  storageRoot: string,
+  objects: MediaObject[]
+): Promise<Set<string>> {
+  const present = new Set<string>();
+  for (const object of objects) {
+    const destination = join(storageRoot, object.storageKey);
+    try {
+      const existing = await sha256OfFile(destination);
+      if (existing.sha256 !== object.sha256) {
+        throw new Error('A different object already exists at a target key');
+      }
+      present.add(object.storageKey);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  return present;
+}
+
+/** Copy the missing objects, verified and durable, into the storage root. */
+export async function copyMedia(
+  dir: string,
+  storageRoot: string,
+  objects: MediaObject[],
+  present: Set<string>
+): Promise<void> {
+  await mkdir(storageRoot, { recursive: true, mode: 0o700 });
+  const touchedDirs = new Set<string>();
+  for (const object of objects) {
+    if (present.has(object.storageKey)) continue;
+    const destination = join(storageRoot, object.storageKey);
+    await copyExclusive(
+      join(dir, MEDIA_DIRECTORY, object.storageKey),
+      destination,
+      { sha256: object.sha256, size: object.byteSize }
+    );
+    // Remember every directory whose entries changed, up to the storage root.
+    for (
+      let folder = dirname(destination);
+      folder.length >= storageRoot.length;
+      folder = dirname(folder)
+    ) {
+      touchedDirs.add(folder);
+      if (folder === storageRoot) break;
+    }
+  }
+  // Make the new directory entries durable before the database is published,
+  // so a power loss cannot leave a database that references vanished media.
+  for (const folder of [...touchedDirs].sort().reverse()) {
+    await fsyncPath(folder);
+  }
+}
+
 async function loadNodeSqlite(
   options: LoadOptions,
   objects: MediaObject[]
@@ -299,48 +359,12 @@ async function loadNodeSqlite(
     throw new Error('Refusing to overwrite an existing database at the target');
   }
   // Conflicting objects are detected before anything is written.
-  const present = new Set<string>();
-  for (const object of objects) {
-    const destination = join(storageRoot, object.storageKey);
-    try {
-      const existing = await sha256OfFile(destination);
-      if (existing.sha256 !== object.sha256) {
-        throw new Error('A different object already exists at a target key');
-      }
-      present.add(object.storageKey);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-  }
+  const present = await presentObjects(storageRoot, objects);
   report.alreadyPresent = present.size;
   if (options.dryRun) return report;
 
-  await mkdir(storageRoot, { recursive: true, mode: 0o700 });
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const touchedDirs = new Set<string>();
-  for (const object of objects) {
-    if (present.has(object.storageKey)) continue;
-    const destination = join(storageRoot, object.storageKey);
-    await copyExclusive(
-      join(dir, MEDIA_DIRECTORY, object.storageKey),
-      destination,
-      { sha256: object.sha256, size: object.byteSize }
-    );
-    // Remember every directory whose entries changed, up to the storage root.
-    for (
-      let folder = dirname(destination);
-      folder.length >= storageRoot.length;
-      folder = dirname(folder)
-    ) {
-      touchedDirs.add(folder);
-      if (folder === storageRoot) break;
-    }
-  }
-  // Make the new directory entries durable before the database is published,
-  // so a power loss cannot leave a database that references vanished media.
-  for (const folder of [...touchedDirs].sort().reverse()) {
-    await fsyncPath(folder);
-  }
+  await copyMedia(dir, storageRoot, objects, present);
   // Database last: it never references a missing object.
   const source = join(dir, V2_DATABASE_FILENAME);
   const digest = await sha256OfFile(source);
@@ -1367,6 +1391,8 @@ export async function loadTransformOutput(
   switch (options.target) {
     case 'node-sqlite':
       return loadNodeSqlite(options, objects);
+    case 'postgres':
+      return loadPostgres(options, objects);
     case 'd1':
       return loadD1(options, objects);
     case 'r2':

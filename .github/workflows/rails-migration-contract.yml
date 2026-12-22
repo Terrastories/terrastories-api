@@ -9,6 +9,8 @@ on:
       - 'scripts/migrate-rails.ts'
       - 'scripts/migrate-rails-transform.ts'
       - 'scripts/migrate-rails-load.ts'
+      - 'src/db/schema/**'
+      - 'src/db/migrations/postgres/**'
       - 'src/shared/schemas/media-v2.ts'
       - 'scripts/fixtures/gen-rails-fixture.ts'
       - 'tests/migration/**'
@@ -23,6 +25,8 @@ on:
       - 'scripts/migrate-rails.ts'
       - 'scripts/migrate-rails-transform.ts'
       - 'scripts/migrate-rails-load.ts'
+      - 'src/db/schema/**'
+      - 'src/db/migrations/postgres/**'
       - 'src/shared/schemas/media-v2.ts'
       - 'scripts/fixtures/gen-rails-fixture.ts'
       - 'tests/migration/**'
@@ -80,5 +84,7 @@ jobs:
 
       - run: npm ci --legacy-peer-deps
 
+      # Includes the Stage-3 PostgreSQL load on this PostgreSQL 13 service
+      # (tests/migration/load-postgres.integration.test.ts).
       - name: Run Rails migration source contract
         run: npm run test:migration

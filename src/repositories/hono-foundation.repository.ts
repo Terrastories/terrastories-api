@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
+import { and, eq, exists, gt, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import type { DrizzleD1Database } from 'drizzle-orm/d1';
 import {
   communityStatusToPhysical,
@@ -824,9 +824,39 @@ export class HonoFoundationRepository {
    */
   private gateColumns() {
     const { users, communitySovereigntyRequests, loginCodes } = this.tables;
+    // Query-builder subqueries, not a raw `sql` fragment: in a single-table
+    // select (`readGates`) drizzle strips the table name from columns placed
+    // directly in a selected fragment, so the correlation with `users` would
+    // compare a column of the inner table with itself.
     return {
-      erasurePending: sql`exists (select 1 from ${communitySovereigntyRequests} where ${communitySovereigntyRequests.communityId} = ${users.communityId} and ${communitySovereigntyRequests.kind} = 'erasure' and ${communitySovereigntyRequests.state} in ('requested', 'executing'))`,
-      recoveryCodesActive: sql`exists (select 1 from ${loginCodes} where ${loginCodes.userId} = ${users.id} and ${loginCodes.purpose} = 'recovery' and ${loginCodes.usedAt} is null and ${loginCodes.supersededAt} is null)`,
+      erasurePending: exists(
+        this.database
+          .select({ one: sql`1` })
+          .from(communitySovereigntyRequests)
+          .where(
+            and(
+              eq(communitySovereigntyRequests.communityId, users.communityId),
+              eq(communitySovereigntyRequests.kind, 'erasure'),
+              inArray(communitySovereigntyRequests.state, [
+                'requested',
+                'executing',
+              ])
+            )
+          )
+      ),
+      recoveryCodesActive: exists(
+        this.database
+          .select({ one: sql`1` })
+          .from(loginCodes)
+          .where(
+            and(
+              eq(loginCodes.userId, users.id),
+              eq(loginCodes.purpose, 'recovery'),
+              isNull(loginCodes.usedAt),
+              isNull(loginCodes.supersededAt)
+            )
+          )
+      ),
     };
   }
 

@@ -45,7 +45,7 @@
     "walkthrough": "tsx scripts/walkthrough/run.ts",
     "walkthrough:sqlite": "vitest run tests/scripts/walkthrough/ --maxWorkers=1",
     "qa:personas:sqlite": "vitest run tests/scripts/qa/ --maxWorkers=2",
-    "qa:personas:postgres": "QA_PERSONAS_POSTGRES=1 vitest run tests/scripts/qa-postgres/postgres-fastify.test.ts tests/scripts/qa-postgres/postgres-hono.test.ts tests/scripts/qa-postgres/postgres-revocation.test.ts tests/scripts/qa-postgres/postgres-outage.test.ts tests/scripts/qa-postgres/media-upload-race.test.ts tests/scripts/qa-postgres/postgres-import-hold.test.ts tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts tests/scripts/qa-postgres/postgres-failure-injection.test.ts tests/hono/username-only-users.test.ts --maxWorkers=1 --no-file-parallelism",
+    "qa:personas:postgres": "QA_PERSONAS_POSTGRES=1 vitest run tests/scripts/qa-postgres/postgres-fastify.test.ts tests/scripts/qa-postgres/postgres-hono.test.ts tests/scripts/qa-postgres/postgres-revocation.test.ts tests/scripts/qa-postgres/postgres-outage.test.ts tests/scripts/qa-postgres/media-upload-race.test.ts tests/scripts/qa-postgres/postgres-import-hold.test.ts tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts tests/scripts/qa-postgres/postgres-failure-injection.test.ts tests/hono/username-only-users.test.ts tests/scripts/qa-postgres/walkthrough-postgres.test.ts --maxWorkers=1 --no-file-parallelism",
     "walkthrough:workers": "WALKTHROUGH_WORKERS=1 vitest run tests/scripts/walkthrough-workers/ --maxWorkers=1",
     "qa:personas:workers": "QA_PERSONAS_WORKERS=1 vitest run tests/scripts/qa-workers/workers-hono.test.ts --maxWorkers=1",
     "dev:hono": "NODE_ENV=development tsx watch src/hono-server.ts",
@@ -59,7 +59,7 @@
     "scope": "node scripts/scope/scope-guard.mjs"
   },
   "dependencies": {
-    "@fastify/cookie": "^11.0.2",
+    "@fastify/cookie": "^11.1.6",
     "@fastify/cors": "^11.1.0",
     "@fastify/helmet": "^13.0.1",
     "@fastify/multipart": "^9.0.3",
@@ -89,7 +89,7 @@
     "zod": "^4.0.17"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261207.1",
+    "@cloudflare/workers-types": "^5.20261217.1",
     "@eslint/js": "^9.34.0",
     "@types/argon2": "^0.15.4",
     "@types/bcrypt": "^6.0.0",
@@ -98,8 +98,8 @@
     "@types/mime-types": "^3.0.1",
     "@types/node": "^24.3.0",
     "@types/uuid": "^10.0.0",
-    "@typescript-eslint/eslint-plugin": "^8.75.0",
-    "@typescript-eslint/parser": "^8.75.0",
+    "@typescript-eslint/eslint-plugin": "^8.76.0",
+    "@typescript-eslint/parser": "^8.76.0",
     "@vitest/coverage-v8": "^4.1.11",
     "bcrypt": "^6.0.0",
     "drizzle-kit": "^0.31.11",
@@ -108,12 +108,12 @@
     "form-data": "^4.0.7",
     "husky": "^9.1.7",
     "lint-staged": "^16.1.5",
-    "miniflare": "4.20260730.0",
-    "prettier": "^3.10.2",
-    "tsx": "^4.23.15",
+    "miniflare": "5.20261216.0",
+    "prettier": "^3.10.3",
+    "tsx": "^4.23.16",
     "typescript": "^5.9.2",
-    "typescript-eslint": "^8.75.0",
-    "vite": "^8.4.2",
+    "typescript-eslint": "^8.76.0",
+    "vite": "^8.4.4",
     "vitest": "^4.1.11"
   },
   "keywords": [
@@ -158,7 +158,6 @@
       "minimatch": "11.0.10"
     },
     "miniflare": {
-      "undici": "^7.30.1",
       "sharp": "^0.35.5",
       "ws": "^8.21.0"
     }

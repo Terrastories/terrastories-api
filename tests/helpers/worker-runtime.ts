@@ -10,7 +10,7 @@
  */
 import { build } from 'esbuild';
 import { readFile } from 'node:fs/promises';
-import { Miniflare } from 'miniflare';
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 
 /** Same compatibility date tests/hono/worker.test.ts pinned first. */
 const compatibilityDate = '2026-04-26';
@@ -58,6 +58,30 @@ export async function bundleWorkerModuleInputs(
   };
 }
 
+/**
+ * Miniflare's synchronous calls (`db.prepare`) wait on a shared flag that its
+ * worker thread sets and then notifies. When the caller sees the flag before
+ * the notify, that late notify can wake the caller's NEXT call before its
+ * answer exists, and Miniflare fails with `message?.id === id`. Waiting again
+ * while the flag is unchanged is the missing check; it hides no other error.
+ */
+const atomicsWait = Atomics.wait;
+Atomics.wait = ((
+  flags: Int32Array,
+  index: number,
+  value: number,
+  timeout?: number
+) => {
+  let result = atomicsWait(flags, index, value, timeout);
+  while (
+    timeout === undefined &&
+    result === 'ok' &&
+    Atomics.load(flags, index) === value
+  )
+    result = atomicsWait(flags, index, value);
+  return result;
+}) as typeof Atomics.wait;
+
 /** Bundle a worker gateway; see {@link bundleWorkerModuleInputs}. */
 export async function bundleWorkerModule(contents: string): Promise<string> {
   return (await bundleWorkerModuleInputs(contents)).script;
@@ -78,16 +102,18 @@ export function startWorkerRuntime(
     unsafeTriggerHandlers?: boolean;
   } = {}
 ): Miniflare {
-  return new Miniflare({
-    modules: true,
-    script,
-    compatibilityDate: options.compatibilityDate ?? compatibilityDate,
-    compatibilityFlags: options.compatibilityFlags,
-    d1Databases: ['DB'],
-    r2Buckets: ['MEDIA', 'ERASURE_RECORDS'],
-    bindings,
-    unsafeTriggerHandlers: options.unsafeTriggerHandlers,
-  });
+  return new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script,
+      compatibilityDate: options.compatibilityDate ?? compatibilityDate,
+      compatibilityFlags: options.compatibilityFlags,
+      d1Databases: ['DB'],
+      r2Buckets: ['MEDIA', 'ERASURE_RECORDS'],
+      bindings,
+      unsafeTriggerHandlers: options.unsafeTriggerHandlers,
+    })
+  );
 }
 
 /**

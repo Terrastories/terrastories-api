@@ -173,7 +173,7 @@ export async function createFixture({ baseUrl }: { baseUrl?: string } = {}) {
       db,
       runErasureSweep: async () => {
         const response = await mf.dispatchFetch(
-          `http://localhost/cdn-cgi/handler/scheduled?cron=*/1+*+*+*+*&time=${Date.now()}`,
+          `http://localhost/cdn-cgi/local/scheduled?cron=*/1+*+*+*+*&time=${Date.now()}`,
           { method: 'POST' }
         );
         if (response.status !== 200) throw new Error('Erasure cron failed');
@@ -183,6 +183,10 @@ export async function createFixture({ baseUrl }: { baseUrl?: string } = {}) {
       serverSecret,
       putMedia: (key, bytes) => bucket.put(key, bytes),
       hasMedia: async (key) => (await bucket.head(key)) !== null,
+      readMedia: async (key) => {
+        const object = await bucket.get(key);
+        return object ? new Uint8Array(await object.arrayBuffer()) : null;
+      },
       handler: (observeResponseCookies) =>
         withR2PartEndpoint(
           dispatchTo(mf, observeResponseCookies),

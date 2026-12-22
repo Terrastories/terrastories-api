@@ -8,6 +8,10 @@
  * nothing but the Node+SQLite rows, and only when the runner is invoked with
  * `--enforce`.
  *
+ * The S21 rows (`search`, `large-list`, `spatial`, `upload`) are
+ * `reportOnly`: a run lists what exceeds them under `advisories`, and they never
+ * fail a run or CI until the owner decides to enforce them.
+ *
  * `unexpectedErrorRate` is a fraction in [0, 1]. A `null` latency bound means
  * "not a numeric gate here" (owner/TBD or a non-latency budget); such rows are
  * never enforced.
@@ -28,7 +32,32 @@ export interface ThresholdRow {
   budget: string;
   /** Whether `listBreaches` enforces this row. */
   enforced: boolean;
+  /** Listed under `advisories` when exceeded; never fails a run. */
+  reportOnly?: boolean;
 }
+
+/** Proposed, unenforced bounds for the S21 scenarios, on both Node profiles. */
+const REPORT_ONLY_ROWS: ThresholdRow[] = (
+  ['node-sqlite', 'node-postgresql'] as const
+).flatMap((profile) =>
+  (
+    [
+      ['search', 250, 500],
+      ['large-list', 100, 300],
+      ['spatial', 150, 400],
+      ['upload', 250, 500],
+    ] as const
+  ).map(([scenario, p95Ms, p99Ms]) => ({
+    profile,
+    scenario,
+    p95Ms,
+    p99Ms,
+    maxUnexpectedErrorRate: 0,
+    budget: 'proposal; enforcement awaits an owner decision',
+    enforced: false,
+    reportOnly: true,
+  }))
+);
 
 export const THRESHOLDS: ThresholdRow[] = [
   {
@@ -113,6 +142,7 @@ export const THRESHOLDS: ThresholdRow[] = [
     budget: 'owner TBD; src/shared/export-policy.ts',
     enforced: false,
   },
+  ...REPORT_ONLY_ROWS,
 ];
 
 /** One scenario's measured result, ready to compare against a threshold. */
@@ -122,9 +152,13 @@ export interface ScenarioResult {
   p95Ms: number | null;
   p99Ms: number | null;
   unexpectedErrorRate: number;
+  /** Scenario name; several scenarios may share one threshold key. */
+  name?: string;
 }
 
 export interface Breach {
+  /** Which scenario exceeded the bound (set on advisories). */
+  name?: string;
   profile: string;
   scenario: string;
   metric: 'p95' | 'p99' | 'unexpectedErrorRate';
@@ -142,6 +176,22 @@ export interface Breach {
 /** A measurement is missing when it is `null` or `NaN` (never a usable number). */
 function isMissingMeasurement(value: number | null | undefined): boolean {
   return value === null || value === undefined || Number.isNaN(value);
+}
+
+/** What exceeds the report-only rows. Never a reason to fail a run. */
+export function listAdvisories(
+  results: readonly ScenarioResult[],
+  rows: readonly ThresholdRow[] = THRESHOLDS
+): Breach[] {
+  const advisoryRows = rows
+    .filter((row) => row.reportOnly)
+    .map((row) => ({ ...row, enforced: true }));
+  return results.flatMap((result) =>
+    listBreaches([result], advisoryRows).map((breach) => ({
+      ...breach,
+      ...(result.name !== undefined && { name: result.name }),
+    }))
+  );
 }
 
 /**

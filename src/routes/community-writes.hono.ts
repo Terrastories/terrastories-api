@@ -57,7 +57,7 @@ export function actorOf(c: Context): FoundationUser {
 export function respondWriteResult<T>(
   c: Context,
   result: CommunityWriteResult<T>
-) {
+): Response {
   if (result.status === 204) {
     return c.body(null, 204);
   }

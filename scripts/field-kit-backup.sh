@@ -50,6 +50,8 @@ PARTIAL_ARCHIVE="$BACKUP_DIR/.partial-${BACKUP_NAME}.tar.gz"
 # Status hashes, filled in as the run produces the manifest and archive.
 STATUS_MANIFEST_SHA=""
 STATUS_ARCHIVE_SHA=""
+# The unpacked backup while it is only the input of compression.
+UNPACKED_PATH=""
 
 # No pipe: sh has no pipefail, so a failed read must be caught here.
 sha256_of() {
@@ -108,6 +110,7 @@ on_exit() {
     status_code=$?
     rm -f "$LIST_FILE" "$KEYS_FILE" "$PARTIAL_ARCHIVE" 2>/dev/null || true
     if [ -d "$WORK_PATH" ]; then rm -rf "$WORK_PATH" || true; fi
+    if [ -n "$UNPACKED_PATH" ]; then rm -rf "$UNPACKED_PATH" || true; fi
     # A run whose status cannot be published is not a successful run: exit 1,
     # while a failed run keeps its own exit code.
     if ! write_backup_status "$status_code" && [ "$status_code" -eq 0 ]; then
@@ -245,6 +248,7 @@ mv "$WORK_PATH" "$BACKUP_PATH"
 # Compress backup if enabled
 if [ "$COMPRESSION" = "true" ]; then
     echo "Compressing backup..."
+    UNPACKED_PATH="$BACKUP_PATH"
     cd "$BACKUP_DIR"
     # Hidden .partial name until complete: a full disk or kill never leaves a
     # truncated archive under its final name.

@@ -199,6 +199,37 @@ describe('V2 runtime configuration gate (#150)', () => {
     });
   });
 
+  describe('plainHttp readiness flag (SPEC-V2 §7)', () => {
+    const fieldKit = (NODE_ENV: string, HONO_ALLOW_PLAIN_HTTP?: string) =>
+      validateNodeV2Runtime({
+        NODE_ENV,
+        HONO_PUBLIC_ORIGIN:
+          HONO_ALLOW_PLAIN_HTTP === 'true'
+            ? 'http://field-kit.local:3000'
+            : 'https://field-kit.local',
+        HONO_ALLOW_PLAIN_HTTP,
+        AUTH_SERVER_SECRET: okSecret,
+        BOOTSTRAP_SECRET: okBootstrapSecret,
+      });
+
+    it.each(['field-kit', 'offline'])('follows the opt-in in %s mode', (m) => {
+      expect(fieldKit(m, 'true').plainHttp).toBe(true);
+      expect(fieldKit(m).plainHttp).toBe(false);
+      expect(fieldKit(m, 'false').plainHttp).toBe(false);
+    });
+
+    it('stays off in production even with the opt-in flag', () => {
+      const config = validateNodeV2Runtime({
+        NODE_ENV: 'production',
+        HONO_PUBLIC_ORIGIN: 'https://api.terrastories.org',
+        HONO_ALLOW_PLAIN_HTTP: 'true',
+        AUTH_SERVER_SECRET: okSecret,
+        BOOTSTRAP_SECRET: okBootstrapSecret,
+      });
+      expect(config.plainHttp).toBe(false);
+    });
+  });
+
   describe('Node: Secure cookies follow the origin (PR #229 review)', () => {
     it('emits non-Secure cookies under the field-kit plain-HTTP opt-in', () => {
       const config = validateNodeV2Runtime({

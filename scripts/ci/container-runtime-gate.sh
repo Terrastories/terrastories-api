@@ -226,6 +226,10 @@ if [ "$MODE" = "production" ]; then
         process.stderr.write('/ready did not report status "ready"\n');
         process.exit(1);
       }
+      if (ready.plainHttp !== false) {
+        process.stderr.write('/ready did not report plainHttp false\n');
+        process.exit(1);
+      }
       if (!health || health.status !== 'ok') {
         process.stderr.write('/health did not report status "ok"\n');
         process.exit(1);

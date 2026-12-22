@@ -1146,23 +1146,32 @@ describe('backup.sh status file (#143 S19)', () => {
     expect(readdirSync(statusPath(tree.backups))).toEqual([]);
   });
 
-  it('records no success when sha256sum fails on the dump', () => {
-    const tree = backupTree();
-    const stubs = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-sha-'));
-    const real = spawnSync('sh', ['-c', 'command -v sha256sum'], {
-      encoding: 'utf8',
-    }).stdout.trim();
-    writeFileSync(
-      path.join(stubs, 'sha256sum'),
-      `#!/bin/sh\ncase "$1" in */database.dump) exit 1 ;; esac\nexec ${real} "$@"\n`
-    );
-    chmodSync(path.join(stubs, 'sha256sum'), 0o755);
-    roots.push(stubs);
-    const run = runBackup(tree, {}, [stubs]);
-    expect(run.status, run.stdout + run.stderr).not.toBe(0);
-    expect(readStatus(tree.backups).exit_code).toBe(run.status);
-    expect(
-      readdirSync(tree.backups).filter((f) => f.endsWith('.tar.gz'))
-    ).toEqual([]);
-  });
+  // Later verification also rejects a missing hash, so a failed run alone
+  // proves nothing: the run must stop at the failed hash itself.
+  it.each(['database.dump', 'media.bin', 'manifest.tsv'])(
+    'stops and records no success when sha256sum fails on %s',
+    (target) => {
+      const tree = backupTree();
+      const stubs = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-sha-'));
+      roots.push(stubs);
+      const calls = path.join(stubs, 'calls');
+      const real = spawnSync('sh', ['-c', 'command -v sha256sum'], {
+        encoding: 'utf8',
+      }).stdout.trim();
+      writeFileSync(
+        path.join(stubs, 'sha256sum'),
+        `#!/bin/sh\necho "$1" >> "${calls}"\ncase "$1" in */${target}) exit 1 ;; esac\nexec ${real} "$@"\n`
+      );
+      chmodSync(path.join(stubs, 'sha256sum'), 0o755);
+      const run = runBackup(tree, {}, [stubs]);
+      expect(run.status, run.stdout + run.stderr).not.toBe(0);
+      const hashed = readFileSync(calls, 'utf8').trim().split('\n');
+      expect(path.basename(hashed.at(-1)!)).toBe(target);
+      expect(run.stderr).not.toContain('lacks manifest_sha256');
+      expect(readStatus(tree.backups).exit_code).toBe(run.status);
+      expect(
+        readdirSync(tree.backups).filter((f) => f.endsWith('.tar.gz'))
+      ).toEqual([]);
+    }
+  );
 });

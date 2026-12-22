@@ -177,6 +177,8 @@ const ALLOWED = {
   duplicateEdge:
     'a duplicated places_stories row lists its place once (Rails listed it twice)',
   typedEcho: 'id filters are echoed in nextPageMeta as the parsed integers',
+  unreadPlace:
+    'a place with no publicly readable story answers 404; Rails served any place of a public community (docs/EXPLORE-ADAPTER.md)',
 } as const;
 
 const ABSENT = Symbol('absent');
@@ -768,9 +770,7 @@ describeGolden('Legacy Rails data served to the Explore client', () => {
         rio + '/stories/32',
         rio + '/stories/33',
         rio + '/stories/34',
-        // Rails served any place of a public community; V2 needs a readable story
         rio + '/places/51',
-        rio + '/places/52',
         rio + '/places/53',
         '/explore/communities/sierra_alta/stories',
         '/explore/communities/sierra_alta/stories/34',
@@ -780,6 +780,10 @@ describeGolden('Legacy Rails data served to the Explore client', () => {
         expect(response.status, path).toBe(404);
         expect(await response.json(), path).toStrictEqual(notFound);
       }
+      // Place 52 is in the public community but has no story: Rails served it.
+      const unread = await target.request(rio + '/places/52');
+      expect(unread.status).toBe(toV2(differs('unreadPlace', 200, 404)));
+      expect(await unread.json()).toStrictEqual(notFound);
       const hidden = await target.request('/explore/communities/sierra_alta');
       expect(hidden.status).toBe(404);
       expect(await hidden.json()).toStrictEqual({

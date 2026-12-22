@@ -164,6 +164,17 @@ export const createR2Storage = (
     }
     return { body: stream, size: object.size };
   },
+  async digest(key) {
+    const object = await bucket.head(key);
+    const sha256 = object?.checksums?.sha256;
+    if (!object || !sha256) return null;
+    return {
+      size: object.size,
+      sha256: Array.from(new Uint8Array(sha256), (byte) =>
+        byte.toString(16).padStart(2, '0')
+      ).join(''),
+    };
+  },
   async put(key, body, options) {
     if (!validStorageKey(key)) {
       throw new Error('Invalid storage key');

@@ -14,15 +14,14 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  countingClient,
+  type StatementRecord,
+} from '../helpers/counting-client.js';
 import { PlaceRepository } from '../../src/repositories/place.repository.js';
 import { PublicContentRepository } from '../../src/repositories/public-content.repository.js';
 
 const migrationsFolder = path.join(process.cwd(), 'src/db/migrations');
-
-interface StatementRecord {
-  sql: string;
-  rows: number;
-}
 
 let sqlite: Database.Database;
 
@@ -35,49 +34,6 @@ beforeEach(() => {
 afterEach(() => {
   sqlite.close();
 });
-
-/**
- * Wrap the client so every executed statement records how many rows it
- * RETURNED. `prepare` is the only entry point the Drizzle SQLite session uses;
- * statements materialise rows through `all`/`get`, and the session calls
- * `raw()` first whenever it maps result rows, so `raw` is wrapped too.
- */
-function countingClient(records: StatementRecord[]): Database.Database {
-  const wrapStatement = (statement: Database.Statement): Database.Statement =>
-    new Proxy(statement, {
-      get(target, property) {
-        const value = Reflect.get(target, property);
-        if (property === 'raw') {
-          return () => wrapStatement(target.raw());
-        }
-        if (property === 'all' || property === 'get') {
-          return (...args: unknown[]) => {
-            const result = (value as (...a: unknown[]) => unknown).apply(
-              target,
-              args
-            );
-            const rows = Array.isArray(result)
-              ? result.length
-              : result === undefined
-                ? 0
-                : 1;
-            records.push({ sql: target.source, rows });
-            return result;
-          };
-        }
-        return typeof value === 'function' ? value.bind(target) : value;
-      },
-    }) as Database.Statement;
-  return new Proxy(sqlite, {
-    get(target, property) {
-      if (property === 'prepare') {
-        return (source: string) => wrapStatement(target.prepare(source));
-      }
-      const value = Reflect.get(target, property);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  }) as Database.Database;
-}
 
 function seedCommunity(id = 1): void {
   sqlite
@@ -128,7 +84,9 @@ describe('bounded SQL-side spatial paging (#192 S22)', () => {
       { id: 5, latitude: 0.4, longitude: 0.4 }, // in bbox, ~62.8 km > radius
     ]);
     const records: StatementRecord[] = [];
-    const repository = new PlaceRepository(drizzle(countingClient(records)));
+    const repository = new PlaceRepository(
+      drizzle(countingClient(sqlite, records))
+    );
 
     const first = await repository.searchNear({
       communityId: 1,
@@ -192,7 +150,7 @@ describe('bounded SQL-side spatial paging (#192 S22)', () => {
     seedPublicStory([1, 2, 3, 4]);
     const records: StatementRecord[] = [];
     const repository = new PublicContentRepository(
-      drizzle(countingClient(records))
+      drizzle(countingClient(sqlite, records))
     );
 
     const near = { latitude: -3, longitude: -60, radiusKm: 10 };

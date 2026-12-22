@@ -280,6 +280,10 @@ describe('perf load PostgreSQL smoke', () => {
         expect(summary.errorCount).toBe(0);
         expect(summary.unexpectedErrorRate).toBe(0);
       }
+      // A failed cleanup would leave a database or a directory behind.
+      expect(pg.cleanupFailures).toEqual([]);
+      expect(sqlite.cleanupFailures).toEqual([]);
+      expect(pgWarm.cleanupFailures).toEqual([]);
       // No PostgreSQL threshold row is enforced yet (owner decision, #144).
       expect(pg.breaches).toEqual([]);
 

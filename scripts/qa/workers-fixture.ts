@@ -183,6 +183,10 @@ export async function createFixture({ baseUrl }: { baseUrl?: string } = {}) {
       serverSecret,
       putMedia: (key, bytes) => bucket.put(key, bytes),
       hasMedia: async (key) => (await bucket.head(key)) !== null,
+      readMedia: async (key) => {
+        const object = await bucket.get(key);
+        return object ? new Uint8Array(await object.arrayBuffer()) : null;
+      },
       handler: (observeResponseCookies) =>
         withR2PartEndpoint(
           dispatchTo(mf, observeResponseCookies),

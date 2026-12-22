@@ -54,6 +54,8 @@ function registerSuite(getDb: () => Database) {
   let repository: ExploreAdapterRepository;
   let communityId: number;
   const storyIds: number[] = [];
+  const placeIds: number[] = [];
+  const speakerIds: number[] = [];
 
   beforeAll(async () => {
     const db = getDb() as any;
@@ -104,9 +106,23 @@ function registerSuite(getDb: () => Database) {
         affiliation: title,
         communityId,
       });
+      placeIds.push(placeId);
+      speakerIds.push(speakerId);
       await link(title, placeId, speakerId);
     }
     for (const title of FILLERS) await link(title, placeId, speakerId);
+    // Never listed, though its title and place match the title sort below.
+    const hidden = await insert(t.stories, {
+      title: 'Água',
+      slug: 'hidden',
+      communityId,
+      privacyLevel: 'public',
+      isRestricted: true,
+      language: 'hidden',
+    });
+    const edge = { communityId, storyId: hidden, sortOrder: 0 };
+    await insert(t.storyPlaces, { ...edge, placeId: placeIds[2]! });
+    await insert(t.storySpeakers, { ...edge, speakerId: speakerIds[2]! });
     repository = new ExploreAdapterRepository(db);
   }, 300_000);
 
@@ -141,17 +157,45 @@ function registerSuite(getDb: () => Database) {
         .reverse()
         .slice(0, 12)
     );
+    const descending = [
+      ...(await page('desc', 100, 0)).rows,
+      ...(await page('desc', 100, 100)).rows,
+    ];
+    expect(descending.map((row) => row.id)).toEqual(
+      ascending.map((row) => row.id).reverse()
+    );
     expect(await page('asc', 10, 500)).toEqual({
       rows: [],
       total: ALL_SORTED.length,
     });
   });
 
+  it('applies filters and visibility to the title sort', async () => {
+    // The places of Zulu, Água (and the restricted story) and the NFD Água.
+    const { rows, total } = await repository.publicStoryPage(communityId, {
+      sortBy: 'title',
+      sortDir: 'asc',
+      limit: 10,
+      offset: 0,
+      placeIds: [placeIds[0]!, placeIds[2]!, placeIds[4]!],
+    });
+    expect(total).toBe(3);
+    expect(rows.map((row) => row.id)).toEqual([
+      storyIds[4],
+      storyIds[2],
+      storyIds[0],
+    ]);
+  });
+
   it('sorts every filter option list the same way', async () => {
-    const names = async (rows: Promise<{ name: string }[]>) =>
-      (await rows).map((row) => row.name);
-    expect(await names(repository.filterPlaces(communityId))).toEqual(SORTED);
-    expect(await names(repository.filterSpeakers(communityId))).toEqual(SORTED);
+    for (const [rows, ids] of [
+      [await repository.filterPlaces(communityId), placeIds],
+      [await repository.filterSpeakers(communityId), speakerIds],
+    ] as const) {
+      expect(rows.map((row) => row.name)).toEqual(SORTED);
+      // The two identical names keep their id order.
+      expect([rows[3]!.id, rows[4]!.id]).toEqual([ids[2], ids[8]]);
+    }
     for (const values of [
       repository.filterRegions(communityId),
       repository.filterTypesOfPlace(communityId),

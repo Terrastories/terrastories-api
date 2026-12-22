@@ -113,6 +113,11 @@ by name) use one order, computed in application code
 
 Limits:
 
+- Removing combining marks also removes the vowel signs of Indic and similar
+  scripts, so words that differ only in those signs sort together and the
+  original text decides.
+- Explore title order differs from canonical `/v2/public`, which ignores case
+  (ASCII only) but not accents.
 - This is not locale collation and will not match every order Rails produced.
   `ñ` sorts with `n`. Letters with no decomposition (`ø`, `ł`, `đ`, `ɨ`, `ŋ`,
   `æ`) sort after `z`. Punctuation, spaces and apostrophes count as characters,

@@ -577,8 +577,9 @@ export class ExploreAdapterRepository {
     if (ids.length === 0) return { rows: [], total: keys.length };
     // The ids are integers the database just returned. They are inlined
     // because a full page of bound ids would exceed D1's parameter limit.
+    // The whole relation is applied again, in case a row changed in between.
     const found: ExploreStoryListRow[] = await this.database
-      .select({
+      .selectDistinct({
         id: stories.id,
         title: stories.title,
         topic: stories.topic,
@@ -588,10 +589,14 @@ export class ExploreAdapterRepository {
         updatedAt: stories.updatedAt,
       })
       .from(stories)
+      .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
+      .innerJoin(places, eq(places.id, storyPlaces.placeId))
+      .innerJoin(storySpeakers, eq(storySpeakers.storyId, stories.id))
+      .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
       .where(
         and(
           sql`${stories.id} in (${sql.raw(ids.map(Number).join(','))})`,
-          this.publicStoryGate(communityId)
+          this.storyRelationConditions(communityId, query)
         )
       );
     const byId = new Map(found.map((row) => [row.id, row]));

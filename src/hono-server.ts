@@ -90,6 +90,7 @@ const app = createHonoApp({
   corsOrigins: runtimeConfig.corsOrigins,
   // HTTP cookies are allowed only for this opt-in loopback development listener.
   secureCookies: runtimeConfig.secureCookies,
+  plainHttp: runtimeConfig.plainHttp,
   storage,
   // Only a configured reverse proxy makes forwarded headers trustworthy: the
   // per-IP throttle then keys on the rightmost X-Forwarded-For entry — the

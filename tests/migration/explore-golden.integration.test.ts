@@ -100,27 +100,37 @@ async function postgresTarget(outDir: string, work: string): Promise<Target> {
     await held;
   });
   const dbUrl = await Promise.race([url, database.then(() => url)]);
-  const sql = createPostgresClient(dbUrl, {
-    max: 2,
-    onnotice: () => undefined,
-  });
+  let sql: ReturnType<typeof createPostgresClient> | undefined;
   const close = async () => {
-    await sql.end();
-    release();
-    await database;
+    try {
+      await sql?.end();
+    } finally {
+      release();
+      await database;
+    }
   };
-  await migrate(drizzlePostgres(sql), {
-    migrationsFolder: fileURLToPath(
-      new URL('../../src/db/migrations/postgres', import.meta.url)
-    ),
-  });
-  await loadTransformOutput({
-    transformDir: outDir,
-    target: 'postgres',
-    storageRoot,
-    env: { DATABASE_URL: dbUrl, DATABASE_SSL: 'disable' },
-  });
-  return nodeTarget(drizzlePostgres(sql), storageRoot, close);
+  // afterAll has no target to close when setup throws: clean up here.
+  try {
+    sql = createPostgresClient(dbUrl, {
+      max: 2,
+      onnotice: () => undefined,
+    });
+    await migrate(drizzlePostgres(sql), {
+      migrationsFolder: fileURLToPath(
+        new URL('../../src/db/migrations/postgres', import.meta.url)
+      ),
+    });
+    await loadTransformOutput({
+      transformDir: outDir,
+      target: 'postgres',
+      storageRoot,
+      env: { DATABASE_URL: dbUrl, DATABASE_SSL: 'disable' },
+    });
+    return await nodeTarget(drizzlePostgres(sql), storageRoot, close);
+  } catch (error) {
+    await close().catch(() => undefined);
+    throw error;
+  }
 }
 
 async function d1Target(outDir: string, work: string): Promise<Target> {
@@ -130,32 +140,37 @@ async function d1Target(outDir: string, work: string): Promise<Target> {
     await bundleWorkerModule("export { default } from './src/worker.js';"),
     { ENVIRONMENT: 'test', AUTH_SERVER_SECRET: makeDerivedKey() }
   );
-  const db = await worker.getD1Database('DB');
-  await applyD1Migrations(db);
-  const readJson = async (name: string) =>
-    JSON.parse(await readFile(join(sqlOut, name), 'utf8'));
-  for (const name of (await readJson('d1-import.json')).files as string[]) {
-    const statements = (await readFile(join(sqlOut, name), 'utf8'))
-      .split(';\n')
-      .map((statement) => statement.trim())
-      .filter(Boolean);
-    await db.batch(statements.map((statement) => db.prepare(statement)));
+  try {
+    const db = await worker.getD1Database('DB');
+    await applyD1Migrations(db);
+    const readJson = async (name: string) =>
+      JSON.parse(await readFile(join(sqlOut, name), 'utf8'));
+    for (const name of (await readJson('d1-import.json')).files as string[]) {
+      const statements = (await readFile(join(sqlOut, name), 'utf8'))
+        .split(';\n')
+        .map((statement) => statement.trim())
+        .filter(Boolean);
+      await db.batch(statements.map((statement) => db.prepare(statement)));
+    }
+    const bucket = await worker.getR2Bucket('MEDIA');
+    const { objects } = await readJson('r2-upload-manifest.json');
+    for (const object of objects as Array<{ key: string }>)
+      await bucket.put(
+        object.key,
+        await readFile(join(outDir, 'v2-media', object.key))
+      );
+    return {
+      request: async (path, init) =>
+        (await worker.dispatchFetch(
+          ORIGIN + path,
+          init as never
+        )) as unknown as Response,
+      close: () => worker.dispose(),
+    };
+  } catch (error) {
+    await worker.dispose().catch(() => undefined);
+    throw error;
   }
-  const bucket = await worker.getR2Bucket('MEDIA');
-  const { objects } = await readJson('r2-upload-manifest.json');
-  for (const object of objects as Array<{ key: string }>)
-    await bucket.put(
-      object.key,
-      await readFile(join(outDir, 'v2-media', object.key))
-    );
-  return {
-    request: async (path, init) =>
-      (await worker.dispatchFetch(
-        ORIGIN + path,
-        init as never
-      )) as unknown as Response,
-    close: () => worker.dispose(),
-  };
 }
 
 // ---- deliberate differences from Rails --------------------------------------

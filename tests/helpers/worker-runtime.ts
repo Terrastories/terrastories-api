@@ -10,7 +10,7 @@
  */
 import { build } from 'esbuild';
 import { readFile } from 'node:fs/promises';
-import { Miniflare } from 'miniflare';
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 
 /** Same compatibility date tests/hono/worker.test.ts pinned first. */
 const compatibilityDate = '2026-04-26';
@@ -102,16 +102,18 @@ export function startWorkerRuntime(
     unsafeTriggerHandlers?: boolean;
   } = {}
 ): Miniflare {
-  return new Miniflare({
-    modules: true,
-    script,
-    compatibilityDate: options.compatibilityDate ?? compatibilityDate,
-    compatibilityFlags: options.compatibilityFlags,
-    d1Databases: ['DB'],
-    r2Buckets: ['MEDIA', 'ERASURE_RECORDS'],
-    bindings,
-    unsafeTriggerHandlers: options.unsafeTriggerHandlers,
-  });
+  return new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script,
+      compatibilityDate: options.compatibilityDate ?? compatibilityDate,
+      compatibilityFlags: options.compatibilityFlags,
+      d1Databases: ['DB'],
+      r2Buckets: ['MEDIA', 'ERASURE_RECORDS'],
+      bindings,
+      unsafeTriggerHandlers: options.unsafeTriggerHandlers,
+    })
+  );
 }
 
 /**

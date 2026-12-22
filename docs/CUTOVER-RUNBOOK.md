@@ -169,6 +169,37 @@ All must be true on the final rehearsal, with evidence attached. A single NO is 
 - [ ] V2 frontend accepted (section 0), custom domain access confirmed, community approvals and custodians recorded, Mapbox notice sent.
 - [ ] Rollback rehearsed (section 9) and the Heroku DB and S3 confirmed intact.
 
+### Release evidence bundle (#147)
+
+`scripts/release/evidence.ts` writes one JSON bundle for a commit. Run it in a clean checkout of that commit, after its `main` push CI has finished. Keep the inputs outside the repository, or the tree counts as modified.
+
+```bash
+SHA="$(git rev-parse HEAD)"
+EV="$(mktemp -d)"
+gh run download "$(gh run list --workflow supply-chain.yml --commit "$SHA" --event push --limit 1 --json databaseId --jq '.[0].databaseId')" --name "release-evidence-$SHA" --dir "$EV/image"
+gh run download "$(gh run list --workflow ci.yml --commit "$SHA" --event push --limit 1 --json databaseId --jq '.[0].databaseId')" --name restore-drill-reports --dir "$EV/drills"
+npm run --silent perf:load:sqlite > "$EV/load-sqlite.json"
+npm run --silent perf:load:postgres > "$EV/load-postgres.json" # needs QA_POSTGRES_URL
+gh api --method GET --paginate --slurp "repos/{owner}/{repo}/commits/$SHA/check-runs?per_page=100" > "$EV/checks.json"
+npx --no-install tsx scripts/release/evidence.ts --strict --commit "$SHA" --ci-checks "$EV/checks.json" \
+  --image-evidence "$EV/image/release-evidence.json" \
+  --sbom "$EV/image/release-sbom.spdx.json" \
+  --vulnerabilities "$EV/image/release-vulnerabilities.json" \
+  --drill-dir "$EV/drills" \
+  --load-sqlite "$EV/load-sqlite.json" \
+  --load-postgres "$EV/load-postgres.json" \
+  --out "$EV/evidence-$SHA.json"
+```
+
+`--ci-checks <file>` reads the saved check-runs pages; `--gh` makes the same read-only request itself. If the file holds fewer runs than `total_count`, every CI item is `unavailable`. Any CI check that failed for the commit makes the bundle not releasable, whether or not it is a required check; there is no waiver flag. The required list only decides whether a missing, pending or skipped check blocks. Each item is `present`, `unavailable` (with a reason) or `failed`. `--strict` exits 1 if any item is `failed` (which includes evidence from another commit) or a required item is not `present`. The load runs are in-process and do not measure a deployment. A load report fails on any unexpected error, any cleanup failure or any missing scenario. Latency thresholds are enforced only for the four original scenarios (`public-read`, `story-read`, `story-write`, `login`) on SQLite. The newer scenarios are report-only on both backends, and the bundle counts what exceeds their proposed bounds as `advisories`. PostgreSQL latency thresholds are not enforced. `latencyThresholdsEnforced` records whether any were. Archive the bundle with the files it digests.
+
+The bundle is not a release approval. These remain owner tasks, and the bundle records none of them:
+
+- [ ] Staging validation of each launch profile, including the Workers CPU gates.
+- [ ] Canary or pilot rollout with abort thresholds.
+- [ ] Rollback and restore rehearsal (section 9).
+- [ ] Reviewer sign-off, accepted risks and explicit approval of the rollout (**REQUIRES HUMAN APPROVAL**).
+
 ### Workers Paid go-live
 
 Use this checklist when deploying production on the Workers Paid profile (`SPEC-V2.md` §5, §7, §12; [`WORKERS-PAID-PROFILE.md`](./WORKERS-PAID-PROFILE.md)).

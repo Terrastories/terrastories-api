@@ -12,6 +12,8 @@ on:
       - 'src/db/schema/**'
       - 'src/db/migrations/**'
       - 'src/db/index.ts'
+      - 'src/db/dialect.ts'
+      - 'src/node-storage.ts'
       - 'src/shared/utils/canonical-json.ts'
       - 'src/services/hono-foundation.service.ts'
       - 'src/shared/schemas/media-v2.ts'
@@ -21,6 +23,16 @@ on:
       - 'src/repositories/public-content.repository.ts'
       - 'scripts/fixtures/gen-rails-fixture.ts'
       - 'tests/migration/**'
+      # the legacy golden contract serves and edits migrated data through these
+      - 'src/hono-app.ts'
+      - 'src/worker.ts'
+      - 'src/routes/**'
+      - 'src/services/**'
+      - 'src/repositories/**'
+      - 'src/policy/**'
+      - 'src/shared/**'
+      - 'tests/helpers/worker-runtime.ts'
+      - 'tests/hono/auth-test-utils.ts'
       - 'tests/fixtures/rails/**'
       - 'docs/RAILS-MIGRATION.md'
       - 'package.json'
@@ -37,6 +49,8 @@ on:
       - 'src/db/schema/**'
       - 'src/db/migrations/**'
       - 'src/db/index.ts'
+      - 'src/db/dialect.ts'
+      - 'src/node-storage.ts'
       - 'src/shared/utils/canonical-json.ts'
       - 'src/services/hono-foundation.service.ts'
       - 'src/shared/schemas/media-v2.ts'
@@ -46,6 +60,16 @@ on:
       - 'src/repositories/public-content.repository.ts'
       - 'scripts/fixtures/gen-rails-fixture.ts'
       - 'tests/migration/**'
+      # the legacy golden contract serves and edits migrated data through these
+      - 'src/hono-app.ts'
+      - 'src/worker.ts'
+      - 'src/routes/**'
+      - 'src/services/**'
+      - 'src/repositories/**'
+      - 'src/policy/**'
+      - 'src/shared/**'
+      - 'tests/helpers/worker-runtime.ts'
+      - 'tests/hono/auth-test-utils.ts'
       - 'tests/fixtures/rails/**'
       - 'docs/RAILS-MIGRATION.md'
       - 'package.json'
@@ -89,6 +113,8 @@ jobs:
 
     env:
       RAILS_MIGRATION_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/terrastories_rails_fixture
+      # the legacy golden contract fails, never skips, without its database
+      QA_REQUIRE_LEGACY_GOLDEN: 'true'
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -103,6 +129,8 @@ jobs:
       - run: npm ci --legacy-peer-deps
 
       # Includes the Stage-3 PostgreSQL load on this PostgreSQL 13 service
-      # (tests/migration/load-postgres.integration.test.ts).
+      # (tests/migration/load-postgres.integration.test.ts) and the legacy golden
+      # contract on SQLite, PostgreSQL and Workers/D1
+      # (tests/migration/explore-golden.integration.test.ts).
       - name: Run Rails migration source contract
         run: npm run test:migration

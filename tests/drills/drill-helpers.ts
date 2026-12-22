@@ -7,6 +7,7 @@
  * service. Each drill writes a JSON report that records the schema/migration
  * version it exercised.
  */
+import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -403,8 +404,17 @@ export function writeDrillReport(
     process.env.DRILL_REPORT_DIR ?? mkdtempSync(path.join(tmpdir(), 'drill-'));
   mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `restore-drill-${profile}.json`);
+  // scripts/release/evidence.ts binds a report to the commit it exercised.
+  const git = (args: string[]) =>
+    execFileSync('git', args, { encoding: 'utf8' }).trim();
   const body = JSON.stringify(
-    { profile, recordedAt: new Date().toISOString(), ...report },
+    {
+      profile,
+      recordedAt: new Date().toISOString(),
+      commit: git(['rev-parse', 'HEAD']),
+      treeClean: git(['status', '--porcelain', '--untracked-files=no']) === '',
+      ...report,
+    },
     null,
     2
   );

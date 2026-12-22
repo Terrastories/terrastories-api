@@ -100,6 +100,8 @@ export interface LoadReport {
   scenarioVersion: string;
   profile: string;
   gitSha: string;
+  /** No tracked file was modified; scripts/release/evidence.ts requires it. */
+  treeClean: boolean;
   transport: 'in-process';
   timestamp: string;
   iterations: number;
@@ -145,6 +147,18 @@ function gitSha(): string {
       .trim();
   } catch {
     return 'unknown';
+  }
+}
+
+function treeClean(): boolean {
+  try {
+    return (
+      execSync('git status --porcelain --untracked-files=no', {
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).toString() === ''
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -521,6 +535,7 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
       scenarioVersion: SCENARIO_VERSION,
       profile,
       gitSha: gitSha(),
+      treeClean: treeClean(),
       transport: 'in-process',
       timestamp: new Date().toISOString(),
       iterations,

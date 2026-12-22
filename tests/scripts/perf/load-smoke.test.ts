@@ -33,6 +33,7 @@ describe('perf load smoke', () => {
     expect(report.transport).toBe('in-process');
     expect(typeof report.gitSha).toBe('string');
     expect(report.gitSha.length).toBeGreaterThan(0);
+    expect(report.treeClean).toBeTypeOf('boolean');
     expect(report.iterations).toBe(5);
     expect(report.concurrency).toBe(2);
     expect(report.scenarios).toHaveLength(scenarios.length);

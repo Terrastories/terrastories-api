@@ -380,9 +380,35 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   // Authenticated community reads reuse the public place/speaker
   // projections (community-reads.service.ts validates with the same zod
   // schemas the public routes use).
-  'GET /v2/places': { response: PublicPlacesListResponseSchema },
+  'GET /v2/places': {
+    response: PublicPlacesListResponseSchema,
+    parameters: [
+      {
+        name: 'search',
+        in: 'query',
+        required: false,
+        description:
+          'Matches name, description text, region or type of place. Case-insensitive, accent-sensitive Unicode substring ' +
+          'match (NFC); `%` and `_` are literal. At most one value.',
+        schema: { type: 'string', maxLength: 500 },
+      },
+    ],
+  },
   'GET /v2/places/:id': { response: PublicPlaceDetailResponseSchema },
-  'GET /v2/speakers': { response: PublicSpeakersListResponseSchema },
+  'GET /v2/speakers': {
+    response: PublicSpeakersListResponseSchema,
+    parameters: [
+      {
+        name: 'search',
+        in: 'query',
+        required: false,
+        description:
+          'Matches name or affiliation. Case-insensitive, accent-sensitive Unicode substring ' +
+          'match (NFC); `%` and `_` are literal. At most one value.',
+        schema: { type: 'string', maxLength: 500 },
+      },
+    ],
+  },
   'GET /v2/speakers/:id': { response: PublicSpeakerDetailResponseSchema },
   'POST /v2/places': {
     request: CreatePlaceRequestSchema,

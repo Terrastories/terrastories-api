@@ -57,6 +57,7 @@ import { SpatialUtils } from '../shared/utils/spatial.js';
 import type {
   CommunityBoundingBox,
   CommunityPlacesQuery,
+  CommunitySpeakersQuery,
   CommunityStoriesQuery,
 } from '../shared/schemas/community-reads.js';
 import type {
@@ -274,6 +275,33 @@ function storyMatchesNeedle(
     return true;
   }
   return false;
+}
+
+/** Trimmed, normalized search needle; `null` means no search filter. */
+function searchNeedleKey(search: string | undefined): string | null {
+  const trimmed = search?.trim();
+  return trimmed ? normalizeSearchText(trimmed) : null;
+}
+
+function placeMatchesNeedle(
+  row: PublicPlaceRecord,
+  needleKey: string
+): boolean {
+  return [
+    row.name,
+    sanitizePlainTextForSearch(row.description),
+    row.region,
+    row.typeOfPlace,
+  ].some((value) => value !== null && containsNormalizedKey(value, needleKey));
+}
+
+function speakerMatchesNeedle(
+  row: PublicSpeakerRecord,
+  needleKey: string
+): boolean {
+  return [row.name, row.affiliation].some(
+    (value) => value !== null && containsNormalizedKey(value, needleKey)
+  );
 }
 
 function boundingBoxClauses(
@@ -525,10 +553,7 @@ export class PublicContentRepository {
     viewer: ReadRuleViewer = ANON_PUBLIC
   ): Promise<PublicStoriesPageResult> {
     const whereClause = this.buildStoryConditions(community.id, query, viewer);
-    const needleKey =
-      query.search && query.search.trim().length > 0
-        ? normalizeSearchText(query.search.trim())
-        : null;
+    const needleKey = searchNeedleKey(query.search);
 
     let total: number;
     let stories: PublicStoryRecord[];
@@ -1022,30 +1047,44 @@ export class PublicContentRepository {
     }
 
     const whereClause = and(...clauses)!;
-    const [totalRow] = await this.database
-      .select({ total: count() })
-      .from(this.tables.places)
-      .where(whereClause);
-    const total = Number(totalRow?.total ?? 0);
+    const needleKey = searchNeedleKey(query.search);
+    const selectReadable = () =>
+      this.database
+        .select({
+          id: this.tables.places.id,
+          communityId: this.tables.places.communityId,
+          name: this.tables.places.name,
+          description: this.tables.places.description,
+          typeOfPlace: this.tables.places.typeOfPlace,
+          region: this.tables.places.region,
+          latitude: this.tables.places.latitude,
+          longitude: this.tables.places.longitude,
+          createdAt: this.tables.places.createdAt,
+          updatedAt: this.tables.places.updatedAt,
+        })
+        .from(this.tables.places)
+        .where(whereClause)
+        .orderBy(asc(this.tables.places.id));
 
-    const places: PublicPlaceRecord[] = await this.database
-      .select({
-        id: this.tables.places.id,
-        communityId: this.tables.places.communityId,
-        name: this.tables.places.name,
-        description: this.tables.places.description,
-        typeOfPlace: this.tables.places.typeOfPlace,
-        region: this.tables.places.region,
-        latitude: this.tables.places.latitude,
-        longitude: this.tables.places.longitude,
-        createdAt: this.tables.places.createdAt,
-        updatedAt: this.tables.places.updatedAt,
-      })
-      .from(this.tables.places)
-      .where(whereClause)
-      .orderBy(asc(this.tables.places.id))
-      .limit(query.limit)
-      .offset(query.offset);
+    let total: number;
+    let places: PublicPlaceRecord[];
+    if (needleKey === null) {
+      const [totalRow] = await this.database
+        .select({ total: count() })
+        .from(this.tables.places)
+        .where(whereClause);
+      total = Number(totalRow?.total ?? 0);
+      places = await selectReadable().limit(query.limit).offset(query.offset);
+    } else {
+      // Matched in application code (as story search) over readable rows only,
+      // so totals never count a hidden place.
+      const candidates: PublicPlaceRecord[] = await selectReadable();
+      const matched = candidates.filter((row) =>
+        placeMatchesNeedle(row, needleKey)
+      );
+      total = matched.length;
+      places = matched.slice(query.offset, query.offset + query.limit);
+    }
 
     const { photosByPlaceId, photoMimeByFileId, placenameAudioByPlaceId } =
       await this.loadPlaceMediaMaps(
@@ -1131,32 +1170,50 @@ export class PublicContentRepository {
 
   async listSpeakersInCommunity(
     community: PublicCommunityRow,
-    pagination: PublicPaginationQuery,
+    pagination: CommunitySpeakersQuery,
     viewer: ReadRuleViewer = ANON_PUBLIC
   ): Promise<PublicSpeakersPageResult> {
     const whereClause = this.speakerReadableConditions(community.id, viewer);
-    const [totalRow] = await this.database
-      .select({ total: count() })
-      .from(this.tables.speakers)
-      .where(whereClause);
-    const total = Number(totalRow?.total ?? 0);
+    const needleKey = searchNeedleKey(pagination.search);
+    const selectReadable = () =>
+      this.database
+        .select({
+          id: this.tables.speakers.id,
+          communityId: this.tables.speakers.communityId,
+          name: this.tables.speakers.name,
+          birthDate: this.tables.speakers.birthDate,
+          birthplaceId: this.tables.speakers.birthplaceId,
+          affiliation: this.tables.speakers.affiliation,
+          createdAt: this.tables.speakers.createdAt,
+          updatedAt: this.tables.speakers.updatedAt,
+        })
+        .from(this.tables.speakers)
+        .where(whereClause)
+        .orderBy(asc(this.tables.speakers.id));
 
-    const speakers: PublicSpeakerRecord[] = await this.database
-      .select({
-        id: this.tables.speakers.id,
-        communityId: this.tables.speakers.communityId,
-        name: this.tables.speakers.name,
-        birthDate: this.tables.speakers.birthDate,
-        birthplaceId: this.tables.speakers.birthplaceId,
-        affiliation: this.tables.speakers.affiliation,
-        createdAt: this.tables.speakers.createdAt,
-        updatedAt: this.tables.speakers.updatedAt,
-      })
-      .from(this.tables.speakers)
-      .where(whereClause)
-      .orderBy(asc(this.tables.speakers.id))
-      .limit(pagination.limit)
-      .offset(pagination.offset);
+    let total: number;
+    let speakers: PublicSpeakerRecord[];
+    if (needleKey === null) {
+      const [totalRow] = await this.database
+        .select({ total: count() })
+        .from(this.tables.speakers)
+        .where(whereClause);
+      total = Number(totalRow?.total ?? 0);
+      speakers = await selectReadable()
+        .limit(pagination.limit)
+        .offset(pagination.offset);
+    } else {
+      // Readable (active, role-visible) rows only, so totals never leak.
+      const candidates: PublicSpeakerRecord[] = await selectReadable();
+      const matched = candidates.filter((row) =>
+        speakerMatchesNeedle(row, needleKey)
+      );
+      total = matched.length;
+      speakers = matched.slice(
+        pagination.offset,
+        pagination.offset + pagination.limit
+      );
+    }
 
     const birthplacesById = await this.loadReadableBirthplacesMap(
       community.id,

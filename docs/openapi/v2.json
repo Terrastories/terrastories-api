@@ -16915,7 +16915,7 @@
       "get": {
         "operationId": "get_v2_places",
         "summary": "List own-community places",
-        "description": "List own-community places (`viewer`/`member`: `with readable stories` only; `editor`/`admin`: all own-community places incl. story-less, `visible`; `#162` restricted/unevidenced rows hidden for all roles); supports portable lat/lng bbox/near filtering",
+        "description": "List own-community places (`viewer`/`member`: `with readable stories` only; `editor`/`admin`: all own-community places incl. story-less, `visible`; `#162` restricted/unevidenced rows hidden for all roles); supports portable lat/lng bbox/near filtering and `?search=` (name, description text, region, type; story-search normalisation; applied after role visibility, totals count matches only)",
         "tags": ["places"],
         "security": [
           {
@@ -17130,7 +17130,19 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "description": "Matches name, description text, region or type of place. Case-insensitive, accent-sensitive Unicode substring match (NFC); `%` and `_` are literal. At most one value.",
+            "schema": {
+              "type": "string",
+              "maxLength": 500
+            }
+          }
+        ]
       },
       "post": {
         "operationId": "post_v2_places",
@@ -21180,7 +21192,7 @@
       "get": {
         "operationId": "get_v2_speakers",
         "summary": "List own-community speakers",
-        "description": "List own-community speakers (`viewer`/`member`: `with readable stories` only, `#162` story-derived projections hidden; `editor`/`admin`: all own-community speakers incl. story-less, `visible`; `#162` restricted/unevidenced `birthplace` hidden for all roles)",
+        "description": "List own-community speakers (`viewer`/`member`: `with readable stories` only, `#162` story-derived projections hidden; `editor`/`admin`: all own-community speakers incl. story-less, `visible`; `#162` restricted/unevidenced `birthplace` hidden for all roles); supports `?search=` (name, affiliation; story-search normalisation; applied after role visibility, totals count matches only)",
         "tags": ["speakers"],
         "security": [
           {
@@ -21410,7 +21422,19 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "description": "Matches name or affiliation. Case-insensitive, accent-sensitive Unicode substring match (NFC); `%` and `_` are literal. At most one value.",
+            "schema": {
+              "type": "string",
+              "maxLength": 500
+            }
+          }
+        ]
       },
       "post": {
         "operationId": "post_v2_speakers",

@@ -17,7 +17,7 @@ import { it, expect, beforeAll, afterAll } from 'vitest';
 import Sqlite from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { tablesFor } from '../../src/db/dialect.js';
 import { communityMediaSqlite } from '../../src/db/schema/sessions.js';
 import { createHonoApp } from '../../src/hono-app.js';
@@ -902,6 +902,35 @@ it('paginates, sorts, and filters the stories index', async () => {
   );
   expect(bySpeaker.json.data.stories).toEqual([]);
   expect(bySpeaker.json.meta.total).toBe(0);
+});
+
+it('maps every place of each story that matches a filter', async () => {
+  await db.insert(tables.storyPlaces).values({
+    communityId: ids.a,
+    storyId: ids.st1,
+    placeId: ids.p6,
+    sortOrder: 1,
+    createdAt: T0,
+    updatedAt: T0,
+  } as never);
+  try {
+    const page = await body(
+      `/explore/communities/public-alpha/stories?places[]=${ids.p1}`
+    );
+    expect(page.json.data.points.map((p: { id: number }) => p.id)).toEqual([
+      ids.p1,
+      ids.p6,
+    ]);
+  } finally {
+    await db
+      .delete(tables.storyPlaces)
+      .where(
+        and(
+          eq(tables.storyPlaces.storyId, ids.st1),
+          eq(tables.storyPlaces.placeId, ids.p6)
+        )
+      );
+  }
 });
 
 it('matches nothing for topic, type and speaker-community values absent from the data', async () => {

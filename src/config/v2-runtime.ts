@@ -183,6 +183,11 @@ export interface V2RuntimeConfig {
    * used as fallback on authenticated reads when a community has none.
    */
   mapboxAccessToken?: string;
+  /**
+   * True only when the field-kit plain-HTTP opt-in is in effect (SPEC-V2 §7);
+   * `GET /ready` reports it.
+   */
+  plainHttp: boolean;
 }
 
 /** Setting names differ per platform; messages always use the caller's name. */
@@ -389,6 +394,9 @@ export function validateV2RuntimeCore(
     serverSecret: secret || undefined,
     bootstrapSecret: bootstrapSecret || undefined,
     mapboxAccessToken,
+    plainHttp:
+      (environment === 'field-kit' || environment === 'offline') &&
+      input.allowPlainHttp === true,
   };
 }
 

@@ -7,12 +7,13 @@
  *   npx tsx scripts/backfill-user-identity.ts
  */
 
-import { initializeDatabase } from '../src/db/index.js';
+import { closeDb, getDb } from '../src/db/index.js';
 import { backfillUserIdentity } from '../src/db/backfill-user-identity.js';
 
 async function main(): Promise<void> {
-  const db = await initializeDatabase();
-  const result = await backfillUserIdentity(db);
+  const db = await getDb();
+  // Closing ends the PostgreSQL pool, so the process can exit.
+  const result = await backfillUserIdentity(db).finally(closeDb);
   console.log(
     `Backfilled user identities: scanned=${result.scanned}, updated=${result.updated}, drifted=${result.drifted}`
   );

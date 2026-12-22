@@ -123,7 +123,7 @@ services:
   # NGINX REVERSE PROXY - SSL termination and security
   # =============================================================================
   nginx:
-    image: nginx:1.21-alpine
+    image: nginx:1.30-alpine
     ports:
       - '80:80'
       - '443:443'
@@ -170,7 +170,8 @@ services:
           '--no-verbose',
           '--tries=1',
           '--spider',
-          'http://localhost/health',
+          '--no-check-certificate',
+          'https://127.0.0.1/health',
         ]
       interval: 30s
       timeout: 10s

@@ -23,6 +23,7 @@
     "tests/config/dotenv-hardening.test.ts",
     "scripts/ops/post-restore.ts",
     "scripts/create-super-admin.ts",
+    "scripts/backfill-user-identity.ts",
     "scripts/ops/check-backup-freshness.ts",
     "scripts/ops/d1-export-reorder.ts"
   ],

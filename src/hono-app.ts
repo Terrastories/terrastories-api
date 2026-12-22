@@ -189,6 +189,8 @@ export interface FoundationOptions {
   /** The transport's observed peer address, when it can be read (Node socket). */
   clientAddress?: (c: Context) => string | null;
   mediaCleanup?: MediaCleanupCoordinator;
+  /** The field-kit plain-HTTP opt-in is on; reported by /ready (§7). */
+  plainHttp?: boolean;
   /** Optional local CA fingerprint surfaced once on field-kit bootstrap (§7). */
   fieldKitCaFingerprint?: string;
   /** Enforce D1 commit-plan budgets and 1/UTC-day import cap even outside D1. */
@@ -414,7 +416,11 @@ export function createHonoApp(options: FoundationOptions) {
     if (!options.isWorkers && options.storage.readinessProbe)
       probes.push(options.storage.readinessProbe());
     await withDeadline(Promise.all(probes), options.readinessTimeoutMs ?? 3000);
-    return c.json({ status: 'ready' });
+    // SPEC-V2 §7: flag the plain-HTTP exception. Workers never have it.
+    return c.json({
+      status: 'ready',
+      plainHttp: !options.isWorkers && options.plainHttp === true,
+    });
   });
   app.post(
     '/v2/auth/prelogin',

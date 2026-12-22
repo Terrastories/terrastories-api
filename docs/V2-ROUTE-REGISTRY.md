@@ -168,10 +168,10 @@ Erasure cleanup fences storage writers before verifying absence and records comp
 
 ## 11. Health and operational endpoints
 
-| Method | Path      | Purpose                                                                                                | Who may call    | Tenant source | SPEC                  | Status    |
-| ------ | --------- | ------------------------------------------------------------------------------------------------------ | --------------- | ------------- | --------------------- | --------- |
-| `GET`  | `/health` | Process liveness probe (`{ status: 'ok' }`)                                                            | Unauthenticated | None          | §9, `src/hono-app.ts` | `on main` |
-| `GET`  | `/ready`  | Dependency readiness probe (`{ status: 'ready' }` or `503`; DB check today, storage check per Phase 7) | Unauthenticated | None          | §9, `src/hono-app.ts` | `on main` |
+| Method | Path      | Purpose                                                                                                           | Who may call    | Tenant source | SPEC                  | Status    |
+| ------ | --------- | ----------------------------------------------------------------------------------------------------------------- | --------------- | ------------- | --------------------- | --------- |
+| `GET`  | `/health` | Process liveness probe (`{ status: 'ok' }`)                                                                       | Unauthenticated | None          | §9, `src/hono-app.ts` | `on main` |
+| `GET`  | `/ready`  | Dependency readiness probe (`{ status: 'ready', plainHttp }` or `503`; DB check today, storage check per Phase 7) | Unauthenticated | None          | §9, `src/hono-app.ts` | `on main` |
 
 ## 12. Transitional Explore read adapter (`/explore/*`, #198)
 

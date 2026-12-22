@@ -1542,7 +1542,7 @@
       "get": {
         "operationId": "get_ready",
         "summary": "Dependency readiness probe",
-        "description": "Dependency readiness probe (`{ status: 'ready' }` or `503`; DB check today, storage check per Phase 7)",
+        "description": "Dependency readiness probe (`{ status: 'ready', plainHttp }` or `503`; DB check today, storage check per Phase 7)",
         "tags": ["ready"],
         "security": [],
         "x-registry-caller": "Unauthenticated",
@@ -1557,9 +1557,12 @@
                     "status": {
                       "type": "string",
                       "const": "ready"
+                    },
+                    "plainHttp": {
+                      "type": "boolean"
                     }
                   },
-                  "required": ["status"],
+                  "required": ["status", "plainHttp"],
                   "additionalProperties": false
                 }
               }

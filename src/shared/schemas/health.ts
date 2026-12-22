@@ -18,6 +18,8 @@ export type HealthResponse = z.infer<typeof HealthResponseSchema>;
 export const ReadyResponseSchema = z
   .object({
     status: z.literal('ready'),
+    /** True while the field-kit plain-HTTP opt-in is on (SPEC-V2 §7). */
+    plainHttp: z.boolean(),
   })
   .strict();
 export type ReadyResponse = z.infer<typeof ReadyResponseSchema>;

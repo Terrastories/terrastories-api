@@ -79,6 +79,7 @@ describe('container runtime gate (#142 S11)', () => {
     // /ready must answer 200; the wait loop retires into an explicit fail.
     expect(script).toContain('GET /ready did not answer 200');
     expect(script).toContain("ready.status !== 'ready'");
+    expect(script).toContain('ready.plainHttp !== false');
 
     // curl's fail-on-error flag alone accepts any status below 400 (for
     // example 201), so the script must capture the HTTP status and require

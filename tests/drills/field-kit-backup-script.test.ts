@@ -118,6 +118,18 @@ describe('field-kit-backup.sh is POSIX sh (#136)', () => {
     expect(leftovers(dirs)).toEqual([]);
   });
 
+  it('removes the unpacked backup when compression fails', () => {
+    const dirs = tree();
+    const stubs = path.join(dirs.root, 'stubs');
+    mkdirSync(stubs);
+    writeFileSync(path.join(stubs, 'tar'), '#!/bin/sh\nexit 1\n');
+    chmodSync(path.join(stubs, 'tar'), 0o755);
+    const r = run(['sh'], dirs, { PATH: `${stubs}:${process.env.PATH}` });
+    expect(r.status).not.toBe(0);
+    expect(r.stdout).toContain('Compressing backup...');
+    expect(leftovers(dirs)).toEqual([]);
+  });
+
   it('fails when a database row references a storage key that is not in the backup', () => {
     const dirs = tree();
     const db = new Sqlite(path.join(dirs.data, 'field-kit.db'));

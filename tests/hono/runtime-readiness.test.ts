@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
   mkdirSync,
@@ -250,6 +251,34 @@ describe('readiness: storage probe', () => {
     );
     expect((await app.request('/ready')).status).toBe(200);
     expect(probe).not.toHaveBeenCalled();
+  });
+});
+
+describe('readiness: plain-HTTP flag (SPEC-V2 §7)', () => {
+  const readyBody = async (plainHttp?: boolean, isWorkers?: boolean) => {
+    const { db } = migratedDb();
+    const app = createHonoApp({
+      repository: new HonoFoundationRepository(db),
+      storage,
+      plainHttp,
+      isWorkers,
+    });
+    return (await app.request('/ready')).json();
+  };
+
+  it('reports the opt-in when on and off', async () => {
+    expect(await readyBody(true)).toEqual({
+      status: 'ready',
+      plainHttp: true,
+    });
+    expect(await readyBody()).toEqual({ status: 'ready', plainHttp: false });
+  });
+
+  it('is always off on Workers', async () => {
+    expect(await readyBody(true, true)).toEqual({
+      status: 'ready',
+      plainHttp: false,
+    });
   });
 });
 
@@ -611,6 +640,32 @@ describe('Node server process', () => {
     mkdirSync(uploads, { recursive: true });
     expect((await fetch(`http://127.0.0.1:${port}/ready`)).status).toBe(200);
   }, 120_000);
+
+  it.each(['true', 'false'])(
+    'the field-kit entrypoint reports HONO_ALLOW_PLAIN_HTTP=%s',
+    async (optIn) => {
+      const port = await freePort();
+      const scheme = optIn === 'true' ? 'http' : 'https';
+      start({
+        ...baseEnv(migratedDbFile(), port),
+        NODE_ENV: 'field-kit',
+        HONO_PUBLIC_ORIGIN: `${scheme}://field-kit.local`,
+        HONO_ALLOW_PLAIN_HTTP: optIn,
+        AUTH_SERVER_SECRET: randomBytes(32).toString('hex'),
+        BOOTSTRAP_SECRET: randomBytes(32).toString('hex'),
+        // Field-kit mode refuses to start without these two (V1 gate).
+        JWT_SECRET: randomBytes(32).toString('hex'),
+        SESSION_SECRET: randomBytes(32).toString('hex'),
+      });
+      await waitReady(port);
+      const res = await fetch(`http://127.0.0.1:${port}/ready`);
+      expect(await res.json()).toEqual({
+        status: 'ready',
+        plainHttp: optIn === 'true',
+      });
+    },
+    120_000
+  );
 
   it('drains an in-flight request on SIGTERM, refuses new connections, exits 0', async () => {
     const port = await freePort();

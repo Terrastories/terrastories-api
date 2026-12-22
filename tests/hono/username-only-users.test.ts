@@ -158,6 +158,23 @@ const postgresRequired =
   process.env.QA_PERSONAS_POSTGRES === '1' ||
   process.env.QA_REQUIRE_POSTGRES === 'true';
 
+/** Gives a SQLite handle D1's `batch()`, so the D1-only branches run. */
+function emulateD1Batch(db: any): void {
+  type Statement = {
+    config?: { returning?: unknown };
+    all: () => unknown[];
+    run: () => unknown;
+  };
+  db.batch = async (statements: Statement[]) =>
+    db.transaction(() =>
+      statements.map((statement) =>
+        statement.config?.returning !== undefined
+          ? statement.all()
+          : (statement.run(), [])
+      )
+    );
+}
+
 const backends = [
   { name: 'SQLite', open: openSqlite, enabled: true },
   {
@@ -426,6 +443,62 @@ for (const { name, open, enabled } of backends) {
   });
 }
 
+describe('username-only accounts (D1 batch emulation)', () => {
+  it('bootstraps and claims without an email', async () => {
+    const backend = await openSqlite();
+    try {
+      emulateD1Batch(backend.db);
+      const { send, login } = makeApp(backend);
+      const adminKey = makeDerivedKey();
+      const boot = await send('POST', '/v2/bootstrap', {
+        bootstrapSecret: 'operator-bootstrap-secret',
+        community: { name: 'Awa', slug: 'awa' },
+        admin: { username: 'awa_admin', password: password(adminKey) },
+      });
+      expect(boot.status).toBe(201);
+      expect(boot.body.data.user.email).toBeNull();
+      expect((await login('awa_admin', adminKey)).status).toBe(200);
+
+      const { communities, claimTokens, users } = tablesFor(backend.db);
+      const now = new Date();
+      const [community] = await backend.db
+        .insert(communities)
+        .values({
+          name: 'claimed',
+          slug: 'claimed',
+          isActive: true,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning({ id: communities.id });
+      const token = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+      await backend.db.insert(claimTokens).values({
+        communityId: community.id,
+        tokenHash: await sha256Hex(token),
+        createdAt: now.getTime(),
+        expiresAt: now.getTime() + 3_600_000,
+      });
+      const key = makeDerivedKey();
+      const claimed = await send('POST', '/v2/bootstrap/claim', {
+        token,
+        username: 'claimer',
+        email: null,
+        password: password(key),
+      });
+      expect(claimed.status).toBe(201);
+      expect(claimed.body.data.user.email).toBeNull();
+      expect((await login('claimer', key)).status).toBe(200);
+      const rows = await backend.db.select().from(users);
+      expect(rows.map((row: { email: string | null }) => row.email)).toEqual([
+        null,
+        null,
+      ]);
+    } finally {
+      await backend.close();
+    }
+  }, 600_000);
+});
+
 describe('create-super-admin refusals and D1 procedure', () => {
   it('refuses a database that is missing or not migrated', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'ts-useronly-'));
@@ -487,6 +560,17 @@ describe('create-super-admin refusals and D1 procedure', () => {
       const setupCodes = await backend.db.select().from(loginCodes);
       await backend.db.delete(loginCodes);
       await expect(create('operator')).rejects.toThrow('already exists');
+      // Nor does a code a user issued, or a recovery code, stand in for one.
+      const [setup] = setupCodes;
+      for (const other of [
+        { createdBy: setup.userId },
+        { purpose: 'recovery' as const, expiresAt: null },
+      ]) {
+        await backend.db.delete(loginCodes);
+        await backend.db.insert(loginCodes).values({ ...setup, ...other });
+        await expect(create('operator')).rejects.toThrow('already exists');
+      }
+      await backend.db.delete(loginCodes);
       await backend.db.insert(loginCodes).values(setupCodes);
       await backend.db.update(loginCodes).set({ usedAt: Date.now() });
       await expect(create('operator')).rejects.toThrow('already exists');
@@ -545,17 +629,71 @@ describe('create-super-admin refusals and D1 procedure', () => {
       expect(audits()).toBe(2);
       expect(await stored(first)).toBe(0);
       expect(await stored(second)).toBe(1);
+      // Rerunning an older replacement file leaves the newer code alone.
+      const newer = newCode();
+      client.exec(await fill(replace!, newer));
+      client.exec(await fill(replace!, second));
+      expect(await stored(newer)).toBe(1);
+      expect(await stored(second)).toBe(0);
+      expect(audits()).toBe(3);
       expect(await redeem(first)).toBe(401);
-      expect(await redeem(second)).toBe(200);
+      expect(await redeem(newer)).toBe(200);
 
       // Once entered, the account gets no further replacement.
       const third = newCode();
       client.exec(await fill(replace!, third));
       expect(await stored(third)).toBe(0);
       expect(await backend.db.select().from(users)).toHaveLength(1);
-      expect(await backend.db.select().from(loginCodes)).toHaveLength(2);
+      expect(await backend.db.select().from(loginCodes)).toHaveLength(3);
     } finally {
       await backend.close();
     }
   }, 600_000);
+
+  // Each case breaks exactly one condition of an otherwise replaceable account.
+  it.each([
+    ['has no setup code', 'DELETE FROM login_codes'],
+    ['holds only a user-issued code', 'UPDATE login_codes SET created_by = 1'],
+    [
+      'holds only a recovery code',
+      "UPDATE login_codes SET purpose = 'recovery', expires_at = NULL",
+    ],
+    ['has already signed in', 'UPDATE login_codes SET used_at = 1'],
+    ['has a password', "UPDATE users SET password_verifier = 'x'"],
+    [
+      'is one of several super_admins',
+      `INSERT INTO users (username, username_normalized, password_hash,
+         first_name, last_name, role, is_active, created_at, updated_at)
+       VALUES ('other', 'other', 'x', '', '', 'super_admin', 1, 0, 0)`,
+    ],
+  ])(
+    'D1 replacement changes nothing when the account %s',
+    async (_case, breakIt) => {
+      const backend = await openSqlite();
+      try {
+        const doc = await readFile('docs/SUPER-ADMIN-SETUP.md', 'utf8');
+        const blocks = doc
+          .split('```sql\n')
+          .slice(1)
+          .map((block) => block.split('```')[0]!);
+        const fill = (sql: string, hash: string) =>
+          sql
+            .replaceAll('{{USERNAME}}', 'operator')
+            .replaceAll('{{CODE_HASH}}', hash);
+        const client = backend.db.$client;
+        client.exec(fill(blocks[0]!, await sha256Hex('first')));
+        client.exec(breakIt);
+        const snapshot = () => [
+          client.prepare('SELECT * FROM login_codes ORDER BY id').all(),
+          client.prepare('SELECT * FROM audit_entries ORDER BY id').all(),
+        ];
+        const before = snapshot();
+        client.exec(fill(blocks[2]!, await sha256Hex('second')));
+        expect(snapshot()).toEqual(before);
+      } finally {
+        await backend.close();
+      }
+    },
+    600_000
+  );
 });

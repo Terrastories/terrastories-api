@@ -106,7 +106,12 @@ created it, it has no password, and it has never redeemed a code.
 
 ```sql
 UPDATE login_codes SET superseded_at = unixepoch() * 1000
-WHERE superseded_at IS NULL AND code_hash <> '{{CODE_HASH}}' AND user_id IN (
+WHERE superseded_at IS NULL
+  -- Rerunning a file whose code was already stored changes nothing.
+  AND NOT EXISTS (
+    SELECT 1 FROM login_codes WHERE code_hash = '{{CODE_HASH}}'
+  )
+  AND user_id IN (
   SELECT id FROM users
   WHERE username_normalized = '{{USERNAME}}' AND role = 'super_admin'
     AND community_id IS NULL AND is_active = 1 AND password_verifier IS NULL

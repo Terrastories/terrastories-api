@@ -14,7 +14,8 @@
  * (scenarioVersion, profile, git SHA, `transport: 'in-process'`, per-scenario
  * percentiles/throughput/error rate, CPU/memory) to stdout. Exits non-zero
  * ONLY when `--enforce` is passed AND a threshold breaks; thresholds are not
- * enforced in CI yet.
+ * enforced in CI yet. `PERF_PLACES` sizes the dataset the search, spatial and
+ * list scenarios read (default 200; 12000 for the large-dataset run).
  */
 import { execSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -27,7 +28,12 @@ import {
   createPostgresAppHarness,
   type PostgresAppHarness,
 } from './lib/pg-app.js';
-import { SEEDED_STORY_COUNT } from './lib/dataset.js';
+import { resolveDatasetPlaces, SEEDED_STORY_COUNT } from './lib/dataset.js';
+import {
+  createScenarioApp,
+  seedDataset,
+  type ScenarioApp,
+} from './lib/scenario-app.js';
 import {
   resourceDelta,
   resourceSnapshot,
@@ -43,6 +49,7 @@ import {
   type Scenario,
 } from './scenarios/v1.js';
 import {
+  listAdvisories,
   listBreaches,
   type Breach,
   type ScenarioResult,
@@ -73,6 +80,8 @@ export interface LoadOptions {
   /** Explicit throwaway PostgreSQL database name (postgres backend only). */
   databaseName?: string;
   enforce?: boolean;
+  /** Places in the dataset community; defaults to `PERF_PLACES` or 200. */
+  places?: number;
 }
 
 export interface ScenarioSummary extends SampleSummary {
@@ -115,6 +124,10 @@ export interface LoadReport {
   scenarios: ScenarioSummary[];
   resources: { cpu: ResourceSnapshot; memory: ResourceSnapshot };
   breaches: Breach[];
+  /** Exceeded report-only bounds; never affects the exit status. */
+  advisories: Breach[];
+  /** Size of the dataset community the S21 scenarios read, and seeding time. */
+  dataset: { places: number; stories: number; seedMs: number };
 }
 
 function gitSha(): string {
@@ -152,6 +165,7 @@ async function runScenario(
   onFirstResponse?: (body: unknown) => void
 ): Promise<{ summary: SampleSummary; concurrency: number }> {
   const samples: Sample[] = [];
+  const created: unknown[] = [];
   let next = 0;
   let captured = false;
   const started = performance.now();
@@ -180,10 +194,16 @@ async function runScenario(
         }
       }
       samples.push({ status: response.status, durationMs });
+      if (
+        scenario.cleanup &&
+        scenario.expectedStatuses.includes(response.status)
+      )
+        created.push(JSON.parse(new TextDecoder().decode(buffer)));
     }
   };
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
   const elapsedMs = performance.now() - started;
+  for (const body of created) await scenario.cleanup!(ctx, body);
   return {
     summary: summarize(samples, scenario.expectedStatuses, elapsedMs),
     concurrency,
@@ -205,6 +225,7 @@ function isInvalidInteger(value: number | undefined, min: number): boolean {
  * Throws a clear error the CLI turns into a non-zero exit.
  */
 function validateOptions(options: LoadOptions): void {
+  resolveDatasetPlaces(options.places);
   if (isInvalidInteger(options.iterations, 1))
     throw new Error(
       `invalid --iterations: expected an integer >= 1, got ${String(options.iterations)}`
@@ -245,14 +266,23 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
   // Bound to the backend that actually ran; never a user-supplied label.
   const profile = profileForBackend(backend);
 
+  const places = resolveDatasetPlaces(options.places);
+
   let harness: SqliteAppHarness | PostgresAppHarness | undefined;
+  let scenarioApp: ScenarioApp | undefined;
   let cleanupPromise: Promise<void> | undefined;
   // Run the harness cleanup at most once, whether the finally below or a
   // signal handler gets there first (the PostgreSQL close drops its
   // throwaway `perf_load_*` database; a second close must be a no-op).
   const closeHarness = (): Promise<void> => {
     if (!harness) return Promise.resolve();
-    cleanupPromise ??= harness.close();
+    cleanupPromise ??= (async () => {
+      try {
+        await scenarioApp?.close();
+      } finally {
+        await harness!.close();
+      }
+    })();
     return cleanupPromise;
   };
   // Interrupt handling: a Ctrl-C/SIGTERM must not leave a PostgreSQL
@@ -287,6 +317,18 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
       await closeHarness().catch(() => undefined);
       process.exit(interruptExitCode);
     }
+    const seedStarted = performance.now();
+    const dataset = await seedDataset(
+      backend,
+      harness.db,
+      harness.repository,
+      places
+    );
+    const seedMs = Math.round(performance.now() - seedStarted);
+    scenarioApp = await createScenarioApp(
+      harness.repository,
+      harness.serverSecret
+    );
     const ctx: HarnessContext = {
       // Once interrupted, no new requests are issued: the load loops stop
       // at their next iteration instead of spinning on queries the closing
@@ -296,11 +338,13 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
       request: async (path, init) => {
         if (interruptExitCode !== undefined)
           throw new Error('load interrupted');
-        return harness!.app.request(`http://test${path}`, init);
+        return scenarioApp!.app.request(`http://test${path}`, init);
       },
       sessionCookie: `ts_session=${harness!.token}`,
       loginEmail: harness!.user.email ?? 'bench@example.test',
       derivedKey: harness!.derivedKey,
+      datasetCookie: `ts_session=${dataset.token}`,
+      datasetPlaces: dataset.places,
     };
     // Warm-up: not measured, just primes the JIT, the pool and the database
     // pages. It DOES exercise the `story-write` route (so the first measured
@@ -319,7 +363,15 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
           headers: request.headers,
           body: request.body,
         });
-        await response.arrayBuffer();
+        const buffer = await response.arrayBuffer();
+        if (
+          scenario.cleanup &&
+          scenario.expectedStatuses.includes(response.status)
+        )
+          await scenario.cleanup(
+            ctx,
+            JSON.parse(new TextDecoder().decode(buffer))
+          );
         if (scenario.name === 'story-write') warmupWrites += 1;
       }
     }
@@ -396,6 +448,8 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
         },
       },
       breaches: listBreaches(results),
+      advisories: listAdvisories(results),
+      dataset: { places: dataset.places, stories: dataset.stories, seedMs },
     };
   } catch (error) {
     // Interrupted while the harness was still being built (or a request

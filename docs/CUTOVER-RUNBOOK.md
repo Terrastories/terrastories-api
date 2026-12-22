@@ -131,6 +131,8 @@ Upload routes must stay within the Free CPU budget (about 10 ms per invocation).
 
 Recorded 2026-12-01, before benchmarking. The offline harness `npm run perf:load:sqlite` (`scripts/perf/load.ts`, scenarios `scripts/perf/scenarios/v1.ts`, thresholds `scripts/perf/thresholds.ts`) runs in-process on Node+SQLite with no network or staging and writes a JSON report. It exits non-zero only with `--enforce`, which CI does not pass yet. Node numbers are proposals; throughput floors and the field-kit hardware owner are TBD. The Workers rows restate section 5 / `SPEC-V2.md` §12.
 
+The search, deep place list, spatial (`near`, `bbox`) and media upload scenarios read a separate private community, so they leave the older scenarios' dataset unchanged. It holds 200 places by default; `PERF_PLACES=12000 npm run perf:load:sqlite` runs them on the large dataset (add `-- --backend postgres` with `QA_POSTGRES_URL` for PostgreSQL). Uploads are deleted after timing. Their bounds in `scripts/perf/thresholds.ts` are report-only proposals (search p95 250 ms, place list 100 ms, spatial 150 ms, upload 250 ms): a run lists exceedances under `advisories` and never fails on them, pending an owner decision. `tests/scripts/perf/scenario-bounds.test.ts` checks that place paging stays in SQL.
+
 | Profile         | Scenario             | p95    | p99                | Unexpected errors | Budget                                                          |
 | --------------- | -------------------- | ------ | ------------------ | ----------------- | --------------------------------------------------------------- |
 | Node+SQLite     | reads                | 50 ms  | 150 ms             | 0%                | memory <= 512 MB; field-kit HW: owner TBD                       |

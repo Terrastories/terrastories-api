@@ -18,7 +18,7 @@
  * (that could open a private parent of another user): a blocking parent
  * fails preparation, naming the blocker, before anything is changed.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -736,7 +736,8 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
       expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
       expect(run.stdout + run.stderr).not.toContain(conn);
       expect(existsSync(recordFile)).toBe(false);
-      expect(readdirSync(backups)).toEqual([]);
+      // No backup artifact: only the run status, which records the failure.
+      expect(readdirSync(backups)).toEqual(['backup-status.json']);
     }
   });
 
@@ -763,7 +764,8 @@ describe('backup.sh connection-string target (external DATABASE_URL_PROD)', () =
       expect(run.stdout + run.stderr).not.toContain(SENTINEL_PASSWORD);
       // pg_dump was never called and no archive was published.
       expect(existsSync(recordFile)).toBe(false);
-      expect(readdirSync(backups)).toEqual([]);
+      // No backup artifact: only the run status, which records the failure.
+      expect(readdirSync(backups)).toEqual(['backup-status.json']);
     }
   });
 });
@@ -854,5 +856,313 @@ describe('backup.sh retention never deletes an extracted restore tree (#136 cold
           f !== path.basename(oldArchive)
       )
     ).toBe(true);
+  });
+});
+
+describe('backup.sh status file (#143 S19)', () => {
+  function backupTree() {
+    const root = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-status-'));
+    roots.push(root);
+    const backups = path.join(root, 'backups');
+    const uploads = path.join(root, 'uploads');
+    mkdirSync(backups, { recursive: true });
+    mkdirSync(uploads, { recursive: true });
+    writeFileSync(path.join(uploads, 'media.bin'), 'synthetic media');
+    return { root, backups, uploads };
+  }
+
+  const statusPath = (backups: string) =>
+    path.join(backups, 'backup-status.json');
+  const readStatus = (backups: string) =>
+    JSON.parse(readFileSync(statusPath(backups), 'utf8'));
+
+  /** The archive's manifest.tsv text and backup_info.json, from the tar. */
+  function archivedFiles(backups: string) {
+    const archive = readdirSync(backups).find((f) =>
+      /^terrastories_backup_\d{8}_\d{6}\.tar\.gz$/.test(f)
+    );
+    expect(archive, 'a backup archive was published').toBeTruthy();
+    const extract = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-status-x-'));
+    roots.push(extract);
+    const tar = spawnSync(
+      'tar',
+      ['-xzf', path.join(backups, archive as string), '-C', extract],
+      { encoding: 'utf8' }
+    );
+    expect(tar.status, tar.stderr).toBe(0);
+    const [top] = readdirSync(extract);
+    return {
+      manifest: readFileSync(path.join(extract, top, 'manifest.tsv')),
+      info: JSON.parse(
+        readFileSync(path.join(extract, top, 'backup_info.json'), 'utf8')
+      ) as { manifest_sha256: string },
+    };
+  }
+
+  it('writes an atomic, content-free status on success', () => {
+    const { backups, uploads } = backupTree();
+    const stubDir = pgStubDir();
+    const run = runScript([], {
+      BACKUP_DIR: backups,
+      UPLOADS_DIR: uploads,
+      PATH: `${stubDir}:${process.env.PATH ?? ''}`,
+      POSTGRES_PASSWORD: 'synthetic-sentinel-password',
+    });
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+
+    const text = readFileSync(statusPath(backups), 'utf8');
+    const status = JSON.parse(text);
+    // Exactly the documented fields: nothing about rows, paths, hosts or
+    // the connection.
+    expect(Object.keys(status).sort()).toEqual([
+      'archive_sha256',
+      'backend',
+      'exit_code',
+      'finished_at',
+      'manifest_sha256',
+      'schema_version',
+    ]);
+    expect(status.backend).toBe('postgresql');
+    expect(status.exit_code).toBe(0);
+    expect(Number.isFinite(Date.parse(status.finished_at))).toBe(true);
+    const archive = readdirSync(backups).find((f) =>
+      /^terrastories_backup_\d{8}_\d{6}\.tar\.gz$/.test(f)
+    ) as string;
+    expect(status.archive_sha256).toBe(
+      sha256(readFileSync(path.join(backups, archive)))
+    );
+    const archived = archivedFiles(backups);
+    expect(status.manifest_sha256).toBe(sha256(archived.manifest));
+    expect(status.manifest_sha256).toBe(archived.info.manifest_sha256);
+
+    expect(text).not.toContain('synthetic-sentinel-password');
+    expect(text).not.toContain('media.bin');
+    expect(text).not.toContain('synthetic media');
+    expect(text).not.toContain('postgresql://');
+    expect(readdirSync(backups).filter((f) => f.includes('.tmp.'))).toEqual([]);
+  });
+
+  it('records a failed dump and publishes no archive', () => {
+    const { backups, uploads } = backupTree();
+    const stubDir = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-pgfail-'));
+    roots.push(stubDir);
+    writeFileSync(path.join(stubDir, 'pg_dump'), '#!/bin/sh\nexit 1\n');
+    chmodSync(path.join(stubDir, 'pg_dump'), 0o755);
+    const run = runScript([], {
+      BACKUP_DIR: backups,
+      UPLOADS_DIR: uploads,
+      PATH: `${stubDir}:${process.env.PATH ?? ''}`,
+      POSTGRES_PASSWORD: 'synthetic',
+    });
+    expect(run.status).not.toBe(0);
+    const status = readStatus(backups);
+    expect(status.exit_code).not.toBe(0);
+    expect(status.backend).toBe('postgresql');
+    expect(status.manifest_sha256).toBeNull();
+    expect(status.archive_sha256).toBeNull();
+    expect(Number.isFinite(Date.parse(status.finished_at))).toBe(true);
+    expect(readdirSync(backups).filter((f) => f.endsWith('.tar.gz'))).toEqual(
+      []
+    );
+  });
+
+  /** Resolve once `predicate` holds; reject after `timeoutMs` instead. */
+  async function waitFor(predicate: () => boolean, timeoutMs: number) {
+    const start = Date.now();
+    while (!predicate()) {
+      if (Date.now() - start > timeoutMs)
+        throw new Error(`condition not met within ${timeoutMs}ms`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  it('records a run killed mid-dump as a failure, replacing an earlier success', async () => {
+    const { backups, uploads } = backupTree();
+    const success = runScript([], {
+      BACKUP_DIR: backups,
+      UPLOADS_DIR: uploads,
+      PATH: `${pgStubDir()}:${process.env.PATH ?? ''}`,
+      POSTGRES_PASSWORD: 'synthetic',
+    });
+    expect(success.status, success.stdout + success.stderr).toBe(0);
+    expect(readStatus(backups).exit_code).toBe(0);
+
+    // Backup names have one-second resolution: keep the killed run from
+    // colliding with the successful one above.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+
+    // A pg_dump that blocks until killed, like Ctrl-C, `kill` or a job
+    // timeout in the middle of the dump.
+    const slowDir = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-pgslow-'));
+    roots.push(slowDir);
+    const started = path.join(slowDir, 'pg-dump-started');
+    writeFileSync(
+      path.join(slowDir, 'pg_dump'),
+      `#!/bin/sh\ntouch "${started}"\nexec sleep 60\n`
+    );
+    chmodSync(path.join(slowDir, 'pg_dump'), 0o755);
+
+    const child = spawn('bash', [SCRIPT], {
+      env: {
+        ...process.env,
+        BACKUP_DIR: backups,
+        UPLOADS_DIR: uploads,
+        PATH: `${slowDir}:${process.env.PATH ?? ''}`,
+        POSTGRES_PASSWORD: 'synthetic',
+      },
+      // Own process group, so the signal reaches the blocked pg_dump
+      // too, exactly like a terminal Ctrl-C.
+      detached: true,
+      stdio: 'ignore',
+    });
+    try {
+      await waitFor(() => existsSync(started), 10_000);
+      process.kill(-child.pid!, 'SIGTERM');
+      const exit = await new Promise<{
+        code: number | null;
+        signal: string | null;
+      }>((resolve) =>
+        child.on('exit', (code, signal) => resolve({ code, signal }))
+      );
+      // The shell records the interrupted status (128+15), not the
+      // blocked dump's eventual 0.
+      expect(exit).toEqual({ code: 143, signal: null });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          process.kill(-child.pid!, 'SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
+    }
+
+    const status = readStatus(backups);
+    expect(status.exit_code).toBe(143);
+    expect(status.manifest_sha256).toBeNull();
+    expect(status.archive_sha256).toBeNull();
+  }, 30_000);
+
+  /**
+   * A PATH directory whose `mv` (and optionally `rm`) fail when they target
+   * the status file, like a full or read-only volume. It works as root too.
+   */
+  function brokenVolume(commands: Array<'mv' | 'rm'>) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-broken-'));
+    roots.push(dir);
+    for (const command of commands) {
+      const real = spawnSync('sh', ['-c', `command -v ${command}`], {
+        encoding: 'utf8',
+      }).stdout.trim();
+      writeFileSync(
+        path.join(dir, command),
+        `#!/bin/sh\nfor a; do case "$a" in */backup-status.json) exit 1 ;; esac; done\nexec ${real} "$@"\n`
+      );
+      chmodSync(path.join(dir, command), 0o755);
+    }
+    return dir;
+  }
+
+  function runBackup(
+    tree: ReturnType<typeof backupTree>,
+    env: Record<string, string> = {},
+    pathPrefix: string[] = []
+  ) {
+    return runScript([], {
+      BACKUP_DIR: tree.backups,
+      UPLOADS_DIR: tree.uploads,
+      POSTGRES_PASSWORD: 'synthetic',
+      PATH: [...pathPrefix, pgStubDir(), process.env.PATH ?? ''].join(':'),
+      ...env,
+    });
+  }
+
+  /** A successful run, then a pause past the one-second backup name. */
+  function treeWithEarlierSuccess() {
+    const tree = backupTree();
+    const run = runBackup(tree);
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+    return tree;
+  }
+
+  function hook(root: string, body: string) {
+    const file = path.join(root, 'after-dump-hook.sh');
+    writeFileSync(file, `#!/bin/sh\n${body}\n`);
+    chmodSync(file, 0o755);
+    return file;
+  }
+
+  it('removes the previous success before the run does any work', () => {
+    const tree = treeWithEarlierSuccess();
+    const run = runBackup(tree, {
+      BACKUP_AFTER_DUMP_HOOK: hook(
+        tree.root,
+        `[ ! -e "${statusPath(tree.backups)}" ] && echo NO-STATUS-MID-RUN`
+      ),
+    });
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+    expect(run.stdout).toContain('NO-STATUS-MID-RUN');
+    expect(readStatus(tree.backups).exit_code).toBe(0);
+  });
+
+  it('exits non-zero and drops the old success when publication fails', () => {
+    const tree = treeWithEarlierSuccess();
+    const run = runBackup(tree, {}, [brokenVolume(['mv'])]);
+    expect(run.status, run.stdout + run.stderr).toBe(1);
+    expect(run.stderr).toContain('WARNING: could not publish backup status');
+    expect(existsSync(statusPath(tree.backups))).toBe(false);
+    expect(
+      readdirSync(tree.backups).filter((f) => f.includes('.tmp.'))
+    ).toEqual([]);
+  });
+
+  it('warns that an unremovable old status is not to be trusted', () => {
+    const tree = treeWithEarlierSuccess();
+    const run = runBackup(tree, {}, [brokenVolume(['mv', 'rm'])]);
+    expect(run.status, run.stdout + run.stderr).toBe(1);
+    expect(run.stderr).toContain('could not publish backup status');
+    expect(run.stderr).toContain('could not remove the previous backup status');
+  });
+
+  it('keeps the backup failure code when publication also fails', () => {
+    const tree = treeWithEarlierSuccess();
+    const run = runBackup(
+      tree,
+      { BACKUP_AFTER_DUMP_HOOK: hook(tree.root, 'kill -TERM "$PPID"') },
+      [brokenVolume(['mv'])]
+    );
+    expect(run.status, run.stdout + run.stderr).toBe(143);
+    expect(run.stderr).toContain('could not publish backup status');
+    expect(existsSync(statusPath(tree.backups))).toBe(false);
+  });
+
+  it('treats a directory at the status path as a failed publication', () => {
+    const tree = backupTree();
+    mkdirSync(statusPath(tree.backups));
+    const run = runBackup(tree);
+    expect(run.status, run.stdout + run.stderr).toBe(1);
+    expect(run.stderr).toContain('could not publish backup status');
+    expect(readdirSync(statusPath(tree.backups))).toEqual([]);
+  });
+
+  it('records no success when sha256sum fails on the dump', () => {
+    const tree = backupTree();
+    const stubs = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-sha-'));
+    const real = spawnSync('sh', ['-c', 'command -v sha256sum'], {
+      encoding: 'utf8',
+    }).stdout.trim();
+    writeFileSync(
+      path.join(stubs, 'sha256sum'),
+      `#!/bin/sh\ncase "$1" in */database.dump) exit 1 ;; esac\nexec ${real} "$@"\n`
+    );
+    chmodSync(path.join(stubs, 'sha256sum'), 0o755);
+    roots.push(stubs);
+    const run = runBackup(tree, {}, [stubs]);
+    expect(run.status, run.stdout + run.stderr).not.toBe(0);
+    expect(readStatus(tree.backups).exit_code).toBe(run.status);
+    expect(
+      readdirSync(tree.backups).filter((f) => f.endsWith('.tar.gz'))
+    ).toEqual([]);
   });
 });

@@ -541,7 +541,7 @@ export class CommunityRepository {
           .select()
           .from(this.communities)
           .where(whereClause)
-          .orderBy(desc(this.communities.createdAt))
+          .orderBy(desc(this.communities.createdAt), desc(this.communities.id))
           .limit(limit)
           .offset(offset),
         this.db

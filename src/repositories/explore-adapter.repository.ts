@@ -44,7 +44,7 @@ import {
 } from 'drizzle-orm';
 import type { DrizzleD1Database } from 'drizzle-orm/d1';
 import type { Database } from '../db/index.js';
-import { dialectOf, tablesFor } from '../db/dialect.js';
+import { dialectOf, tablesFor, textValue } from '../db/dialect.js';
 import {
   communityMediaPg,
   communityMediaSqlite,
@@ -749,8 +749,11 @@ export class ExploreAdapterRepository {
   async filterRegions(communityId: number): Promise<string[]> {
     const { places, speakers, stories, storyPlaces, storySpeakers } =
       this.tables;
+    // SELECT DISTINCT requires the ORDER BY expression in the select list, so
+    // the collated value is selected (and returned) under the same alias.
+    const region = textValue<string | null>(this.dialect, places.region);
     const rows: { region: string | null }[] = await this.database
-      .selectDistinct({ region: places.region })
+      .selectDistinct({ region })
       .from(places)
       .innerJoin(storyPlaces, eq(storyPlaces.placeId, places.id))
       .innerJoin(stories, eq(stories.id, storyPlaces.storyId))
@@ -763,7 +766,7 @@ export class ExploreAdapterRepository {
           ne(places.region, '')
         )
       )
-      .orderBy(asc(places.region));
+      .orderBy(asc(region));
     return rows
       .map((row) => row.region)
       .filter((region): region is string => region !== null);
@@ -795,8 +798,9 @@ export class ExploreAdapterRepository {
   async filterLanguages(communityId: number): Promise<string[]> {
     const { places, speakers, stories, storyPlaces, storySpeakers } =
       this.tables;
+    const language = textValue<string>(this.dialect, stories.language);
     const rows: { language: string }[] = await this.database
-      .selectDistinct({ language: stories.language })
+      .selectDistinct({ language })
       .from(stories)
       .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
       .innerJoin(places, eq(places.id, storyPlaces.placeId))
@@ -805,7 +809,7 @@ export class ExploreAdapterRepository {
       .where(
         and(ne(stories.language, ''), this.storyRelationConditions(communityId))
       )
-      .orderBy(asc(stories.language));
+      .orderBy(asc(language));
     return rows.map((row) => row.language);
   }
 

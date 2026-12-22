@@ -94,10 +94,33 @@ Query (Rails `story_params`; arrays accepted as `key[]=` and `key=`):
 | Param                                                                                                           | Mapping                                                                                                                                                                                                                                                                                                                                                                 |
 | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `limit` (default 10, 1–100), `offset` (default 0)                                                               | pagination                                                                                                                                                                                                                                                                                                                                                              |
-| `sort_by` `created_at`\|`title`\|`updated_at` (default `created_at`), `sort_dir` `asc`\|`desc` (default `desc`) | ordering (the client sorts: newest, A-Z, Z-A, recently updated) with a stable id tie-break in the same direction; `title` uses byte-order `textOrder` for identical SQLite/PostgreSQL results                                                                                                                                                                           |
+| `sort_by` `created_at`\|`title`\|`updated_at` (default `created_at`), `sort_dir` `asc`\|`desc` (default `desc`) | ordering (the client sorts: newest, A-Z, Z-A, recently updated) with a stable id tie-break in the same direction; `title` is accent- and case-insensitive, see "Text order" below                                                                                                                                                                                       |
 | `places` (ids), `region`, `language`, `speakers` (ids)                                                          | SQL filters; a story must have ≥1 place edge and ≥1 speaker edge (Rails `joins(:places, :speakers)`, `distinct`)                                                                                                                                                                                                                                                        |
 | `topic`, `type_of_place`, `speaker_community`                                                                   | SQL filters on `stories.topicNormalized` (input normalized as on `/v2/public`), `places.type_of_place`, `speakers.affiliation`                                                                                                                                                                                                                                          |
 | id bounds and list caps                                                                                         | id filters are bounded to `1..MAX_DATABASE_ID`, every filter list to 50 values, and the **combined** filter payload to 60 values across all categories (every value is a bound parameter of one query, and D1 caps a query at ~100); anything else answers 400, and no query ever builds an unbounded `IN (...)` list — story-set place queries are joins, not id lists |
+
+#### Text order
+
+The title sort and every filter option list (`filters[]`, places and speakers
+by name) use one order, computed in application code
+(`src/shared/utils/text-sort.ts`) so SQLite, D1 and PostgreSQL agree:
+
+1. the text decomposed (NFD), combining marks removed, lowercased, compared by
+   code point, so `Água` and `agua` sort together and before `Zulu`;
+2. then the original text by code point (decides between `agua` and `Água`,
+   and between composed and decomposed spellings);
+3. then the id. `desc` reverses the whole order.
+
+Limits:
+
+- This is not locale collation and will not match every order Rails produced.
+  `ñ` sorts with `n`. Letters with no decomposition (`ø`, `ł`, `đ`, `ɨ`, `ŋ`,
+  `æ`) sort after `z`. Punctuation, spaces and apostrophes count as characters,
+  and digits compare one by one (`10` before `2`).
+- A title-sorted page reads the id and title of every story matching the
+  filters, then loads the page's rows. Cost and Worker memory grow with that
+  number. Past a few thousand stories in one community, store a sort key in a
+  column instead.
 
 Response: `data.points` are the distinct places of the **whole filtered
 relation** (not just the page — Rails comment: "all points in the data relation

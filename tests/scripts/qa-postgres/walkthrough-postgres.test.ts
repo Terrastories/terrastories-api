@@ -44,7 +44,10 @@ describe(
             },
             {
               persona: 'all',
-              outDir: await mkdtemp(join(tmpdir(), 'tsapi-walkthrough-pg-')),
+              // CI names the folder so it can upload the transcripts
+              outDir:
+                process.env.WALKTHROUGH_OUT_DIR ??
+                (await mkdtemp(join(tmpdir(), 'tsapi-walkthrough-pg-'))),
               quiet: true,
               authSpacingMs: 0,
             }

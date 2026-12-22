@@ -424,6 +424,27 @@ describe('walkthrough safety and options', () => {
     }
   });
 
+  it('redacts secrets in written transcripts, even ones registered late', async () => {
+    const walk = new Walk('http://127.0.0.1:1', { quiet: true });
+    walk.chapter('Anonymous visitor', 'leaks');
+    const key = 'ab'.repeat(32);
+    walk.narrate(`late-secret-value ${key} ts_session=abc123def`);
+    walk.secret('late-secret-value');
+    const dir = await outDir();
+    await walk.write(dir, {
+      baseUrl: 'x',
+      community: 'x',
+      persona: 'all',
+      coverageEnforced: false,
+      allowDestructive: false,
+      setupFromBootstrap: false,
+      loginRealAdmin: false,
+    });
+    const everything = await readAll(dir);
+    for (const secret of ['late-secret-value', key, 'abc123def'])
+      expect(everything).not.toContain(secret);
+  });
+
   it('never sends a Secure cookie over plain HTTP except to localhost', () => {
     const jar = new CookieJar();
     jar.absorb(

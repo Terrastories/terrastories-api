@@ -122,7 +122,12 @@ export class Walk {
   }
 
   redact(text: string): string {
-    let out = text;
+    // by shape too, so nothing credential-like reaches an uploaded transcript
+    // even if it was never registered
+    let out = text
+      .replace(/ts_session=[^;\s"]+/g, 'ts_session=***')
+      .replace(/\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}/g, '***')
+      .replace(/\b[a-f0-9]{64}\b/g, '***');
     for (const s of this.secrets) out = out.split(s).join('***');
     return out;
   }
@@ -438,7 +443,12 @@ export class Walk {
     await mkdir(outDir, { recursive: true });
     for (const [persona, lines] of this.personaLog) {
       const slug = persona.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-      await writeFile(join(outDir, `${slug}.md`), lines.join('\n') + '\n');
+      // redacted again here: a secret may have been registered after the line
+      // that carries it was recorded
+      await writeFile(
+        join(outDir, `${slug}.md`),
+        this.redact(lines.join('\n') + '\n')
+      );
     }
     const coverage = this.coverage();
     const uncovered = coverage.filter((c) => !c.ok).map((c) => c.row.id);

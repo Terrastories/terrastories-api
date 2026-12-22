@@ -10,7 +10,8 @@ API**; it is not a second canonical namespace.
 - Implementation: `src/explore-adapter.ts` (routes, mounted by
   `src/hono-app.ts`), `src/services/explore-adapter.service.ts` (Rails shapes),
   `src/repositories/explore-adapter.repository.ts` (read-only queries).
-- Contract tests: `tests/hono/explore-adapter.test.ts` (SQLite), using request
+- Contract tests: `tests/hono/explore-adapter.test.ts` (SQLite), `tests/hono/explore-adapter-media.test.ts`,
+  `tests/migration/explore-adapter.integration.test.ts`, using request
   shapes recorded from the Explore client's `src/api/*`.
 - Legacy evidence: `rails/config/routes.rb` namespace `:api`,
   `rails/app/controllers/api/*`, `rails/app/views/api/**/*.jbuilder`.
@@ -40,7 +41,7 @@ answer Rails' exact error bodies.
 | `GET /explore/communities/:slug/stories`          | `api/stories#index`       | `{ data: { points, stories }, meta }` or 404 base            |
 | `GET /explore/communities/:slug/stories/:storyId` | `api/stories#show`        | `{ data: story }` or 404 base                                |
 | `GET /explore/communities/:slug/places/:placeId`  | `api/places#show`         | `{ data: place }` or 404 base                                |
-| `GET /explore/media/:fileId`                      | (ActiveStorage blob URLs) | branding bytes or 404 base                                   |
+| `GET /explore/media/:fileId`                      | (ActiveStorage blob URLs) | legacy branding bytes or 404 base                            |
 
 The 404 base body is Rails' `Api::BaseController#not_found`:
 `{ "error": "Not Found", "message": "The requested resource could not be found." }`.
@@ -53,7 +54,9 @@ Rails field → V2 source:
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`, `description`, `slug`          | `communities` columns                                                                                                                                                                       |
 | `createdAt`, `updatedAt`               | `communities` timestamps, ISO 8601                                                                                                                                                          |
-| `displayImage`                         | canonical branding File (`community_media` kind `branding`) → `{origin}/explore/media/{fileId}`; omitted when none                                                                          |
+| `displayImage`                         | community display image (`attachments` role `community_display_image`, else `community_media` branding) → `{origin}/v2/public/communities/{slug}/media/{fileId}`; omitted when none         |
+| `staticMapUrl`                         | `community_map_configs.static_map_file_id` when the file is active and unrestricted; omitted otherwise                                                                                      |
+| `mapConfig.pmBasemapStyle`             | `protomapsBasemapStyle` under the name the Explore client reads; omitted when unset                                                                                                         |
 | `mapConfig.mapboxAccessToken`          | `pk.*` token from `community_map_configs` when `exposeMapboxCredentials = true` (online mode); otherwise `null` (§6.6)                                                                      |
 | `mapConfig.mapboxStyle`                | `mapboxStyleUrl` when `exposeMapboxCredentials = true` and valid `pk.*` token is present (online mode), else credential-free `http(s)` `styleUrl` (or legacy active theme URL), else `null` |
 | `mapConfig.mapbox3dEnabled`            | `community_map_configs.mapbox_3d` (defaults `false`)                                                                                                                                        |
@@ -67,7 +70,7 @@ Rails field → V2 source:
 | Rails field                                                          | V2 mapping                                                                                                                                                                            |
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`, `slug`, `description`, `details.name`, `details.description` | `communities`                                                                                                                                                                         |
-| `details.sponsorLogos`                                               | `[]` (no V2 sponsor-logo relation; see below)                                                                                                                                         |
+| `details.sponsorLogos`                                               | `sponsor_logo` attachments as `{ url, blobId: fileId }`, ordinal order                                                                                                                |
 | `details.displayImage`                                               | same branding File as above                                                                                                                                                           |
 | `storiesCount`                                                       | count of publicly readable stories (no join requirement, matching Rails `.size`)                                                                                                      |
 | `points`                                                             | distinct publishable places of all publicly readable stories via `story_places` edges (Rails `public_points.uniq`): unrestricted, valid coordinate pair                               |
@@ -76,10 +79,10 @@ Rails field → V2 source:
 | `filters[].region`                                                   | non-blank distinct regions of those places                                                                                                                                            |
 | `filters[].language`                                                 | distinct non-blank languages of visibly qualifying stories — an option always implies at least one listable story                                                                     |
 | `filters[].speakers`                                                 | active same-community speakers of visibly qualifying stories                                                                                                                          |
-| `filters[].type_of_place` / `topic` / `speaker_community`            | never populated (no V2 columns; see below)                                                                                                                                            |
+| `filters[].type_of_place` / `topic` / `speaker_community`            | distinct non-blank `places.type_of_place`, `stories.topic`, `speakers.affiliation` of visibly qualifying stories                                                                      |
 | `mapConfig.*`                                                        | index shape plus `centerLat`, `centerLong`, `swBoundaryLat/Long`, `neBoundaryLat/Long`, `maxBounds` (`[[swLong, swLat],[neLong, neLat]]` or `null`, exactly Rails `Theme#boundaries`) |
 
-Point features are Rails `public_point_feature`: `{ type: "Feature", id, geometry: { coordinates: [long, lat] }, properties: { name, description, placenameAudio, photo, thumbnail, region, typeOfPlace } }`; media properties are `null` (no V2 place-photo/name-audio relation).
+Point features are Rails `public_point_feature`: `{ type: "Feature", id, geometry: { coordinates: [long, lat] }, properties: { name, description, placenameAudio, photo, thumbnail, region, typeOfPlace } }`. `photo` is the first browser-renderable `place_photo`; `thumbnail` is the same URL (V2 stores no variants).
 
 Multiple active themes (a V1 state) resolve deterministically to the lowest
 theme id; zero active themes produce an all-null mapConfig.
@@ -88,76 +91,67 @@ theme id; zero active themes produce an all-null mapConfig.
 
 Query (Rails `story_params`; arrays accepted as `key[]=` and `key=`):
 
-| Param                                                                                             | Mapping                                                                                                                                                                                                                                                                                                                                                                 |
-| ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `limit` (default 10, 1–100), `offset` (default 0)                                                 | pagination                                                                                                                                                                                                                                                                                                                                                              |
-| `sort_by` `created_at`\|`title` (default `created_at`), `sort_dir` `asc`\|`desc` (default `desc`) | ordering with stable id tie-break; `title` uses byte-order `textOrder` for identical SQLite/PostgreSQL results                                                                                                                                                                                                                                                          |
-| `places` (ids), `region`, `language`, `speakers` (ids)                                            | SQL filters; a story must have ≥1 place edge and ≥1 speaker edge (Rails `joins(:places, :speakers)`, `distinct`)                                                                                                                                                                                                                                                        |
-| `topic`, `type_of_place`, `speaker_community`                                                     | accepted and echoed in `nextPageMeta`, but no story can match (no V2 representation)                                                                                                                                                                                                                                                                                    |
-| id bounds and list caps                                                                           | id filters are bounded to `1..MAX_DATABASE_ID`, every filter list to 50 values, and the **combined** filter payload to 60 values across all categories (every value is a bound parameter of one query, and D1 caps a query at ~100); anything else answers 400, and no query ever builds an unbounded `IN (...)` list — story-set place queries are joins, not id lists |
+| Param                                                                                                           | Mapping                                                                                                                                                                                                                                                                                                                                                                 |
+| --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `limit` (default 10, 1–100), `offset` (default 0)                                                               | pagination                                                                                                                                                                                                                                                                                                                                                              |
+| `sort_by` `created_at`\|`title`\|`updated_at` (default `created_at`), `sort_dir` `asc`\|`desc` (default `desc`) | ordering (the client sorts: newest, A-Z, Z-A, recently updated) with a stable id tie-break in the same direction; `title` uses byte-order `textOrder` for identical SQLite/PostgreSQL results                                                                                                                                                                           |
+| `places` (ids), `region`, `language`, `speakers` (ids)                                                          | SQL filters; a story must have ≥1 place edge and ≥1 speaker edge (Rails `joins(:places, :speakers)`, `distinct`)                                                                                                                                                                                                                                                        |
+| `topic`, `type_of_place`, `speaker_community`                                                                   | SQL filters on `stories.topicNormalized` (input normalized as on `/v2/public`), `places.type_of_place`, `speakers.affiliation`                                                                                                                                                                                                                                          |
+| id bounds and list caps                                                                                         | id filters are bounded to `1..MAX_DATABASE_ID`, every filter list to 50 values, and the **combined** filter payload to 60 values across all categories (every value is a bound parameter of one query, and D1 caps a query at ~100); anything else answers 400, and no query ever builds an unbounded `IN (...)` list — story-set place queries are joins, not id lists |
 
 Response: `data.points` are the distinct places of the **whole filtered
 relation** (not just the page — Rails comment: "all points in the data relation
 should be returned"), capped at 2000 entries (deterministic lowest place ids)
 so the unpaged projection stays bounded on every profile; `data.stories[]`
-carry `id`, `title`, `topic` (`null`),
-`desc`, `language`, `createdAt`, `updatedAt`. `meta` is Rails `Page`:
+carry `id`, `title`, `topic`,
+`desc`, `language`, `mediaContentTypes`, `mediaPreviewUrl` (first inline image,
+else `null`), `createdAt`, `updatedAt`. `meta` is Rails `Page`:
 `{ total, hasNextPage, nextPageMeta }` where `nextPageMeta` echoes received
 filters plus `sort_by`, `sort_dir`, `limit`, and `offset` (next offset or
 `null`). Community-show `points` carry the same 2000-entry cap.
 
 ### Story show
 
-| Rails field                       | V2 mapping                                                                                                                                                                              |
-| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`, `title`, `desc`, `language` | story columns (`description` → `desc`); `topic` → `null`                                                                                                                                |
-| `media`                           | `[]` (no canonical public story-media relation; see below)                                                                                                                              |
-| `interviewer.name`                | active same-community speaker named by `interviewer_id`; key omitted when withdrawn/absent                                                                                              |
-| `interviewLocation.name`          | unrestricted same-community place named by `interview_location_id`; key omitted otherwise                                                                                               |
-| `speakers[]`                      | active speakers with a `story_speakers` edge: `{ id, name, speakerCommunity: null, birthdate: null }`                                                                                   |
-| `places[]`                        | publishable places with a `story_places` edge: `{ id, name, description, region, placenameAudio: null, photoUrl: null, typeOfPlace: null, center: <GeoJSON feature, properties null> }` |
-| `points`                          | point features of those places                                                                                                                                                          |
+| Rails field                                | V2 mapping                                                                                                                                                                       |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`, `title`, `desc`, `language`, `topic` | story columns (`description` → `desc`)                                                                                                                                           |
+| `media`                                    | `story_media` attachments in ordinal order: `{ contentType, blob: fileId, url }`                                                                                                 |
+| `interviewer.name`                         | active same-community speaker named by `interviewer_id`; key omitted when withdrawn/absent                                                                                       |
+| `interviewLocation.name`                   | unrestricted same-community place named by `interview_location_id`; key omitted otherwise                                                                                        |
+| `speakers[]`                               | active speakers with a `story_speakers` edge: `{ id, name, speakerCommunity, birthdate, photoUrl?, birthplace? }`; `birthplace` only when that place is itself publicly readable |
+| `places[]`                                 | publishable places with a `story_places` edge: `{ id, name, description, region, placenameAudio, photoUrl, typeOfPlace, center: <GeoJSON feature, properties null> }`            |
+| `points`                                   | point features of those places                                                                                                                                                   |
 
 ### Place show
 
-`{ id, name, description, region, placenameAudio: null, typeOfPlace: null, points: [pointFeature] }`.
+`{ id, name, description, region, placenameAudio, typeOfPlace, points: [pointFeature] }`.
 Unlike Rails (which served **any** place of a public community), a place is
 served only when SPEC §6.4a makes it visible to an anonymous caller: it must be
 associated with a publicly readable story through a `story_places` edge or as
 that story's `interview_location_id`. Otherwise the same 404 as a missing id.
 
-### Media (`/explore/media/:fileId`)
+### Media
 
-The adapter's URL fields point here instead of Rails' ActiveStorage blob URLs.
-Serves a canonical branding File's bytes (`files.path` storage key through the
-storage adapter) only when: `community_media` kind `branding` binds it, the
-file is active, `cultural_restrictions` is null, the file's community is the
-binding community, that community is public **and** active, and the storage key
-is well-formed and community-scoped. Everything else — including cross-tenant
-bindings, private/disabled communities, and path traversal — answers 404 before
-storage is touched. Response headers mirror `/v2/media/:id` (`attachment`,
-`no-store`, `nosniff`, sandbox CSP).
+Every media URL in a payload points at the canonical
+`GET /v2/public/communities/:slug/media/:fileId`, which re-authorizes each
+read: public active community, active unrestricted file, and an attachment
+whose owner is publicly visible (§6.4a). Anything else is 404. It answers byte
+ranges and sends `nosniff`, a sandbox CSP and
+`Content-Disposition: attachment`, so `img`/`audio`/`video` elements render
+the bytes while direct navigation downloads them.
+
+`GET /explore/media/:fileId` remains for previously issued branding URLs
+(`community_media` kind `branding` only, same headers).
 
 ## Deliberately not served
 
-Fields/endpoints the V2 schema has no canonical public representation for.
-They are emitted as Rails-shaped `null`/omitted/`[]` — never fabricated from
-unclassified V1 media columns (SPEC Appendix A.8 defers their classification) —
-and flip on once the canonical model (#145/#146) lands them:
-
-| Legacy field                                                                           | Treatment           | Reason                                                                                                                        |
-| -------------------------------------------------------------------------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `story.topic` / `filters.topic`                                                        | `null` / no options | canonical `topic` (#189) not yet physical; V1 `tags` are multi-value and may not be collapsed (Appendix A.2)                  |
-| `place.typeOfPlace` / `filters.type_of_place`                                          | `null` / no options | no V2 column                                                                                                                  |
-| `speaker.speakerCommunity` / `filters.speaker_community`                               | `null` / no options | no V2 column (canonical `affiliation` pending)                                                                                |
-| `speaker.birthdate`, `speaker.birthplace`, `speaker.photoUrl`                          | `null` / omitted    | no V2 column/relation; V1 `birth_year` must not be inflated into a fabricated date (§10.2 source precision)                   |
-| `story.media`, `mediaContentTypes`, `mediaPreviewUrl`                                  | `[]` / omitted      | V1 `attachments`/`media_urls` are unclassified legacy media (Appendix A.8); no canonical public story-media relation yet      |
-| `place.photoUrl`, `placenameAudio`, point `photo`/`thumbnail`                          | `null`              | no canonical place-photo/name-audio relation yet                                                                              |
-| `community.staticMapUrl`                                                               | omitted             | canonical `CommunityMapConfig.staticMapFileId` not yet physical                                                               |
-| `details.sponsorLogos`                                                                 | `[]`                | no sponsor-logo attachment relation (`community_media` kind check constraint allows only `branding`)                          |
-| `mapboxAccessToken`, `mapbox://` styles (when unexposed)                               | `null`              | withheld unless `exposeMapboxCredentials = true` on a public community (online mode, §6.6); secret `sk.*` tokens never served |
-| `mapConfig.zoom`, `pitch`, `bearing`, `mapProjection`, `mapbox3dEnabled` (legacy rows) | `null` / `false`    | populated when `community_map_configs` row exists; legacy `themes`-only fallback returns `null` / `false`                     |
-| Rails routes outside `namespace :api`                                                  | none                | member/super-admin/session routes are not public Explore surfaces                                                             |
+| Legacy field                                                                           | Treatment               | Reason                                                                                                                        |
+| -------------------------------------------------------------------------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Video and PDF thumbnails                                                               | `mediaPreviewUrl: null` | V2 stores no derived variants; the client shows a type icon                                                                   |
+| External media links                                                                   | not in `media`          | Rails `api/stories#show` did not serve them either                                                                            |
+| `mapboxAccessToken`, `mapbox://` styles (when unexposed)                               | `null`                  | withheld unless `exposeMapboxCredentials = true` on a public community (online mode, §6.6); secret `sk.*` tokens never served |
+| `mapConfig.zoom`, `pitch`, `bearing`, `mapProjection`, `mapbox3dEnabled` (legacy rows) | `null` / `false`        | populated when a `community_map_configs` row exists                                                                           |
+| Rails routes outside `namespace :api`                                                  | none                    | member/super-admin/session routes are not public Explore surfaces                                                             |
 
 ## Intentional divergences from Rails (IMPROVE)
 
@@ -175,8 +169,8 @@ true)` only; V2 adds the lifecycle gate, §4).
 - Invalid query values answer 400 instead of Rails' coercion/500; `limit` is
   capped at 100.
 - Ordering has a stable id tie-breaker on every sort (§4).
-- Media is served from the V2 File model + storage adapter with tenant checks,
-  not from ActiveStorage URLs.
+- Media is served from the V2 File model + storage adapter with tenant and
+  visibility checks, not from ActiveStorage URLs.
 
 ## Removal
 

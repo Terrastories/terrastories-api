@@ -227,7 +227,8 @@ describe.skipIf(pgDecision.status !== 'ready')(
       await migratePostgres(pgDb as any, {
         migrationsFolder: 'src/db/migrations/postgres',
       });
-    });
+      // Creating and migrating a database can exceed the default on a busy host.
+    }, 300000);
     afterAll(async () => {
       await client?.end();
       if (admin) {

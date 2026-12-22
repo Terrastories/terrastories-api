@@ -78,7 +78,7 @@ describe('Hono V2 deliberate-mismatch proof (#134)', () => {
     } finally {
       await fixture.close();
     }
-  }, 120000);
+  }, 300000);
 
   it('fails closed on deliberate mismatch over the HTTP transport', async () => {
     const fixture = await createFixture({ transport: 'http' });
@@ -131,5 +131,5 @@ describe('Hono V2 deliberate-mismatch proof (#134)', () => {
     } finally {
       await fixture.close();
     }
-  }, 120000);
+  }, 300000);
 });

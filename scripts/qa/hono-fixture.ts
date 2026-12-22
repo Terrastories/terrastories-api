@@ -138,6 +138,12 @@ import {
 } from '../../src/shared/auth-policy.js';
 import { sha256Hex } from '../../src/shared/auth-crypto.js';
 import type { Endpoint, Handler, Journey, Step } from './runner.js';
+import { anonymousDeniedJourney } from './hono-journeys/anonymous-401.js';
+import {
+  contentLifecycleJourney,
+  LIFECYCLE_CULTURAL_STRINGS,
+} from './hono-journeys/content-lifecycle.js';
+import { sessionExpiryJourney } from './hono-journeys/session-expiry.js';
 
 type Role = 'viewer' | 'member' | 'editor' | 'admin' | 'super_admin';
 
@@ -337,6 +343,7 @@ export const HONO_PERSONA_CULTURAL_STRINGS: readonly string[] = [
   'QA foreign speaker',
   'QA inactive community speaker',
   'QA private community speaker',
+  ...LIFECYCLE_CULTURAL_STRINGS,
 ];
 
 /**
@@ -14406,6 +14413,12 @@ export async function createFixture(
           },
         ],
       },
+      // Self-seeding journeys: after every journey that pins exact counts, so
+      // their public community cannot move them, and before fresh_bootstrap,
+      // which on PostgreSQL resets the shared database and closes `db`.
+      contentLifecycleJourney({ db, verifier, derivedKey, hasMedia }),
+      sessionExpiryJourney({ db, verifier, derivedKey }),
+      anonymousDeniedJourney(routes),
       {
         // Slice 11b-B (#188, SPEC-V2 §4, §7): runs on an isolated unseeded
         // database/runtime with BOOTSTRAP_SECRET configured; must run after all

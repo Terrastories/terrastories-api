@@ -2,9 +2,10 @@
  * Shared helpers for the backup/restore drills (#136).
  *
  * The drills run offline: SQLite files on disk, the real field-kit backup
- * script, a wrangler-d1-export-shaped SQL dump, and (only when configured)
- * pg_dump/pg_restore against the CI PostgreSQL 13 service. Each drill writes a
- * JSON report that records the schema/migration version it exercised.
+ * script, the local D1 exporter's dump (reordered before it is replayed),
+ * and (only when configured) pg_dump/pg_restore against the CI PostgreSQL 13
+ * service. Each drill writes a JSON report that records the schema/migration
+ * version it exercised.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';

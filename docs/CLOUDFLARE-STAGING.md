@@ -71,7 +71,14 @@ and roadmap Phase 9; this document does not declare a release ready.
    isolated D1 database and R2 bucket and configure their bindings before applying
    migrations. Check that `d1 info` reports `version: production` (Time Travel
    needs it; Wrangler 3.4.0 or later). Keep the timestamped export as a
-   retained copy, and record the bookmark that `d1 time-travel info` prints
+   retained copy. It is imported into an empty database only after
+   `npx tsx scripts/ops/d1-export-reorder.ts <export.sql> <output.sql>` writes
+   its restorable copy, then
+   `npx wrangler d1 execute <DB_NAME> --remote --file <output.sql>`: as written
+   the export fails with `foreign key mismatch`
+   ([OPERATIONS-GOVERNANCE.md §6.5](./OPERATIONS-GOVERNANCE.md#65-restore-drills-rporto-targets-and-rollback-policy),
+   "Retained D1 export"; checked against the local exporter only). Record the
+   bookmark that `d1 time-travel info` prints
    immediately before the apply. `wrangler d1 migrations apply` is not known to
    run a migration file atomically. Before any restore, set the restore hold so
    the hourly orphan-sweep cron (`0 * * * *`) cannot delete restored bytes whose

@@ -140,6 +140,14 @@ export interface FoundationStorage {
     key: string,
     range?: StorageReadRange
   ): Promise<StorageReadResult | null>;
+  /**
+   * Size and SHA-256 of a stored object as the storage provider verified it,
+   * without reading the body (R2 keeps the digest a verified put supplied).
+   * `null`: no such object, or none held for it (R2 multipart), so a caller
+   * that needs the digest has to read the bytes. Adapters whose bytes can
+   * change underneath them (local disk) leave this out.
+   */
+  digest?(key: string): Promise<{ size: number; sha256: string } | null>;
   put?(
     key: string,
     body: Uint8Array | ReadableStream<Uint8Array>,

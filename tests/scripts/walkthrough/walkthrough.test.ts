@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { CookieJar } from '../../../scripts/walkthrough/client.js';
 import { COVERAGE_ROWS } from '../../../scripts/walkthrough/coverage.js';
 import { startLocalApp } from '../../../scripts/walkthrough/local-app.js';
@@ -490,6 +490,34 @@ describe('walkthrough safety and options', () => {
     expect(await readFile(join(dir, 'leak.md'), 'utf8')).toContain('withheld');
     expect(await readFile(join(dir, 'clean.md'), 'utf8')).toContain(names);
     expect(scanAndBlank(join(dir, 'absent'))).toEqual([]);
+  });
+
+  it('keeps running when the output cannot be written, warns once and fails', async () => {
+    const file = join(await outDir(), 'not-a-folder');
+    await writeFile(file, '');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const walk = new Walk('http://127.0.0.1:1', {
+        quiet: true,
+        outDir: file,
+      });
+      walk.chapter('Anonymous visitor', 'disk full');
+      walk.narrate('still walking');
+      walk.secret('late-secret-value');
+      await walk.write(file, {
+        baseUrl: 'x',
+        community: 'x',
+        persona: 'all',
+        coverageEnforced: false,
+        allowDestructive: false,
+        setupFromBootstrap: false,
+        loginRealAdmin: false,
+      });
+      expect(walk.failed).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('never sends a Secure cookie over plain HTTP except to localhost', () => {

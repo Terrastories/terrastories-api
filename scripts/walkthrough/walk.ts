@@ -5,7 +5,6 @@
  * printed or written.
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Actor, type CallOptions, type Reply } from './client.js';
 import { COVERAGE_ROWS, type CoverageRow } from './coverage.js';
@@ -105,6 +104,7 @@ export class Walk {
   /** Set by a signal handler: no further request starts; the one in flight still records its result. */
   stopping = false;
   private lastAuthFailure = 0;
+  private writeFailed = false;
 
   constructor(
     readonly baseUrl: string,
@@ -135,8 +135,27 @@ export class Walk {
     const { outDir } = this.options;
     if (!outDir) return;
     const slug = persona.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    mkdirSync(outDir, { recursive: true });
-    writeFileSync(join(outDir, `${slug}.md`), this.transcript(persona));
+    this.save(outDir, `${slug}.md`, this.transcript(persona));
+  }
+
+  /**
+   * Write one output file. A failure (disk full) must never stop the run, or
+   * the cleanup on the server would not happen: warn once, fail the run.
+   */
+  private save(outDir: string, name: string, content: string): void {
+    try {
+      mkdirSync(outDir, { recursive: true });
+      writeFileSync(join(outDir, name), content);
+    } catch (error) {
+      this.failed = true;
+      if (this.writeFailed) return;
+      this.writeFailed = true;
+      console.warn(
+        this.redact(
+          `Could not write the walkthrough output, the run will fail: ${error instanceof Error ? error.message : String(error)}`
+        )
+      );
+    }
   }
 
   redact(text: string): string {
@@ -468,12 +487,11 @@ export class Walk {
     outDir: string,
     meta: Record<string, unknown>
   ): Promise<{ uncovered: string[]; failures: number }> {
-    await mkdir(outDir, { recursive: true });
     for (const persona of this.personaLog.keys()) {
       const slug = persona.toLowerCase().replace(/[^a-z0-9]+/g, '-');
       // redacted again here: a secret may have been registered after the line
       // that carries it was recorded
-      await writeFile(join(outDir, `${slug}.md`), this.transcript(persona));
+      this.save(outDir, `${slug}.md`, this.transcript(persona));
     }
     const coverage = this.coverage();
     const uncovered = coverage.filter((c) => !c.ok).map((c) => c.row.id);
@@ -505,9 +523,10 @@ export class Walk {
       }),
       '',
     ].join('\n');
-    await writeFile(join(outDir, 'summary.md'), this.redact(summary));
-    await writeFile(
-      join(outDir, 'results.json'),
+    this.save(outDir, 'summary.md', this.redact(summary));
+    this.save(
+      outDir,
+      'results.json',
       this.redact(
         JSON.stringify(
           {

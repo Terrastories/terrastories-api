@@ -596,17 +596,24 @@ export class ExploreAdapterRepository {
   ): Promise<ExplorePlaceRow[]> {
     const { places, speakers, stories, storyPlaces, storySpeakers } =
       this.tables;
-    return this.database
-      .selectDistinct(this.visiblePlaceColumns())
+    // Rails mapped every place of each matching story (`preload(:places)`),
+    // so the filters select stories, never which of their places show.
+    const matching = this.database
+      .select({ id: stories.id })
       .from(stories)
       .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
       .innerJoin(places, eq(places.id, storyPlaces.placeId))
       .innerJoin(storySpeakers, eq(storySpeakers.storyId, stories.id))
       .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
+      .where(this.storyRelationConditions(communityId, query));
+    return this.database
+      .selectDistinct(this.visiblePlaceColumns())
+      .from(storyPlaces)
+      .innerJoin(places, eq(places.id, storyPlaces.placeId))
       .where(
         and(
           this.visiblePlaceConditions(communityId),
-          this.storyRelationConditions(communityId, query)
+          inArray(storyPlaces.storyId, matching)
         )
       )
       .orderBy(asc(places.id))

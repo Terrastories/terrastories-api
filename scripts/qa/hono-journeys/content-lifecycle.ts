@@ -427,6 +427,31 @@ export function contentLifecycleJourney(
       publicMedia,
       anonymous()
     ),
+    ...publicPaths.slice(1).map(({ label, path }) => ({
+      name: `anonymous reads the republished ${label}`,
+      method: 'GET',
+      path: `/v2/public/communities/:slug/${label}s/:id`,
+      expected: 200,
+      prepare: path,
+      ...anonymous(),
+    })),
+    ...(['viewer', 'member'] as const).flatMap((role): Step[] => [
+      {
+        name: `${role} reads the republished story`,
+        method: 'GET',
+        path: '/v2/stories/:id',
+        expected: 200,
+        prepare: () => `/v2/stories/${storyId}`,
+        ...as(role),
+        check: (body) => dataId(body) === storyId,
+      },
+      ...readSteps(
+        `${role} after republishing`,
+        '/v2/media/:id',
+        sessionMedia,
+        as(role)
+      ),
+    ]),
     {
       name: 'editor deletes the story',
       method: 'DELETE',

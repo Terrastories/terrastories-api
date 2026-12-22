@@ -37,11 +37,14 @@ import {
   eq,
   gte,
   inArray,
+  type AnyColumn,
+  type SQL,
   isNull,
   lte,
   ne,
   sql,
 } from 'drizzle-orm';
+import { deriveTopicNormalized } from '../shared/utils/derived-columns.js';
 import type { DrizzleD1Database } from 'drizzle-orm/d1';
 import type { Database } from '../db/index.js';
 import { dialectOf, tablesFor, textValue } from '../db/dialect.js';
@@ -106,9 +109,17 @@ export interface ExploreSpeakerRow {
   name: string;
 }
 
+/** A story's speaker with the biography fields the story detail serves. */
+export interface ExploreStorySpeakerRow extends ExploreSpeakerRow {
+  birthDate: string | null;
+  birthplaceId: number | null;
+  affiliation: string | null;
+}
+
 export interface ExploreStoryListRow {
   id: number;
   title: string;
+  topic: string | null;
   description: string | null;
   language: string;
   createdAt: Date;
@@ -118,6 +129,7 @@ export interface ExploreStoryListRow {
 export interface ExploreStoryDetailRow {
   id: number;
   title: string;
+  topic: string | null;
   description: string | null;
   language: string;
   interviewerId: number | null;
@@ -130,7 +142,10 @@ export interface ExploreStoryQuery {
   regions?: string[];
   languages?: string[];
   speakerIds?: number[];
-  sortBy: 'created_at' | 'title';
+  topics?: string[];
+  typesOfPlace?: string[];
+  speakerCommunities?: string[];
+  sortBy: 'created_at' | 'title' | 'updated_at';
   sortDir: 'asc' | 'desc';
   limit: number;
   offset: number;
@@ -158,6 +173,11 @@ export class ExploreAdapterRepository {
     this.communityMedia = (
       this.dialect === 'postgresql' ? communityMediaPg : communityMediaSqlite
     ) as typeof communityMediaSqlite;
+  }
+
+  /** The underlying database handle, for the shared public read repositories. */
+  get connection(): Database | DrizzleD1Database {
+    return this.database as Database | DrizzleD1Database;
   }
 
   /**
@@ -245,9 +265,25 @@ export class ExploreAdapterRepository {
    * rows yield null (an all-null mapConfig).
    */
   async activeTheme(communityId: number): Promise<ExploreThemeRow | null> {
-    const { communityMapConfigs, themes } = this.tables;
+    return (await this.activeThemes(communityId)).get(communityId) ?? null;
+  }
+
+  /**
+   * The same resolution for one community, or for every public active
+   * community at once. The list uses a fixed number of queries: D1 caps the
+   * queries of one request, and an id list would hit its parameter limit.
+   */
+  async activeThemes(
+    communityId?: number
+  ): Promise<Map<number, ExploreThemeRow>> {
+    const { communities, communityMapConfigs, themes } = this.tables;
+    const scope = (column: AnyColumn) =>
+      communityId === undefined
+        ? this.publicCommunityGate()
+        : eq(column, communityId);
     const mapConfigRows = await this.database
       .select({
+        communityId: communityMapConfigs.communityId,
         styleUrl: communityMapConfigs.styleUrl,
         mapboxStyleUrl: communityMapConfigs.mapboxStyleUrl,
         mapboxAccessToken: communityMapConfigs.mapboxAccessToken,
@@ -267,12 +303,16 @@ export class ExploreAdapterRepository {
         bearing: communityMapConfigs.bearing,
       })
       .from(communityMapConfigs)
-      .where(eq(communityMapConfigs.communityId, communityId))
-      .limit(1);
-    const row = mapConfigRows[0];
-    let fromRow: ExploreThemeRow | null = null;
-    if (row) {
-      fromRow = {
+      .innerJoin(
+        communities,
+        eq(communities.id, communityMapConfigs.communityId)
+      )
+      .where(scope(communityMapConfigs.communityId));
+    const resolved = new Map<number, ExploreThemeRow>();
+    // Rows with a canonical style are final; the rest may borrow a legacy one.
+    const unstyled = new Set<number>();
+    for (const row of mapConfigRows) {
+      resolved.set(row.communityId, {
         styleUrl: row.styleUrl,
         mapboxStyleUrl: row.mapboxStyleUrl,
         mapboxAccessToken: row.mapboxAccessToken,
@@ -290,14 +330,16 @@ export class ExploreAdapterRepository {
         zoom: row.zoom,
         pitch: row.pitch,
         bearing: row.bearing,
-      };
+      });
       // A canonical style on the row wins; otherwise fall back to the legacy
       // theme style below (null mapboxStyleUrl/styleUrl rows keep other fields).
-      if (row.styleUrl !== null || row.mapboxStyleUrl !== null) return fromRow;
+      if (row.styleUrl === null && row.mapboxStyleUrl === null)
+        unstyled.add(row.communityId);
     }
 
     const rows = await this.database
       .select({
+        communityId: themes.communityId,
         mapboxStyleUrl: themes.mapboxStyleUrl,
         centerLat: themes.centerLat,
         centerLong: themes.centerLong,
@@ -307,33 +349,41 @@ export class ExploreAdapterRepository {
         neBoundaryLong: themes.neBoundaryLong,
       })
       .from(themes)
-      .where(and(eq(themes.communityId, communityId), eq(themes.active, true)))
-      .orderBy(asc(themes.id))
-      .limit(1);
-    const legacy = rows[0];
-    if (fromRow) {
-      return legacy ? { ...fromRow, styleUrl: legacy.mapboxStyleUrl } : fromRow;
+      .innerJoin(communities, eq(communities.id, themes.communityId))
+      .where(and(scope(themes.communityId), eq(themes.active, true)))
+      .orderBy(asc(themes.id));
+    const seen = new Set<number>();
+    for (const legacy of rows) {
+      // Lowest theme id wins.
+      if (seen.has(legacy.communityId)) continue;
+      seen.add(legacy.communityId);
+      const fromRow = resolved.get(legacy.communityId);
+      if (fromRow) {
+        if (unstyled.has(legacy.communityId))
+          fromRow.styleUrl = legacy.mapboxStyleUrl;
+        continue;
+      }
+      resolved.set(legacy.communityId, {
+        styleUrl: legacy.mapboxStyleUrl,
+        mapboxStyleUrl: null,
+        mapboxAccessToken: null,
+        exposeMapboxCredentials: false,
+        mapbox3d: false,
+        protomapsApiKey: null,
+        protomapsBasemapStyle: null,
+        mapProjection: null,
+        centerLat: legacy.centerLat,
+        centerLong: legacy.centerLong,
+        swBoundaryLat: legacy.swBoundaryLat,
+        swBoundaryLong: legacy.swBoundaryLong,
+        neBoundaryLat: legacy.neBoundaryLat,
+        neBoundaryLong: legacy.neBoundaryLong,
+        zoom: null,
+        pitch: null,
+        bearing: null,
+      });
     }
-    if (!legacy) return null;
-    return {
-      styleUrl: legacy.mapboxStyleUrl,
-      mapboxStyleUrl: null,
-      mapboxAccessToken: null,
-      exposeMapboxCredentials: false,
-      mapbox3d: false,
-      protomapsApiKey: null,
-      protomapsBasemapStyle: null,
-      mapProjection: null,
-      centerLat: legacy.centerLat,
-      centerLong: legacy.centerLong,
-      swBoundaryLat: legacy.swBoundaryLat,
-      swBoundaryLong: legacy.swBoundaryLong,
-      neBoundaryLat: legacy.neBoundaryLat,
-      neBoundaryLong: legacy.neBoundaryLong,
-      zoom: null,
-      pitch: null,
-      bearing: null,
-    };
+    return resolved;
   }
 
   /** Publicly readable stories of the community (Rails `anonymous` audience). */
@@ -382,6 +432,22 @@ export class ExploreAdapterRepository {
       conditions.push(inArray(speakers.id, query.speakerIds));
     if (query?.languages?.length)
       conditions.push(inArray(stories.language, query.languages));
+    if (query?.topics?.length) {
+      // SPEC-V2 6.3: topics match on topicNormalized, as on /v2/public.
+      const normalized = query.topics
+        .map((topic) => deriveTopicNormalized(topic))
+        .filter((topic): topic is string => topic !== null);
+      // A blank-only filter matches nothing; it must not widen the result.
+      conditions.push(
+        normalized.length
+          ? inArray(stories.topicNormalized, normalized)
+          : sql`1 = 0`
+      );
+    }
+    if (query?.typesOfPlace?.length)
+      conditions.push(inArray(places.typeOfPlace, query.typesOfPlace));
+    if (query?.speakerCommunities?.length)
+      conditions.push(inArray(speakers.affiliation, query.speakerCommunities));
     return and(...conditions);
   }
 
@@ -393,6 +459,25 @@ export class ExploreAdapterRepository {
       .from(stories)
       .where(this.publicStoryGate(communityId));
     return Number(rows[0]?.count ?? 0);
+  }
+
+  /** The sort key of one client sort; a new sort value must get a case. */
+  private storySortExpression(sortBy: ExploreStoryQuery['sortBy']): SQL {
+    const { stories } = this.tables;
+    switch (sortBy) {
+      case 'title':
+        return this.dialect === 'postgresql'
+          ? sql`(${stories.title} COLLATE "C")`
+          : sql`(${stories.title})`;
+      case 'created_at':
+        return sql`(${stories.createdAt})`;
+      case 'updated_at':
+        return sql`(${stories.updatedAt})`;
+      default: {
+        const unknown: never = sortBy;
+        throw new Error(`Unsupported story sort: ${String(unknown)}`);
+      }
+    }
   }
 
   /**
@@ -415,16 +500,12 @@ export class ExploreAdapterRepository {
     const { stories, places, speakers, storyPlaces, storySpeakers } =
       this.tables;
     const where = this.storyRelationConditions(communityId, query);
-    const sortExpression =
-      query.sortBy === 'title'
-        ? this.dialect === 'postgresql'
-          ? sql`(${stories.title} COLLATE "C")`
-          : sql`(${stories.title})`
-        : sql`(${stories.createdAt})`;
+    const sortExpression = this.storySortExpression(query.sortBy);
     const rows = await this.database
       .selectDistinct({
         id: stories.id,
         title: stories.title,
+        topic: stories.topic,
         description: stories.description,
         language: stories.language,
         createdAt: stories.createdAt,
@@ -447,6 +528,7 @@ export class ExploreAdapterRepository {
       (row: ExploreStoryListRow & { sortKey: unknown }) => ({
         id: row.id,
         title: row.title,
+        topic: row.topic,
         description: row.description,
         language: row.language,
         createdAt: row.createdAt,
@@ -556,6 +638,7 @@ export class ExploreAdapterRepository {
       .select({
         id: stories.id,
         title: stories.title,
+        topic: stories.topic,
         description: stories.description,
         language: stories.language,
         interviewerId: stories.interviewerId,
@@ -590,10 +673,16 @@ export class ExploreAdapterRepository {
   async storySpeakers(
     communityId: number,
     storyId: number
-  ): Promise<ExploreSpeakerRow[]> {
+  ): Promise<ExploreStorySpeakerRow[]> {
     const { speakers, storySpeakers } = this.tables;
     return this.database
-      .selectDistinct({ id: speakers.id, name: speakers.name })
+      .selectDistinct({
+        id: speakers.id,
+        name: speakers.name,
+        birthDate: speakers.birthDate,
+        birthplaceId: speakers.birthplaceId,
+        affiliation: speakers.affiliation,
+      })
       .from(storySpeakers)
       .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
       .where(
@@ -737,7 +826,9 @@ export class ExploreAdapterRepository {
       .orderBy(asc(region));
     return rows
       .map((row) => row.region)
-      .filter((region): region is string => region !== null);
+      .filter(
+        (region): region is string => region !== null && region.trim() !== ''
+      );
   }
 
   /**
@@ -778,44 +869,94 @@ export class ExploreAdapterRepository {
         and(ne(stories.language, ''), this.storyRelationConditions(communityId))
       )
       .orderBy(asc(language));
-    return rows.map((row) => row.language);
+    return rows
+      .map((row) => row.language)
+      .filter((language) => language.trim() !== '');
   }
 
-  /**
-   * The community's canonical branding file (community_media kind
-   * 'branding'): active, unrestricted, community-scoped, in a public AND
-   * active community. Deterministic lowest file id.
-   */
-  async brandingFileForCommunity(
-    communityId: number
-  ): Promise<{ fileId: string } | null> {
-    const { communities, files } = this.tables;
-    const media = this.communityMedia;
-    const rows: { fileId: string }[] = await this.database
-      .select({ fileId: files.id })
-      .from(media)
-      .innerJoin(files, eq(files.id, media.fileId))
-      .innerJoin(communities, eq(communities.id, media.communityId))
+  /** Distinct non-blank topics of visibly qualifying stories. */
+  async filterTopics(communityId: number): Promise<string[]> {
+    const { places, speakers, stories, storyPlaces, storySpeakers } =
+      this.tables;
+    // Byte order on every backend, selected for DISTINCT as in filterRegions.
+    const value = textValue<string | null>(this.dialect, stories.topic);
+    const rows: { value: string | null }[] = await this.database
+      .selectDistinct({ value })
+      .from(stories)
+      .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
+      .innerJoin(places, eq(places.id, storyPlaces.placeId))
+      .innerJoin(storySpeakers, eq(storySpeakers.storyId, stories.id))
+      .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
+      .where(
+        and(this.storyRelationConditions(communityId), ne(stories.topic, ''))
+      )
+      .orderBy(asc(value));
+    return rows
+      .map((row) => row.value)
+      .filter(
+        (value): value is string => value !== null && value.trim() !== ''
+      );
+  }
+
+  /** Distinct non-blank types of the places of visibly qualifying stories. */
+  async filterTypesOfPlace(communityId: number): Promise<string[]> {
+    const { places, speakers, stories, storyPlaces, storySpeakers } =
+      this.tables;
+    // Byte order on every backend, selected for DISTINCT as in filterRegions.
+    const value = textValue<string | null>(this.dialect, places.typeOfPlace);
+    const rows: { value: string | null }[] = await this.database
+      .selectDistinct({ value })
+      .from(stories)
+      .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
+      .innerJoin(places, eq(places.id, storyPlaces.placeId))
+      .innerJoin(storySpeakers, eq(storySpeakers.storyId, stories.id))
+      .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
       .where(
         and(
-          eq(media.communityId, communityId),
-          eq(media.kind, 'branding'),
-          eq(files.communityId, communityId),
-          eq(files.isActive, true),
-          isNull(files.culturalRestrictions),
-          this.publicCommunityGate()
+          this.visiblePlaceConditions(communityId),
+          this.storyRelationConditions(communityId),
+          ne(places.typeOfPlace, '')
         )
       )
-      .orderBy(asc(files.id))
-      .limit(1);
-    return rows[0] ?? null;
+      .orderBy(asc(value));
+    return rows
+      .map((row) => row.value)
+      .filter(
+        (value): value is string => value !== null && value.trim() !== ''
+      );
+  }
+
+  /** Distinct non-blank affiliations of speakers of visibly qualifying stories. */
+  async filterSpeakerCommunities(communityId: number): Promise<string[]> {
+    const { places, speakers, stories, storyPlaces, storySpeakers } =
+      this.tables;
+    // Byte order on every backend, selected for DISTINCT as in filterRegions.
+    const value = textValue<string | null>(this.dialect, speakers.affiliation);
+    const rows: { value: string | null }[] = await this.database
+      .selectDistinct({ value })
+      .from(stories)
+      .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
+      .innerJoin(places, eq(places.id, storyPlaces.placeId))
+      .innerJoin(storySpeakers, eq(storySpeakers.storyId, stories.id))
+      .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
+      .where(
+        and(
+          this.storyRelationConditions(communityId),
+          ne(speakers.affiliation, '')
+        )
+      )
+      .orderBy(asc(value));
+    return rows
+      .map((row) => row.value)
+      .filter(
+        (value): value is string => value !== null && value.trim() !== ''
+      );
   }
 
   /**
-   * A branding file readable anonymously: same tenant checks as
-   * brandingFileForCommunity plus the community publication gate and a
-   * well-formed community-scoped storage key, resolved by file id for
-   * GET /explore/media/:fileId.
+   * A branding file readable anonymously (community_media kind 'branding':
+   * active, unrestricted, community-scoped, public active community),
+   * resolved by file id for GET /explore/media/:fileId.
    */
   async publicBrandingFile(fileId: string): Promise<{
     communityId: number;

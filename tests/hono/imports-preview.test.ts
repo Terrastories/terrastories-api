@@ -2578,4 +2578,149 @@ describe('Slice 12 POST /v2/imports/preview (#123, #197)', () => {
       d1.sqlite.close();
     }
   });
+
+  describe('legacy Rails sample CSVs (GAP-07)', () => {
+    const PLACE_HEADER = 'name,type_of_place,description,region,long,lat,media';
+    const SPEAKER_HEADER = 'name,birthdate,birthplace,media';
+    const STORY_HEADER =
+      'name,description,speakers,places,interview_location,date_interviewed,interviewer,language,media,permission_level';
+
+    async function preview(
+      kind: string,
+      csvText: string,
+      extra: {
+        fields?: Record<string, string>;
+        mediaParts?: Parameters<typeof postPreview>[1]['mediaParts'];
+      } = {}
+    ) {
+      const res = await postPreview(app, {
+        cookie: cookies.editor,
+        csvText,
+        fields: { kind, ...extra.fields },
+        mediaParts: extra.mediaParts,
+      });
+      expect(res.status).toBe(201);
+      const { data } = ImportManifestDetailResponseSchema.parse(
+        await res.json()
+      );
+      const [manifest] = await db
+        .select()
+        .from(tables.importManifests)
+        .where(eq(tables.importManifests.id, data.id));
+      return { data, rows: (manifest!.normalizedRows as any).rows };
+    }
+
+    const png = (filename: string) => ({
+      filename,
+      contentType: 'image/png',
+      bytes: PNG_BYTES,
+    });
+
+    it('auto-maps the places sample', async () => {
+      const { data, rows } = await preview(
+        'places',
+        `${PLACE_HEADER}\nLegacy Falls,Community Center,About it,brazil,-48.50227,-1.45498,falls.png\n`,
+        { mediaParts: [png('falls.png')] }
+      );
+      expect(data.errorCount).toBe(0);
+      expect(data.unmappedHeaders).toEqual([]);
+      expect(rows[0]).toMatchObject({
+        latitude: -1.45498,
+        longitude: -48.50227,
+        typeOfPlace: 'Community Center',
+      });
+      expect(rows[0].attachments).toMatchObject([{ role: 'place_photo' }]);
+    });
+
+    it('auto-maps the speakers sample and keeps the date of a Rails datetime', async () => {
+      const { data, rows } = await preview(
+        'speakers',
+        `${SPEAKER_HEADER}\nLegacy Ana,1950-10-13 00:00:00 UTC,"Anapolis, GO",ana.png\nLegacy Bo,1961-02-03,,\n`,
+        { mediaParts: [png('ana.png')] }
+      );
+      expect(data.errorCount).toBe(0);
+      expect(data.unmappedHeaders).toEqual([]);
+      expect(rows.map((r: any) => r.birthDate)).toEqual([
+        '1950-10-13',
+        '1961-02-03',
+      ]);
+      expect(rows[0].birthplaceRef).toMatchObject({ name: 'Anapolis, GO' });
+      expect(rows[0].attachments).toMatchObject([{ role: 'speaker_photo' }]);
+    });
+
+    it('rejects an impossible birthdate inside a datetime', async () => {
+      const { data } = await preview(
+        'speakers',
+        `${SPEAKER_HEADER}\nLegacy Cy,1950-02-30 00:00:00,,\n`
+      );
+      expect(data.errorCount).toBe(1);
+    });
+
+    const storyCsv = `${STORY_HEADER}\nLegacy Story,About,"Rui, Sam","North Bend, South Bend",Studio,2023-09-25 00:00:00 UTC,Alice,en,"one.png, two.png",user_only\n`;
+
+    it('splits the stories sample on commas only when listDelimiter is ","', async () => {
+      const { data, rows } = await preview('stories', storyCsv, {
+        fields: {
+          listDelimiter: ',',
+          audienceMapping: JSON.stringify({ user_only: 'community' }),
+        },
+        mediaParts: [png('one.png'), png('two.png')],
+      });
+      expect(data.errorCount).toBe(0);
+      expect(data.unmappedHeaders).toEqual([]);
+      expect(rows[0]).toMatchObject({
+        visibility: 'community',
+        dateInterviewed: '2023-09-25T00:00:00.000Z',
+      });
+      expect(rows[0].placeRefs.map((r: any) => r.name)).toEqual([
+        'North Bend',
+        'South Bend',
+      ]);
+      expect(rows[0].speakerRefs.map((r: any) => r.name)).toEqual([
+        'Rui',
+        'Sam',
+      ]);
+      expect(rows[0].attachments).toHaveLength(2);
+    });
+
+    it('keeps commas inside names by default', async () => {
+      const { rows } = await preview(
+        'stories',
+        'title,visibility,places,speakers\nDefault Split,editors,"Rio Verde, GO","Smith, Jr."\n'
+      );
+      expect(rows[0].placeRefs.map((r: any) => r.name)).toEqual([
+        'Rio Verde, GO',
+      ]);
+      expect(rows[0].speakerRefs.map((r: any) => r.name)).toEqual([
+        'Smith, Jr.',
+      ]);
+    });
+
+    it('never gives a legacy permission_level an audience without audienceMapping', async () => {
+      const { data } = await preview(
+        'stories',
+        'name,permission_level\nUnmapped,anonymous\nBlank,\n'
+      );
+      expect(data.validRowCount).toBe(0);
+      expect(data.errorCount).toBe(2);
+    });
+
+    it('prefers a canonical header over its legacy alias', async () => {
+      const { data, rows } = await preview(
+        'stories',
+        'name,title,visibility\nLegacy Name,Canonical Title,editors\n'
+      );
+      expect(rows[0].title).toBe('Canonical Title');
+      expect(data.unmappedHeaders).toEqual(['name']);
+    });
+
+    it('rejects any other listDelimiter', async () => {
+      const res = await postPreview(app, {
+        cookie: cookies.editor,
+        csvText: 'name\nAlpha\n',
+        fields: { kind: 'places', listDelimiter: ';' },
+      });
+      expect(res.status).toBe(400);
+    });
+  });
 });

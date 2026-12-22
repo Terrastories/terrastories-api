@@ -11,6 +11,7 @@
  * Offline by construction: better-sqlite3 `:memory:`, no network, no staging.
  */
 import Sqlite from 'better-sqlite3';
+import { and, eq, notInArray } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { createHonoApp } from '../../../src/hono-app.js';
@@ -26,20 +27,9 @@ import {
   argon2Seed,
   makeDerivedKey,
 } from '../../../tests/hono/auth-test-utils.js';
+import { SEEDED_STORY_COUNT } from './dataset.js';
 
-/**
- * Fixed size of the seeded story dataset the `story-read` scenario measures.
- *
- * The load harness must measure the SAME read workload regardless of `--warmup`.
- * Stories are therefore seeded here as a constant baseline BEFORE the warm-up
- * loop. The warm-up loop DOES exercise the `story-write` route (so the first
- * measured write is not cold), but `scripts/perf/load.ts` deletes the stories
- * warm-up created before the measured phase, so warm-up can never grow the
- * dataset the measured `story-read` sees. Keep this at or below the default
- * page limit (10, see `DEFAULT_PUBLIC_PAGE_LIMIT`) so a single unpaginated
- * `GET /v2/stories` returns the whole seeded set.
- */
-export const SEEDED_STORY_COUNT = 10;
+export { SEEDED_STORY_COUNT };
 
 export interface SqliteAppHarness {
   sqlite: Sqlite.Database;
@@ -57,6 +47,12 @@ export interface SqliteAppHarness {
   /** The instant the session was issued (also the bench's reference `now`). */
   now: Date;
   serverSecret: string;
+  /** Ids of the seeded story dataset (the measured read set). */
+  seededStoryIds(): Promise<number[]>;
+  /** Delete stories in the seeded community except `ids` (warm-up cleanup). */
+  removeStoriesExcept(ids: readonly number[]): Promise<void>;
+  /** Close the in-memory database. */
+  close(): Promise<void>;
 }
 
 /** Build the app on in-memory SQLite and seed community + admin + session. */
@@ -145,5 +141,26 @@ export async function createSqliteAppHarness(): Promise<SqliteAppHarness> {
     community: community as never,
     now,
     serverSecret,
+    seededStoryIds: async () =>
+      (
+        await db
+          .select({ id: storiesSqlite.id })
+          .from(storiesSqlite)
+          .where(eq(storiesSqlite.communityId, community!.id))
+      ).map((row) => row.id),
+    removeStoriesExcept: async (ids) => {
+      if (ids.length === 0) return;
+      await db
+        .delete(storiesSqlite)
+        .where(
+          and(
+            eq(storiesSqlite.communityId, community!.id),
+            notInArray(storiesSqlite.id, [...ids])
+          )
+        );
+    },
+    close: async () => {
+      sqlite.close();
+    },
   };
 }

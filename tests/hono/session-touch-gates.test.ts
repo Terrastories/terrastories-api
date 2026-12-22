@@ -75,23 +75,29 @@ async function openPostgres(): Promise<Backend> {
   const name = 'session_touch_' + randomBytes(6).toString('hex');
   const options = { max: 2, onnotice: () => undefined };
   const admin = createPostgresClient(pg.url, { ...options, max: 1 });
-  await admin.unsafe(`CREATE DATABASE "${name}"`);
   const target = new URL(pg.url);
   target.pathname = '/' + name;
   const client = createPostgresClient(target.toString(), options);
-  const db = drizzlePostgres(client);
-  await migratePostgres(db, {
-    migrationsFolder: 'src/db/migrations/postgres',
-  });
-  return {
-    db,
-    request: appRequest(db),
-    close: async () => {
+  const close = async () => {
+    try {
       await client.end();
       await admin.unsafe(`DROP DATABASE IF EXISTS "${name}"`);
+    } finally {
       await admin.end();
-    },
+    }
   };
+  try {
+    await admin.unsafe(`CREATE DATABASE "${name}"`);
+    const db = drizzlePostgres(client);
+    await migratePostgres(db, {
+      migrationsFolder: 'src/db/migrations/postgres',
+    });
+    return { db, request: appRequest(db), close };
+  } catch (error) {
+    // The setup error is the one to report, even if the cleanup fails too.
+    await close().catch(() => undefined);
+    throw error;
+  }
 }
 
 async function openWorkerd(): Promise<Backend> {

@@ -1078,8 +1078,13 @@ describe('the SQLite migration lock in one process', () => {
 
   it('is released after a successful run and after a failed one', async () => {
     // Success: the migrator's COMMIT ended the immediate transaction.
-    await migrateDatabase();
+    // The connection is shared, so its own busy timeout must come back too.
+    const busyTimeout = (of: Sqlite.Database): unknown =>
+      of.pragma('busy_timeout', { simple: true });
     let client = await sqliteClient();
+    client.pragma('busy_timeout = 1234');
+    await migrateDatabase();
+    expect(busyTimeout(client)).toBe(1234);
     expect(client.inTransaction).toBe(false);
     expect(journalRows(client)).toBeGreaterThan(0);
 
@@ -1088,6 +1093,7 @@ describe('the SQLite migration lock in one process', () => {
     // the journal table the failed run created with it.
     await closeDb();
     client = await sqliteClient();
+    client.pragma('busy_timeout = 1234');
     client.exec('CREATE TABLE attachments (probe integer)');
     await expect(migrateDatabase()).rejects.toMatchObject({
       cause: {
@@ -1095,6 +1101,7 @@ describe('the SQLite migration lock in one process', () => {
         message: expect.stringContaining('already exists'),
       },
     });
+    expect(busyTimeout(client)).toBe(1234);
     expect(client.inTransaction).toBe(false);
     expect(journalRows(client)).toBeNull();
 

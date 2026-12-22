@@ -167,12 +167,17 @@ function withSqliteMigrationLock<T>(
   const handle = database as unknown as SqliteHandle;
   const client = database.$client;
   const session = handle.session;
-  // SQLite's busy timeout is the bounded wait for the write lock.
+  // SQLite's busy timeout is the bounded wait for the write lock. The
+  // connection is shared, so its own setting comes back on every path.
+  const previousBusyTimeout = client.pragma('busy_timeout', { simple: true });
+  const restoreBusyTimeout = () =>
+    client.pragma(`busy_timeout = ${Number(previousBusyTimeout)}`);
   client.pragma(`busy_timeout = ${timeoutMs}`);
   const lockStartedAt = Date.now();
   try {
     client.exec('BEGIN IMMEDIATE');
   } catch (error) {
+    restoreBusyTimeout();
     if ((error as { code?: unknown } | null)?.code === 'SQLITE_BUSY') {
       throw new MigrationLockError(timeoutMs);
     }
@@ -205,6 +210,7 @@ function withSqliteMigrationLock<T>(
     // Success and a failed migration both end with the migrator's COMMIT or
     // ROLLBACK; an error that escaped between leaves the lock to this line.
     if (client.inTransaction) client.exec('ROLLBACK');
+    restoreBusyTimeout();
   }
 }
 

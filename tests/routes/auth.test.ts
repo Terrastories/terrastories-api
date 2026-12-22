@@ -862,6 +862,39 @@ describe('Authentication Routes', () => {
       expect(responseBody.error.message).toBe('Authentication required');
     });
 
+    test('should set the sessionId cookie Max-Age to 24 hours in seconds', async () => {
+      const credentials = {
+        email: 'maxage@example.com',
+        password: 'StrongPassword123@',
+      };
+      await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        headers: { cookie: adminCookie },
+        payload: {
+          ...credentials,
+          firstName: 'Max',
+          lastName: 'Age',
+          role: 'viewer',
+          communityId: testCommunityId,
+        },
+      });
+
+      const loginResponse = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { ...credentials, communityId: testCommunityId },
+      });
+      expect(loginResponse.statusCode).toBe(200);
+
+      // The route's own unsigned cookie carries the bare id from the body.
+      const { sessionId } = JSON.parse(loginResponse.body);
+      const cookie = [loginResponse.headers['set-cookie']]
+        .flat()
+        .find((value) => value?.startsWith(`sessionId=${sessionId};`));
+      expect(cookie).toMatch(/; Max-Age=86400;/);
+    });
+
     test('should clear session cookies on successful logout', async () => {
       // Register, login, and logout flow
       const registrationData = {

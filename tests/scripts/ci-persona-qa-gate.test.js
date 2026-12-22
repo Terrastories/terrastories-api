@@ -186,7 +186,7 @@ describe('persona QA CI release gate', () => {
       'vitest run tests/scripts/qa/ --maxWorkers=2'
     );
 
-    expect(job.steps).toHaveLength(5);
+    expect(job.steps).toHaveLength(6);
 
     const install = stepNamed(job.steps, 'Install dependencies');
     expect(stepValue(install, 'run')).toBe('npm ci --legacy-peer-deps');
@@ -253,6 +253,7 @@ describe('persona QA CI release gate', () => {
     expect(valueOf(uploadWith, 'name')).toBe('persona-qa-report');
     expect(valueOf(uploadWith, 'path')).toBe('qa-report.json');
     expect(valueOf(uploadWith, 'if-no-files-found')).toBe('error');
+    expect(job.text).toContain('path: qa-report-hono*.json');
   });
 
   it('documents the check name for the required status check', () => {

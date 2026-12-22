@@ -303,6 +303,15 @@ jobs:
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           path: qa-report.json
           if-no-files-found: error
+      - name: Upload persona QA Hono reports
+        # A separate step, so a missing Fastify report still fails above.
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: persona-qa-report-hono
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
+          path: qa-report-hono*.json
+          if-no-files-found: error
 
   persona-qa-postgres:
     name: Persona QA gate (PostgreSQL 13)

@@ -94,7 +94,11 @@ each explicitly excluded endpoint.
 These live in `scripts/qa/hono-journeys/` and run on every backend just before
 `fresh_bootstrap`, which resets the database on PostgreSQL.
 `content_lifecycle` takes image, audio and video from upload through publish,
-exact and ranged reads, restriction and deletion. `session_expiry` ages the
+exact and ranged reads, restriction, republishing and deletion.
+`tenant_denials` has another community try the change, delete, upload-session,
+account and account-recovery id routes, expects 404 and proves the target unchanged; the
+acting account is otherwise allowed, so the community check is what refuses it.
+`session_expiry` ages the
 stored session row (idle, absolute, renewal). `anonymous_denied` expects 401
 from every `/v2` route that is not in its explicit public list; those steps set
 `coverage: false`, so they never count a route as reached.
@@ -125,7 +129,8 @@ The `persona-qa-sqlite` job in `.github/workflows/ci.yml`, with check name
 22.20.0 with `QA_REPORT_PATH` set on every pull request and push to `main`.
 The job uses no secrets and fails closed: any failed assertion or unreached
 endpoint exits nonzero. The `qa-report.json` it produces is uploaded as the
-`persona-qa-report` artifact on every run, including failed ones, and a
+`persona-qa-report` artifact, and its Hono `-hono` and `-hono-http`
+siblings as `persona-qa-report-hono`, on every run, including failed ones, and a
 missing report fails the upload step.
 
 A maintainer must add **Persona QA gate (SQLite)** to the repository's

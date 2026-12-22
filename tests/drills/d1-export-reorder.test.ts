@@ -16,13 +16,17 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   statSync,
   symlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -34,6 +38,8 @@ import {
   D1ExportRefusal,
   reorderD1Export,
   splitSqlStatements,
+  writeNewFile,
+  type NewFileSteps,
 } from '../../scripts/ops/d1-export-reorder.js';
 import { applyD1Migrations } from '../helpers/worker-runtime.js';
 import { seedDrillDataset } from './drill-helpers.js';
@@ -650,6 +656,30 @@ function cli(args: string[]) {
   return { status: r.status, out: r.stdout, err: r.stderr };
 }
 
+/**
+ * Run the command line with a cap on the size of a file it may write, which
+ * is what a full disk makes of a write: the kernel takes the first bytes and
+ * refuses the rest. The cap is in 512-byte blocks.
+ */
+function cliCapped(blocks: number, args: string[]) {
+  const r = spawnSync(
+    'sh',
+    [
+      '-c',
+      // Past the cap a write raises XFSZ, which would kill the process:
+      // ignored, the write fails with EFBIG and the command can clean up.
+      'trap "" XFSZ; ulimit -f "$1"; shift; exec "$0" --import tsx "$@"',
+      process.execPath,
+      String(blocks),
+      CLI,
+      ...args,
+    ],
+    // tsx keeps what it compiles on the disk: nothing else may hit the cap.
+    { encoding: 'utf8', env: { ...process.env, TSX_DISABLE_CACHE: '1' } }
+  );
+  return { status: r.status, out: r.stdout, err: r.stderr };
+}
+
 /** A private directory holding the export under test (the hard export and one more row). */
 function exportDir() {
   const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-d1-reorder-'));
@@ -657,6 +687,194 @@ function exportDir() {
   writeFileSync(input, file([...EXPORT, secretRow(3)]));
   return { dir, input };
 }
+
+/** A file call that fails as node:fs raises it: with its code, and nothing else. */
+const failsWith = (code: string) => (): never => {
+  throw Object.assign(new Error(code), { code });
+};
+
+/** What writing threw: a refusal's message, and '' when it threw nothing. */
+function writeRefusal(
+  output: string,
+  text: string,
+  steps: Partial<NewFileSteps>
+): string {
+  let message = '';
+  try {
+    writeNewFile(output, text, steps);
+  } catch (error) {
+    expect(error).toBeInstanceOf(D1ExportRefusal);
+    message = (error as Error).message;
+  }
+  return message;
+}
+
+describe('d1-export-reorder: the output file', () => {
+  const NOTHING_CHANGED =
+    'd1-export-reorder: the output file could not be written; nothing was changed.';
+  /** The export with one more row, as the restorable file holds it. */
+  const text = file([...EXPORT, secretRow(3)]);
+  /** An empty private directory, and the output its test asks for. */
+  const outDir = () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-d1-reorder-'));
+    return {
+      dir,
+      output: path.join(dir, 'restorable.sql'),
+      /** The names in the directory, sorted. */
+      names: () => readdirSync(dir).sort(),
+    };
+  };
+
+  it("writes a private file under a name no one can guess, and gives it the output's name once it is complete", () => {
+    const { dir, output, names } = outDir();
+    /** What lies in the directory while the output is being written. */
+    let being:
+      | { name: string; mode: number; ino: number; dev: number; text: string }
+      | undefined;
+    writeNewFile(output, text, {
+      sync: (fd) => {
+        fsyncSync(fd);
+        const name = names()[0]!;
+        const stat = lstatSync(path.join(dir, name));
+        being = {
+          name,
+          mode: stat.mode & 0o777,
+          ino: stat.ino,
+          dev: stat.dev,
+          text: readFileSync(path.join(dir, name), 'utf8'),
+        };
+      },
+    });
+    // One file while it is written: hidden, private, named with a random id.
+    expect(being).toMatchObject({ mode: 0o600, text });
+    expect(being?.name).toMatch(
+      /^\.tmp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+    );
+    // The output is that very file, complete and alone: nothing was copied
+    // and no second name of it is left.
+    const out = statSync(output);
+    expect([out.ino, out.dev, out.nlink, out.mode & 0o777]).toEqual([
+      being?.ino,
+      being?.dev,
+      1,
+      0o600,
+    ]);
+    expect(readFileSync(output, 'utf8')).toBe(text);
+    expect(names()).toEqual(['restorable.sql']);
+  });
+
+  it('never replaces an output that is named after the check for one, and leaves no temporary file', () => {
+    const { output, names } = outDir();
+    // main() found the path free. While this run still writes, another run
+    // or another process names the output.
+    const message = writeRefusal(output, text, {
+      close: (fd) => {
+        closeSync(fd);
+        writeFileSync(output, 'keep me');
+      },
+    });
+    expect(message).toMatch(
+      /^d1-export-reorder: the output file already exists.*nothing was written\.$/
+    );
+    // The refusal an existing output gets: no temporary file left to name.
+    expect(message).not.toContain('temporary');
+    expect(readFileSync(output, 'utf8')).toBe('keep me');
+    expect(names()).toEqual(['restorable.sql']);
+  });
+
+  it('removes its temporary file when the write, the sync, the close or the link fails, and changes nothing else', () => {
+    const failures: Array<[string, Partial<NewFileSteps>]> = [
+      [
+        'the write',
+        {
+          // Part of the text lands; then the disk is full.
+          write: (fd, bytes) => {
+            writeSync(fd, bytes.subarray(0, 9));
+            failsWith('ENOSPC')();
+          },
+        },
+      ],
+      ['the sync', { sync: failsWith('EIO') }],
+      [
+        'the close',
+        {
+          close: (fd) => {
+            closeSync(fd);
+            failsWith('EIO')();
+          },
+        },
+      ],
+      // The directory has no room left for the output's name.
+      ['the link', { link: failsWith('ENOSPC') }],
+    ];
+    for (const [step, steps] of failures) {
+      const { output, names } = outDir();
+      expect(writeRefusal(output, text, steps), step).toBe(NOTHING_CHANGED);
+      expect(names(), step).toEqual([]);
+    }
+  });
+
+  it('removes nothing when its own temporary file cannot be created', () => {
+    const { output, names } = outDir();
+    let removed = 0;
+    expect(
+      writeRefusal(output, text, {
+        create: failsWith('EACCES'),
+        remove: () => {
+          removed += 1;
+        },
+      })
+    ).toBe(NOTHING_CHANGED);
+    expect(removed).toBe(0);
+    expect(names()).toEqual([]);
+  });
+
+  it.each(['EPERM', 'EOPNOTSUPP', 'ENOTSUP'])(
+    'fails closed on a filesystem without hard links (%s), naming that as the cause, and removes its temporary file',
+    (code) => {
+      const { output, names } = outDir();
+      expect(writeRefusal(output, text, { link: failsWith(code) })).toMatch(
+        new RegExp(
+          `^d1-export-reorder: the output file could not be published: the directory of the output is on a filesystem that does not support hard links \\(${code}\\), which is how the finished file is named without replacing a file that is there \\(a rename replaces it\\)\\. Write to a directory on a filesystem that has them; nothing was changed\\.$`
+        )
+      );
+      expect(names()).toEqual([]);
+    }
+  );
+
+  it('names a temporary file it could not remove by its path alone, when the output was not written', () => {
+    const { dir, output, names } = outDir();
+    const message = writeRefusal(output, text, {
+      write: failsWith('ENOSPC'),
+      remove: failsWith('EPERM'),
+    });
+    // No output: only the temporary file, which the message names.
+    const left = names()[0]!;
+    expect(names()).toHaveLength(1);
+    expect(left).toMatch(/^\.tmp-/);
+    expect(message).toBe(
+      `${NOTHING_CHANGED} Its temporary file ${path.join(dir, left)} could not be removed and may hold all or part of the restorable export: remove it yourself.`
+    );
+    expect(message).not.toContain('community-content-sentinel');
+    expect(existsSync(output)).toBe(false);
+  });
+
+  it('says the output was written when a temporary file it could not remove outlives it', () => {
+    const { dir, output, names } = outDir();
+    const message = writeRefusal(output, text, {
+      remove: failsWith('EPERM'),
+    });
+    // The complete output, and the same file under its temporary name.
+    const [left, ...rest] = names();
+    expect(left).toMatch(/^\.tmp-/);
+    expect(rest).toEqual(['restorable.sql']);
+    expect(readFileSync(output, 'utf8')).toBe(text);
+    expect(statSync(output).nlink).toBe(2);
+    expect(message).toBe(
+      `d1-export-reorder: the output file was written, but its temporary file ${path.join(dir, left!)} could not be removed: it is that same file under a second name, so remove it yourself.`
+    );
+  });
+});
 
 describe('d1-export-reorder: the command line', () => {
   it('writes a new private file that imports, and leaves the export untouched', () => {
@@ -719,7 +937,37 @@ describe('d1-export-reorder: the command line', () => {
     );
     expect(readFileSync(output, 'utf8')).toBe('keep me');
     expect(sha256(input)).toBe(before);
+    // It stopped before it made any file of its own.
+    expect(readdirSync(dir).sort()).toEqual(['export.sql', 'taken.sql']);
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'leaves no file behind when the write fails part-way, as on a full disk, and the same path then works',
+    () => {
+      const { dir, input } = exportDir();
+      const before = sha256(input);
+      const output = path.join(dir, 'restorable.sql');
+      const text = reorderD1Export(readFileSync(input, 'utf8')).text;
+      // Capped at half a kilobyte, the write takes a first part and is
+      // refused the rest: the output is cut short, not refused outright.
+      expect(Buffer.byteLength(text)).toBeGreaterThan(1024);
+      const r = cliCapped(1, [input, output]);
+      expect(r.status).toBe(2);
+      expect(r.err).toMatch(
+        /^d1-export-reorder: the output file could not be written; nothing was changed\.$/m
+      );
+      expect(r.out).toBe('');
+      // No partial output and no temporary file: only what was there before.
+      expect(readdirSync(dir).sort()).toEqual(['export.sql']);
+      expect(sha256(input)).toBe(before);
+      // With room again, the same command takes the same path.
+      const again = cli([input, output]);
+      expect(again.status, again.err).toBe(0);
+      expect(readFileSync(output, 'utf8')).toBe(text);
+      expect(statSync(output).mode & 0o777).toBe(0o600);
+      expect(readdirSync(dir).sort()).toEqual(['export.sql', 'restorable.sql']);
+    }
+  );
 
   it('refuses its own input as the output: the export is never edited in place', () => {
     const { input } = exportDir();
@@ -739,17 +987,26 @@ describe('d1-export-reorder: the command line', () => {
     expect(r.status).toBe(2);
     expect(r.err).toMatch(/nothing was written\./);
     expect(sha256(input)).toBe(before);
+    expect(readdirSync(dir).sort()).toEqual(['export.sql', 'link.sql']);
 
     const dangling = path.join(dir, 'dangling.sql');
     symlinkSync(path.join(dir, 'missing.sql'), dangling);
     const d = cli([input, dangling]);
     expect(d.status).toBe(2);
+    // A dangling link is a name that is taken, and is refused as one: the
+    // check in main cannot see where it points, the link that publishes the
+    // output refuses any name that is there.
     expect(d.err).toMatch(
-      /the output file could not be written; nothing was changed\./
+      /^d1-export-reorder: the output file already exists.*nothing was written\.$/m
     );
     expect(existsSync(path.join(dir, 'missing.sql'))).toBe(false);
     expect(lstatSync(dangling).isSymbolicLink()).toBe(true);
     expect(sha256(input)).toBe(before);
+    expect(readdirSync(dir).sort()).toEqual([
+      'dangling.sql',
+      'export.sql',
+      'link.sql',
+    ]);
   });
 
   it('refuses input it cannot read as SQL text, writing no file and printing no row', () => {

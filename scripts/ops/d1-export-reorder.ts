@@ -29,6 +29,15 @@
  * comment or a trigger that never closes). The output must hold every input
  * statement exactly once; that is checked before anything is written.
  *
+ * The output gets its name only once it is complete. The text goes to a
+ * private temporary file beside it (mode 0600, a name no one can guess), is
+ * synced there, and is then linked to the output's path, which refuses a path
+ * that is taken where a rename would replace it. So a write that fails
+ * part-way, on a full disk, leaves no file and the same command can be run
+ * again. A run that is killed can leave the temporary file (`.tmp-` and a
+ * random id) behind, holding all or part of the output: remove it by hand.
+ * A filesystem without hard links is refused, changing nothing.
+ *
  * A database that was analyzed (ANALYZE, or PRAGMA optimize) exports with
  * planner statistics. For a statistics table the exporter writes
  * `ANALYZE sqlite_schema;` where another table gets its CREATE TABLE (as
@@ -45,7 +54,18 @@
  * Prints one JSON line of counts; a refusal prints its message and exits 2.
  * No statement text is ever printed: rows hold community content.
  */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  linkSync,
+  openSync,
+  readFileSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
+import path from 'node:path';
 
 /**
  * A refusal of this tool: fixed words and statement numbers, never a row
@@ -363,15 +383,138 @@ export function reorderD1Export(sql: string): ReorderedD1Export {
 const USAGE =
   'usage: d1-export-reorder.ts <export.sql> <restorable.sql> (the output must be a new file)';
 
+/** The output path is taken: no file is ever written through or over another. */
+const OUTPUT_TAKEN =
+  'd1-export-reorder: the output file already exists, or is the export itself: give a new path. The export is never edited in place and no file is overwritten; nothing was written.';
+const COULD_NOT_WRITE =
+  'd1-export-reorder: the output file could not be written; nothing was changed.';
+
+/**
+ * The file-system calls `writeNewFile` makes. A test passes its own for one
+ * of them to reach a failure no test directory can produce: a filesystem
+ * without hard links, a file that cannot be removed.
+ */
+export interface NewFileSteps {
+  /** Create `file` unless one of that name exists, private; its descriptor. */
+  create(file: string): number;
+  /** Write every byte of `bytes` through the open descriptor. */
+  write(fd: number, bytes: Buffer): void;
+  /** Get what was written onto the disk. */
+  sync(fd: number): void;
+  close(fd: number): void;
+  /** Give `file` the name `as` as well, unless `as` is taken. */
+  link(file: string, as: string): void;
+  remove(file: string): void;
+}
+
+const DISK: NewFileSteps = {
+  // Exclusive create, so never through a link that is already there, and
+  // private: the file holds community content.
+  create: (file) => openSync(file, 'wx', 0o600),
+  write: (fd, bytes) => {
+    // A call may take only part of it: the rest goes with the next one.
+    for (
+      let at = 0;
+      at < bytes.length;
+      at += writeSync(fd, bytes, at, bytes.length - at)
+    );
+  },
+  sync: fsyncSync,
+  close: closeSync,
+  link: linkSync,
+  remove: unlinkSync,
+};
+
+/** What link() answers where the filesystem has no hard links. */
+const NO_HARD_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
+
+/** The code of a failed call when it has one: fixed words, never a path. */
+const codeOf = (error: unknown): string => {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return typeof code === 'string' && /^[A-Z]+$/.test(code) ? code : '';
+};
+
+/**
+ * Write `text` to a new file `output`, or to no file at all. The text goes to
+ * a temporary file beside the output (exclusive create, mode 0600, a name no
+ * one can guess), is written and synced there, and only then is given the
+ * output's name by a hard link, which refuses a path that is taken (EEXIST):
+ * a rename would replace what is there. So a write that fails part-way, on a
+ * full disk, leaves no output file and the same command can be run again.
+ * A failure removes the temporary file; when even that fails, the refusal
+ * names it, and never what it holds.
+ */
+export function writeNewFile(
+  output: string,
+  text: string,
+  steps: Partial<NewFileSteps> = {}
+): void {
+  const io: NewFileSteps = { ...DISK, ...steps };
+  const bytes = Buffer.from(text, 'utf8');
+  // Beside the output: the link never leaves the output's filesystem, and
+  // what a killed run leaves behind lies where the operator looks.
+  const temporary = path.join(path.dirname(output), `.tmp-${randomUUID()}`);
+  let fd: number;
+  try {
+    fd = io.create(temporary);
+  } catch {
+    // No file of this run exists yet.
+    throw new D1ExportRefusal(COULD_NOT_WRITE);
+  }
+  /** Refuse with `message`, once the temporary file is gone or known to stay. */
+  const fail = (message: string): never => {
+    let left = '';
+    try {
+      io.remove(temporary);
+    } catch {
+      left = ` Its temporary file ${temporary} could not be removed and may hold all or part of the restorable export: remove it yourself.`;
+    }
+    throw new D1ExportRefusal(message + left);
+  };
+  try {
+    try {
+      io.write(fd, bytes);
+      io.sync(fd);
+    } finally {
+      io.close(fd);
+    }
+  } catch {
+    fail(COULD_NOT_WRITE);
+  }
+  try {
+    io.link(temporary, output);
+  } catch (error) {
+    const code = codeOf(error);
+    // Taken after the check in main, or a link to a missing file, which that
+    // check does not see: link() writes nothing through a name that is taken.
+    if (code === 'EEXIST') fail(OUTPUT_TAKEN);
+    // Fail closed: no other call names a finished file without replacing one
+    // that is there (a rename replaces it), and a copy into an output created
+    // for it would be cut short by a full disk or a kill, which leaves the
+    // partial file this step exists to avoid.
+    if (NO_HARD_LINKS.has(code))
+      fail(
+        `d1-export-reorder: the output file could not be published: the directory of the output is on a filesystem that does not support hard links (${code}), which is how the finished file is named without replacing a file that is there (a rename replaces it). Write to a directory on a filesystem that has them; nothing was changed.`
+      );
+    fail(COULD_NOT_WRITE);
+  }
+  // From here on the output file exists, complete.
+  try {
+    io.remove(temporary);
+  } catch {
+    throw new D1ExportRefusal(
+      `d1-export-reorder: the output file was written, but its temporary file ${temporary} could not be removed: it is that same file under a second name, so remove it yourself.`
+    );
+  }
+}
+
 async function main(argv: string[]): Promise<void> {
   const [input, output, ...extra] = argv;
   if (!input || !output || extra.length > 0) throw new D1ExportRefusal(USAGE);
   // The output is a new file, so it is never the export itself (edited in
-  // place), a link to it, or any other existing file.
-  if (existsSync(output))
-    throw new D1ExportRefusal(
-      'd1-export-reorder: the output file already exists, or is the export itself: give a new path. The export is never edited in place and no file is overwritten; nothing was written.'
-    );
+  // place), a link to it, or any other existing file. A path that is taken
+  // after this check is refused again by the link that publishes the output.
+  if (existsSync(output)) throw new D1ExportRefusal(OUTPUT_TAKEN);
   let bytes: Buffer;
   try {
     bytes = readFileSync(input);
@@ -386,14 +529,7 @@ async function main(argv: string[]): Promise<void> {
       'd1-export-reorder: the export file is not UTF-8 SQL text; nothing was written.'
     );
   const result = reorderD1Export(sql);
-  try {
-    // Exclusive create, and private: the file holds community content.
-    writeFileSync(output, result.text, { flag: 'wx', mode: 0o600 });
-  } catch {
-    throw new D1ExportRefusal(
-      'd1-export-reorder: the output file could not be written; nothing was changed.'
-    );
-  }
+  writeNewFile(output, result.text);
   console.log(
     JSON.stringify({
       statementsIn: result.statementsIn,

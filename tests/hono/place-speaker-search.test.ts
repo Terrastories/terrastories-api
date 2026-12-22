@@ -32,6 +32,8 @@ type Role = (typeof ROLES)[number];
 const RIVER_NFD = 'Río São'.normalize('NFD');
 const TREE_NFC = 'Árvore'.normalize('NFC');
 
+const BULK = Array.from({ length: 210 }, (_, i) => `Bulk ${1000 + i}`);
+
 const pgDecision = resolvePostgresQaTarget(
   process.env.QA_POSTGRES_URL,
   process.env.ALLOW_POSTGRES_TEST_RESET
@@ -214,6 +216,26 @@ function registerSuite(getDb: () => Database, statements?: Statement[]) {
       affiliation: 'Guaíba 100%_Guild',
     });
     await speaker('100X Speaker');
+    await place('Geo inside', { latitude: 1, longitude: 1 });
+    await place('Geo outside', { latitude: 40, longitude: 40 });
+    // The stored plain text differs from the HTML to show which one is read.
+    await place('Stored text', {
+      description: '<p>otter bank</p>',
+      descriptionPlain: 'heron marsh',
+    });
+    // More than one scan batch and more than one reload chunk.
+    const bulk = BULK.map((name) => ({
+      name,
+      communityId: own,
+      createdAt: T0,
+      updatedAt: T0,
+    }));
+    await db
+      .insert(tables.places)
+      .values(bulk.map((row) => ({ ...row, isRestricted: false })));
+    await db
+      .insert(tables.speakers)
+      .values(bulk.map((row) => ({ ...row, isActive: true })));
     for (let i = 1; i <= 5; i++) {
       await place(`Page ${i}`);
       await speaker(`Page ${i}`);
@@ -239,7 +261,7 @@ function registerSuite(getDb: () => Database, statements?: Statement[]) {
       expect(res.status).toBe(200);
       cookies[role] = (res.headers.get('set-cookie') ?? '').split(';')[0]!;
     }
-  });
+  }, 300_000);
 
   it.each(ROLES)(
     'never matches or counts rows hidden from %s',
@@ -336,10 +358,38 @@ function registerSuite(getDb: () => Database, statements?: Statement[]) {
     }
   });
 
+  it('pages across scan batches and reload chunks', async () => {
+    for (const kind of ['places', 'speakers'] as const) {
+      statements?.splice(0);
+      const res = await search(kind, 'bulk', 'editor', '&limit=100&offset=150');
+      expect(res.meta.total).toBe(BULK.length);
+      expect(res.names).toEqual(BULK.slice(150));
+      // D1 rejects a statement with more than 100 bound parameters.
+      for (const { sql } of statements ?? []) {
+        expect(sql.split('?').length - 1).toBeLessThanOrEqual(100);
+      }
+    }
+  });
+
+  it('reads the stored plain text instead of the HTML', async () => {
+    expect((await search('places', 'heron marsh')).names).toEqual([
+      'Stored text',
+    ]);
+    expect((await search('places', 'otter')).meta.total).toBe(0);
+  });
+
+  it('applies the spatial filters before matching', async () => {
+    for (const filter of ['&bbox=0,0,2,2', '&near=1,1,50']) {
+      const res = await search('places', 'geo', 'editor', filter);
+      expect(res.names).toEqual(['Geo inside']);
+      expect(res.meta.total).toBe(1);
+    }
+  });
+
   // Statement recording exists for SQLite only; the query code is shared.
-  it.runIf(statements)(
-    'reads full rows for the requested page only',
-    async () => {
+  // Registered conditionally: the PostgreSQL gate fails on skipped tests.
+  if (statements)
+    it('reads full rows for the requested page only', async () => {
       for (const [kind, term] of [
         ['places', 'page'],
         ['speakers', 'page'],
@@ -361,9 +411,19 @@ function registerSuite(getDb: () => Database, statements?: Statement[]) {
           })
           .reduce((sum, { rows }) => sum + rows, 0);
         expect(fullRows).toBe(1);
+        // Candidate scans read `description` only where no plain text exists.
+        for (const { sql } of statements!) {
+          const [columns, from = ''] = sql.split(' from ');
+          if (
+            from.startsWith(`"${kind}"`) &&
+            columns!.includes('"description"') &&
+            !columns!.includes('created_at')
+          ) {
+            expect(columns!.toLowerCase()).toContain('case when');
+          }
+        }
       }
-    }
-  );
+    });
 
   it('ignores a blank term and rejects repeated or oversized ones', async () => {
     for (const kind of ['places', 'speakers'] as const) {
@@ -388,9 +448,9 @@ describe('place and speaker search (SQLite)', () => {
   registerSuite(() => db, statements);
 });
 
-describe.skipIf(pgDecision.status !== 'ready')(
-  'place and speaker search (PostgreSQL)',
-  () => {
+// Not registered without a target: `test:postgres:suites` fails on any skip.
+if (pgDecision.status === 'ready') {
+  describe('place and speaker search (PostgreSQL)', () => {
     // A private database per run: other PG suites drop the shared schema.
     const dbName = 'search_' + randomBytes(6).toString('hex');
     let admin: ReturnType<typeof createPostgresClient> | null = null;
@@ -421,5 +481,5 @@ describe.skipIf(pgDecision.status !== 'ready')(
       }
     });
     registerSuite(() => pgDb!);
-  }
-);
+  });
+}

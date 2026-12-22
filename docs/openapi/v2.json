@@ -17133,6 +17133,50 @@
         },
         "parameters": [
           {
+            "name": "bbox",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated bounding box `minLon,minLat,maxLon,maxLat` (west,south,east,north): longitudes in degrees in [-180, 180], latitudes in degrees in [-90, 90], with minLat <= maxLat. minLon > maxLon crosses the antimeridian. Example: `-60.1,-3.4,-59.9,-2.9`",
+            "schema": {
+              "type": "string",
+              "pattern": "^-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?(?:,-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?){3}$"
+            }
+          },
+          {
+            "name": "near",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated proximity filter `lat,lon,radiusKm`: latitude in degrees in [-90, 90], longitude in degrees in [-180, 180], radius in kilometres with 0 < radiusKm <= 20050. Example: `10,180,100`",
+            "schema": {
+              "type": "string",
+              "pattern": "^-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?(?:,-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?){2}$"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size (default 10)",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 10
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "Zero-based page offset (default 0)",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647,
+              "default": 0
+            }
+          },
+          {
             "name": "search",
             "in": "query",
             "required": false,
@@ -21424,6 +21468,30 @@
           }
         },
         "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size (default 10)",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 10
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "Zero-based page offset (default 0)",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647,
+              "default": 0
+            }
+          },
           {
             "name": "search",
             "in": "query",

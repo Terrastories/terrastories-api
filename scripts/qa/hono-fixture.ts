@@ -4624,6 +4624,76 @@ export async function createFixture(
           },
         },
         {
+          name: `v2 places search stays within readable rows (${role})`,
+          method: 'GET',
+          path: '/v2/places?search=qa%20&limit=100',
+          expected: 200,
+          check: (body) => {
+            const parsed = PublicPlacesListResponseSchema.safeParse(body);
+            const expected = expectedPlaceIds.filter(
+              (id) => !communityBaselinePlaceIds.includes(id)
+            );
+            return (
+              parsed.success &&
+              parsed.data.meta.total === expected.length &&
+              parsed.data.data.map((row) => row.id).join(',') ===
+                expected.join(',')
+            );
+          },
+        },
+        {
+          name: `v2 places search never counts foreign rows (${role})`,
+          method: 'GET',
+          path: '/v2/places?search=qa%20foreign',
+          expected: 200,
+          check: (body) => {
+            const parsed = PublicPlacesListResponseSchema.safeParse(body);
+            return parsed.success && parsed.data.meta.total === 0;
+          },
+        },
+        {
+          name: `v2 speakers search stays within readable rows (${role})`,
+          method: 'GET',
+          path: '/v2/speakers?search=qa%20&limit=100',
+          expected: 200,
+          check: (body) => {
+            const parsed = PublicSpeakersListResponseSchema.safeParse(body);
+            const expected = expectedSpeakerIds;
+            return (
+              parsed.success &&
+              parsed.data.meta.total === expected.length &&
+              parsed.data.data.map((row) => row.id).join(',') ===
+                expected.join(',')
+            );
+          },
+        },
+        {
+          name: `v2 speakers search never counts foreign rows (${role})`,
+          method: 'GET',
+          path: '/v2/speakers?search=qa%20foreign',
+          expected: 200,
+          check: (body) => {
+            const parsed = PublicSpeakersListResponseSchema.safeParse(body);
+            return parsed.success && parsed.data.meta.total === 0;
+          },
+        },
+        {
+          name: `v2 places search with near filter (${role})`,
+          method: 'GET',
+          path: '/v2/places?near=-3.05,-60.05,2&search=qa%20',
+          expected: 200,
+          check: (body) => {
+            const parsed = PublicPlacesListResponseSchema.safeParse(body);
+            const expected = canReadCommunity ? [communityPlace.id] : [];
+            return (
+              parsed.success &&
+              parsed.data.meta.total === expected.length &&
+              parsed.data.data.map((row) => row.id).join(',') ===
+                expected.join(',')
+            );
+          },
+        },
+        {
           name: `v2 speaker detail active (${role})`,
           method: 'GET',
           path: `/v2/speakers/${speaker.id}`,

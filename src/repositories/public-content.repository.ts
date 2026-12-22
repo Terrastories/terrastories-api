@@ -22,6 +22,7 @@ import {
   desc,
   eq,
   exists,
+  gt,
   gte,
   inArray,
   lte,
@@ -93,6 +94,8 @@ import {
 const IN_CHUNK_SIZE = 80;
 /** Smaller chunk for id reloads, leaving D1 room for visibility parameters. */
 const PAGE_CHUNK_SIZE = 50;
+/** Candidate rows per search query; D1 allows few queries per request. */
+const SCAN_BATCH_SIZE = 200;
 const ANON_PUBLIC: ReadRuleViewer = 'anonymous-public';
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -324,28 +327,62 @@ function unstoredDescription(table: {
   >`CASE WHEN ${table.descriptionPlain} IS NULL THEN ${table.description} END`;
 }
 
+// Search matches slim rows in application code and loads full rows for the
+// requested page only. No SQL prefilter: LIKE cannot reproduce the NFC and
+// Unicode case rules on every backend.
+
+interface StoryCandidate extends SearchableDescription {
+  id: number;
+  title: string;
+  topic: string | null;
+  interviewLocationId: number | null;
+}
+
+interface PlaceCandidate extends SearchableDescription {
+  id: number;
+  name: string;
+  region: string | null;
+  typeOfPlace: string | null;
+}
+
+interface SpeakerCandidate {
+  id: number;
+  name: string;
+  affiliation: string | null;
+}
+
 /**
- * Match slim candidates in application code, then load full rows for the
- * requested page only. Keeps the candidates' order. No SQL prefilter: LIKE
- * cannot reproduce the NFC and Unicode case rules on every backend.
+ * Scan candidates in id-keyset batches, holding one batch of text at a time
+ * and keeping only the matching ids.
  */
-async function pageByNeedle<C extends { id: number }, F extends { id: number }>(
-  candidates: C[],
-  matches: (row: C) => boolean,
-  page: { limit: number; offset: number },
-  loadRows: (ids: number[]) => Promise<F[]>
-): Promise<{ matched: C[]; rows: F[] }> {
-  const matched = candidates.filter(matches);
-  const ids = matched
-    .slice(page.offset, page.offset + page.limit)
-    .map((row) => row.id);
+async function scanMatchingIds<C extends { id: number }>(
+  loadBatch: (afterId: number, limit: number) => Promise<C[]>,
+  matches: (row: C) => boolean
+): Promise<number[]> {
+  const ids: number[] = [];
+  let afterId = 0;
+  for (;;) {
+    const batch = await loadBatch(afterId, SCAN_BATCH_SIZE);
+    for (const row of batch) {
+      if (matches(row)) ids.push(row.id);
+    }
+    if (batch.length < SCAN_BATCH_SIZE) return ids;
+    afterId = batch[batch.length - 1]!.id;
+  }
+}
+
+/** Load full rows for one page of ids, keeping the ids' order. */
+async function loadInOrder<F extends { id: number }>(
+  ids: number[],
+  loadRows: (chunk: number[]) => Promise<F[]>
+): Promise<F[]> {
   const byId = new Map<number, F>();
   for (const chunk of chunkValues(ids, PAGE_CHUNK_SIZE)) {
     for (const row of await loadRows(chunk)) {
       byId.set(row.id, row);
     }
   }
-  return { matched, rows: ids.flatMap((id) => byId.get(id) ?? []) };
+  return ids.flatMap((id) => byId.get(id) ?? []);
 }
 
 function boundingBoxClauses(
@@ -711,7 +748,7 @@ export class PublicContentRepository {
         isValidCoordinates(row.latitude, row.longitude)
       );
     } else {
-      const candidates = await this.database
+      const candidates: StoryCandidate[] = await this.database
         .select({
           id: this.tables.stories.id,
           title: this.tables.stories.title,
@@ -724,10 +761,14 @@ export class PublicContentRepository {
         .where(whereClause)
         .orderBy(...this.storyOrderClauses(query.sort));
 
-      const { matched, rows } = await pageByNeedle(
-        candidates,
-        (row) => storyMatchesNeedle(row, needleKey),
-        query,
+      const matched = candidates.filter((row) =>
+        storyMatchesNeedle(row, needleKey)
+      );
+      total = matched.length;
+      stories = await loadInOrder(
+        matched
+          .slice(query.offset, query.offset + query.limit)
+          .map((row) => row.id),
         (ids): Promise<PublicStoryRecord[]> =>
           this.database
             .select({
@@ -758,8 +799,6 @@ export class PublicContentRepository {
               )
             )
       );
-      total = matched.length;
-      stories = rows;
 
       if (total === 0) {
         points = [];
@@ -1149,22 +1188,26 @@ export class PublicContentRepository {
     } else {
       // Matched in application code (as story search) over readable rows only,
       // so totals never count a hidden place.
-      const candidates = await this.database
-        .select({
-          id: this.tables.places.id,
-          name: this.tables.places.name,
-          description: unstoredDescription(this.tables.places),
-          descriptionPlain: this.tables.places.descriptionPlain,
-          region: this.tables.places.region,
-          typeOfPlace: this.tables.places.typeOfPlace,
-        })
-        .from(this.tables.places)
-        .where(whereClause)
-        .orderBy(asc(this.tables.places.id));
-      const { matched, rows } = await pageByNeedle(
-        candidates,
-        (row) => placeMatchesNeedle(row, needleKey),
-        query,
+      const matchedIds = await scanMatchingIds(
+        (afterId, limit): Promise<PlaceCandidate[]> =>
+          this.database
+            .select({
+              id: this.tables.places.id,
+              name: this.tables.places.name,
+              description: unstoredDescription(this.tables.places),
+              descriptionPlain: this.tables.places.descriptionPlain,
+              region: this.tables.places.region,
+              typeOfPlace: this.tables.places.typeOfPlace,
+            })
+            .from(this.tables.places)
+            .where(and(whereClause, gt(this.tables.places.id, afterId)))
+            .orderBy(asc(this.tables.places.id))
+            .limit(limit),
+        (row) => placeMatchesNeedle(row, needleKey)
+      );
+      total = matchedIds.length;
+      places = await loadInOrder(
+        matchedIds.slice(query.offset, query.offset + query.limit),
         (ids): Promise<PublicPlaceRecord[]> =>
           selectRows(
             and(
@@ -1173,8 +1216,6 @@ export class PublicContentRepository {
             )!
           )
       );
-      total = matched.length;
-      places = rows;
     }
 
     const { photosByPlaceId, photoMimeByFileId, placenameAudioByPlaceId } =
@@ -1295,24 +1336,29 @@ export class PublicContentRepository {
         .offset(pagination.offset);
     } else {
       // Readable (active, role-visible) rows only, so totals never leak.
-      const candidates = await this.database
-        .select({
-          id: this.tables.speakers.id,
-          name: this.tables.speakers.name,
-          affiliation: this.tables.speakers.affiliation,
-        })
-        .from(this.tables.speakers)
-        .where(whereClause)
-        .orderBy(asc(this.tables.speakers.id));
-      const { matched, rows } = await pageByNeedle(
-        candidates,
-        (row) => speakerMatchesNeedle(row, needleKey),
-        pagination,
+      const matchedIds = await scanMatchingIds(
+        (afterId, limit): Promise<SpeakerCandidate[]> =>
+          this.database
+            .select({
+              id: this.tables.speakers.id,
+              name: this.tables.speakers.name,
+              affiliation: this.tables.speakers.affiliation,
+            })
+            .from(this.tables.speakers)
+            .where(and(whereClause, gt(this.tables.speakers.id, afterId)))
+            .orderBy(asc(this.tables.speakers.id))
+            .limit(limit),
+        (row) => speakerMatchesNeedle(row, needleKey)
+      );
+      total = matchedIds.length;
+      speakers = await loadInOrder(
+        matchedIds.slice(
+          pagination.offset,
+          pagination.offset + pagination.limit
+        ),
         (ids): Promise<PublicSpeakerRecord[]> =>
           selectRows(and(whereClause, inArray(this.tables.speakers.id, ids))!)
       );
-      total = matched.length;
-      speakers = rows;
     }
 
     const birthplacesById = await this.loadReadableBirthplacesMap(

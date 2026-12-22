@@ -15,6 +15,14 @@
 # place only after the staged files verify against the manifest. The loose
 # .sql.custom and .sql.gz dumps in BACKUP_DIR are kept for compatibility.
 #
+# Every run also writes backup-status.json next to the backups (atomic
+# temp + rename, on success and on failure): finished_at, exit code,
+# backend and the manifest/archive sha256 only. It never carries row
+# contents, a connection string, a URL or a secret; scripts/ops/
+# check-backup-freshness.ts reads it to alert on a stale or failed backup.
+# The previous status is removed when a run starts; if the new one cannot be
+# published, the run warns and exits non-zero.
+#
 # Database target: POSTGRES_HOST/DB/USER (+ PGPASSWORD) by default. When
 # BACKUP_DATABASE_URL is set (the production Compose backup service sets
 # it from the same DATABASE_URL_PROD selection the API uses, defaulting
@@ -75,6 +83,8 @@ umask 077
 
 # Configuration (overridable for the restore drills)
 BACKUP_DIR="${BACKUP_DIR:-/backups}"
+# Run status written next to the backups on every run (see write_backup_status).
+BACKUP_STATUS_FILE="${BACKUP_STATUS_FILE:-$BACKUP_DIR/backup-status.json}"
 DB_HOST="${POSTGRES_HOST:-db}"
 DB_PORT="${POSTGRES_PORT:-5432}"
 DB_NAME="${POSTGRES_DB:-terrastories}"
@@ -131,6 +141,7 @@ cleanup_on_error() {
     [ -f "${BACKUP_PATH}.custom" ] && rm -f "${BACKUP_PATH}.custom"
     [ -f "${BACKUP_PATH}" ] && rm -f "${BACKUP_PATH}"
     [ -f "${BACKUP_PATH}.gz" ] && rm -f "${BACKUP_PATH}.gz"
+    return 0
 }
 
 # Trap to handle errors and provide cleanup
@@ -162,6 +173,52 @@ is_excluded_file() {
 # Escape a string for interpolation into backup_info.json.
 json_escape() {
     printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g'
+}
+
+# A JSON string for a value that may be absent (null).
+json_optional_string() {
+    if [ -n "$1" ]; then
+        printf '"%s"' "$(json_escape "$1")"
+    else
+        printf 'null'
+    fi
+}
+
+# Remove the previous run's status, so it can never stand as the verdict for
+# this run: not if this run is killed, and not if publishing its own result
+# fails (full or read-only volume). Unlinking needs no free space.
+invalidate_backup_status() {
+    if ! rm -f "$BACKUP_STATUS_FILE" 2>/dev/null; then
+        echo "WARNING: could not remove the previous backup status at $BACKUP_STATUS_FILE; do not trust it" >&2
+        return 1
+    fi
+}
+
+# Write this run's status next to the backups: finished_at, exit code,
+# backend and the manifest/archive hashes only. Never row contents, a
+# connection string, a URL or a secret. The file is written under a
+# temporary name in the same directory and renamed, so a reader never sees
+# a half-written file; the EXIT trap calls this on success and on failure.
+# Returns non-zero, after removing any older status, if it cannot publish.
+write_backup_status() {
+    local exit_code="$1"
+    local tmp="$BACKUP_STATUS_FILE.tmp.$$"
+    # A directory at the status path would make mv "succeed" by moving the
+    # file inside it. One printf, so any failed write fails the publication.
+    if [ ! -d "$BACKUP_STATUS_FILE" ] &&
+        mkdir -p "$(dirname "$BACKUP_STATUS_FILE")" 2>/dev/null &&
+        printf '{\n  "schema_version": 1,\n  "backend": "postgresql",\n  "finished_at": "%s",\n  "exit_code": %s,\n  "manifest_sha256": %s,\n  "archive_sha256": %s\n}\n' \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            "$exit_code" \
+            "$(json_optional_string "${STATUS_MANIFEST_SHA:-}")" \
+            "$(json_optional_string "${STATUS_ARCHIVE_SHA:-}")" > "$tmp" &&
+        mv -f "$tmp" "$BACKUP_STATUS_FILE"; then
+        return 0
+    fi
+    echo "WARNING: could not publish backup status to $BACKUP_STATUS_FILE" >&2
+    rm -f "$tmp" 2>/dev/null || true
+    invalidate_backup_status || true
+    return 1
 }
 
 # Verify every manifest entry in a backup directory (extracted or staged)
@@ -914,6 +971,37 @@ if [ -n "${1:-}" ]; then
     exit 1
 fi
 
+# Status file (#143): from here on every run records its outcome, including a
+# failure, so an operator (or scripts/ops/check-backup-freshness.ts) can tell
+# when the last backup ran and whether it succeeded. The restore modes above
+# exit before this and write no backup status.
+STATUS_MANIFEST_SHA=""
+STATUS_ARCHIVE_SHA=""
+# A run killed by a signal must be recorded as a failure. Without these
+# traps bash leaves the last command's status (usually 0) in $? when it dies,
+# so the EXIT trap would publish a fresh, "successful" status for an
+# interrupted backup and overwrite an earlier real failure. Clean up the
+# partial artifacts first, then exit 128+signal so the EXIT trap records the
+# interruption. Disarmed with the ERR trap once the backup is complete.
+on_signal() {
+    cleanup_on_error
+    exit "$1"
+}
+trap 'on_signal 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 129' HUP
+# A run whose status cannot be published is not a successful run: exit 1,
+# while a failed run keeps its own exit code.
+on_exit() {
+    local status_code="$1"
+    if ! write_backup_status "$status_code" && [ "$status_code" -eq 0 ]; then
+        status_code=1
+    fi
+    exit "$status_code"
+}
+trap 'on_exit $?' EXIT
+invalidate_backup_status || true
+
 # A missing uploads tree would silently reproduce the old DB-only backup,
 # so fail closed before dumping anything.
 if [ ! -d "$UPLOADS_DIR" ]; then
@@ -1054,16 +1142,23 @@ rm -f "$KEYS_FILE"
 # Manifest: one sha256/size/path line per archived payload file (the
 # database dump first, then uploads in path order).
 {
-    printf '%s\t%s\t%s\n' "$(sha256_of "$WORK_PATH/database.dump")" "$(size_of "$WORK_PATH/database.dump")" "database.dump"
+    # Assign first: a failed substitution inside printf arguments is ignored.
+    hash=$(sha256_of "$WORK_PATH/database.dump")
+    size=$(size_of "$WORK_PATH/database.dump")
+    printf '%s\t%s\t%s\n' "$hash" "$size" "database.dump"
     find "$WORK_PATH/uploads" -type f | LC_ALL=C sort > "$LIST_FILE"
     while IFS= read -r f; do
         rel="${f#"$WORK_PATH"/}"
-        printf '%s\t%s\t%s\n' "$(sha256_of "$f")" "$(size_of "$f")" "$rel"
+        hash=$(sha256_of "$f")
+        size=$(size_of "$f")
+        printf '%s\t%s\t%s\n' "$hash" "$size" "$rel"
     done < "$LIST_FILE"
 } > "$WORK_PATH/manifest.tsv"
 rm -f "$LIST_FILE"
 
 # Metadata (not manifest-covered: it describes the manifest itself).
+# Hashed before the here-document, where a failed substitution is ignored.
+STATUS_MANIFEST_SHA=$(sha256_of "$WORK_PATH/manifest.tsv")
 cat > "$WORK_PATH/backup_info.json" << EOF
 {
   "backup_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
@@ -1071,7 +1166,7 @@ cat > "$WORK_PATH/backup_info.json" << EOF
   "database": "$(json_escape "$DB_NAME_DISPLAY")",
   "dump_file": "database.dump",
   "manifest_file": "manifest.tsv",
-  "manifest_sha256": "$(sha256_of "$WORK_PATH/manifest.tsv")",
+  "manifest_sha256": "$STATUS_MANIFEST_SHA",
   "uploads_files": $UPLOAD_COUNT,
   "hostname": "$(json_escape "$(hostname)")"
 }
@@ -1087,6 +1182,7 @@ echo "Compressing backup archive..."
 tar -czf "$PARTIAL_ARCHIVE" -C "$BACKUP_DIR" "$BACKUP_NAME"
 chmod 600 "$PARTIAL_ARCHIVE"
 mv "$PARTIAL_ARCHIVE" "${FINAL_DIR}.tar.gz"
+STATUS_ARCHIVE_SHA=$(sha256_of "${FINAL_DIR}.tar.gz")
 PARTIAL_ARCHIVE=""
 rm -rf "$FINAL_DIR"
 FINAL_DIR=""
@@ -1096,8 +1192,10 @@ CUSTOM_SIZE=$(du -h "${BACKUP_PATH}.custom" | cut -f1)
 SQL_SIZE=$(du -h "${BACKUP_PATH}.gz" | cut -f1)
 ARCHIVE_SIZE=$(du -h "${BACKUP_PATH%.sql}.tar.gz" | cut -f1)
 
-# Clear error trap since we've successfully completed all critical operations
+# Clear error/signal traps since we've successfully completed all critical
+# operations (a late signal must not clean up the published backup).
 trap - ERR
+trap - TERM INT HUP
 
 echo "Backup completed successfully!"
 echo "Custom format: ${BACKUP_FILE}.custom (${CUSTOM_SIZE})"

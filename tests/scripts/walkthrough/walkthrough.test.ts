@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -16,6 +16,8 @@ import {
 } from '../../../scripts/walkthrough/run.js';
 import { Walk } from '../../../scripts/walkthrough/walk.js';
 import { expectAllMediaPlayed } from './playback.js';
+import { randomPassword } from '../../../scripts/walkthrough/kdf.js';
+import { scanAndBlank } from '../../../scripts/walkthrough/scan-secrets.mjs';
 
 const everythingSteps = (records: Array<{ actor: string }>) =>
   records.map((r) => r.actor).join('\n');
@@ -477,6 +479,17 @@ describe('walkthrough safety and options', () => {
     expect(await readAll(dir)).toContain('seen before it was known');
     walk.secret('late-secret-value');
     expect(await readAll(dir)).not.toContain('late-secret-value');
+  });
+
+  it('blanks a transcript holding a credential, and only that one', async () => {
+    const dir = await outDir();
+    const names = 'wt-mxy8lkw0go1-play wt-mxy8lkw0go1 Temporary story';
+    await writeFile(join(dir, 'clean.md'), `${names} ts_session=***\n`);
+    await writeFile(join(dir, 'leak.md'), `password ${randomPassword()}\n`);
+    expect(scanAndBlank(dir)).toEqual(['leak.md']);
+    expect(await readFile(join(dir, 'leak.md'), 'utf8')).toContain('withheld');
+    expect(await readFile(join(dir, 'clean.md'), 'utf8')).toContain(names);
+    expect(scanAndBlank(join(dir, 'absent'))).toEqual([]);
   });
 
   it('never sends a Secure cookie over plain HTTP except to localhost', () => {

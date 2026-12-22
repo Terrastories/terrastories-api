@@ -73,7 +73,7 @@ describe(
           ).toBe(true);
         } finally {
           try {
-            await expectNoSecrets(dir, [
+            expectNoSecrets(dir, [
               app.admin.identifier,
               app.admin.password,
               app.superAdmin.password,

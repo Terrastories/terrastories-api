@@ -91,7 +91,7 @@ describe(
           }
         } finally {
           try {
-            await expectNoSecrets(dir, [
+            expectNoSecrets(dir, [
               app.admin.identifier,
               app.admin.password,
               app.superAdmin.password,

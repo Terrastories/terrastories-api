@@ -361,10 +361,16 @@ jobs:
           # their assertions fail (see scripts/qa/README.md).
           QA_REPORT_PATH: ${{ github.workspace }}/qa-report.json
           WALKTHROUGH_OUT_DIR: ${{ github.workspace }}/walkthrough-out-postgres
+      - name: Scan walkthrough transcripts for secrets
+        # Independent of the test, which may have died before its own checks:
+        # a file with a hit is blanked and the folder is not uploaded.
+        id: scan-transcripts
+        if: always()
+        run: node scripts/walkthrough/scan-secrets.mjs walkthrough-out-postgres
       - name: Upload walkthrough transcripts (PostgreSQL)
         # Synthetic stand-in data only; the recorder redacts credentials. A run
         # that dies before writing has no folder, so this only warns.
-        if: always()
+        if: ${{ always() && steps.scan-transcripts.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: walkthrough-transcripts-postgres

@@ -335,7 +335,7 @@ describe('PostgreSQL persona QA CI release gate', () => {
       'QA_PERSONAS_POSTGRES=1 vitest run tests/scripts/qa-postgres/postgres-fastify.test.ts tests/scripts/qa-postgres/postgres-hono.test.ts tests/scripts/qa-postgres/postgres-revocation.test.ts tests/scripts/qa-postgres/postgres-outage.test.ts tests/scripts/qa-postgres/media-upload-race.test.ts tests/scripts/qa-postgres/postgres-import-hold.test.ts tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts tests/scripts/qa-postgres/postgres-failure-injection.test.ts tests/scripts/qa-postgres/walkthrough-postgres.test.ts --maxWorkers=1 --no-file-parallelism'
     );
 
-    expect(job.steps).toHaveLength(6);
+    expect(job.steps).toHaveLength(7);
 
     const install = stepNamed(job.steps, 'Install dependencies');
     expect(stepValue(install, 'run')).toBe('npm ci --legacy-peer-deps');
@@ -357,7 +357,22 @@ describe('PostgreSQL persona QA CI release gate', () => {
       job.steps,
       'Upload walkthrough transcripts (PostgreSQL)'
     );
-    expect(stepValue(transcripts, 'if')).toBe('always()');
+    // Nothing is uploaded unless the scan step passed first.
+    const scan = stepNamed(
+      job.steps,
+      'Scan walkthrough transcripts for secrets'
+    );
+    expect(stepValue(scan, 'id')).toBe('scan-transcripts');
+    expect(stepValue(scan, 'if')).toBe('always()');
+    expect(stepValue(scan, 'run')).toBe(
+      'node scripts/walkthrough/scan-secrets.mjs walkthrough-out-postgres'
+    );
+    expect(job.steps.indexOf(scan)).toBeLessThan(
+      job.steps.indexOf(transcripts)
+    );
+    expect(stepValue(transcripts, 'if')).toBe(
+      "${{ always() && steps.scan-transcripts.outcome == 'success' }}"
+    );
     expect(valueOf(stepParent(transcripts, 'with'), 'path')).toBe(
       'walkthrough-out-postgres/'
     );

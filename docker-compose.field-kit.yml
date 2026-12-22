@@ -13,14 +13,15 @@ services:
       target: production
     # Named so the backup service below runs the same image (node + sqlite).
     image: terrastories-api:field-kit
+    # SQLite by default: drop the base dependency on the PostgreSQL `db` service.
+    depends_on: !reset []
     environment:
       - NODE_ENV=field-kit
-      # V2 (Hono) runtime gate. field-kit mode requires https unless the
-      # trusted-LAN plain-HTTP exception is opted into (SPEC-V2 Section 7).
-      # The bundled nginx serves plain HTTP on :80, so the exception defaults
-      # on and HONO_PUBLIC_ORIGIN must be the http:// address clients use (for
-      # example http://192.168.4.1). For TLS, terminate it in front of nginx,
-      # set an https:// origin and HONO_ALLOW_PLAIN_HTTP=false.
+      # V2 (Hono) runtime gate. The bundled nginx serves HTTPS with a
+      # certificate from the device-local CA (SPEC-V2 Section 7), so
+      # HONO_PUBLIC_ORIGIN is the https:// address clients use (for example
+      # https://192.168.4.1). Plain HTTP on a trusted LAN is opt-in only: set
+      # HONO_ALLOW_PLAIN_HTTP=true and an http:// origin.
       - HONO_HOST=0.0.0.0
       - HONO_PORT=3001
       - HONO_STORAGE_ROOT=/app/uploads
@@ -29,7 +30,7 @@ services:
       - ERASURE_RECORDS_ROOT=/app/erasure-records
       - HONO_PUBLIC_ORIGIN=${HONO_PUBLIC_ORIGIN:?HONO_PUBLIC_ORIGIN is required}
       - HONO_CORS_ORIGINS=${HONO_CORS_ORIGINS:-}
-      - HONO_ALLOW_PLAIN_HTTP=${HONO_ALLOW_PLAIN_HTTP:-true}
+      - HONO_ALLOW_PLAIN_HTTP=${HONO_ALLOW_PLAIN_HTTP:-false}
       - AUTH_SERVER_SECRET=${AUTH_SERVER_SECRET:?AUTH_SERVER_SECRET is required}
       - BOOTSTRAP_SECRET=${BOOTSTRAP_SECRET:?BOOTSTRAP_SECRET is required}
       # nginx overwrites X-Forwarded-For/X-Real-IP; trust it for per-IP throttles.
@@ -94,45 +95,22 @@ services:
       start_period: 60s
 
   # =============================================================================
-  # DATABASE SERVICE - Field Kit Configuration
-  # PostgreSQL service disabled - using SQLite for field deployments
-  # Uncomment below if PostgreSQL is needed instead of SQLite
+  # DATABASE SERVICE - not started on a field kit (the API uses SQLite).
+  # The base service stays available behind the `postgres` profile.
   # =============================================================================
-  # db:
-  #   # Remove public port exposure for security
-  #   ports: []
-  #   environment:
-  #     # Use simpler password for field deployment
-  #     - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-fieldkit123}
-  #   # Minimal resource allocation
-  #   deploy:
-  #     resources:
-  #       limits:
-  #         cpus: '0.3'
-  #         memory: 128M
-  #       reservations:
-  #         cpus: '0.1'
-  #         memory: 64M
-  #   restart: unless-stopped
-  #   # Optimized for low-resource deployment
-  #   command: >
-  #     postgres
-  #     -c max_connections=20
-  #     -c shared_buffers=32MB
-  #     -c effective_cache_size=64MB
-  #     -c maintenance_work_mem=16MB
-  #     -c checkpoint_completion_target=0.9
-  #     -c wal_buffers=4MB
-  #     -c default_statistics_target=50
+  db:
+    profiles: ['postgres']
+    ports: !reset []
+    restart: unless-stopped
 
   # =============================================================================
   # TILE SERVER SERVICE - Field Kit Configuration
   # Critical for offline map functionality
   # =============================================================================
   tileserver:
-    # Keep port accessible for direct map access
-    ports:
-      - '8080:8080'
+    # Host-local only: LAN clients reach tiles through nginx /tiles/ over TLS.
+    ports: !override
+      - '127.0.0.1:8080:8080'
     # Minimal resources but still functional
     deploy:
       resources:
@@ -152,16 +130,38 @@ services:
       - CHOKIDAR_USEPOLLING=false
 
   # =============================================================================
+  # TLS SERVICE - device-local CA (SPEC-V2 Section 7)
+  # One-shot: creates the CA on first start, keeps it, and (re)issues the server
+  # certificate when the configured hosts change or it is close to expiry.
+  # =============================================================================
+  tls-init:
+    build: ./config/field-kit-tls
+    image: terrastories-field-kit-tls:local
+    network_mode: none
+    environment:
+      - HONO_PUBLIC_ORIGIN=${HONO_PUBLIC_ORIGIN:?HONO_PUBLIC_ORIGIN is required}
+      - HONO_ALLOW_PLAIN_HTTP=${HONO_ALLOW_PLAIN_HTTP:-false}
+      # Extra host names / IPs for the certificate, comma separated.
+      - FIELD_KIT_TLS_HOSTS=${FIELD_KIT_TLS_HOSTS:-}
+    volumes:
+      # The CA private key: mounted here only, never backed up.
+      - field_kit_ca:/ca
+      - field_kit_tls:/tls
+    restart: 'no'
+
+  # =============================================================================
   # NGINX SERVICE - Simplified for Field Kit
-  # Lightweight configuration without SSL complexity
+  # HTTPS on :443; :80 redirects unless plain HTTP is opted in.
   # =============================================================================
   nginx:
     image: nginx:1.21-alpine
     ports:
       - '80:80'
+      - '443:443'
     volumes:
       # Simplified Nginx configuration
       - ./config/nginx/nginx.field-kit.conf:/etc/nginx/nginx.conf:ro
+      - field_kit_tls:/etc/nginx/tls:ro
       # No uploads/erasure volume here: V2 media is protected and is served only
       # by the API (authenticated /v2/ routes), never directly by nginx.
     environment:
@@ -169,9 +169,16 @@ services:
       - API_PORT=3001
       - TILE_SERVER_HOST=tileserver
       - TILE_SERVER_PORT=8080
+      # Unused by nginx: a change here recreates it, so it loads what tls-init
+      # wrote for the new settings.
+      - FIELD_KIT_TLS_SETTINGS=${HONO_PUBLIC_ORIGIN:-}|${HONO_ALLOW_PLAIN_HTTP:-false}|${FIELD_KIT_TLS_HOSTS:-}
     depends_on:
-      - api
-      - tileserver
+      tls-init:
+        condition: service_completed_successfully
+      api:
+        condition: service_started
+      tileserver:
+        condition: service_started
     networks:
       - terrastories-network
     restart: unless-stopped
@@ -186,14 +193,14 @@ services:
           memory: 32M
     # Simple health check
     healthcheck:
-      test:
-        [
+      test: [
           'CMD',
           'wget',
-          '--no-verbose',
-          '--tries=1',
+          '-q',
           '--spider',
-          'http://localhost/health',
+          # Loopback liveness only; the device-local CA is not in the image.
+          '--no-check-certificate',
+          'https://127.0.0.1/health',
         ]
       interval: 60s
       timeout: 30s
@@ -255,6 +262,13 @@ volumes:
 
   # Erasure records (SPEC-V2 Section 7): never included in any backup.
   erasure_records:
+    driver: local
+
+  # Device-local CA key and server certificate (SPEC-V2 Section 7): never
+  # included in any backup or export.
+  field_kit_ca:
+    driver: local
+  field_kit_tls:
     driver: local
 
   # Local backups with limited retention

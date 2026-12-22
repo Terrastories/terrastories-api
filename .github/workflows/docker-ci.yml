@@ -162,7 +162,7 @@ jobs:
               assert.equal(env.OFFLINE_MODE, "true");
               assert.equal(env.DATABASE_URL, "./data/field-kit.db", "upgrade keeps the existing database path");
               assert.equal(env.ERASURE_RECORDS_ROOT, "/app/erasure-records");
-              assert.equal(env.HONO_ALLOW_PLAIN_HTTP, "${HONO_ALLOW_PLAIN_HTTP:-true}", "plain-HTTP LAN exception matches the HTTP nginx entry");
+              assert.equal(env.HONO_ALLOW_PLAIN_HTTP, "${HONO_ALLOW_PLAIN_HTTP:-false}", "HTTPS by default; plain HTTP is opt-in");
               assert.equal(env.HONO_PORT, "3001", "field-kit must run the V2 Hono server");
               assert.equal(env.HONO_STORAGE_ROOT, "/app/uploads");
               assert.ok(env.AUTH_SERVER_SECRET && env.BOOTSTRAP_SECRET, "V2 secrets are required");

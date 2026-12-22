@@ -135,6 +135,15 @@ function createListableMemoryStorage(): {
           : entry.bytes,
       };
     },
+    async objectVersion(storageKey) {
+      const entry = store.get(storageKey);
+      return entry
+        ? {
+            size: entry.bytes.byteLength,
+            etag: createHash('md5').update(entry.bytes).digest('hex'),
+          }
+        : null;
+    },
     async put(storageKey, body, opts) {
       // The direct-upload journal is written as plain bytes (Node api mode).
       const merged =
@@ -775,6 +784,41 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
     expect(unchecked.status).toBe(404);
     expect(await unchecked.json()).toEqual(NOT_FOUND);
     expect(await snapshotState()).toEqual(before);
+  });
+
+  it('binds an upload without a checksum to its object and checks it again at commit', async () => {
+    const previewUnchecksummed = async (name: string) => {
+      const id = await stageMedia(cookies.editor, `${name}.png`);
+      await db
+        .update(tables.files)
+        .set({ checksum: null })
+        .where(eq(tables.files.id, id));
+      const res = await postPreview(app, {
+        cookie: cookies.editor,
+        csvText: `name,photo\n${name},${id}\n`,
+        fields: { kind: 'places', ...declared([id]) },
+      });
+      expect(res.status).toBe(201);
+      const manifest = ImportManifestDetailResponseSchema.parse(
+        await res.json()
+      ).data;
+      const key = (await fileRow(id))!.storageKey!;
+      return { id, key, manifestId: manifest.id };
+    };
+
+    const replaced = await previewUnchecksummed('node-replaced');
+    const changed = Uint8Array.from(PNG_BYTES);
+    changed[changed.length - 1] = changed[changed.length - 1]! ^ 0xff;
+    memStore.set(replaced.key, { bytes: changed, uploaded: APP_NOW });
+    expect(
+      (await commitManifest(cookies.editor, replaced.manifestId)).status
+    ).toBe(409);
+
+    const kept = await previewUnchecksummed('node-kept');
+    expect((await commitManifest(cookies.editor, kept.manifestId)).status).toBe(
+      200
+    );
+    expect((await fileRow(kept.id))?.isActive).toBe(true);
   });
 
   it('lets an admin hold another editor’s staging upload', async () => {

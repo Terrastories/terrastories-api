@@ -55,6 +55,7 @@ export function tenantDenialsJourney(
   const communities = { owner: 0, foreign: 0 };
   let uploaderId = 0;
   let storedSession = '';
+  let memberSession = '';
   const ids = {
     place: 0,
     speaker: 0,
@@ -216,13 +217,31 @@ export function tenantDenialsJourney(
       'tenant owner',
       '203.0.113.251'
     ),
+    // A device session, so it has a handle an administrator could revoke.
     ...loginSteps(
       context,
       journeyEmail(OWNER, 'member'),
       'member',
       'tenant member',
       '203.0.113.252'
+    ).map((step) =>
+      step.path === '/v2/auth/login'
+        ? { ...step, body: { ...(step.body as object), deviceSession: true } }
+        : step
     ),
+    {
+      name: 'owner lists the member device sessions',
+      method: 'GET',
+      path: '/v2/users/:id/sessions',
+      expected: 200,
+      ...as('owner'),
+      prepare: () => `/v2/users/${ids.member}/sessions`,
+      check: (body) => {
+        const sessions = data<{ handle: string }[]>(body);
+        memberSession = sessions[0]?.handle ?? '';
+        return sessions.length === 1 && memberSession !== '';
+      },
+    },
     ...loginSteps(
       context,
       journeyEmail(OWNER, 'editor'),
@@ -385,6 +404,12 @@ export function tenantDenialsJourney(
       'GET',
       '/v2/users/:id/sessions',
       () => `/v2/users/${ids.member}/sessions`
+    ),
+    denied(
+      'foreign admin',
+      'DELETE',
+      '/v2/users/:id/sessions/:handle',
+      () => `/v2/users/${ids.member}/sessions/${memberSession}`
     ),
     denied(
       'foreign admin',

@@ -8,8 +8,8 @@ import {
 import {
   containsInsensitive,
   dialectOf,
+  orderText,
   tablesFor,
-  textOrder,
   type Dialect,
   type DialectTables,
 } from '../db/dialect.js';
@@ -172,12 +172,12 @@ export class ThemesRepository {
 
   /** Name order that is identical on both backends, with an id tiebreak. */
   private nameOrder(direction: 'asc' | 'desc' = 'asc'): SQL[] {
-    return [
-      textOrder(this.dialect, this.themesTable.name, direction),
-      direction === 'desc'
-        ? desc(this.themesTable.id)
-        : sql`${this.themesTable.id} ASC`,
-    ];
+    return orderText(
+      this.dialect,
+      this.themesTable.name,
+      this.themesTable.id,
+      direction
+    );
   }
 
   /** Requested sort column, then id, so pages are deterministic. */

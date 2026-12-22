@@ -21,8 +21,8 @@ import {
   dialectOf,
   haversineRadiusThreshold,
   haversineTerm,
+  orderText,
   tablesFor,
-  textOrder,
   type Dialect,
   type DialectTables,
 } from '../db/dialect.js';
@@ -136,10 +136,7 @@ export class PlaceRepository {
   private sortOrder(sortBy: string, sortOrder: 'asc' | 'desc'): SQL[] {
     const places = this.tables.places;
     if (sortBy === 'name') {
-      return [
-        textOrder(this.dialect, places.name, sortOrder),
-        sortOrder === 'desc' ? desc(places.id) : asc(places.id),
-      ];
+      return orderText(this.dialect, places.name, places.id, sortOrder);
     }
     const column =
       sortBy === 'created_at' ? places.createdAt : places.updatedAt;

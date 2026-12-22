@@ -1584,9 +1584,9 @@ export class PublicContentRepository {
     return result;
   }
 
-  private async loadReadableBirthplacesMap(
+  async loadReadableBirthplacesMap(
     communityId: number,
-    speakers: PublicSpeakerRecord[],
+    speakers: Pick<PublicSpeakerRecord, 'birthplaceId'>[],
     viewer: ReadRuleViewer = ANON_PUBLIC
   ): Promise<Map<number, PublicPlaceRecord>> {
     const birthplaceIds = Array.from(
@@ -1671,7 +1671,7 @@ export class PublicContentRepository {
     return result;
   }
 
-  private async loadStoryAttachmentsMap(
+  async loadStoryAttachmentsMap(
     communityId: number,
     storyIds: number[],
     viewer: ReadRuleViewer = ANON_PUBLIC
@@ -1772,7 +1772,7 @@ export class PublicContentRepository {
     return result;
   }
 
-  private async loadPlaceMediaMaps(
+  async loadPlaceMediaMaps(
     communityId: number,
     placeIds: number[],
     viewer: ReadRuleViewer = ANON_PUBLIC
@@ -1838,7 +1838,7 @@ export class PublicContentRepository {
     return { photosByPlaceId, photoMimeByFileId, placenameAudioByPlaceId };
   }
 
-  private async loadSpeakerPhotosMap(
+  async loadSpeakerPhotosMap(
     communityId: number,
     speakerIds: number[],
     viewer: ReadRuleViewer = ANON_PUBLIC

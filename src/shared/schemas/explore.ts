@@ -16,6 +16,7 @@ const ExploreBaseMapConfigSchema = z.object({
   mapbox3dEnabled: z.boolean(),
   protomapsApiKey: z.string().nullable(),
   protomapsBasemapStyle: z.string().nullable(),
+  pmBasemapStyle: z.string().optional(),
   mapProjection: z.string().nullable(),
   center: z.tuple([z.number().nullable(), z.number().nullable()]),
   zoom: z.number().nullable(),
@@ -48,11 +49,11 @@ const ExplorePointFeatureSchema = z.object({
   properties: z.object({
     name: z.string(),
     description: z.string().nullable(),
-    placenameAudio: z.null(),
-    photo: z.null(),
-    thumbnail: z.null(),
+    placenameAudio: z.string().nullable(),
+    photo: z.string().nullable(),
+    thumbnail: z.string().nullable(),
     region: z.string().nullable(),
-    typeOfPlace: z.null(),
+    typeOfPlace: z.string().nullable(),
   }),
 });
 
@@ -66,6 +67,7 @@ export const ExploreCommunitiesListResponseSchema = z.object({
       createdAt: z.string().datetime(),
       updatedAt: z.string().datetime(),
       displayImage: z.string().optional(),
+      staticMapUrl: z.string().optional(),
       mapConfig: ExploreBaseMapConfigSchema,
     })
   ),
@@ -83,8 +85,7 @@ export const ExploreCommunityDetailResponseSchema = z.object({
     details: z.object({
       name: z.string(),
       description: z.string().nullable(),
-      // Always the empty list: sponsor logos are not served (adapter docs).
-      sponsorLogos: z.array(z.unknown()).length(0),
+      sponsorLogos: z.array(z.object({ url: z.string(), blobId: z.string() })),
       displayImage: z.string().optional(),
     }),
     storiesCount: z.number().int().min(0),
@@ -105,7 +106,15 @@ export const ExploreCommunityDetailResponseSchema = z.object({
       z.object({
         label: z.string(),
         value: z.union([z.string(), databaseId]),
-        category: z.enum(['places', 'region', 'language', 'speakers']),
+        category: z.enum([
+          'places',
+          'region',
+          'type_of_place',
+          'speakers',
+          'topic',
+          'language',
+          'speaker_community',
+        ]),
       })
     ),
     mapConfig: ExploreDetailMapConfigSchema,
@@ -123,9 +132,11 @@ export const ExploreStoriesListResponseSchema = z.object({
       z.object({
         id: databaseId,
         title: z.string(),
-        topic: z.null(),
+        topic: z.string().nullable(),
         desc: z.string().nullable(),
         language: z.string(),
+        mediaContentTypes: z.array(z.string()),
+        mediaPreviewUrl: z.string().nullable(),
         createdAt: z.string().datetime(),
         updatedAt: z.string().datetime(),
       })
@@ -161,17 +172,25 @@ export const ExploreStoryDetailResponseSchema = z.object({
     id: databaseId,
     title: z.string(),
     desc: z.string().nullable(),
-    topic: z.null(),
+    topic: z.string().nullable(),
     language: z.string(),
-    media: z.array(z.unknown()).length(0),
+    media: z.array(
+      z.object({
+        contentType: z.string(),
+        blob: z.string(),
+        url: z.string(),
+      })
+    ),
     interviewer: z.object({ name: z.string() }).optional(),
     interviewLocation: z.object({ name: z.string() }).optional(),
     speakers: z.array(
       z.object({
         id: databaseId,
         name: z.string(),
-        speakerCommunity: z.null(),
-        birthdate: z.null(),
+        speakerCommunity: z.string().nullable(),
+        birthdate: z.string().nullable(),
+        photoUrl: z.string().optional(),
+        birthplace: z.object({ name: z.string() }).optional(),
       })
     ),
     places: z.array(
@@ -180,9 +199,9 @@ export const ExploreStoryDetailResponseSchema = z.object({
         name: z.string(),
         description: z.string().nullable(),
         region: z.string().nullable(),
-        placenameAudio: z.null(),
-        photoUrl: z.null(),
-        typeOfPlace: z.null(),
+        placenameAudio: z.string().nullable(),
+        photoUrl: z.string().nullable(),
+        typeOfPlace: z.string().nullable(),
         center: z.object({
           type: z.literal('Feature'),
           id: databaseId,
@@ -208,8 +227,8 @@ export const ExplorePlaceDetailResponseSchema = z.object({
     name: z.string(),
     description: z.string().nullable(),
     region: z.string().nullable(),
-    placenameAudio: z.null(),
-    typeOfPlace: z.null(),
+    placenameAudio: z.string().nullable(),
+    typeOfPlace: z.string().nullable(),
     points: z.array(ExplorePointFeatureSchema),
   }),
 });

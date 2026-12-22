@@ -106,9 +106,17 @@ export interface ExploreSpeakerRow {
   name: string;
 }
 
+/** A story's speaker with the biography fields the story detail serves. */
+export interface ExploreStorySpeakerRow extends ExploreSpeakerRow {
+  birthDate: string | null;
+  birthplaceId: number | null;
+  affiliation: string | null;
+}
+
 export interface ExploreStoryListRow {
   id: number;
   title: string;
+  topic: string | null;
   description: string | null;
   language: string;
   createdAt: Date;
@@ -118,6 +126,7 @@ export interface ExploreStoryListRow {
 export interface ExploreStoryDetailRow {
   id: number;
   title: string;
+  topic: string | null;
   description: string | null;
   language: string;
   interviewerId: number | null;
@@ -130,6 +139,9 @@ export interface ExploreStoryQuery {
   regions?: string[];
   languages?: string[];
   speakerIds?: number[];
+  topics?: string[];
+  typesOfPlace?: string[];
+  speakerCommunities?: string[];
   sortBy: 'created_at' | 'title';
   sortDir: 'asc' | 'desc';
   limit: number;
@@ -158,6 +170,11 @@ export class ExploreAdapterRepository {
     this.communityMedia = (
       this.dialect === 'postgresql' ? communityMediaPg : communityMediaSqlite
     ) as typeof communityMediaSqlite;
+  }
+
+  /** The underlying database handle, for the shared public read repositories. */
+  get connection(): Database | DrizzleD1Database {
+    return this.database as Database | DrizzleD1Database;
   }
 
   /**
@@ -382,6 +399,12 @@ export class ExploreAdapterRepository {
       conditions.push(inArray(speakers.id, query.speakerIds));
     if (query?.languages?.length)
       conditions.push(inArray(stories.language, query.languages));
+    if (query?.topics?.length)
+      conditions.push(inArray(stories.topic, query.topics));
+    if (query?.typesOfPlace?.length)
+      conditions.push(inArray(places.typeOfPlace, query.typesOfPlace));
+    if (query?.speakerCommunities?.length)
+      conditions.push(inArray(speakers.affiliation, query.speakerCommunities));
     return and(...conditions);
   }
 
@@ -425,6 +448,7 @@ export class ExploreAdapterRepository {
       .selectDistinct({
         id: stories.id,
         title: stories.title,
+        topic: stories.topic,
         description: stories.description,
         language: stories.language,
         createdAt: stories.createdAt,
@@ -447,6 +471,7 @@ export class ExploreAdapterRepository {
       (row: ExploreStoryListRow & { sortKey: unknown }) => ({
         id: row.id,
         title: row.title,
+        topic: row.topic,
         description: row.description,
         language: row.language,
         createdAt: row.createdAt,
@@ -556,6 +581,7 @@ export class ExploreAdapterRepository {
       .select({
         id: stories.id,
         title: stories.title,
+        topic: stories.topic,
         description: stories.description,
         language: stories.language,
         interviewerId: stories.interviewerId,
@@ -590,10 +616,16 @@ export class ExploreAdapterRepository {
   async storySpeakers(
     communityId: number,
     storyId: number
-  ): Promise<ExploreSpeakerRow[]> {
+  ): Promise<ExploreStorySpeakerRow[]> {
     const { speakers, storySpeakers } = this.tables;
     return this.database
-      .selectDistinct({ id: speakers.id, name: speakers.name })
+      .selectDistinct({
+        id: speakers.id,
+        name: speakers.name,
+        birthDate: speakers.birthDate,
+        birthplaceId: speakers.birthplaceId,
+        affiliation: speakers.affiliation,
+      })
       .from(storySpeakers)
       .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
       .where(
@@ -777,41 +809,77 @@ export class ExploreAdapterRepository {
     return rows.map((row) => row.language);
   }
 
-  /**
-   * The community's canonical branding file (community_media kind
-   * 'branding'): active, unrestricted, community-scoped, in a public AND
-   * active community. Deterministic lowest file id.
-   */
-  async brandingFileForCommunity(
-    communityId: number
-  ): Promise<{ fileId: string } | null> {
-    const { communities, files } = this.tables;
-    const media = this.communityMedia;
-    const rows: { fileId: string }[] = await this.database
-      .select({ fileId: files.id })
-      .from(media)
-      .innerJoin(files, eq(files.id, media.fileId))
-      .innerJoin(communities, eq(communities.id, media.communityId))
+  /** Distinct non-blank topics of visibly qualifying stories. */
+  async filterTopics(communityId: number): Promise<string[]> {
+    const { places, speakers, stories, storyPlaces, storySpeakers } =
+      this.tables;
+    const rows: { value: string | null }[] = await this.database
+      .selectDistinct({ value: stories.topic })
+      .from(stories)
+      .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
+      .innerJoin(places, eq(places.id, storyPlaces.placeId))
+      .innerJoin(storySpeakers, eq(storySpeakers.storyId, stories.id))
+      .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
+      .where(
+        and(this.storyRelationConditions(communityId), ne(stories.topic, ''))
+      )
+      .orderBy(asc(stories.topic));
+    return rows
+      .map((row) => row.value)
+      .filter((value): value is string => value !== null);
+  }
+
+  /** Distinct non-blank types of the places of visibly qualifying stories. */
+  async filterTypesOfPlace(communityId: number): Promise<string[]> {
+    const { places, speakers, stories, storyPlaces, storySpeakers } =
+      this.tables;
+    const rows: { value: string | null }[] = await this.database
+      .selectDistinct({ value: places.typeOfPlace })
+      .from(stories)
+      .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
+      .innerJoin(places, eq(places.id, storyPlaces.placeId))
+      .innerJoin(storySpeakers, eq(storySpeakers.storyId, stories.id))
+      .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
       .where(
         and(
-          eq(media.communityId, communityId),
-          eq(media.kind, 'branding'),
-          eq(files.communityId, communityId),
-          eq(files.isActive, true),
-          isNull(files.culturalRestrictions),
-          this.publicCommunityGate()
+          this.visiblePlaceConditions(communityId),
+          this.storyRelationConditions(communityId),
+          ne(places.typeOfPlace, '')
         )
       )
-      .orderBy(asc(files.id))
-      .limit(1);
-    return rows[0] ?? null;
+      .orderBy(asc(places.typeOfPlace));
+    return rows
+      .map((row) => row.value)
+      .filter((value): value is string => value !== null);
+  }
+
+  /** Distinct non-blank affiliations of speakers of visibly qualifying stories. */
+  async filterSpeakerCommunities(communityId: number): Promise<string[]> {
+    const { places, speakers, stories, storyPlaces, storySpeakers } =
+      this.tables;
+    const rows: { value: string | null }[] = await this.database
+      .selectDistinct({ value: speakers.affiliation })
+      .from(stories)
+      .innerJoin(storyPlaces, eq(storyPlaces.storyId, stories.id))
+      .innerJoin(places, eq(places.id, storyPlaces.placeId))
+      .innerJoin(storySpeakers, eq(storySpeakers.storyId, stories.id))
+      .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
+      .where(
+        and(
+          this.storyRelationConditions(communityId),
+          ne(speakers.affiliation, '')
+        )
+      )
+      .orderBy(asc(speakers.affiliation));
+    return rows
+      .map((row) => row.value)
+      .filter((value): value is string => value !== null);
   }
 
   /**
-   * A branding file readable anonymously: same tenant checks as
-   * brandingFileForCommunity plus the community publication gate and a
-   * well-formed community-scoped storage key, resolved by file id for
-   * GET /explore/media/:fileId.
+   * A branding file readable anonymously (community_media kind 'branding':
+   * active, unrestricted, community-scoped, public active community),
+   * resolved by file id for GET /explore/media/:fileId.
    */
   async publicBrandingFile(fileId: string): Promise<{
     communityId: number;

@@ -169,7 +169,7 @@ The v2 login route answers `401` for every rejected attempt, including throttled
 | place-bounds          | 188 / 498 / 800             | 19.4         | 0             | 1195 / 2328 / 2903              | 3.0              | 0                 |
 | media-upload          | 106 / 201 / 398             | 30.7         | 0             | 1210 / 3028 / 4192              | 2.7              | 0                 |
 
-Every request returned its expected status, and no cleanup failed. The SQLite report listed p95/p99 breaches for `public-read`, `story-read` and `story-write`; `--enforce` was not passed. Both reports listed advisories for the report-only rows. Resident memory at the end of each run was 175 MiB (SQLite) and 231 MiB (PostgreSQL, app process only); peak memory was not measured. Repeat on an idle host, ideally the field-kit hardware, before using any figure for a decision.
+Every request returned its expected status, and no cleanup failed. The SQLite report listed p95/p99 breaches for `public-read`, `story-read` and `story-write`; `--enforce` was not passed. PostgreSQL also passed the proposed read, story write and login limits, but the runner does not enforce those rows, so its report lists them as advisories only. SQLite `media-upload` stayed within its limits. Resident memory at the end of each run was 175 MiB (SQLite) and 231 MiB (PostgreSQL, app process only); peak memory was not measured. Repeat on an idle host, ideally the field-kit hardware, before using any figure for a decision.
 
 ## 5. Go/no-go checklist
 

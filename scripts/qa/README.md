@@ -94,7 +94,11 @@ each explicitly excluded endpoint.
 These live in `scripts/qa/hono-journeys/` and run on every backend just before
 `fresh_bootstrap`, which resets the database on PostgreSQL.
 `content_lifecycle` takes image, audio and video from upload through publish,
-exact and ranged reads, restriction and deletion. `session_expiry` ages the
+exact and ranged reads, restriction, republishing and deletion.
+`tenant_denials` has another community try the change, delete, upload-session,
+account and account-recovery id routes, expects 404 and proves the target unchanged; the
+acting account is otherwise allowed, so the community check is what refuses it.
+`session_expiry` ages the
 stored session row (idle, absolute, renewal). `anonymous_denied` expects 401
 from every `/v2` route that is not in its explicit public list; those steps set
 `coverage: false`, so they never count a route as reached.
@@ -125,7 +129,8 @@ The `persona-qa-sqlite` job in `.github/workflows/ci.yml`, with check name
 22.20.0 with `QA_REPORT_PATH` set on every pull request and push to `main`.
 The job uses no secrets and fails closed: any failed assertion or unreached
 endpoint exits nonzero. The `qa-report.json` it produces is uploaded as the
-`persona-qa-report` artifact on every run, including failed ones, and a
+`persona-qa-report` artifact, and its Hono `-hono` and `-hono-http`
+siblings as `persona-qa-report-hono`, on every run, including failed ones, and a
 missing report fails the upload step.
 
 A maintainer must add **Persona QA gate (SQLite)** to the repository's
@@ -197,7 +202,9 @@ shared test database through `scripts/qa/qa-database.ts`. They include the
 Fastify and Hono persona journeys, the revocation, outage and upload-race
 wrappers, the import staged-media hold race and role matrix A
 (`tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts`, the same cases as
-the SQLite matrix in `tests/hono/role-matrix-a.test.ts`).
+the SQLite matrix in `tests/hono/role-matrix-a.test.ts`). The persona
+walkthrough (`scripts/walkthrough`, `docs/WALKTHROUGHS.md`) runs here too
+(`tests/scripts/qa-postgres/walkthrough-postgres.test.ts`).
 The persona journeys and expectations are identical to SQLite; only the
 backend changes, so SQLite-only behaviour (collation, timestamps, booleans,
 JSON) cannot hide a sovereignty leak. The hold-race wrapper (#282) runs two
@@ -282,7 +289,8 @@ reason. It needs no services, no secrets and no network; when
 `-workers-hono.json`.
 
 The `persona-qa-workers` job in `.github/workflows/ci.yml`, with check name
-**Persona QA gate (Workers D1)**, runs this command on Node 22.20.0 with
+**Persona QA gate (Workers D1)**, runs this command and then the persona
+walkthrough (`npm run walkthrough:workers`) on Node 22.20.0 with
 the same SHA-pinned actions as the SQLite gate. The job uses no secrets and
 fails closed: any failed assertion or unreached endpoint exits nonzero.
 The report is uploaded as the `persona-qa-report-workers` artifact on every

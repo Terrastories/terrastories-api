@@ -28,8 +28,8 @@ import {
 } from './public-content.repository.js';
 import type {
   CommunityPlacesQuery,
+  CommunitySpeakersQuery,
   CommunityStoriesQuery,
-  PublicPaginationQuery,
 } from '../shared/schemas/community-reads.js';
 
 export interface CommunityDetailData {
@@ -147,7 +147,7 @@ export class CommunityReadsRepository {
 
   listSpeakers(
     community: PublicCommunityRow,
-    pagination: PublicPaginationQuery,
+    pagination: CommunitySpeakersQuery,
     viewer: OwnCommunityReadViewer
   ): Promise<PublicSpeakersPageResult> {
     return this.contentRepo.listSpeakersInCommunity(

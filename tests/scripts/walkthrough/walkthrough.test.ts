@@ -1,9 +1,9 @@
-import { mkdtemp, readFile, readdir } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { CookieJar } from '../../../scripts/walkthrough/client.js';
 import { COVERAGE_ROWS } from '../../../scripts/walkthrough/coverage.js';
 import { startLocalApp } from '../../../scripts/walkthrough/local-app.js';
@@ -15,6 +15,9 @@ import {
   selectPersonas,
 } from '../../../scripts/walkthrough/run.js';
 import { Walk } from '../../../scripts/walkthrough/walk.js';
+import { expectAllMediaPlayed } from './playback.js';
+import { randomPassword } from '../../../scripts/walkthrough/kdf.js';
+import { scanAndBlank } from '../../../scripts/walkthrough/transcript-scan.mjs';
 
 const everythingSteps = (records: Array<{ actor: string }>) =>
   records.map((r) => r.actor).join('\n');
@@ -55,6 +58,7 @@ describe('walkthrough runner', () => {
       expect(failed.map((r) => `${r.label} ${r.text}: ${r.error}`)).toEqual([]);
       expect(result.uncovered, 'handoff rows with no step').toEqual([]);
       expect(result.ok).toBe(true);
+      expectAllMediaPlayed(result.walk.records);
 
       // every handoff row appears in the summary table with at least one step
       const summary = await readFile(join(dir, 'summary.md'), 'utf8');
@@ -399,6 +403,120 @@ describe('walkthrough safety and options', () => {
       expect(rec.serverAt).toBe('2026-01-01T23:59:59.900Z');
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('fails a playback step when there is no media URL', async () => {
+    for (const attachments of [undefined, [], [{}], [{ url: null }]]) {
+      const walk = new Walk('http://127.0.0.1:1', { quiet: true });
+      walk.chapter('Anonymous visitor', 'play');
+      await expect(
+        walk.play({
+          who: walk.actor('X', 'anonymous visitor'),
+          say: 'presses play',
+          attachments,
+          covers: ['M09'],
+        })
+      ).rejects.toThrow(/no media URL/);
+      expect(walk.failed).toBe(true);
+      expect(walk.records.map((r) => r.outcome)).toEqual(['fail']);
+      expect(walk.coverage().find((c) => c.row.id === 'M09')?.executed).toEqual(
+        []
+      );
+    }
+  });
+
+  it('redacts secrets in written transcripts, even ones registered late', async () => {
+    const walk = new Walk('http://127.0.0.1:1', { quiet: true });
+    walk.chapter('Anonymous visitor', 'leaks');
+    const key = 'ab'.repeat(32);
+    walk.narrate(`late-secret-value ${key} ts_session=abc123def`);
+    walk.secret('late-secret-value');
+    const dir = await outDir();
+    await walk.write(dir, {
+      baseUrl: 'x',
+      community: 'x',
+      persona: 'all',
+      coverageEnforced: false,
+      allowDestructive: false,
+      setupFromBootstrap: false,
+      loginRealAdmin: false,
+    });
+    const everything = await readAll(dir);
+    for (const secret of ['late-secret-value', key, 'abc123def'])
+      expect(everything).not.toContain(secret);
+  });
+
+  it('fails a playback step whose content type is not the file record', async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(206, { 'content-type': 'text/html' });
+      res.end('<html>');
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    try {
+      const walk = new Walk(
+        `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        { quiet: true }
+      );
+      walk.chapter('Anonymous visitor', 'play');
+      await expect(
+        walk.play({
+          who: walk.actor('X', 'anonymous visitor'),
+          say: 'presses play',
+          attachments: [{ url: '/m', mimeType: 'image/png' }],
+        })
+      ).rejects.toThrow(/content type text\/html differs/);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it('writes transcripts as the run goes, redacting secrets registered later', async () => {
+    const dir = await outDir();
+    const walk = new Walk('http://127.0.0.1:1', { quiet: true, outDir: dir });
+    walk.chapter('Anonymous visitor', 'partial');
+    walk.narrate('seen before it was known: late-secret-value');
+    expect(await readAll(dir)).toContain('seen before it was known');
+    walk.secret('late-secret-value');
+    expect(await readAll(dir)).not.toContain('late-secret-value');
+  });
+
+  it('blanks a transcript holding a credential, and only that one', async () => {
+    const dir = await outDir();
+    const names = 'wt-mxy8lkw0go1-play wt-mxy8lkw0go1 Temporary story';
+    await writeFile(join(dir, 'clean.md'), `${names} ts_session=***\n`);
+    await writeFile(join(dir, 'leak.md'), `password ${randomPassword()}\n`);
+    expect(scanAndBlank(dir)).toEqual(['leak.md']);
+    expect(await readFile(join(dir, 'leak.md'), 'utf8')).toContain('withheld');
+    expect(await readFile(join(dir, 'clean.md'), 'utf8')).toContain(names);
+    expect(scanAndBlank(join(dir, 'absent'))).toEqual([]);
+  });
+
+  it('keeps running when the output cannot be written, warns once and fails', async () => {
+    const file = join(await outDir(), 'not-a-folder');
+    await writeFile(file, '');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const walk = new Walk('http://127.0.0.1:1', {
+        quiet: true,
+        outDir: file,
+      });
+      walk.chapter('Anonymous visitor', 'disk full');
+      walk.narrate('still walking');
+      walk.secret('late-secret-value');
+      await walk.write(file, {
+        baseUrl: 'x',
+        community: 'x',
+        persona: 'all',
+        coverageEnforced: false,
+        allowDestructive: false,
+        setupFromBootstrap: false,
+        loginRealAdmin: false,
+      });
+      expect(walk.failed).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
     }
   });
 

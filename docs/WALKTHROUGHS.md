@@ -70,7 +70,8 @@ account.
 
 ## Run it on Workers (workerd)
 
-`npm run walkthrough:workers` runs the whole walkthrough (89/89, `--d1`
+CI runs it as a step of the `persona-qa-workers` job ("Persona QA gate (Workers
+D1)"). `npm run walkthrough:workers` runs the whole walkthrough (89/89, `--d1`
 semantics, `--login-real-admin`) against `src/worker.ts` bundled and executing
 in workerd through Miniflare with D1 and R2 (`scripts/walkthrough/workers-app.ts`,
 `tests/scripts/walkthrough-workers/`). It is a dedicated gate, like
@@ -155,6 +156,19 @@ and Sam tidy up.
   stray one left by a failed step.
 
 ## Test
+
+The walkthrough runs on all three database targets in CI, with no skipped
+playback: every media play step must answer `206` to a range request, and a
+story attachment without a URL fails the run.
+
+| Target     | Command                        | CI job                |
+| ---------- | ------------------------------ | --------------------- |
+| SQLite     | `npm run walkthrough:sqlite`   | test suite (coverage) |
+| PostgreSQL | `npm run qa:personas:postgres` | `persona-qa-postgres` |
+| Workers/D1 | `npm run walkthrough:workers`  | `persona-qa-workers`  |
+
+For PostgreSQL set `QA_POSTGRES_URL` (a dedicated `*_test` database, which is
+reset) and `ALLOW_POSTGRES_TEST_RESET=true`.
 
 `npm run walkthrough:sqlite` runs every persona against an in-process app and
 asserts a complete coverage table, no failed step, no secret in any output,

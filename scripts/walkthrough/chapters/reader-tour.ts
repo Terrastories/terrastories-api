@@ -121,31 +121,12 @@ export async function readerTour(
       ),
     ],
   });
-  const attachment = ((dig(detail, 'data', 'attachments') as Array<{
-    url?: string;
-  }>) ?? [])[0];
-  if (attachment?.url) {
-    await w.step({
-      who,
-      say: 'presses play on the story media; the browser asks for the first bytes only',
-      method: 'GET',
-      path: attachment.url,
-      headers: { range: 'bytes=0-7' },
-      expect: [200, 206],
-      covers: ['M09'],
-      show: (r) => [
-        field(
-          'status',
-          r.status === 206
-            ? '206 partial content (seekable)'
-            : '200 full content'
-        ),
-        field('content type', r.headers.get('content-type')),
-      ],
-    });
-  } else {
-    w.narrate('The story has no media attachment to play.');
-  }
+  await w.play({
+    who,
+    say: 'presses play on the story media; the browser asks for the first bytes only',
+    attachments: dig(detail, 'data', 'attachments'),
+    covers: ['M09'],
+  });
   await w.step({
     who,
     say: 'browses the places list',

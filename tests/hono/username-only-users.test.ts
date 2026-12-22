@@ -5,7 +5,7 @@
  */
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -152,12 +152,18 @@ function makeApp(backend: Backend) {
   return { send, login };
 }
 
+// Inside a PostgreSQL gate, or with a target that is set but refused, the
+// PostgreSQL cases run and fail with the reason; they never skip.
+const postgresRequired =
+  process.env.QA_PERSONAS_POSTGRES === '1' ||
+  process.env.QA_REQUIRE_POSTGRES === 'true';
+
 const backends = [
   { name: 'SQLite', open: openSqlite, enabled: true },
   {
     name: 'PostgreSQL',
     open: openPostgres,
-    enabled: postgres.status === 'ready',
+    enabled: postgresRequired || postgres.status !== 'unconfigured',
   },
 ];
 
@@ -319,6 +325,7 @@ for (const { name, open, enabled } of backends) {
       // A lost code is replaced while nobody has entered the account.
       const second = await runCli(backend.url, env);
       expect(second.stdout).toContain('replacement');
+      expect(second.stdout).toContain('were not changed');
       await expect(
         runCli(backend.url, { SUPER_ADMIN_USERNAME: 'intruder' })
       ).rejects.toMatchObject({
@@ -360,9 +367,8 @@ for (const { name, open, enabled } of backends) {
       expect(JSON.stringify(audit)).not.toContain(codeFrom(second.stdout));
     }, 600_000);
 
-    it.skipIf(name !== 'PostgreSQL')(
-      'refuses a replacement code while the first one is being redeemed',
-      async () => {
+    if (name === 'PostgreSQL') {
+      it('refuses a replacement code while the first one is being redeemed', async () => {
         backend = await open();
         const { users, loginCodes } = tablesFor(backend.db);
         const create = () =>
@@ -395,9 +401,8 @@ for (const { name, open, enabled } of backends) {
         });
         expect(await reissue).toContain('super_admin already exists');
         expect(await backend.db.select().from(loginCodes)).toHaveLength(1);
-      },
-      600_000
-    );
+      }, 600_000);
+    }
 
     it('refuses a username another account already holds', async () => {
       backend = await open();
@@ -436,6 +441,20 @@ describe('create-super-admin refusals and D1 procedure', () => {
     ).rejects.toMatchObject({
       stderr: expect.stringContaining('run the migrations'),
     });
+    const garbage = join(dir, 'garbage.sqlite');
+    await writeFile(garbage, 'not a database '.repeat(100));
+    await expect(
+      runCli(garbage, { SUPER_ADMIN_USERNAME: 'operator' })
+    ).rejects.toMatchObject({
+      stderr: expect.stringContaining('not a readable SQLite database'),
+    });
+    await expect(
+      runCli('postgresql://nobody:x@127.0.0.1:1/none', {
+        SUPER_ADMIN_USERNAME: 'operator',
+      })
+    ).rejects.toMatchObject({
+      stderr: expect.stringContaining('Cannot connect to PostgreSQL'),
+    });
   }, 600_000);
 
   // In process, so coverage sees the decisions the CLI processes make.
@@ -464,6 +483,11 @@ describe('create-super-admin refusals and D1 procedure', () => {
       expect(second.outcome).toBe('code_reissued');
       expect(second.code).not.toBe(first.code);
       await expect(create('intruder')).rejects.toThrow('already exists');
+      // An account this procedure did not create has no setup code.
+      const setupCodes = await backend.db.select().from(loginCodes);
+      await backend.db.delete(loginCodes);
+      await expect(create('operator')).rejects.toThrow('already exists');
+      await backend.db.insert(loginCodes).values(setupCodes);
       await backend.db.update(loginCodes).set({ usedAt: Date.now() });
       await expect(create('operator')).rejects.toThrow('already exists');
     } finally {
@@ -505,14 +529,20 @@ describe('create-super-admin refusals and D1 procedure', () => {
         (await send('POST', '/v2/auth/recovery/redeem', { code })).status;
 
       const first = newCode();
+      const audits = () =>
+        client.prepare('SELECT count(*) AS n FROM audit_entries').get().n;
       client.exec(await fill(create!, first));
       expect(await stored(first)).toBe(1);
+      client.exec(await fill(create!, first));
+      expect(audits()).toBe(1);
       const ignored = newCode();
       client.exec(await fill(create!, ignored));
       expect(await stored(ignored)).toBe(0);
 
       const second = newCode();
       client.exec(await fill(replace!, second));
+      client.exec(await fill(replace!, second));
+      expect(audits()).toBe(2);
       expect(await stored(first)).toBe(0);
       expect(await stored(second)).toBe(1);
       expect(await redeem(first)).toBe(401);

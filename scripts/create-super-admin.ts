@@ -57,6 +57,16 @@ async function readInput(): Promise<SuperAdminInput> {
 const SCHEMA_REFUSAL =
   'The database schema is missing or out of date; run the migrations first';
 
+/** Whether the driver error (or its cause) names a missing table or column. */
+function isMissingSchema(error: unknown): boolean {
+  for (let current = error; current instanceof Error; current = current.cause) {
+    const { code } = current as Error & { code?: unknown };
+    if (code === '42P01' || code === '42703') return true;
+    if (/no such (table|column)/.test(current.message)) return true;
+  }
+  return false;
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function assertMigrated(database: any): Promise<void> {
   const { users, loginCodes, auditEntries } = tablesFor(database);
@@ -64,8 +74,9 @@ async function assertMigrated(database: any): Promise<void> {
     await database.select().from(users).limit(1);
     await database.select().from(loginCodes).limit(1);
     await database.select().from(auditEntries).limit(1);
-  } catch {
-    throw new SuperAdminRefusal(SCHEMA_REFUSAL);
+  } catch (error) {
+    if (isMissingSchema(error)) throw new SuperAdminRefusal(SCHEMA_REFUSAL);
+    throw error;
   }
 }
 
@@ -92,6 +103,13 @@ async function run(): Promise<CreateSuperAdminResult> {
       ssl: resolvePostgresSsl(config.database),
     });
     try {
+      try {
+        await client`select 1`;
+      } catch {
+        throw new SuperAdminRefusal(
+          'Cannot connect to PostgreSQL; check DATABASE_URL, the credentials and that the server is running'
+        );
+      }
       const database = drizzlePostgres(client);
       await assertMigrated(database);
       const input = await readInput();
@@ -106,7 +124,16 @@ async function run(): Promise<CreateSuperAdminResult> {
       'DATABASE_URL does not name an existing SQLite database file'
     );
   }
-  const client = new Database(url, { fileMustExist: true });
+  let client: Database.Database;
+  try {
+    client = new Database(url, { fileMustExist: true });
+    // Reads the header, which opening alone does not.
+    client.pragma('schema_version');
+  } catch {
+    throw new SuperAdminRefusal(
+      'DATABASE_URL is not a readable SQLite database'
+    );
+  }
   try {
     client.pragma('foreign_keys = ON');
     const database = drizzleSqlite(client);
@@ -136,6 +163,9 @@ run()
           : `Issued a replacement login code (user id ${result.userId}).`,
         `Single-use login code (shown once, expires ${result.expiresAt.toISOString()}):`,
         result.code,
+        ...(result.outcome === 'created'
+          ? []
+          : ["The account's email and display name were not changed."]),
         '',
       ].join('\n')
     );

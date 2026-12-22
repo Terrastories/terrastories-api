@@ -26,9 +26,11 @@ logs and shell history.
 
 The command refuses when `DATABASE_URL` is unset, the SQLite file does not
 exist, the schema is out of date, the username or email is taken, or a
-`super_admin` already exists. One exception: if the only `super_admin` has the
-same username, no password, and has never redeemed a code, rerunning replaces
-the lost or expired code.
+`super_admin` already exists. One exception: if this command created the only
+`super_admin` (it holds a setup code, issued by no user), and it has the same
+username, no password, and has never redeemed a code, rerunning replaces the
+lost or expired code. A rerun does not change the email or display name. A
+`super_admin` created any other way is never given a code.
 
 ## Redeem the code
 
@@ -59,7 +61,7 @@ INSERT INTO users (
   username, username_normalized, password_hash, first_name, last_name, role,
   community_id, is_active, created_at, updated_at
 ) SELECT
-  '{{USERNAME}}', '{{USERNAME}}', lower(hex(randomblob(32))), '', '',
+  '{{USERNAME}}', '{{USERNAME}}', '{{CODE_HASH}}', '', '',
   'super_admin', NULL, 1, unixepoch() * 1000, unixepoch() * 1000
 WHERE NOT EXISTS (
   SELECT 1 FROM users WHERE role = 'super_admin'
@@ -67,22 +69,24 @@ WHERE NOT EXISTS (
     OR email_normalized = '{{USERNAME}}'
 );
 
+-- The two statements below act only on the row inserted above, once.
+INSERT INTO audit_entries (
+  action, resource_type, resource_ids, outcome, created_at
+) SELECT
+  'system.super_admin_create', 'super_admin', json_array(id), 'success',
+  unixepoch() * 1000
+FROM users
+WHERE username_normalized = '{{USERNAME}}' AND password_hash = '{{CODE_HASH}}'
+  AND NOT EXISTS (SELECT 1 FROM login_codes WHERE user_id = users.id);
+
 INSERT INTO login_codes (
   community_id, user_id, purpose, code_hash, created_at, expires_at
 ) SELECT
   NULL, id, 'admin_issued', '{{CODE_HASH}}', unixepoch() * 1000,
   unixepoch() * 1000 + 259200000
 FROM users
-WHERE username_normalized = '{{USERNAME}}' AND role = 'super_admin'
-  AND community_id IS NULL AND password_verifier IS NULL
+WHERE username_normalized = '{{USERNAME}}' AND password_hash = '{{CODE_HASH}}'
   AND NOT EXISTS (SELECT 1 FROM login_codes WHERE user_id = users.id);
-
-INSERT INTO audit_entries (
-  action, resource_type, resource_ids, outcome, created_at
-) SELECT
-  'system.super_admin_create', 'super_admin', json_array(user_id), 'success',
-  unixepoch() * 1000
-FROM login_codes WHERE code_hash = '{{CODE_HASH}}';
 ```
 
 Verify that the code was stored. Run this with
@@ -97,21 +101,48 @@ WHERE code_hash = '{{CODE_HASH}}' AND superseded_at IS NULL;
 ### Replace a lost or expired code
 
 Generate a new code and digest, run the SQL below the same way, then verify as
-above. It changes nothing unless this is the only `super_admin`, it has no
-password, and it has never redeemed a code.
+above. It changes nothing unless this is the only `super_admin`, this procedure
+created it, it has no password, and it has never redeemed a code.
 
 ```sql
 UPDATE login_codes SET superseded_at = unixepoch() * 1000
-WHERE superseded_at IS NULL AND user_id IN (
+WHERE superseded_at IS NULL AND code_hash <> '{{CODE_HASH}}' AND user_id IN (
   SELECT id FROM users
   WHERE username_normalized = '{{USERNAME}}' AND role = 'super_admin'
     AND community_id IS NULL AND is_active = 1 AND password_verifier IS NULL
     AND (SELECT count(*) FROM users WHERE role = 'super_admin') = 1
+    AND EXISTS (
+      SELECT 1 FROM login_codes setup
+      WHERE setup.user_id = users.id AND setup.purpose = 'admin_issued'
+        AND setup.created_by IS NULL
+    )
     AND NOT EXISTS (
       SELECT 1 FROM login_codes used
       WHERE used.user_id = users.id AND used.used_at IS NOT NULL
     )
 );
+
+INSERT INTO audit_entries (
+  action, resource_type, resource_ids, outcome, created_at
+) SELECT
+  'system.super_admin_code_reissue', 'super_admin', json_array(id), 'success',
+  unixepoch() * 1000
+FROM users
+WHERE username_normalized = '{{USERNAME}}' AND role = 'super_admin'
+    AND community_id IS NULL AND is_active = 1 AND password_verifier IS NULL
+    AND (SELECT count(*) FROM users WHERE role = 'super_admin') = 1
+    AND EXISTS (
+      SELECT 1 FROM login_codes setup
+      WHERE setup.user_id = users.id AND setup.purpose = 'admin_issued'
+        AND setup.created_by IS NULL
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM login_codes used
+      WHERE used.user_id = users.id AND used.used_at IS NOT NULL
+    )
+  AND NOT EXISTS (
+    SELECT 1 FROM login_codes WHERE code_hash = '{{CODE_HASH}}'
+  );
 
 INSERT INTO login_codes (
   community_id, user_id, purpose, code_hash, created_at, expires_at
@@ -120,17 +151,18 @@ INSERT INTO login_codes (
   unixepoch() * 1000 + 259200000
 FROM users
 WHERE username_normalized = '{{USERNAME}}' AND role = 'super_admin'
-  AND community_id IS NULL AND is_active = 1 AND password_verifier IS NULL
-  AND (SELECT count(*) FROM users WHERE role = 'super_admin') = 1
+    AND community_id IS NULL AND is_active = 1 AND password_verifier IS NULL
+    AND (SELECT count(*) FROM users WHERE role = 'super_admin') = 1
+    AND EXISTS (
+      SELECT 1 FROM login_codes setup
+      WHERE setup.user_id = users.id AND setup.purpose = 'admin_issued'
+        AND setup.created_by IS NULL
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM login_codes used
+      WHERE used.user_id = users.id AND used.used_at IS NOT NULL
+    )
   AND NOT EXISTS (
-    SELECT 1 FROM login_codes used
-    WHERE used.user_id = users.id AND used.used_at IS NOT NULL
+    SELECT 1 FROM login_codes WHERE code_hash = '{{CODE_HASH}}'
   );
-
-INSERT INTO audit_entries (
-  action, resource_type, resource_ids, outcome, created_at
-) SELECT
-  'system.super_admin_code_reissue', 'super_admin', json_array(user_id),
-  'success', unixepoch() * 1000
-FROM login_codes WHERE code_hash = '{{CODE_HASH}}';
 ```

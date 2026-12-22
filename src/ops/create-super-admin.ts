@@ -7,7 +7,7 @@
  * Works on PostgreSQL and SQLite; D1 has a documented SQL procedure
  * (docs/SUPER-ADMIN-SETUP.md).
  */
-import { and, eq, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { dialectOf, tablesFor } from '../db/dialect.js';
 import { writeAuditEntry } from '../repositories/audit-entry.repository.js';
@@ -134,26 +134,32 @@ export async function createSuperAdmin(
     userId = Number(row.id);
     outcome = 'created';
   } else {
-    // Only an account nobody has ever entered may get a replacement code (the
-    // first one was lost or expired). Anything else is a takeover.
+    // Only an account this procedure created (it holds a setup code: an
+    // `admin_issued` code with no issuer) and nobody has ever entered may get a
+    // replacement. Anything else is a takeover.
     const [only] = existing;
-    const used =
-      existing.length === 1
-        ? await tx
-            .select({ id: loginCodes.id })
-            .from(loginCodes)
-            .where(
-              and(eq(loginCodes.userId, only.id), isNotNull(loginCodes.usedAt))
-            )
-            .limit(1)
-        : [];
+    const codes: {
+      purpose: string;
+      createdBy: number | null;
+      usedAt: number | null;
+    }[] = await tx
+      .select({
+        purpose: loginCodes.purpose,
+        createdBy: loginCodes.createdBy,
+        usedAt: loginCodes.usedAt,
+      })
+      .from(loginCodes)
+      .where(eq(loginCodes.userId, only.id));
     if (
       existing.length !== 1 ||
       only.usernameNormalized !== usernameNormalized ||
       only.communityId !== null ||
       !only.isActive ||
       only.passwordVerifier !== null ||
-      used.length > 0
+      codes.some((row) => row.usedAt !== null) ||
+      !codes.some(
+        (row) => row.purpose === 'admin_issued' && row.createdBy === null
+      )
     ) {
       throw new SuperAdminRefusal(
         'A super_admin already exists; this command does not add or take over one'

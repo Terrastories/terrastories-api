@@ -50,6 +50,9 @@
                           "displayImage": {
                             "type": "string"
                           },
+                          "staticMapUrl": {
+                            "type": "string"
+                          },
                           "mapConfig": {
                             "type": "object",
                             "properties": {
@@ -67,6 +70,9 @@
                               },
                               "protomapsBasemapStyle": {
                                 "type": ["string", "null"]
+                              },
+                              "pmBasemapStyle": {
+                                "type": "string"
                               },
                               "mapProjection": {
                                 "type": ["string", "null"]
@@ -200,10 +206,20 @@
                               "type": ["string", "null"]
                             },
                             "sponsorLogos": {
-                              "minItems": 0,
-                              "maxItems": 0,
                               "type": "array",
-                              "items": {}
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "url": {
+                                    "type": "string"
+                                  },
+                                  "blobId": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": ["url", "blobId"],
+                                "additionalProperties": false
+                              }
                             },
                             "displayImage": {
                               "type": "string"
@@ -266,19 +282,19 @@
                                     "type": ["string", "null"]
                                   },
                                   "placenameAudio": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   },
                                   "photo": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   },
                                   "thumbnail": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   },
                                   "region": {
                                     "type": ["string", "null"]
                                   },
                                   "typeOfPlace": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   }
                                 },
                                 "required": [
@@ -342,8 +358,11 @@
                                 "enum": [
                                   "places",
                                   "region",
+                                  "type_of_place",
+                                  "speakers",
+                                  "topic",
                                   "language",
-                                  "speakers"
+                                  "speaker_community"
                                 ]
                               }
                             },
@@ -368,6 +387,9 @@
                             },
                             "protomapsBasemapStyle": {
                               "type": ["string", "null"]
+                            },
+                            "pmBasemapStyle": {
+                              "type": "string"
                             },
                             "mapProjection": {
                               "type": ["string", "null"]
@@ -576,10 +598,10 @@
                           "type": ["string", "null"]
                         },
                         "placenameAudio": {
-                          "type": "null"
+                          "type": ["string", "null"]
                         },
                         "typeOfPlace": {
-                          "type": "null"
+                          "type": ["string", "null"]
                         },
                         "points": {
                           "type": "array",
@@ -630,19 +652,19 @@
                                     "type": ["string", "null"]
                                   },
                                   "placenameAudio": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   },
                                   "photo": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   },
                                   "thumbnail": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   },
                                   "region": {
                                     "type": ["string", "null"]
                                   },
                                   "typeOfPlace": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   }
                                 },
                                 "required": [
@@ -804,19 +826,19 @@
                                     "type": ["string", "null"]
                                   },
                                   "placenameAudio": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   },
                                   "photo": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   },
                                   "thumbnail": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   },
                                   "region": {
                                     "type": ["string", "null"]
                                   },
                                   "typeOfPlace": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   }
                                 },
                                 "required": [
@@ -854,13 +876,22 @@
                                 "type": "string"
                               },
                               "topic": {
-                                "type": "null"
+                                "type": ["string", "null"]
                               },
                               "desc": {
                                 "type": ["string", "null"]
                               },
                               "language": {
                                 "type": "string"
+                              },
+                              "mediaContentTypes": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              },
+                              "mediaPreviewUrl": {
+                                "type": ["string", "null"]
                               },
                               "createdAt": {
                                 "type": "string",
@@ -879,6 +910,8 @@
                               "topic",
                               "desc",
                               "language",
+                              "mediaContentTypes",
+                              "mediaPreviewUrl",
                               "createdAt",
                               "updatedAt"
                             ],
@@ -947,7 +980,7 @@
                             },
                             "sort_by": {
                               "type": "string",
-                              "enum": ["created_at", "title"]
+                              "enum": ["created_at", "title", "updated_at"]
                             },
                             "sort_dir": {
                               "type": "string",
@@ -1064,16 +1097,29 @@
                           "type": ["string", "null"]
                         },
                         "topic": {
-                          "type": "null"
+                          "type": ["string", "null"]
                         },
                         "language": {
                           "type": "string"
                         },
                         "media": {
-                          "minItems": 0,
-                          "maxItems": 0,
                           "type": "array",
-                          "items": {}
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "contentType": {
+                                "type": "string"
+                              },
+                              "blob": {
+                                "type": "string"
+                              },
+                              "url": {
+                                "type": "string"
+                              }
+                            },
+                            "required": ["contentType", "blob", "url"],
+                            "additionalProperties": false
+                          }
                         },
                         "interviewer": {
                           "type": "object",
@@ -1109,10 +1155,23 @@
                                 "type": "string"
                               },
                               "speakerCommunity": {
-                                "type": "null"
+                                "type": ["string", "null"]
                               },
                               "birthdate": {
-                                "type": "null"
+                                "type": ["string", "null"]
+                              },
+                              "photoUrl": {
+                                "type": "string"
+                              },
+                              "birthplace": {
+                                "type": "object",
+                                "properties": {
+                                  "name": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": ["name"],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -1144,13 +1203,13 @@
                                 "type": ["string", "null"]
                               },
                               "placenameAudio": {
-                                "type": "null"
+                                "type": ["string", "null"]
                               },
                               "photoUrl": {
-                                "type": "null"
+                                "type": ["string", "null"]
                               },
                               "typeOfPlace": {
-                                "type": "null"
+                                "type": ["string", "null"]
                               },
                               "center": {
                                 "type": "object",
@@ -1264,19 +1323,19 @@
                                     "type": ["string", "null"]
                                   },
                                   "placenameAudio": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   },
                                   "photo": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   },
                                   "thumbnail": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   },
                                   "region": {
                                     "type": ["string", "null"]
                                   },
                                   "typeOfPlace": {
-                                    "type": "null"
+                                    "type": ["string", "null"]
                                   }
                                 },
                                 "required": [

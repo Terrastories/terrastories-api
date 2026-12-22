@@ -76,14 +76,20 @@ async function openPostgres(): Promise<Backend> {
   url.pathname = `/${name}`;
   const client = createPostgresClient(url.toString(), { ...options, max: 2 });
   const db = drizzlePostgres(client);
-  await migratePostgres(db, {
-    migrationsFolder: 'src/db/migrations/postgres',
-  });
   const close = async () => {
     await client.end();
     await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
     await admin.end();
   };
+  try {
+    await migratePostgres(db, {
+      migrationsFolder: 'src/db/migrations/postgres',
+    });
+  } catch (error) {
+    // The caller never receives `close`, so clean up here.
+    await close();
+    throw error;
+  }
   return { db, url: url.toString(), close };
 }
 
@@ -430,6 +436,39 @@ describe('create-super-admin refusals and D1 procedure', () => {
     ).rejects.toMatchObject({
       stderr: expect.stringContaining('run the migrations'),
     });
+  }, 600_000);
+
+  // In process, so coverage sees the decisions the CLI processes make.
+  it('creates, replaces and refuses super_admin codes', async () => {
+    const backend = await openSqlite();
+    try {
+      const create = (username: string, email: string | null = null) =>
+        createSuperAdmin(backend.db, { username, email, displayName: null });
+      const { loginCodes, users } = tablesFor(backend.db);
+      await expect(create(' ')).rejects.toThrow('Invalid input: username');
+      const now = new Date();
+      await backend.db.insert(users).values({
+        username: 'taken',
+        usernameNormalized: 'taken',
+        passwordHash: 'x',
+        firstName: '',
+        lastName: '',
+        role: 'viewer',
+        createdAt: now,
+        updatedAt: now,
+      });
+      await expect(create('Taken')).rejects.toThrow('already used');
+      const first = await create('operator', 'operator@example.test');
+      expect(first.outcome).toBe('created');
+      const second = await create('operator');
+      expect(second.outcome).toBe('code_reissued');
+      expect(second.code).not.toBe(first.code);
+      await expect(create('intruder')).rejects.toThrow('already exists');
+      await backend.db.update(loginCodes).set({ usedAt: Date.now() });
+      await expect(create('operator')).rejects.toThrow('already exists');
+    } finally {
+      await backend.close();
+    }
   }, 600_000);
 
   it('names invalid configuration instead of blaming the database', async () => {

@@ -745,8 +745,8 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
     ).toBe(1);
     expect((await fileRow(directFile.id))?.isActive).toBe(false);
 
-    // A file with no stored checksum (a direct upload completed on Workers)
-    // cannot be held: commit re-verifies held bytes against that checksum.
+    // A file with no stored checksum is usable only when its stored object is
+    // there to bind (see the workerd test); this row has no object.
     const uncheckedId = randomUUID();
     const uncheckedKey = `communities/${ids.ownCommunity}/media/${uncheckedId}`;
     const now = new Date('2026-06-15T12:00:00.000Z');
@@ -3230,6 +3230,64 @@ describe('POST /v2/imports/preview staged media on workerd D1/R2 (#282)', () => 
       expect(served.status).toBe(200);
       expect(new Uint8Array(await served.arrayBuffer())).toEqual(PNG_BYTES);
       expect(await keys('communities/1/media/')).toEqual([mediaKey]);
+
+      // 5. A direct upload completed on Workers: R2 multipart object, no
+      // checksum. The preview binds it by key, size and ETag.
+      const putMultipart = async (key: string, bytes: Uint8Array) => {
+        const upload = await bucket.createMultipartUpload(key);
+        await upload.complete([await upload.uploadPart(1, bytes)]);
+      };
+      const previewDirect = async (name: string) => {
+        const upload = await post(
+          `/v2/media?filename=${name}.png`,
+          {
+            'content-type': 'image/png',
+            'content-length': String(PNG_BYTES.byteLength),
+            'x-content-sha256': sha256Hex(PNG_BYTES),
+          },
+          PNG_BYTES
+        );
+        const id = MediaUploadResponseSchema.parse(await upload.json()).data.id;
+        const key = `communities/1/media/${id}`;
+        await putMultipart(key, PNG_BYTES);
+        await d1
+          .prepare('UPDATE files SET checksum = NULL WHERE id = ?')
+          .bind(id)
+          .run();
+        const directForm = buildPreviewForm({
+          csvText: `name,photo\n${name},${id}\n`,
+          fields: { kind: 'places', ...declared([id]) },
+        });
+        const res = await post(
+          '/v2/imports/preview',
+          { 'content-type': directForm.contentTypeHeader },
+          directForm.bytes
+        );
+        expect(res.status).toBe(201);
+        const manifest = ImportManifestDetailResponseSchema.parse(
+          await res.json()
+        ).data;
+        return { id, key, manifestId: manifest.id };
+      };
+      // One import commit per day on this profile: age out the one above.
+      await d1.prepare('UPDATE import_manifests SET committed_at = 0').run();
+
+      const replaced = await previewDirect('replaced');
+      await putMultipart(replaced.key, tampered);
+      expect(
+        (await post(`/v2/imports/${replaced.manifestId}/commit`, {})).status
+      ).toBe(409);
+
+      const kept = await previewDirect('kept');
+      expect(
+        (await post(`/v2/imports/${kept.manifestId}/commit`, {})).status
+      ).toBe(200);
+      expect(
+        await d1
+          .prepare('SELECT is_active, checksum FROM files WHERE id = ?')
+          .bind(kept.id)
+          .first()
+      ).toEqual({ is_active: 1, checksum: null });
     } finally {
       await mf.dispose();
     }

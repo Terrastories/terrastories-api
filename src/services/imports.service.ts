@@ -57,6 +57,7 @@ import {
   type NormalizedStoryRow,
   type RelatedPlaceToCreate,
   type RelatedSpeakerToCreate,
+  type MediaObjectBinding,
   type StoredNormalizedImportData,
   countNormalizedMediaRefs,
   summarizeNormalizedRelatedRecords,
@@ -262,7 +263,9 @@ interface StagedMediaUpload {
   mimeType: string;
   category: MediaCategory;
   byteSize: number;
+  /** Empty for a held upload without one; `etag` then binds its object. */
   checksum: string;
+  etag?: string;
 }
 
 interface ParsedCsvUpload {
@@ -968,7 +971,11 @@ export class ImportsService {
     const files: StagedMediaUpload[] = [];
     if (input.ids.length > 0) {
       const adoptable = await this.repository.findAdoptableStagedFiles(
-        { communityId: input.communityId, actorId: input.actorId },
+        {
+          communityId: input.communityId,
+          actorId: input.actorId,
+          allowUnchecksummed: Boolean(this.storage.objectVersion),
+        },
         input.ids
       );
       // Availability comes first and covers the whole list: an id that is
@@ -979,7 +986,20 @@ export class ImportsService {
         if (!file || !rule) {
           return { ok: false, status: 404, body: NOT_FOUND_BODY };
         }
+        // A completed upload without a checksum (direct upload on Workers) is
+        // usable only while its stored object is there at the recorded size.
+        let etag: string | undefined;
+        if (!file.checksum) {
+          const object = await this.storage
+            .objectVersion?.(file.storageKey)
+            .catch(() => null);
+          if (!object || object.size !== file.byteSize) {
+            return { ok: false, status: 404, body: NOT_FOUND_BODY };
+          }
+          etag = object.etag;
+        }
         files.push({
+          ...(etag !== undefined ? { etag } : {}),
           fileId: file.id,
           storageKey: file.storageKey,
           rawFilename: file.originalName,
@@ -1764,6 +1784,22 @@ export class ImportsService {
         );
       }
 
+      const mediaObjectBindings = stagedMedia.files.flatMap((staged) =>
+        staged.etag !== undefined && referencedStagedIds.has(staged.fileId)
+          ? [
+              {
+                fileId: staged.fileId,
+                storageKey: staged.storageKey,
+                size: staged.byteSize,
+                etag: staged.etag,
+              },
+            ]
+          : []
+      );
+      if (mediaObjectBindings.length > 0) {
+        normalizedData.mediaObjectBindings = mediaObjectBindings;
+      }
+
       const storedMappings: ImportStoredMappings = {
         headerMappings: mappingResult.headerMappings,
         unmappedHeaders: mappingResult.unmappedHeaders,
@@ -1837,6 +1873,7 @@ export class ImportsService {
           },
           stagedMediaFiles: keptMediaFiles,
           adoptedMediaFileIds: heldStagedMediaIds,
+          allowUnchecksummedMedia: mediaObjectBindings.length > 0,
           namedExistingFileIds,
           mappings: storedMappings,
           normalizedRows: normalizedData,
@@ -2221,6 +2258,24 @@ export class ImportsService {
     );
   }
 
+  /** True while the stored object is the one the preview bound. */
+  private async verifyStagedMediaBinding(
+    row: { storageKey: string; byteSize: number },
+    binding: MediaObjectBinding | undefined
+  ): Promise<boolean> {
+    if (
+      !binding ||
+      binding.storageKey !== row.storageKey ||
+      binding.size !== row.byteSize
+    ) {
+      return false;
+    }
+    const object = await this.storage
+      .objectVersion?.(row.storageKey)
+      .catch(() => null);
+    return object?.size === binding.size && object.etag === binding.etag;
+  }
+
   async commitImport(
     actor: FoundationUser,
     rawId: string
@@ -2467,17 +2522,24 @@ export class ImportsService {
           storedCulturalRestrictionsPresent(
             row.hasStoredCulturalRestrictions,
             row.culturalRestrictions
-          ) ||
-          row.checksum === null
+          )
         ) {
           stagedInvalid = true;
           break;
         }
-        const bytesOk = await this.verifyStagedMediaChecksum(
-          row.storageKey,
-          row.byteSize,
-          row.checksum
-        );
+        const bytesOk =
+          row.checksum === null
+            ? await this.verifyStagedMediaBinding(
+                row,
+                manifest.normalizedRows.mediaObjectBindings?.find(
+                  (binding) => binding.fileId === fileId
+                )
+              )
+            : await this.verifyStagedMediaChecksum(
+                row.storageKey,
+                row.byteSize,
+                row.checksum
+              );
         if (!bytesOk) {
           stagedInvalid = true;
           break;

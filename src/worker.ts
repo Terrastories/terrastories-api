@@ -164,6 +164,10 @@ export const createR2Storage = (
     }
     return { body: stream, size: object.size };
   },
+  async objectVersion(key) {
+    const object = await bucket.head(key);
+    return object ? { size: object.size, etag: object.etag } : null;
+  },
   async digest(key) {
     const object = await bucket.head(key);
     const sha256 = object?.checksums?.sha256;

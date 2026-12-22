@@ -67,7 +67,14 @@ export function registerExploreAdapter(
   app.get('/explore/communities/:slug/stories', async (c) => {
     const parsed = parseStoriesQuery(new URL(c.req.url).searchParams);
     if (!parsed.ok) return c.json({ error: 'Invalid request' }, 400);
-    return respond(c, await service.storiesIndex(c.req.param('slug'), parsed));
+    return respond(
+      c,
+      await service.storiesIndex(
+        c.req.param('slug'),
+        parsed,
+        originOf(c.req.url)
+      )
+    );
   });
 
   app.get('/explore/communities/:slug/stories/:storyId', async (c) => {
@@ -75,7 +82,11 @@ export function registerExploreAdapter(
     if (!isDatabaseIdString(storyId)) return c.json(notFoundBody, 404);
     return respond(
       c,
-      await service.storyShow(c.req.param('slug'), Number(storyId))
+      await service.storyShow(
+        c.req.param('slug'),
+        Number(storyId),
+        originOf(c.req.url)
+      )
     );
   });
 
@@ -84,12 +95,17 @@ export function registerExploreAdapter(
     if (!isDatabaseIdString(placeId)) return c.json(notFoundBody, 404);
     return respond(
       c,
-      await service.placeShow(c.req.param('slug'), Number(placeId))
+      await service.placeShow(
+        c.req.param('slug'),
+        Number(placeId),
+        originOf(c.req.url)
+      )
     );
   });
 
   /**
-   * Public branding-media read for the URLs embedded above (displayImage).
+   * Public branding-media read for previously issued displayImage URLs
+   * (payloads now embed the canonical /v2/public media URLs).
    * Authorized only through the typed community branding relation of a
    * public active community; forbidden requests never touch stored bytes.
    */

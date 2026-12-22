@@ -88,6 +88,15 @@ interface Backend {
 const insertColumns = `id, filename, original_name, path, url, mime_type, size,
   community_id, uploaded_by, metadata, cultural_restrictions`;
 
+/**
+ * Registers a dialect-specific test on its dialect only. A skipped test would
+ * fail the PostgreSQL gate, which cannot tell it from a suite that never ran.
+ */
+const itWhen =
+  (applies: boolean) => (name: string, fn: () => Promise<void>) => {
+    if (applies) it(name, fn);
+  };
+
 function sqliteBackend(sqlite: Sqlite.Database, db: Database): Backend {
   const insert = sqlite.prepare(
     `INSERT INTO files (${insertColumns}, is_active, created_at, updated_at)
@@ -549,7 +558,7 @@ function registerSuite(
     ).toMatchObject({ valid: false });
   });
 
-  it.skipIf(dialect !== 'sqlite')(
+  itWhen(dialect === 'sqlite')(
     'fails closed as File not found on SQLite text that is not JSON',
     async () => {
       for (const restrictionsText of ['not json', '']) {
@@ -583,7 +592,7 @@ function registerSuite(
     }
   );
 
-  it.skipIf(dialect !== 'sqlite')(
+  itWhen(dialect === 'sqlite')(
     'serves non-JSON metadata through the service and preserves raw evidence in the community export',
     async () => {
       // A corrupt restriction still fails closed (above), but a file whose
@@ -652,7 +661,7 @@ function registerSuite(
     }
   );
 
-  it.skipIf(dialect !== 'sqlite')(
+  itWhen(dialect === 'sqlite')(
     'does not double-encode a pre-stringified string value on write',
     async () => {
       // Legacy code paths wrote JSON.stringify(value) through the typed
@@ -686,7 +695,7 @@ function registerSuite(
     }
   );
 
-  it.skipIf(dialect !== 'postgresql')(
+  itWhen(dialect === 'postgresql')(
     'fails closed on a PostgreSQL restriction whose text is not JSON',
     async () => {
       // Migration 0021 leaves such a value as stored; it must never read as
@@ -715,7 +724,7 @@ function registerSuite(
     }
   );
 
-  it.skipIf(dialect !== 'sqlite')(
+  itWhen(dialect === 'sqlite')(
     'decodes a JSON string stored in the SQLite text column',
     async () => {
       // The string a JSON.stringify() through this column would have written:

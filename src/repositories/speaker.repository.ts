@@ -22,8 +22,8 @@ import { type Speaker, type NewSpeaker } from '../db/schema/speakers.js';
 import {
   containsInsensitive,
   dialectOf,
+  orderText,
   tablesFor,
-  textOrder,
   type Dialect,
   type DialectTables,
 } from '../db/dialect.js';
@@ -145,10 +145,12 @@ export class SpeakerRepository {
   private sortOrder(sortBy: string, sortOrder: 'asc' | 'desc'): SQL[] {
     const speakersTable = this.tables.speakers;
     if (sortBy === 'name') {
-      return [
-        textOrder(this.dialect, speakersTable.name, sortOrder),
-        sortOrder === 'desc' ? desc(speakersTable.id) : asc(speakersTable.id),
-      ];
+      return orderText(
+        this.dialect,
+        speakersTable.name,
+        speakersTable.id,
+        sortOrder
+      );
     }
     const column =
       sortBy === 'created_at'
@@ -576,8 +578,7 @@ export class SpeakerRepository {
       .from(speakersTable)
       .where(whereCondition)
       .orderBy(
-        textOrder(this.dialect, speakersTable.name, 'asc'),
-        asc(speakersTable.id)
+        ...orderText(this.dialect, speakersTable.name, speakersTable.id, 'asc')
       )
       .limit(limit)
       .offset(offset);

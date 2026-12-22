@@ -31,6 +31,7 @@ export interface ImportRoutesOptions {
 }
 
 function respondImportResult<T>(c: Context, result: ImportServiceResult<T>) {
+  if (result.status === 503) c.header('Retry-After', '5');
   return c.json(result.body, result.status);
 }
 

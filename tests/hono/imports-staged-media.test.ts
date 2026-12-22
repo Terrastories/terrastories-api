@@ -119,6 +119,9 @@ const DUPLICATE_PART_MESSAGE =
 
 type MemEntry = { bytes: Uint8Array; contentType?: string; uploaded: Date };
 
+/** Makes `objectVersion` throw, as a failed R2 `head` does. */
+let storageDown = false;
+
 function createListableMemoryStorage(): {
   store: Map<string, MemEntry>;
   storage: FoundationStorage;
@@ -136,6 +139,7 @@ function createListableMemoryStorage(): {
       };
     },
     async objectVersion(storageKey) {
+      if (storageDown) throw new Error('storage unavailable');
       const entry = store.get(storageKey);
       return entry
         ? {
@@ -771,19 +775,39 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
       byteSize: PNG_BYTES.byteLength,
       checksum: null,
       communityId: ids.ownCommunity,
+      // The caller's own upload, so only the object check can refuse it.
+      uploadedBy: (
+        await db
+          .select({ id: tables.users.id })
+          .from(tables.users)
+          .where(eq(tables.users.email, 'staged-editor@example.test'))
+      )[0]!.id,
       isActive: true,
       createdAt: now,
       updatedAt: now,
     });
-    const before = await snapshotState();
-    const unchecked = await postPreview(app, {
-      cookie: cookies.editor,
-      csvText: `name,photo\nUnchecked Place,${uncheckedId}\n`,
-      fields: { kind: 'places', ...declared([uncheckedId]) },
+    const previewUnchecked = () =>
+      postPreview(app, {
+        cookie: cookies.editor,
+        csvText: `name,photo\nUnchecked Place,${uncheckedId}\n`,
+        fields: { kind: 'places', ...declared([uncheckedId]) },
+      });
+    const expectRefused = async () => {
+      const before = await snapshotState();
+      const refused = await previewUnchecked();
+      expect(refused.status).toBe(404);
+      expect(await refused.json()).toEqual(NOT_FOUND);
+      expect(await snapshotState()).toEqual(before);
+    };
+    // No stored object, then one of the wrong size.
+    await expectRefused();
+    memStore.set(uncheckedKey, {
+      bytes: PNG_BYTES.subarray(1),
+      uploaded: APP_NOW,
     });
-    expect(unchecked.status).toBe(404);
-    expect(await unchecked.json()).toEqual(NOT_FOUND);
-    expect(await snapshotState()).toEqual(before);
+    await expectRefused();
+    memStore.set(uncheckedKey, { bytes: PNG_BYTES, uploaded: APP_NOW });
+    expect((await previewUnchecked()).status).toBe(201);
   });
 
   it('binds an upload without a checksum to its object and checks it again at commit', async () => {
@@ -814,11 +838,72 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
       (await commitManifest(cookies.editor, replaced.manifestId)).status
     ).toBe(409);
 
+    const removed = await previewUnchecksummed('node-removed');
+    memStore.delete(removed.key);
+    expect(
+      (await commitManifest(cookies.editor, removed.manifestId)).status
+    ).toBe(409);
+
     const kept = await previewUnchecksummed('node-kept');
+    // The bindings carry storage keys and ETags: no response shows them.
+    for (const path of ['', `/${kept.manifestId}`]) {
+      const read = await app.request(`${API_ORIGIN}/v2/imports${path}`, {
+        headers: { cookie: cookies.editor },
+      });
+      expect(read.status).toBe(200);
+      const text = await read.text();
+      expect(text).not.toContain('mediaObjectBindings');
+      expect(text).not.toContain(kept.key);
+    }
     expect((await commitManifest(cookies.editor, kept.manifestId)).status).toBe(
       200
     );
     expect((await fileRow(kept.id))?.isActive).toBe(true);
+  });
+
+  it('answers a retryable 503 and keeps everything when storage fails', async () => {
+    const id = await stageMedia(cookies.editor, 'storage-down.png');
+    await db
+      .update(tables.files)
+      .set({ checksum: null })
+      .where(eq(tables.files.id, id));
+    const preview = () =>
+      postPreview(app, {
+        cookie: cookies.editor,
+        csvText: `name,photo\nStorage Down,${id}\n`,
+        fields: { kind: 'places', ...declared([id]) },
+      });
+    const expectUnavailable = async (res: Response) => {
+      expect(res.status).toBe(503);
+      expect(res.headers.get('retry-after')).toBe('5');
+      expect(await res.json()).toMatchObject({
+        code: 'import_storage_unavailable',
+      });
+    };
+    try {
+      const before = await snapshotState();
+      storageDown = true;
+      await expectUnavailable(await preview());
+      expect(await snapshotState()).toEqual(before);
+
+      storageDown = false;
+      const res = await preview();
+      expect(res.status).toBe(201);
+      const manifestId = ImportManifestDetailResponseSchema.parse(
+        await res.json()
+      ).data.id;
+      const held = await snapshotState();
+      storageDown = true;
+      await expectUnavailable(await commitManifest(cookies.editor, manifestId));
+      expect(await snapshotState()).toEqual(held);
+
+      storageDown = false;
+      expect((await commitManifest(cookies.editor, manifestId)).status).toBe(
+        200
+      );
+    } finally {
+      storageDown = false;
+    }
   });
 
   it('lets an admin hold another editor’s staging upload', async () => {
@@ -3314,7 +3399,11 @@ describe('POST /v2/imports/preview staged media on workerd D1/R2 (#282)', () => 
         return { id, key, manifestId: manifest.id };
       };
       // One import commit per day on this profile: age out the one above.
-      await d1.prepare('UPDATE import_manifests SET committed_at = 0').run();
+      await d1
+        .prepare(
+          'UPDATE import_manifests SET committed_at = 0 WHERE committed_at IS NOT NULL'
+        )
+        .run();
 
       const replaced = await previewDirect('replaced');
       await putMultipart(replaced.key, tampered);

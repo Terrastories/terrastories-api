@@ -193,6 +193,12 @@ const TOO_MANY_OPEN_PREVIEWS_BODY: V2ErrorResponse = {
   code: 'too_many_open_previews',
 };
 
+/** A storage call failed: nothing was judged and nothing changed. */
+const STORAGE_UNAVAILABLE_BODY: V2ErrorResponse = Object.freeze({
+  error: 'Media storage is unavailable; nothing was changed. Try again.',
+  code: 'import_storage_unavailable',
+});
+
 const D1_DAILY_IMPORT_LIMIT_BODY: V2ErrorResponse = {
   error: `Daily D1 database import limit of 1 committed import per UTC day reached. ${D1_BUDGET_ALTERNATIVES_MESSAGE}`,
   code: 'd1_daily_import_limit',
@@ -223,7 +229,7 @@ export function workerDailyImportLimit(plan: WorkersPlan = 'free'): number {
 export type ImportServiceResult<T> =
   | { status: 200 | 201; body: T }
   | {
-      status: 400 | 403 | 404 | 409 | 413 | 415 | 422 | 429 | 500;
+      status: 400 | 403 | 404 | 409 | 413 | 415 | 422 | 429 | 500 | 503;
       body:
         | V2ErrorResponse
         | V2ValidationErrorResponse
@@ -912,8 +918,8 @@ export class ImportsService {
 
   /**
    * Resolve the preview's `mediaFileIds` (#282) to the uploads it may hold.
-   * Every id must be an active, checksummed, unattached upload of the caller's
-   * community that the caller may attach (its uploader, or a same-community
+   * Every id must be an active, unattached upload of the caller's
+   * community, with a checksum or else a stored object to bind, that the caller may attach (its uploader, or a same-community
    * admin, SPEC-V2 §6.7) and that no other preview holds. Anything else is one
    * uniform not-found, so the answer never reveals whether an id exists in
    * another community, is attached, or is held by someone else's preview. Each
@@ -964,7 +970,7 @@ export class ImportsService {
     | { ok: true; files: StagedMediaUpload[]; index: StagedMediaIndex }
     | {
         ok: false;
-        status: 400 | 404;
+        status: 400 | 404 | 503;
         body: V2ErrorResponse | V2ValidationErrorResponse;
       }
   > {
@@ -974,7 +980,7 @@ export class ImportsService {
         {
           communityId: input.communityId,
           actorId: input.actorId,
-          allowUnchecksummed: Boolean(this.storage.objectVersion),
+          unchecksummed: this.storage.objectVersion ? 'any' : undefined,
         },
         input.ids
       );
@@ -990,9 +996,12 @@ export class ImportsService {
         // usable only while its stored object is there at the recorded size.
         let etag: string | undefined;
         if (!file.checksum) {
-          const object = await this.storage
-            .objectVersion?.(file.storageKey)
-            .catch(() => null);
+          let object;
+          try {
+            object = await this.storage.objectVersion?.(file.storageKey);
+          } catch {
+            return { ok: false, status: 503, body: STORAGE_UNAVAILABLE_BODY };
+          }
           if (!object || object.size !== file.byteSize) {
             return { ok: false, status: 404, body: NOT_FOUND_BODY };
           }
@@ -1873,7 +1882,7 @@ export class ImportsService {
           },
           stagedMediaFiles: keptMediaFiles,
           adoptedMediaFileIds: heldStagedMediaIds,
-          allowUnchecksummedMedia: mediaObjectBindings.length > 0,
+          boundMediaFileIds: mediaObjectBindings.map((b) => b.fileId),
           namedExistingFileIds,
           mappings: storedMappings,
           normalizedRows: normalizedData,
@@ -2258,7 +2267,10 @@ export class ImportsService {
     );
   }
 
-  /** True while the stored object is the one the preview bound. */
+  /**
+   * True while the stored object is the one the preview bound. Throws when
+   * storage cannot answer, which says nothing about the object.
+   */
   private async verifyStagedMediaBinding(
     row: { storageKey: string; byteSize: number },
     binding: MediaObjectBinding | undefined
@@ -2270,9 +2282,7 @@ export class ImportsService {
     ) {
       return false;
     }
-    const object = await this.storage
-      .objectVersion?.(row.storageKey)
-      .catch(() => null);
+    const object = await this.storage.objectVersion?.(row.storageKey);
     return object?.size === binding.size && object.etag === binding.etag;
   }
 
@@ -2527,19 +2537,24 @@ export class ImportsService {
           stagedInvalid = true;
           break;
         }
-        const bytesOk =
-          row.checksum === null
-            ? await this.verifyStagedMediaBinding(
-                row,
-                manifest.normalizedRows.mediaObjectBindings?.find(
-                  (binding) => binding.fileId === fileId
+        let bytesOk: boolean;
+        try {
+          bytesOk =
+            row.checksum === null
+              ? await this.verifyStagedMediaBinding(
+                  row,
+                  manifest.normalizedRows.mediaObjectBindings?.find(
+                    (binding) => binding.fileId === fileId
+                  )
                 )
-              )
-            : await this.verifyStagedMediaChecksum(
-                row.storageKey,
-                row.byteSize,
-                row.checksum
-              );
+              : await this.verifyStagedMediaChecksum(
+                  row.storageKey,
+                  row.byteSize,
+                  row.checksum
+                );
+        } catch {
+          return { status: 503, body: STORAGE_UNAVAILABLE_BODY };
+        }
         if (!bytesOk) {
           stagedInvalid = true;
           break;

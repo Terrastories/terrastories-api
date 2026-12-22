@@ -3558,6 +3558,41 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
         .where(eq(dialectTables.files.id, fileId))
     )[0]?.isActive;
 
+  // A declared upload without a checksum is held only when the caller bound
+  // its stored object (`boundMediaFileIds`); the guard runs in SQL.
+  const unchecksummedId = crypto.randomUUID();
+  await insertPreviewFile(unchecksummedId);
+  const actorGuard = {
+    communityId: namedCommunity.id,
+    actorId: namedEditor.id,
+  };
+  assert.equal(
+    (await imports.findAdoptableStagedFiles(actorGuard, [unchecksummedId]))
+      .size,
+    0,
+    'an upload without a checksum is not adoptable by default'
+  );
+  assert.equal(
+    (
+      await imports.findAdoptableStagedFiles(
+        { ...actorGuard, unchecksummed: [unchecksummedId] },
+        [unchecksummedId]
+      )
+    ).size,
+    1,
+    'a bound upload without a checksum is adoptable'
+  );
+  assert.equal(
+    (
+      await imports.findAdoptableStagedFiles(
+        { ...actorGuard, unchecksummed: [previewIds.declared] },
+        [unchecksummedId]
+      )
+    ).size,
+    0,
+    'a binding for another file does not let this one through'
+  );
+
   // The sweep took the named upload after the preview resolved it and before
   // the write. The preview is refused; a declared upload of the same preview
   // is not held either, or nothing would ever release it.

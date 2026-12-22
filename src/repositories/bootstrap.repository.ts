@@ -61,8 +61,8 @@ export interface BootstrapExecutionInput {
   admin: {
     username: string;
     usernameNormalized: string;
-    email: string;
-    emailNormalized: string;
+    email: string | null;
+    emailNormalized: string | null;
     displayName: string | null;
     passwordHash: string;
     verifier: VerifierWrite;
@@ -124,8 +124,8 @@ export interface ClaimExecutionInput {
   admin: {
     username: string;
     usernameNormalized: string;
-    email: string;
-    emailNormalized: string;
+    email: string | null;
+    emailNormalized: string | null;
     displayName: string | null;
     passwordHash: string;
     verifier: VerifierWrite;
@@ -168,6 +168,23 @@ export type IssueClaimTokenResult =
   | { outcome: 'not_found' }
   | { outcome: 'authority_lost' }
   | { outcome: 'conflict' };
+
+/** Email-based claim collisions; none for a username-only administrator. */
+function claimEmailCollisions(
+  users: ReturnType<typeof tablesFor>['users'],
+  input: { communityId: number; emailNormalized: string | null }
+): SQL[] {
+  const email = input.emailNormalized;
+  if (email === null) return [];
+  return [
+    and(
+      eq(users.communityId, input.communityId),
+      eq(users.emailNormalized, email)
+    ) as SQL,
+    and(isNull(users.communityId), eq(users.emailNormalized, email)) as SQL,
+    eq(users.usernameNormalized, email),
+  ];
+}
 
 /**
  * Portable SQL predicate holding iff `communityIdExpr` currently has an
@@ -625,7 +642,7 @@ export class BootstrapRepository {
     input: {
       communityId: number;
       usernameNormalized: string;
-      emailNormalized: string;
+      emailNormalized: string | null;
     },
     database: Executor = this.db
   ): Promise<boolean> {
@@ -637,15 +654,7 @@ export class BootstrapRepository {
         or(
           eq(users.usernameNormalized, input.usernameNormalized),
           eq(users.emailNormalized, input.usernameNormalized),
-          and(
-            eq(users.communityId, input.communityId),
-            eq(users.emailNormalized, input.emailNormalized)
-          ),
-          and(
-            isNull(users.communityId),
-            eq(users.emailNormalized, input.emailNormalized)
-          ),
-          eq(users.usernameNormalized, input.emailNormalized)
+          ...claimEmailCollisions(users, input)
         )
       )
       .limit(1);
@@ -657,7 +666,7 @@ export class BootstrapRepository {
     input: {
       communityId: number;
       usernameNormalized: string;
-      emailNormalized: string;
+      emailNormalized: string | null;
     }
   ): boolean {
     const { users } = this.tables;
@@ -668,15 +677,7 @@ export class BootstrapRepository {
         or(
           eq(users.usernameNormalized, input.usernameNormalized),
           eq(users.emailNormalized, input.usernameNormalized),
-          and(
-            eq(users.communityId, input.communityId),
-            eq(users.emailNormalized, input.emailNormalized)
-          ),
-          and(
-            isNull(users.communityId),
-            eq(users.emailNormalized, input.emailNormalized)
-          ),
-          eq(users.usernameNormalized, input.emailNormalized)
+          ...claimEmailCollisions(users, input)
         )
       )
       .limit(1)
@@ -1446,7 +1447,9 @@ export class BootstrapRepository {
                 input.admin.emailNormalized,
                 input.admin.usernameNormalized,
               ]),
-            ].sort();
+            ]
+              .filter((value): value is string => value !== null)
+              .sort();
             for (const identifier of advisoryIds) {
               await tx.execute(
                 sql`select pg_advisory_xact_lock(hashtext('identity:' || ${identifier}))`

@@ -26,6 +26,11 @@ export interface Step extends Endpoint {
    * `useSavedCookie`.
    */
   transformSavedCookie?: (cookie: string) => string;
+  /**
+   * `false` keeps the step from counting its route as reached: a blanket
+   * denial sweep must not stand in for a journey that uses the route.
+   */
+  coverage?: false;
 }
 export interface Journey {
   persona: string;
@@ -421,8 +426,9 @@ export async function runJourneys(options: {
           );
           if (externalRequest) {
             // Not an API request: nothing to mark reached.
-          } else if (candidates[0]) reached.add(key(candidates[0]));
-          else {
+          } else if (candidates[0]) {
+            if (step.coverage !== false) reached.add(key(candidates[0]));
+          } else {
             pass = false;
             failure = 'unmatched-route';
             message = 'No registered endpoint matches this request';

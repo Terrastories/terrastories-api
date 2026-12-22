@@ -23,6 +23,9 @@ import {
   HeaderMappingsSchema,
   IMPORT_ALLOWED_FIELDS,
   IMPORT_HEADER_ALIASES,
+  LEGACY_IMPORT_HEADER_ALIASES,
+  LEGACY_SHARED_IMPORT_HEADERS,
+  ImportListDelimiterSchema,
   IMPORT_REQUIRED_FIELDS,
   IMPORT_STAGED_MEDIA_FIELD,
   ImportKindSchema,
@@ -135,6 +138,7 @@ const ALLOWED_IMPORT_FORM_FIELDS = new Set([
   'mappings',
   'audienceMapping',
   'duplicateStrategy',
+  'listDelimiter',
   IMPORT_STAGED_MEDIA_FIELD,
 ]);
 
@@ -298,6 +302,8 @@ function buildUniqueStorySlug(title: string): string {
 
 const PIPE_LIST_TOKEN_PATTERN = /[^|;\n]+/;
 const ID_LIST_TOKEN_PATTERN = /[^,|;\n]+/;
+/** Legacy Rails lists, opted into with `listDelimiter=,`. */
+const COMMA_LIST_TOKEN_PATTERN = /[^,\n]+/;
 
 function splitBoundedTokens(
   raw: string,
@@ -461,7 +467,35 @@ function parseStoryDateInterviewed(raw: string): string | null {
   if (isoParsed.success && isoParsed.data !== null) {
     return new Date(isoParsed.data).toISOString();
   }
-  return null;
+  return parseRailsDateInterviewed(trimmed);
+}
+
+const LEGACY_DATETIME_PATTERN =
+  /^(\d{4}-\d{2}-\d{2})[ T]((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?)(?: ?(Z|UTC|[+-]\d{2}:?\d{2}))?$/;
+
+/**
+ * The calendar date of a birthDate cell. `birthDate` is date-only (SPEC-V2 §4),
+ * so a Rails datetime keeps its date as written and drops the time.
+ */
+function parseBirthDate(raw: string): string | null {
+  const date = LEGACY_DATETIME_PATTERN.exec(raw)?.[1] ?? raw;
+  return isValidCalendarDate(date) ? date : null;
+}
+
+/**
+ * Rails datetimes that `dateInterviewed` does not already accept, such as
+ * `2023-09-25 10:00:00` or `... -0300`. Rails stores and exports UTC, so a
+ * zoneless one is UTC.
+ */
+function parseRailsDateInterviewed(raw: string): string | null {
+  const match = LEGACY_DATETIME_PATTERN.exec(raw);
+  if (!match) return null;
+  const [, date, time, zone = 'Z'] = match;
+  if (!isValidCalendarDate(date!)) return null;
+  const offset =
+    zone === 'UTC' ? 'Z' : zone.replace(/^([+-]\d{2})(\d{2})$/, '$1:$2');
+  const instant = new Date(`${date}T${time}${offset}`);
+  return Number.isNaN(instant.getTime()) ? null : instant.toISOString();
 }
 
 function computeManifestPlan(
@@ -801,6 +835,21 @@ export class ImportsService {
         usedHeaders.add(header);
         headerMappings[canonicalField] = header;
       }
+      const writtenForV2 = csvHeaders.some(
+        (header) =>
+          Object.hasOwn(aliases, header) &&
+          !LEGACY_SHARED_IMPORT_HEADERS[kind].has(header)
+      );
+      const legacyAliases = writtenForV2
+        ? {}
+        : LEGACY_IMPORT_HEADER_ALIASES[kind];
+      for (const header of csvHeaders) {
+        if (!Object.hasOwn(legacyAliases, header)) continue;
+        const canonicalField = legacyAliases[header]!;
+        if (headerMappings[canonicalField] !== undefined) continue;
+        usedHeaders.add(header);
+        headerMappings[canonicalField] = header;
+      }
     }
 
     for (const reqField of requiredList) {
@@ -905,6 +954,7 @@ export class ImportsService {
     mediaTokens: ReadonlySet<string>;
     /** Raw cells that list more references than their column allows. */
     overLimitCells: ReadonlyArray<string>;
+    listPattern: RegExp;
     /** The request's multipart media parts, in part order. */
     multipartUploads: ReadonlyArray<StagedMediaUpload>;
   }): Promise<
@@ -979,7 +1029,7 @@ export class ImportsService {
     for (const token of input.mediaTokens) addReference(token);
     // Each over-limit cell is scanned once.
     for (const cell of input.overLimitCells) {
-      for (const token of iterateListTokens(cell, PIPE_LIST_TOKEN_PATTERN)) {
+      for (const token of iterateListTokens(cell, input.listPattern)) {
         addReference(token);
       }
     }
@@ -1464,6 +1514,19 @@ export class ImportsService {
         }
       }
 
+      let listPattern = PIPE_LIST_TOKEN_PATTERN;
+      const delimiterRaw = parsedMultipart.fields.get('listDelimiter');
+      if (delimiterRaw !== undefined && delimiterRaw.trim() !== '') {
+        if (ImportListDelimiterSchema.safeParse(delimiterRaw.trim()).success) {
+          listPattern = COMMA_LIST_TOKEN_PATTERN;
+        } else {
+          fieldErrors.push({
+            path: 'listDelimiter',
+            message: 'listDelimiter must be "," when provided',
+          });
+        }
+      }
+
       let audienceMapping: AudienceMapping | undefined;
       const audienceRaw = parsedMultipart.fields.get('audienceMapping');
       if (audienceRaw !== undefined && audienceRaw.trim() !== '') {
@@ -1595,7 +1658,7 @@ export class ImportsService {
         ] as const) {
           const val = readCell(row.cells, field);
           if (!val) continue;
-          const refs = splitBoundedTokens(val, PIPE_LIST_TOKEN_PATTERN, cap);
+          const refs = splitBoundedTokens(val, listPattern, cap);
           if (refs.exceeded) {
             overLimitMediaCells.push(val);
             continue;
@@ -1615,6 +1678,7 @@ export class ImportsService {
         ids: declaredStagedMediaIds,
         mediaTokens,
         overLimitCells: overLimitMediaCells,
+        listPattern,
         multipartUploads: stagedMediaUploads,
       });
       if (!stagedMedia.ok) {
@@ -1639,6 +1703,7 @@ export class ImportsService {
           readCell,
           duplicateStrategy,
           audienceMapping,
+          listPattern,
           context,
           // The rows resolve every media cell through the same index that
           // validated its references.
@@ -2107,6 +2172,16 @@ export class ImportsService {
     if (!/^[0-9a-f]{64}$/i.test(expectedChecksum)) {
       return false;
     }
+    // Where the provider vouches for the stored digest, compare that instead
+    // of hashing the body here: Workers Free has no CPU budget for it. An
+    // overwritten object carries its own digest or none, never the old one.
+    const held = await this.storage.digest?.(storageKey).catch(() => null);
+    if (held) {
+      return (
+        held.size === expectedByteSize &&
+        held.sha256.toLowerCase() === expectedChecksum.toLowerCase()
+      );
+    }
     let stored: Awaited<ReturnType<FoundationStorage['read']>>;
     try {
       stored = await this.storage.read(storageKey);
@@ -2524,6 +2599,7 @@ export class ImportsService {
     readCell: (cells: string[], canonicalField: string) => string | undefined;
     duplicateStrategy: DuplicateStrategy;
     audienceMapping: AudienceMapping | undefined;
+    listPattern: RegExp;
     context: CommunityImportContext;
     /** Every staged upload of this preview, by file id and by filename. */
     stagedMedia: StagedMediaIndex;
@@ -2954,7 +3030,7 @@ export class ImportsService {
         if (rawPhotos.length > 0) {
           const photoSplit = splitBoundedTokens(
             rawPhotos,
-            PIPE_LIST_TOKEN_PATTERN,
+            input.listPattern,
             MAX_IMPORT_MEDIA_REFS_PER_ROW
           );
           if (photoSplit.exceeded) {
@@ -2988,11 +3064,7 @@ export class ImportsService {
 
         const rawAudio = (input.readCell(row.cells, 'nameAudio') ?? '').trim();
         if (rawAudio.length > 0) {
-          const audioSplit = splitBoundedTokens(
-            rawAudio,
-            PIPE_LIST_TOKEN_PATTERN,
-            1
-          );
+          const audioSplit = splitBoundedTokens(rawAudio, input.listPattern, 1);
           if (audioSplit.exceeded) {
             errs.push({
               row: row.rowNumber,
@@ -3107,15 +3179,15 @@ export class ImportsService {
         ).trim();
         let birthDate: string | null = null;
         if (rawBirthDate.length > 0) {
-          if (!isValidCalendarDate(rawBirthDate)) {
+          birthDate = parseBirthDate(rawBirthDate);
+          if (birthDate === null) {
             errs.push({
               row: row.rowNumber,
               field: 'birthDate',
               code: 'invalid_date',
-              message: 'birthDate must be a valid YYYY-MM-DD calendar date',
+              message:
+                'birthDate must be a valid YYYY-MM-DD calendar date, optionally followed by a time of day',
             });
-          } else {
-            birthDate = rawBirthDate;
           }
         }
 
@@ -3177,11 +3249,7 @@ export class ImportsService {
         const attachments: NormalizedSpeakerRow['attachments'] = [];
         const rawPhoto = (input.readCell(row.cells, 'photo') ?? '').trim();
         if (rawPhoto.length > 0) {
-          const photoSplit = splitBoundedTokens(
-            rawPhoto,
-            PIPE_LIST_TOKEN_PATTERN,
-            1
-          );
+          const photoSplit = splitBoundedTokens(rawPhoto, input.listPattern, 1);
           if (photoSplit.exceeded) {
             errs.push({
               row: row.rowNumber,
@@ -3431,7 +3499,7 @@ export class ImportsService {
             field: 'dateInterviewed',
             code: 'invalid_date',
             message:
-              'dateInterviewed must be YYYY-MM-DD or ISO-8601 datetime with timezone',
+              'dateInterviewed must be YYYY-MM-DD, YYYY-MM-DD HH:MM:SS (UTC unless it has an offset), or an ISO-8601 datetime with timezone',
           });
         } else {
           dateInterviewed = parsedDate;
@@ -3512,7 +3580,7 @@ export class ImportsService {
       );
       const placeNameSplit = splitBoundedTokens(
         rawPlaceNames,
-        PIPE_LIST_TOKEN_PATTERN,
+        input.listPattern,
         MAX_IMPORT_STORY_EDGES_PER_ROW
       );
       if (placeIdSplit.exceeded) {
@@ -3578,7 +3646,7 @@ export class ImportsService {
       );
       const speakerNameSplit = splitBoundedTokens(
         rawSpeakerNames,
-        PIPE_LIST_TOKEN_PATTERN,
+        input.listPattern,
         MAX_IMPORT_STORY_EDGES_PER_ROW
       );
       if (speakerIdSplit.exceeded) {
@@ -3636,7 +3704,7 @@ export class ImportsService {
       if (rawMedia.length > 0) {
         const mediaSplit = splitBoundedTokens(
           rawMedia,
-          PIPE_LIST_TOKEN_PATTERN,
+          input.listPattern,
           MAX_IMPORT_MEDIA_REFS_PER_ROW
         );
         if (mediaSplit.exceeded) {

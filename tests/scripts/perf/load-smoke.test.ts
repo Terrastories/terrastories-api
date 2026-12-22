@@ -36,6 +36,8 @@ describe('perf load smoke', () => {
     expect(report.iterations).toBe(5);
     expect(report.concurrency).toBe(2);
     expect(report.scenarios).toHaveLength(scenarios.length);
+    // A failed cleanup would leave a directory behind.
+    expect(report.cleanupFailures).toEqual([]);
     expect(report.resources.cpu).toBeTypeOf('object');
     expect(report.resources.memory.rssBytes).toBeGreaterThan(0);
 

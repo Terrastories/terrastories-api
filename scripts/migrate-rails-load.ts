@@ -168,10 +168,17 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
-  main().catch((error: unknown) => {
-    const message =
-      error instanceof Error ? error.message : 'Unknown migration error';
-    process.stderr.write('Rails load failed: ' + message + '\n');
-    process.exitCode = 1;
-  });
+  // Failure until proven otherwise: Node exits with this code if a promise
+  // never settles.
+  process.exitCode = 1;
+  main().then(
+    () => {
+      process.exitCode = 0;
+    },
+    (error: unknown) => {
+      const message =
+        error instanceof Error ? error.message : 'Unknown migration error';
+      process.stderr.write('Rails load failed: ' + message + '\n');
+    }
+  );
 }

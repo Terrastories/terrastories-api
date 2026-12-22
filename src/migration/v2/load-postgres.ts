@@ -65,9 +65,11 @@ function assertSource(source: Source, manifest: TransformManifest): void {
       'The transform output was not built by this release; run the transform again'
     );
   }
+  // Every source table, so rows the manifest never counted are refused too.
   const counts = new Map(source.tables.map((t) => [t.name, t.count]));
-  for (const [table, count] of Object.entries(manifest.canonicalCounts)) {
-    if ((counts.get(table) ?? 0) !== count) {
+  const manifestCounts = new Map(Object.entries(manifest.canonicalCounts));
+  for (const table of new Set([...counts.keys(), ...manifestCounts.keys()])) {
+    if ((counts.get(table) ?? 0) !== (manifestCounts.get(table) ?? 0)) {
       throw new LoadError(
         'Row count of v2.sqlite does not match the manifest for table ' + table
       );
@@ -246,7 +248,11 @@ async function orderTables(
  * One form per value on both sides: the text PostgreSQL receives for a SQLite
  * value, and (through targetExpression) reads back.
  */
-function convert(value: unknown, type: string, where: string): string | null {
+export function convert(
+  value: unknown,
+  type: string,
+  where: string
+): string | null {
   // Neither text nor jsonb can hold these; SQLite and D1 can.
   const storable = (text: string): void => {
     if (/\0|\p{Surrogate}/u.test(text)) {
@@ -268,7 +274,13 @@ function convert(value: unknown, type: string, where: string): string | null {
     case 'timestamp with time zone':
       // SQLite stores epoch milliseconds; PostgreSQL columns hold UTC.
       if (typeof value !== 'bigint') return invalid();
-      return new Date(Number(value)).toISOString();
+      {
+        const date = new Date(Number(value));
+        const year = date.getUTCFullYear();
+        // Also false for NaN: toISOString() would throw without naming a column.
+        if (!(year >= 1 && year <= 9999)) return invalid();
+        return date.toISOString();
+      }
     case 'jsonb':
     case 'json':
       try {
@@ -283,6 +295,7 @@ function convert(value: unknown, type: string, where: string): string | null {
       }
       return value as string;
     case 'double precision':
+    case 'numeric':
       if (typeof value !== 'number' && typeof value !== 'bigint') {
         return invalid();
       }
@@ -307,13 +320,15 @@ function targetExpression(column: string, type: string): string {
   return name + '::text';
 }
 
-function canonical(value: string | null, type: string): string | null {
+export function canonical(value: string | null, type: string): string | null {
   if (value === null) return null;
   if (type === 'jsonb' || type === 'json') {
     return canonicalJsonStringify(JSON.parse(value));
   }
   if (type.startsWith('timestamp')) return String(Date.parse(value));
-  if (type === 'double precision') return String(Number(value));
+  if (type === 'double precision' || type === 'numeric') {
+    return String(Number(value));
+  }
   if (type === 'uuid') return value.toLowerCase();
   return value;
 }
@@ -571,17 +586,44 @@ async function mediaStep<T>(step: () => Promise<T>): Promise<T> {
   }
 }
 
+/** How long a clean disconnect may take before the socket is dropped. */
+const CLOSE_TIMEOUT_MS = 5_000;
+
+/**
+ * node-postgres never settles end() for a socket that was not opened, and an
+ * unsettled promise lets Node exit 0 with no error: only wait for a connection
+ * that was established, and never without a limit.
+ */
+async function closeClient(client: Client, connected: boolean): Promise<void> {
+  if (connected) {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      client.end().catch(() => undefined),
+      new Promise<void>((done) => {
+        timer = setTimeout(done, CLOSE_TIMEOUT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+  const { connection } = client as unknown as {
+    connection: { stream: { destroy: () => void } };
+  };
+  connection.stream.destroy();
+}
+
 /** One connection, pinned to UTC; closing it rolls back anything uncommitted. */
-async function withClient<T>(
+export async function withClient<T>(
   connection: ClientConfig,
   use: (client: Client) => Promise<T>
 ): Promise<T> {
   let client: Client | undefined;
+  let connected = false;
   try {
     client = new Client(connection);
     // A dropped connection surfaces through the pending query.
     client.on('error', () => undefined);
     await client.connect();
+    connected = true;
     await client.query("SELECT set_config('TimeZone', $1, false)", [
       postgresSessionSettings.TimeZone,
     ]);
@@ -589,7 +631,7 @@ async function withClient<T>(
   } catch (error) {
     throw safeError(error);
   } finally {
-    await client?.end().catch(() => undefined);
+    if (client) await closeClient(client, connected);
   }
 }
 

@@ -21,7 +21,12 @@ import { HonoFoundationRepository } from '../../src/repositories/hono-foundation
 import { captureRailsToBundle } from '../../src/migration/rails/capture.js';
 import { transformRailsBundle } from '../../src/migration/v2/transform.js';
 import { loadTransformOutput } from '../../src/migration/v2/load.js';
-import { postgresConnection } from '../../src/migration/v2/load-postgres.js';
+import {
+  canonical,
+  convert,
+  postgresConnection,
+  withClient,
+} from '../../src/migration/v2/load-postgres.js';
 import { canonicalJsonStringify } from '../../src/shared/utils/canonical-json.js';
 import { communitiesPg } from '../../src/db/schema/communities.js';
 import { usersPg } from '../../src/db/schema/users.js';
@@ -55,6 +60,25 @@ describe('migrate:rails:load --target postgres (no server)', () => {
     expect(() => parseArgs([...args, '--database-url', 'x'])).toThrow(
       /Unknown argument/
     );
+  });
+
+  // pg's end() never settles for a socket that was not opened: the CLI then
+  // exited 0 without loading or saying anything.
+  it('fails, rather than hanging, when the connection cannot be opened', async () => {
+    await expect(
+      withClient(
+        { connectionString: 'postgresql://u@127.0.0.1/db?port=s3cret' },
+        async () => 'unreachable'
+      )
+    ).rejects.toThrow(/^PostgreSQL load failed \(/);
+  }, 20_000);
+
+  it('converts numeric like double precision', () => {
+    const sent = convert(-48.4902, 'numeric', 't.c');
+    expect(sent).toBe('-48.4902');
+    // PostgreSQL pads a numeric to its scale
+    expect(canonical('-48.490200', 'numeric')).toBe(canonical(sent, 'numeric'));
+    expect(() => convert('north', 'numeric', 't.c')).toThrow(/t\.c/);
   });
 
   it('follows the server TLS policy and refuses URL overrides', () => {
@@ -465,6 +489,15 @@ describeWithPostgres('Rails -> PostgreSQL load (stage 3)', () => {
       };
       for (const [statement, message] of [
         ['DELETE FROM story_speakers', /manifest for table story_speakers/],
+        [
+          // a table the manifest does not count
+          "INSERT INTO auth_throttle (key, kind) VALUES ('k', 'ip')",
+          /manifest for table auth_throttle/,
+        ],
+        [
+          'UPDATE places SET created_at = 9000000000000000',
+          /cannot be converted for places\.created_at/,
+        ],
         ['DELETE FROM __drizzle_migrations', /not built by this release/],
         [
           // a JSON-escaped NUL: valid for SQLite and D1, not for jsonb
@@ -487,7 +520,7 @@ describeWithPostgres('Rails -> PostgreSQL load (stage 3)', () => {
         /^PostgreSQL load failed \((?!.*s3cret)/
       );
     });
-  }, 600_000);
+  }, 240_000);
 
   it('rolls the whole load back when a row is rejected', async () => {
     await withTarget(async (url, pool) => {

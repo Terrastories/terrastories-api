@@ -88,7 +88,8 @@ export function sessionExpiryJourney(context: HonoJourneyContext): Journey {
       },
     },
     ...login('expiry member'),
-    ...expiry('idle', () => ({ expiresAt: past(), idleExpiresAt: past() })),
+    // Only the column under test: the legacy and absolute ones stay live.
+    ...expiry('idle', () => ({ idleExpiresAt: past() })),
     ...expiry('absolute', () => ({ absoluteExpiresAt: past() })),
     {
       name: 'a session near its idle deadline still works',

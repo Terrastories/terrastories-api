@@ -14413,6 +14413,12 @@ export async function createFixture(
           },
         ],
       },
+      // Self-seeding journeys: after every journey that pins exact counts, so
+      // their public community cannot move them, and before fresh_bootstrap,
+      // which on PostgreSQL resets the shared database and closes `db`.
+      contentLifecycleJourney({ db, verifier, derivedKey, hasMedia }),
+      sessionExpiryJourney({ db, verifier, derivedKey }),
+      anonymousDeniedJourney(routes),
       {
         // Slice 11b-B (#188, SPEC-V2 §4, §7): runs on an isolated unseeded
         // database/runtime with BOOTSTRAP_SECRET configured; must run after all
@@ -15145,11 +15151,6 @@ export async function createFixture(
           },
         ] as Step[],
       },
-      // Self-seeding journeys; last, so their public community cannot move
-      // the exact counts pinned above.
-      contentLifecycleJourney({ db, verifier, derivedKey, hasMedia }),
-      sessionExpiryJourney({ db, verifier, derivedKey }),
-      anonymousDeniedJourney(routes),
     ];
     return {
       contract: 'canonical-v2' as const,

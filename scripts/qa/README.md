@@ -91,7 +91,8 @@ each explicitly excluded endpoint.
 
 ### Lifecycle, expiry and anonymous-denial journeys
 
-These live in `scripts/qa/hono-journeys/` and run last on every backend.
+These live in `scripts/qa/hono-journeys/` and run on every backend just before
+`fresh_bootstrap`, which resets the database on PostgreSQL.
 `content_lifecycle` takes image, audio and video from upload through publish,
 exact and ranged reads, restriction and deletion. `session_expiry` ages the
 stored session row (idle, absolute, renewal). `anonymous_denied` expects 401

@@ -11,7 +11,9 @@ through `/v2/admin/*` and claim tokens. A single-community field kit should use
 
 ## SQLite and PostgreSQL
 
-Run from a source checkout with the server's own `DATABASE_URL`, after the
+Run from a source checkout with the server's own environment (`DATABASE_URL`;
+unless `NODE_ENV` is `development` or `test`, also `JWT_SECRET` and
+`SESSION_SECRET`), after the
 migrations (`npm run db:migrate`):
 
 ```bash
@@ -50,8 +52,7 @@ Save the SQL below as `super-admin.sql`, replacing `{{USERNAME}}` (lowercase
 ASCII letters and digits only) and `{{CODE_HASH}}` (the digest, never the code).
 Then run `npx wrangler d1 execute <database> --remote --file super-admin.sql`
 with the flags that select your environment. It inserts nothing when a
-`super_admin` exists or the username is taken; check that each statement reports
-one changed row.
+`super_admin` exists or the username is taken, so verify afterwards (below).
 
 ```sql
 INSERT INTO users (
@@ -81,5 +82,55 @@ INSERT INTO audit_entries (
 ) SELECT
   'system.super_admin_create', 'super_admin', json_array(user_id), 'success',
   unixepoch() * 1000
+FROM login_codes WHERE code_hash = '{{CODE_HASH}}';
+```
+
+Verify that the code was stored. Run this with
+`npx wrangler d1 execute <database> --remote --command "..."`; `stored` must be
+`1`, otherwise discard the code:
+
+```sql
+SELECT count(*) AS stored FROM login_codes
+WHERE code_hash = '{{CODE_HASH}}' AND superseded_at IS NULL;
+```
+
+### Replace a lost or expired code
+
+Generate a new code and digest, run the SQL below the same way, then verify as
+above. It changes nothing unless this is the only `super_admin`, it has no
+password, and it has never redeemed a code.
+
+```sql
+UPDATE login_codes SET superseded_at = unixepoch() * 1000
+WHERE superseded_at IS NULL AND user_id IN (
+  SELECT id FROM users
+  WHERE username_normalized = '{{USERNAME}}' AND role = 'super_admin'
+    AND community_id IS NULL AND is_active = 1 AND password_verifier IS NULL
+    AND (SELECT count(*) FROM users WHERE role = 'super_admin') = 1
+    AND NOT EXISTS (
+      SELECT 1 FROM login_codes used
+      WHERE used.user_id = users.id AND used.used_at IS NOT NULL
+    )
+);
+
+INSERT INTO login_codes (
+  community_id, user_id, purpose, code_hash, created_at, expires_at
+) SELECT
+  NULL, id, 'admin_issued', '{{CODE_HASH}}', unixepoch() * 1000,
+  unixepoch() * 1000 + 259200000
+FROM users
+WHERE username_normalized = '{{USERNAME}}' AND role = 'super_admin'
+  AND community_id IS NULL AND is_active = 1 AND password_verifier IS NULL
+  AND (SELECT count(*) FROM users WHERE role = 'super_admin') = 1
+  AND NOT EXISTS (
+    SELECT 1 FROM login_codes used
+    WHERE used.user_id = users.id AND used.used_at IS NOT NULL
+  );
+
+INSERT INTO audit_entries (
+  action, resource_type, resource_ids, outcome, created_at
+) SELECT
+  'system.super_admin_code_reissue', 'super_admin', json_array(user_id),
+  'success', unixepoch() * 1000
 FROM login_codes WHERE code_hash = '{{CODE_HASH}}';
 ```

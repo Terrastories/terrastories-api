@@ -4,6 +4,7 @@
  * PostgreSQL gate selects a resettable database — PostgreSQL.
  */
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +18,7 @@ import { eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resolvePostgresQaTarget } from '../../scripts/qa/qa-database.js';
 import { createPostgresClient } from '../../src/db/index.js';
+import { createSuperAdmin } from '../../src/ops/create-super-admin.js';
 import { tablesFor } from '../../src/db/dialect.js';
 import { createHonoApp } from '../../src/hono-app.js';
 import { HonoFoundationRepository } from '../../src/repositories/hono-foundation.repository.js';
@@ -46,7 +48,6 @@ const password = (derivedKey: string) => ({
 });
 
 interface Backend {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   db: any;
   url: string;
   close: () => Promise<void>;
@@ -61,20 +62,29 @@ async function openSqlite(): Promise<Backend> {
   return { db, url, close: async () => void client.close() };
 }
 
+/**
+ * A private database per test: other PostgreSQL suites drop and recreate the
+ * shared schema, possibly in a parallel worker.
+ */
 async function openPostgres(): Promise<Backend> {
   if (postgres.status !== 'ready') throw new Error(postgres.reason);
-  const client = createPostgresClient(postgres.url, {
-    max: 2,
-    onnotice: () => undefined,
-  });
-  await client.unsafe('DROP SCHEMA IF EXISTS drizzle CASCADE');
-  await client.unsafe('DROP SCHEMA IF EXISTS public CASCADE');
-  await client.unsafe('CREATE SCHEMA public');
+  const options = { onnotice: () => undefined };
+  const name = `username_only_${randomBytes(6).toString('hex')}`;
+  const admin = createPostgresClient(postgres.url, { ...options, max: 1 });
+  await admin.unsafe(`CREATE DATABASE "${name}"`);
+  const url = new URL(postgres.url);
+  url.pathname = `/${name}`;
+  const client = createPostgresClient(url.toString(), { ...options, max: 2 });
   const db = drizzlePostgres(client);
   await migratePostgres(db, {
     migrationsFolder: 'src/db/migrations/postgres',
   });
-  return { db, url: postgres.url, close: () => client.end() };
+  const close = async () => {
+    await client.end();
+    await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+    await admin.end();
+  };
+  return { db, url: url.toString(), close };
 }
 
 function runCli(url: string, env: Record<string, string>) {
@@ -344,6 +354,45 @@ for (const { name, open, enabled } of backends) {
       expect(JSON.stringify(audit)).not.toContain(codeFrom(second.stdout));
     }, 600_000);
 
+    it.skipIf(name !== 'PostgreSQL')(
+      'refuses a replacement code while the first one is being redeemed',
+      async () => {
+        backend = await open();
+        const { users, loginCodes } = tablesFor(backend.db);
+        const create = () =>
+          backend!.db.transaction((tx: unknown) =>
+            createSuperAdmin(tx, {
+              username: 'operator',
+              email: null,
+              displayName: null,
+            })
+          );
+        const { userId } = await create();
+
+        let reissue: Promise<unknown> | undefined;
+        // Stands in for redemption: lock the account, then consume the code.
+        await backend.db.transaction(async (tx: typeof backend.db) => {
+          await tx
+            .select()
+            .from(users)
+            .where(eq(users.id, userId))
+            .for('update');
+          reissue = create().then(
+            () => 'issued',
+            (error: Error) => error.message
+          );
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          await tx
+            .update(loginCodes)
+            .set({ usedAt: Date.now() })
+            .where(eq(loginCodes.userId, userId));
+        });
+        expect(await reissue).toContain('super_admin already exists');
+        expect(await backend.db.select().from(loginCodes)).toHaveLength(1);
+      },
+      600_000
+    );
+
     it('refuses a username another account already holds', async () => {
       backend = await open();
       const { users } = tablesFor(backend.db);
@@ -383,23 +432,59 @@ describe('create-super-admin refusals and D1 procedure', () => {
     });
   }, 600_000);
 
-  it('documents D1 SQL that yields a redeemable super_admin once', async () => {
+  it('names invalid configuration instead of blaming the database', async () => {
+    await expect(
+      runCli('unused.sqlite', {
+        NODE_ENV: 'production',
+        SUPER_ADMIN_USERNAME: 'operator',
+      })
+    ).rejects.toMatchObject({
+      stderr: expect.stringContaining('Invalid configuration'),
+    });
+  }, 600_000);
+
+  it('documents D1 SQL that creates, verifies and replaces a code', async () => {
     const backend = await openSqlite();
     try {
       const doc = await readFile('docs/SUPER-ADMIN-SETUP.md', 'utf8');
-      const code = toBase64Url(crypto.getRandomValues(new Uint8Array(16)));
-      const statements = doc
-        .split('```sql\n')[1]!
-        .split('```')[0]!
-        .replaceAll('{{USERNAME}}', 'operator')
-        .replaceAll('{{CODE_HASH}}', await sha256Hex(code));
-      backend.db.$client.exec(statements);
-      backend.db.$client.exec(statements.split(';')[0]!);
-      const { users } = tablesFor(backend.db);
-      expect(await backend.db.select().from(users)).toHaveLength(1);
+      const [create, verify, replace] = doc
+        .split('```sql\n')
+        .slice(1)
+        .map((block) => block.split('```')[0]!);
+      const newCode = () =>
+        toBase64Url(crypto.getRandomValues(new Uint8Array(16)));
+      const fill = async (sql: string, code: string) =>
+        sql
+          .replaceAll('{{USERNAME}}', 'operator')
+          .replaceAll('{{CODE_HASH}}', await sha256Hex(code));
+      const client = backend.db.$client;
+      const stored = async (code: string) =>
+        client.prepare(await fill(verify!, code)).get().stored;
+      const { users, loginCodes } = tablesFor(backend.db);
       const { send } = makeApp(backend);
-      const redeemed = await send('POST', '/v2/auth/recovery/redeem', { code });
-      expect(redeemed.status).toBe(200);
+      const redeem = async (code: string) =>
+        (await send('POST', '/v2/auth/recovery/redeem', { code })).status;
+
+      const first = newCode();
+      client.exec(await fill(create!, first));
+      expect(await stored(first)).toBe(1);
+      const ignored = newCode();
+      client.exec(await fill(create!, ignored));
+      expect(await stored(ignored)).toBe(0);
+
+      const second = newCode();
+      client.exec(await fill(replace!, second));
+      expect(await stored(first)).toBe(0);
+      expect(await stored(second)).toBe(1);
+      expect(await redeem(first)).toBe(401);
+      expect(await redeem(second)).toBe(200);
+
+      // Once entered, the account gets no further replacement.
+      const third = newCode();
+      client.exec(await fill(replace!, third));
+      expect(await stored(third)).toBe(0);
+      expect(await backend.db.select().from(users)).toHaveLength(1);
+      expect(await backend.db.select().from(loginCodes)).toHaveLength(2);
     } finally {
       await backend.close();
     }

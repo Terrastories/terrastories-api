@@ -2,7 +2,7 @@
  * Operator creation of a null-community `super_admin` (SPEC-V2 §4, §7) for an
  * installation that has none. No password passes through here: the account is
  * created code-only and receives one `admin_issued` LoginCode, redeemed
- * through the normal POST /v2/auth/login-codes/redeem flow.
+ * through the normal POST /v2/auth/recovery/redeem flow.
  *
  * Works on PostgreSQL and SQLite; D1 has a documented SQL procedure
  * (docs/SUPER-ADMIN-SETUP.md).
@@ -78,7 +78,7 @@ export async function createSuperAdmin(
   }
 
   const { users, loginCodes } = tablesFor(tx);
-  const existing = await tx
+  const superAdmins = tx
     .select({
       id: users.id,
       usernameNormalized: users.usernameNormalized,
@@ -89,6 +89,12 @@ export async function createSuperAdmin(
     .from(users)
     .where(eq(users.role, 'super_admin'))
     .limit(2);
+  // PostgreSQL: hold the account row, as code redemption does, so a redemption
+  // cannot commit between these checks and the replacement code. SQLite's
+  // write transaction already excludes it.
+  const existing = await (dialectOf(tx) === 'postgresql'
+    ? superAdmins.for('update')
+    : superAdmins);
 
   const nowMs = now.getTime();
   let userId: number;

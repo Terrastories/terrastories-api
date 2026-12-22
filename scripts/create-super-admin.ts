@@ -70,7 +70,15 @@ async function assertMigrated(database: any): Promise<void> {
 }
 
 async function run(): Promise<CreateSuperAdminResult> {
-  const config = getConfig();
+  let config: ReturnType<typeof getConfig>;
+  try {
+    config = getConfig();
+  } catch {
+    // The underlying message is not echoed: it can quote configured values.
+    throw new SuperAdminRefusal(
+      "Invalid configuration; run with the server's environment (with NODE_ENV unset or production, JWT_SECRET and SESSION_SECRET are required too)"
+    );
+  }
   // Never fall back to the default ./data.db: that could be the wrong store.
   if (!process.env.DATABASE_URL) {
     throw new SuperAdminRefusal('Set DATABASE_URL');

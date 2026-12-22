@@ -374,29 +374,42 @@ describe('release evidence bundle', () => {
     });
   });
 
-  it('shows failed non-required checks without blocking on them', () => {
+  it('blocks on a failed check that is not in the required list', () => {
     const stderr = vi
       .spyOn(process.stderr, 'write')
       .mockImplementation(() => true);
     const options = inputs();
+    const name = 'Secret scan merged-main regression';
     const runs = checkRuns();
     runs.check_runs.push({
       ...runs.check_runs[0]!,
       id: 100,
-      name: 'optional',
+      name,
       conclusion: 'failure',
     });
     runs.total_count++;
     save(options.ciChecks!, runs);
     const bundle = buildEvidence(options);
-    expect(bundle).toMatchObject({
-      releasable: true,
-      failedNonBlocking: ['ci:optional'],
-    });
-    main(['--ci-checks', options.ciChecks!], repo);
-    expect(stderr.mock.calls.join('')).toContain(
-      'failed non-required=ci:optional'
-    );
+    expect(bundle.releasable).toBe(false);
+    expect(
+      bundle.items.filter((i) => i.status !== 'present').map((i) => i.id)
+    ).toEqual([`ci:${name}`]);
+    const flags = [
+      ['--out', path.join(root, 'failed.json')],
+      ['--drill-dir', options.drillDir!],
+      ['--load-sqlite', options.loadSqlite!],
+      ['--load-postgres', options.loadPostgres!],
+      ['--image-evidence', options.imageEvidence!],
+      ['--sbom', options.sbom!],
+      ['--vulnerabilities', options.vulnerabilities!],
+      ['--ci-checks', options.ciChecks!],
+    ].flat();
+    expect(main([...flags, '--strict'], repo)).toBe(1);
+    expect(stderr.mock.calls.join('')).toContain(`failed=ci:${name}`);
+    // A skipped check that is not required still does not block.
+    runs.check_runs.at(-1)!.conclusion = 'skipped';
+    save(options.ciChecks!, runs);
+    expect(main([...flags, '--strict'], repo)).toBe(0);
     stderr.mockRestore();
   });
 

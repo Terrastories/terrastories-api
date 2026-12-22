@@ -83,8 +83,6 @@ export const bundleSchema = z.strictObject({
   /** Whether the checkout that produced the bundle had no local changes. */
   treeClean: z.boolean(),
   releasable: z.boolean(),
-  /** Failed items that do not block: listed so they are not overlooked. */
-  failedNonBlocking: z.array(z.string()),
   items: z.array(itemSchema),
 });
 
@@ -568,21 +566,18 @@ export function buildEvidence(options: EvidenceOptions): EvidenceBundle {
     commit,
     treeClean,
     releasable: blockers(items).length === 0,
-    failedNonBlocking: items
-      .filter(
-        (item) =>
-          item.status === 'failed' && !item.required && !item.commitMismatch
-      )
-      .map((item) => item.id),
     items,
   });
 }
 
-/** What makes `--strict` fail. */
+/**
+ * What makes `--strict` fail. Anything that failed blocks; `required` only
+ * decides whether missing, unfinished or skipped evidence blocks too.
+ */
 export function blockers(items: EvidenceItem[]): EvidenceItem[] {
   return items.filter(
     (item) =>
-      item.commitMismatch || (item.required && item.status !== 'present')
+      item.status === 'failed' || (item.required && item.status !== 'present')
   );
 }
 
@@ -620,9 +615,12 @@ export function main(argv: string[], repoRoot = process.cwd()): number {
     if (values.out) writeFileSync(values.out, json);
     else process.stdout.write(json);
     const blocking = blockers(bundle.items);
+    const failed = bundle.items
+      .filter((item) => item.status === 'failed')
+      .map((item) => item.id);
     process.stderr.write(
       `release evidence: releasable=${bundle.releasable}, blocking=${blocking.length}, ` +
-        `failed non-required=${bundle.failedNonBlocking.join('; ') || 'none'}\n`
+        `failed=${failed.join('; ') || 'none'}\n`
     );
     if (!values.strict) return 0;
     for (const item of blocking)

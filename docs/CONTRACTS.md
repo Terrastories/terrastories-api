@@ -12,6 +12,10 @@ This note explains how the persona contract harness separates approved V2 requir
 
 Both classes fail closed on status mismatches, body-check failures, or uncovered endpoints (`report.pass === false`). The `contract` label on the report and each `Result`, along with the per-class pass/fail counts in `report.summary`, keeps the two classes distinguishable in CI reports.
 
+## Legacy contract evidence
+
+[`tests/migration/explore-golden.integration.test.ts`](../tests/migration/explore-golden.integration.test.ts) is the evidence that data migrated from Rails serves the legacy Explore client and that migrated users can work afterwards, on SQLite, PostgreSQL and Workers/D1. Its expected payloads are written by hand from the Rails Jbuilder views, and every deliberate difference is in its allowlist. It runs in [`rails-migration-contract.yml`](../.github/workflows/rails-migration-contract.yml). `api-comparison.yml` compares the retired Fastify V1 with a mock and is not legacy evidence.
+
 ## Adding a canonical contract case
 
 1. **Seed and assert in [`scripts/qa/hono-fixture.ts`](../scripts/qa/hono-fixture.ts).** Add any isolated fixture data (one fixture per gate) and a `Step` with its `expected` status and exact `check` predicate to the relevant persona journey.

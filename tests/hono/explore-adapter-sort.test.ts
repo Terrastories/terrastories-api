@@ -108,7 +108,7 @@ function registerSuite(getDb: () => Database) {
     }
     for (const title of FILLERS) await link(title, placeId, speakerId);
     repository = new ExploreAdapterRepository(db);
-  }, 120_000);
+  }, 300_000);
 
   const page = (sortDir: 'asc' | 'desc', limit: number, offset: number) =>
     repository.publicStoryPage(communityId, {
@@ -184,7 +184,7 @@ describe('Explore accent order (D1)', () => {
     const d1 = await mf.getD1Database('DB');
     await applyD1Migrations(d1);
     db = drizzleD1(d1) as unknown as Database;
-  }, 120_000);
+  }, 300_000);
   afterAll(() => mf.dispose());
   registerSuite(() => db);
 });

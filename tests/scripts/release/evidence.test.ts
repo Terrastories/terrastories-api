@@ -18,6 +18,7 @@ import {
   main,
   type EvidenceOptions,
 } from '../../../scripts/release/evidence.js';
+import { scenarios as LOAD_SCENARIOS } from '../../../scripts/perf/scenarios/v1.js';
 
 const OTHER = 'f'.repeat(40);
 const DIGEST = `sha256:${'a'.repeat(64)}`;
@@ -73,9 +74,11 @@ const checkRuns = (sha = commit) => ({
 });
 
 const scenario = {
+  name: 'public-read',
   unexpectedErrorRate: 0,
   duration: { p50: 1, p95: 2, p99: 3 },
 };
+const allScenarios = LOAD_SCENARIOS.map(({ name }) => ({ ...scenario, name }));
 
 const sbomFor = (sha: string) => ({
   spdxVersion: 'SPDX-2.3',
@@ -93,8 +96,10 @@ const loadReport = (profile: string, over: object = {}) => ({
   profile,
   gitSha: commit,
   treeClean: true,
-  scenarios: [scenario],
+  scenarios: allScenarios,
   breaches: [],
+  advisories: [],
+  cleanupFailures: [],
   ...over,
 });
 
@@ -119,8 +124,10 @@ function inputs(sha = commit): EvidenceOptions {
       profile,
       gitSha: sha,
       treeClean: true,
-      scenarios: [scenario],
+      scenarios: allScenarios,
       breaches: [],
+      advisories: [],
+      cleanupFailures: [],
     });
   return {
     repoRoot: repo,
@@ -299,20 +306,69 @@ describe('release evidence bundle', () => {
       return item(options, 'load:node-postgresql');
     };
     expect(
-      load({ scenarios: [{ ...scenario, unexpectedErrorRate: 1 }] }).status
-    ).toBe('failed');
+      load({
+        scenarios: allScenarios.map((s) => ({ ...s, unexpectedErrorRate: 1 })),
+      }).reason
+    ).toBe('requests failed unexpectedly');
     for (const bad of [
       {},
       { ...scenario, duration: null },
       { ...scenario, unexpectedErrorRate: '0' },
     ])
-      expect(load({ scenarios: [bad] }).status).toBe('failed');
+      expect(load({ scenarios: [...allScenarios, bad] }).status).toBe('failed');
     expect(load({}).details?.latencyThresholdsEnforced).toBe(false);
     expect(
       item(options, 'load:node-sqlite').details?.latencyThresholdsEnforced
     ).toBe(true);
     expect(load({ treeClean: undefined }).status).toBe('unavailable');
     expect(load({ treeClean: false }).status).toBe('failed');
+  });
+
+  it('fails a load report with cleanup failures, without copying them', () => {
+    const options = inputs();
+    for (const cleanupFailures of [
+      ['media directory "/home/someone/media" may be left behind'],
+      undefined,
+      'perf_db_secret may be left behind',
+    ]) {
+      save(options.loadSqlite!, loadReport('node-sqlite', { cleanupFailures }));
+      const bundle = buildEvidence(options);
+      expect(
+        bundle.items.find((i) => i.id === 'load:node-sqlite')
+      ).toMatchObject({
+        status: 'failed',
+        reason: 'cleanup failed after the load',
+      });
+      expect(JSON.stringify(bundle)).not.toContain('left behind');
+    }
+  });
+
+  it('fails a load report that lacks any scenario', () => {
+    const options = inputs();
+    for (const { name } of LOAD_SCENARIOS) {
+      save(
+        options.loadSqlite!,
+        loadReport('node-sqlite', {
+          scenarios: allScenarios.filter((s) => s.name !== name),
+        })
+      );
+      expect(item(options, 'load:node-sqlite')).toMatchObject({
+        status: 'failed',
+        reason: 'report lacks a load scenario',
+      });
+    }
+  });
+
+  it('counts load advisories without blocking on them', () => {
+    const options = inputs();
+    save(
+      options.loadSqlite!,
+      loadReport('node-sqlite', { advisories: [{}, {}] })
+    );
+    expect(item(options, 'load:node-sqlite')).toMatchObject({
+      status: 'present',
+      details: { advisories: 2 },
+    });
   });
 
   it('distrusts check runs that are truncated or uncounted', () => {

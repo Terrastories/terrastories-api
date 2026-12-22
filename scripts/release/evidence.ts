@@ -20,6 +20,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
+import { scenarios as LOAD_SCENARIOS } from '../perf/scenarios/v1.js';
 import { THRESHOLDS } from '../perf/thresholds.js';
 
 export const EVIDENCE_SCHEMA_VERSION = 1;
@@ -295,6 +296,7 @@ function judgeDrill(commit: string, profile: string, head?: string) {
 
 const milliseconds = z.number().min(0);
 const scenarioSchema = z.object({
+  name: z.string(),
   unexpectedErrorRate: z.number().min(0).max(1),
   duration: z.object({
     p50: milliseconds,
@@ -321,6 +323,14 @@ function judgeLoad(commit: string, profile: string) {
         status: 'failed',
         reason: 'report has no scenarios or a malformed one',
       };
+    const ran = new Set(scenarios.data.map((scenario) => scenario.name));
+    if (LOAD_SCENARIOS.some((scenario) => !ran.has(scenario.name)))
+      return { status: 'failed', reason: 'report lacks a load scenario' };
+    // The raw entries carry paths and database names: never copy them.
+    if (!Array.isArray(json.cleanupFailures) || json.cleanupFailures.length > 0)
+      return { status: 'failed', reason: 'cleanup failed after the load' };
+    if (!Array.isArray(json.advisories))
+      return { status: 'failed', reason: 'report does not list advisories' };
     if (scenarios.data.some((scenario) => scenario.unexpectedErrorRate > 0))
       return { status: 'failed', reason: 'requests failed unexpectedly' };
     if (!Array.isArray(json.breaches) || json.breaches.length > 0)
@@ -330,6 +340,7 @@ function judgeLoad(commit: string, profile: string) {
       details: {
         scenarios: scenarios.data.length,
         inProcess: true,
+        advisories: json.advisories.length,
         latencyThresholdsEnforced: THRESHOLDS.some(
           (row) => row.profile === profile && row.enforced && row.p95Ms !== null
         ),

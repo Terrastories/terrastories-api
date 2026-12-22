@@ -2207,6 +2207,60 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
     expect(inserted).toHaveLength(partCount);
   });
 
+  it('commits on the provider-held digest without reading staged media, and refuses a digest or size that differs (GAP-06)', async () => {
+    const png = sha256Hex(PNG_BYTES);
+    for (const { held, status } of [
+      { held: { size: PNG_BYTES.byteLength, sha256: png }, status: 200 },
+      {
+        held: { size: PNG_BYTES.byteLength, sha256: '0'.repeat(64) },
+        status: 409,
+      },
+      { held: { size: PNG_BYTES.byteLength + 1, sha256: png }, status: 409 },
+    ]) {
+      const picId = await stageMedia(cookies.editor, 'digest-pic.png');
+      const preview = await postPreview(app, {
+        cookie: cookies.editor,
+        csvText: `name,photo\nDigest Place ${picId},${picId}\n`,
+        fields: { kind: 'places', ...declared([picId]) },
+      });
+      expect(preview.status).toBe(201);
+      const { data } = ImportManifestDetailResponseSchema.parse(
+        await preview.json()
+      );
+      const key = (await fileRow(picId))!.storageKey!;
+      const mem = createListableMemoryStorage();
+      for (const [k, entry] of memStore) mem.store.set(k, entry);
+      const read = vi.fn(mem.storage.read);
+      const storage: FoundationStorage = {
+        ...mem.storage,
+        read,
+        digest: vi.fn(async () => held),
+      };
+      const digestApp = createHonoApp({
+        repository: new HonoFoundationRepository(db),
+        storage,
+        mediaCleanup: new MediaCleanupCoordinator(db, storage, {
+          now: () => APP_NOW,
+        }),
+        publicOrigin: API_ORIGIN,
+        corsOrigins: [CLIENT_ORIGIN],
+        secureCookies: false,
+        serverSecret: makeServerSecret(),
+        now: () => APP_NOW,
+      });
+      const res = await digestApp.request(
+        `${API_ORIGIN}/v2/imports/${data.id}/commit`,
+        {
+          method: 'POST',
+          headers: { cookie: cookies.editor, origin: CLIENT_ORIGIN },
+        }
+      );
+      expect(res.status).toBe(status);
+      expect(storage.digest).toHaveBeenCalledWith(key);
+      expect(read).not.toHaveBeenCalledWith(key);
+    }
+  });
+
   it('rejects multipart media before storing a byte on the Workers runtime, while CSV-only and staged previews succeed', async () => {
     // The same storage serves both apps, so a spy on it sees every write.
     const mem = createListableMemoryStorage();
@@ -3096,6 +3150,61 @@ describe('POST /v2/imports/preview staged media on workerd D1/R2 (#282)', () => 
           })
         ).status
       ).toBe(404);
+
+      // R2 holds the digest of a verified put, which is what commit compares.
+      const sha256Of = async (key: string) => {
+        const digest = (await bucket.head(key))?.checksums.sha256;
+        return digest ? Buffer.from(digest).toString('hex') : null;
+      };
+      expect(await sha256Of(mediaKey)).toBe(sha256Hex(PNG_BYTES));
+
+      // Same-size overwrites of held bytes are refused, whether the new object
+      // carries its own digest or none (commit then reads the body).
+      const tampered = Uint8Array.from(PNG_BYTES);
+      tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 0xff;
+      for (const [index, sha256] of [
+        sha256Hex(tampered),
+        undefined,
+      ].entries()) {
+        const upload = await post(
+          `/v2/media?filename=tampered-${index}.png`,
+          {
+            'content-type': 'image/png',
+            'content-length': String(PNG_BYTES.byteLength),
+            'x-content-sha256': sha256Hex(PNG_BYTES),
+          },
+          PNG_BYTES
+        );
+        expect(upload.status).toBe(201);
+        const id = MediaUploadResponseSchema.parse(await upload.json()).data.id;
+        const tamperForm = buildPreviewForm({
+          csvText: `name,photo\nTampered Place ${index},${id}\n`,
+          fields: { kind: 'places', ...declared([id]) },
+        });
+        const tamperPreview = await post(
+          '/v2/imports/preview',
+          { 'content-type': tamperForm.contentTypeHeader },
+          tamperForm.bytes
+        );
+        expect(tamperPreview.status).toBe(201);
+        const manifest = ImportManifestDetailResponseSchema.parse(
+          await tamperPreview.json()
+        ).data;
+        await bucket.put(
+          `communities/1/media/${id}`,
+          tampered,
+          sha256 ? { sha256 } : {}
+        );
+        expect(
+          (await post(`/v2/imports/${manifest.id}/commit`, {})).status
+        ).toBe(409);
+        expect(await keys('communities/1/media/')).toEqual([mediaKey]);
+      }
+      expect(
+        await d1.prepare('SELECT COUNT(*) AS n FROM places').first<{
+          n: number;
+        }>()
+      ).toEqual({ n: 0 });
 
       // 4. Commit activates the same row; the bytes were stored exactly once.
       const committed = await post(`/v2/imports/${data.id}/commit`, {});

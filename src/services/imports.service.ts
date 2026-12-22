@@ -2165,6 +2165,16 @@ export class ImportsService {
     if (!/^[0-9a-f]{64}$/i.test(expectedChecksum)) {
       return false;
     }
+    // Where the provider vouches for the stored digest, compare that instead
+    // of hashing the body here: Workers Free has no CPU budget for it. An
+    // overwritten object carries its own digest or none, never the old one.
+    const held = await this.storage.digest?.(storageKey).catch(() => null);
+    if (held) {
+      return (
+        held.size === expectedByteSize &&
+        held.sha256.toLowerCase() === expectedChecksum.toLowerCase()
+      );
+    }
     let stored: Awaited<ReturnType<FoundationStorage['read']>>;
     try {
       stored = await this.storage.read(storageKey);

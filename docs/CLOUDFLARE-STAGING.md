@@ -71,7 +71,14 @@ and roadmap Phase 9; this document does not declare a release ready.
    isolated D1 database and R2 bucket and configure their bindings before applying
    migrations. Check that `d1 info` reports `version: production` (Time Travel
    needs it; Wrangler 3.4.0 or later). Keep the timestamped export as a
-   retained copy, and record the bookmark that `d1 time-travel info` prints
+   retained copy. It is imported into an empty database only after
+   `npx tsx scripts/ops/d1-export-reorder.ts <export.sql> <output.sql>` writes
+   its restorable copy, then
+   `npx wrangler d1 execute <DB_NAME> --remote --file <output.sql>`: as written
+   the export fails with `foreign key mismatch`
+   ([OPERATIONS-GOVERNANCE.md §6.5](./OPERATIONS-GOVERNANCE.md#65-restore-drills-rporto-targets-and-rollback-policy),
+   "Retained D1 export"; checked against the local exporter only). Record the
+   bookmark that `d1 time-travel info` prints
    immediately before the apply. `wrangler d1 migrations apply` is not known to
    run a migration file atomically. Before any restore, set the restore hold so
    the hourly orphan-sweep cron (`0 * * * *`) cannot delete restored bytes whose
@@ -105,9 +112,12 @@ and roadmap Phase 9; this document does not declare a release ready.
    credentials; account and authority changes since the backup are then
    reconciled by hand against the frozen pre-restore database before it
    serves. On D1 there is no `post-restore.ts`;
-   the equivalent credential revocation is the R1a emergency global
+   the equivalent credential purge is the R1a emergency global
    session/code/token revocation (OPERATIONS-GOVERNANCE §3, R1a) run against
-   the restored database, and account changes since the backup are reconciled by
+   the restored database, followed by the restore-only block of
+   OPERATIONS-GOVERNANCE §6.5 (export tokens and the password-reset and
+   remember-me columns of `users`), which a Time Travel restore needs as much
+   as a retained export does; account changes since the backup are reconciled by
    hand against the frozen pre-restore copy before it serves traffic. Reconcile
    against the out-of-band erasure records,
    and lift the hold only after the restored D1 and R2 agree with each other.

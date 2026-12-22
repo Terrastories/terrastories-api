@@ -143,6 +143,7 @@ pair_matches() {
 
 if [ ! -s "$TLS_DIR/server.key" ] || [ ! -s "$TLS_DIR/server.crt" ] || ! pair_matches ||
   [ "$(cat "$TLS_DIR/server.san" 2>/dev/null)" != "$san" ] ||
+  ! openssl verify -attime "$now" -CAfile "$CA_DIR/ca.crt" "$TLS_DIR/server.crt" >/dev/null 2>&1 ||
   ! openssl verify -attime $((now + 2592000)) -CAfile "$CA_DIR/ca.crt" "$TLS_DIR/server.crt" >/dev/null 2>&1; then
   cat >"$work/leaf.cnf" <<EOF
 [req]

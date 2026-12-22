@@ -155,6 +155,25 @@ describe('field-kit device-local CA', () => {
     expect(readFileSync(at('tls/ca.crt'), 'utf8')).toBe(ca);
   });
 
+  it('reissues a certificate that is not valid yet after a fast clock', () => {
+    const env = { HONO_PUBLIC_ORIGIN: 'https://kit.local' };
+    expect(generate(env).status).toBe(0);
+    // Under 30 days fast, so the renewal look-ahead alone would keep it.
+    const fast = Math.floor(Date.now() / 1000) + 10 * 86400;
+    rmSync(at('tls/server.crt'));
+    expect(generate({ ...env, FIELD_KIT_NOW: String(fast) }).status).toBe(0);
+    rmSync(at('ca/last-issued'));
+    const run = generate(env);
+    expect(run.status, run.stderr).toBe(0);
+    const verify = openssl(
+      'verify',
+      '-CAfile',
+      at('tls/ca.crt'),
+      at('tls/server.crt')
+    );
+    expect(verify.status, verify.stderr).toBe(0);
+  });
+
   it('backdates certificates by a day', () => {
     expect(generate({ HONO_PUBLIC_ORIGIN: 'https://kit.local' }).status).toBe(
       0

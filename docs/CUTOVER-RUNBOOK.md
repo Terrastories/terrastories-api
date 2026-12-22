@@ -129,7 +129,7 @@ Upload routes must stay within the Free CPU budget (about 10 ms per invocation).
 
 ### C. Capacity envelopes
 
-Recorded 2026-12-01, before benchmarking. The offline harness `npm run perf:load:sqlite` (`scripts/perf/load.ts`, scenarios `scripts/perf/scenarios/v1.ts`, thresholds `scripts/perf/thresholds.ts`) runs in-process on Node+SQLite with no network or staging and writes a JSON report. It exits non-zero only with `--enforce`, which CI does not pass yet. Node numbers are proposals; throughput floors and the field-kit hardware owner are TBD. The Workers rows restate section 5 / `SPEC-V2.md` §12.
+Recorded 2026-12-01, before benchmarking. The offline harness `npm run perf:load:sqlite` (`scripts/perf/load.ts`, scenarios `scripts/perf/scenarios/v1.ts`, thresholds `scripts/perf/thresholds.ts`) runs in-process on Node+SQLite with no network or staging and writes a JSON report. It exits non-zero when a cleanup fails (listed under `cleanupFailures`), or on a breach with `--enforce`, which CI does not pass yet. Node numbers are proposals; throughput floors and the field-kit hardware owner are TBD. The Workers rows restate section 5 / `SPEC-V2.md` §12.
 
 `npm run perf:load:postgres` runs the same scenarios on PostgreSQL. `QA_POSTGRES_URL` must name a server whose role may create databases (`CREATEDB`): each run creates and drops its own `perf_load_*` database. No PostgreSQL threshold is enforced, so `--enforce` only warns there.
 

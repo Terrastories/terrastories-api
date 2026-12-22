@@ -70,7 +70,7 @@ async function send(name: string) {
 
 describe('perf S21 scenarios on a large dataset', () => {
   it.each(['place-near', 'place-bounds', 'place-list-deep'])(
-    '%s returns no more than one page of rows from any statement',
+    '%s reads about one page of rows, not the dataset',
     async (name) => {
       records.length = 0;
       const { body } = await send(name);
@@ -85,6 +85,12 @@ describe('perf S21 scenarios on a large dataset', () => {
       expect(
         records.filter((record) => record.rows > SCENARIO_PAGE_SIZE)
       ).toEqual([]);
+      // Per request too: batched fetching or a query per match would keep
+      // every single statement small.
+      expect(records.length).toBeLessThan(SCENARIO_PAGE_SIZE);
+      expect(
+        records.reduce((total, record) => total + record.rows, 0)
+      ).toBeLessThanOrEqual(SCENARIO_PAGE_SIZE * 2);
     }
   );
 

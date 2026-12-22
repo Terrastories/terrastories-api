@@ -161,16 +161,24 @@ export async function createScenarioApp(
   serverSecret: string
 ): Promise<ScenarioApp> {
   const storageRoot = await mkdtemp(path.join(tmpdir(), 'perf-load-media-'));
-  const app = createHonoApp({
-    repository,
-    storage: await createLocalStorage(storageRoot),
-    serverSecret,
-    secureCookies: false,
-    logger: createJsonLogger({ level: 'error', sink: () => {} }),
-  });
+  const remove = (): Promise<void> =>
+    rm(storageRoot, { recursive: true, force: true });
+  let app: ReturnType<typeof createHonoApp>;
+  try {
+    app = createHonoApp({
+      repository,
+      storage: await createLocalStorage(storageRoot),
+      serverSecret,
+      secureCookies: false,
+      logger: createJsonLogger({ level: 'error', sink: () => {} }),
+    });
+  } catch (error) {
+    await remove();
+    throw error;
+  }
   return {
     app,
     storageRoot,
-    close: () => rm(storageRoot, { recursive: true, force: true }),
+    close: remove,
   };
 }

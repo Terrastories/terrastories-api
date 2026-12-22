@@ -13,7 +13,8 @@
  * created from QA_POSTGRES_URL and dropped afterwards (see `lib/pg-app.ts`).
  * Both emit the SAME JSON report shape (scenarioVersion, profile, git SHA,
  * `transport: 'in-process'`, per-scenario percentiles/throughput/error rate,
- * CPU/memory) to stdout. Exits non-zero ONLY when `--enforce` is passed AND a
+ * CPU/memory) to stdout. A failed cleanup is listed under `cleanupFailures` and
+ * exits non-zero. Otherwise exits non-zero ONLY when `--enforce` is passed AND a
  * threshold breaks; thresholds are not enforced in CI yet. `PERF_PLACES` sizes
  * the dataset the search, spatial and list scenarios read (default 200; 12000
  * for the large-dataset run).
@@ -129,6 +130,8 @@ export interface LoadReport {
   breaches: Breach[];
   /** Exceeded report-only bounds; never affects the exit status. */
   advisories: Breach[];
+  /** What could not be cleaned up; the CLI exits non-zero when non-empty. */
+  cleanupFailures: string[];
   /** Size of the dataset community the S21 scenarios read, and seeding time. */
   dataset: { places: number; stories: number; seedMs: number };
 }
@@ -172,10 +175,11 @@ async function runScenario(
   total: number,
   concurrency: number,
   onFirstResponse?: (body: unknown) => void,
-  onStart?: () => void
+  onStart?: () => void,
+  cleanup?: (body: string) => Promise<void>
 ): Promise<{ summary: SampleSummary; concurrency: number }> {
   const samples: Sample[] = [];
-  const created: unknown[] = [];
+  const created: string[] = [];
   let next = 0;
   let captured = false;
   const started = performance.now();
@@ -210,12 +214,12 @@ async function runScenario(
         scenario.cleanup &&
         scenario.expectedStatuses.includes(response.status)
       )
-        created.push(JSON.parse(new TextDecoder().decode(buffer)));
+        created.push(new TextDecoder().decode(buffer));
     }
   };
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
   const elapsedMs = performance.now() - started;
-  for (const body of created) await scenario.cleanup!(ctx, body);
+  for (const body of created) await cleanup?.(body);
   return {
     summary: summarize(samples, scenario.expectedStatuses, elapsedMs),
     concurrency,
@@ -292,7 +296,16 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
   const places = resolveDatasetPlaces(options.places);
 
   let harness: SqliteAppHarness | PostgresAppHarness | undefined;
-  let scenarioApp: ScenarioApp | undefined;
+  // The promise, not the app: a signal can arrive while it is still being built.
+  let pendingApp: Promise<ScenarioApp> | undefined;
+  // Requests still running; the media directory is removed only after them.
+  const inflight = new Set<Promise<unknown>>();
+  const cleanupFailures: string[] = [];
+  const cleanupFailed = (what: string, error: unknown): void => {
+    const reason = error instanceof Error ? error.message : String(error);
+    cleanupFailures.push(`${what}: ${reason}`);
+    process.stderr.write(`perf-load: cleanup failed, ${what}: ${reason}\n`);
+  };
   let cleanupPromise: Promise<void> | undefined;
   // Run the harness cleanup at most once, whether the finally below or a
   // signal handler gets there first (the PostgreSQL close drops its
@@ -302,26 +315,35 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
   const closeHarness = (): Promise<void> => {
     if (!harness) return Promise.resolve();
     cleanupPromise ??= (async () => {
-      const report = (left: string, error: unknown): void => {
-        const reason = error instanceof Error ? error.message : String(error);
-        process.stderr.write(
-          `perf-load: cleanup failed, ${left} may be left behind: ${reason}\n`
-        );
-      };
+      let app: ScenarioApp | undefined;
       try {
-        await scenarioApp?.close();
+        // A creation failure surfaces on the main path, and removes its own
+        // directory.
+        app = await pendingApp?.catch(() => undefined);
+        // Bounded, so a stuck request cannot hold up the database drop.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          Promise.allSettled(inflight),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, 5_000);
+          }),
+        ]);
+        clearTimeout(timer);
+        await app?.close();
       } catch (error) {
-        report(`media directory "${scenarioApp!.storageRoot}"`, error);
+        cleanupFailed(
+          `media directory "${app?.storageRoot}" may be left behind`,
+          error
+        );
       }
       try {
         await harness!.close();
       } catch (error) {
-        report(
+        const database =
           'databaseName' in harness!
             ? `PostgreSQL database "${harness.databaseName}"`
-            : 'the in-memory SQLite database',
-          error
-        );
+            : 'the in-memory SQLite database';
+        cleanupFailed(`${database} may be left behind`, error);
       }
     })();
     return cleanupPromise;
@@ -364,10 +386,11 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
       places
     );
     const seedMs = Math.round(performance.now() - seedStarted);
-    scenarioApp = await createScenarioApp(
-      harness.repository,
-      harness.serverSecret
-    );
+    // No await between this check and the assignment, so cleanup either sees
+    // the pending app or it is never created.
+    if (interruptExitCode !== undefined) throw new Error('load interrupted');
+    pendingApp = createScenarioApp(harness.repository, harness.serverSecret);
+    const scenarioApp = await pendingApp;
     const ctx: HarnessContext = {
       // Once interrupted, no new requests are issued: the load loops stop
       // at their next iteration instead of spinning on queries the closing
@@ -377,13 +400,34 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
       request: async (path, init) => {
         if (interruptExitCode !== undefined)
           throw new Error('load interrupted');
-        return scenarioApp!.app.request(`http://test${path}`, init);
+        const pending = Promise.resolve(
+          scenarioApp.app.request(`http://test${path}`, init)
+        );
+        inflight.add(pending);
+        try {
+          return await pending;
+        } finally {
+          inflight.delete(pending);
+        }
       },
       sessionCookie: `ts_session=${harness!.token}`,
       loginEmail: harness!.user.email ?? 'bench@example.test',
       derivedKey: harness!.derivedKey,
       datasetCookie: `ts_session=${dataset.token}`,
       datasetPlaces: dataset.places,
+    };
+    // A failed per-request cleanup is recorded, not thrown: it must not discard
+    // the measurements. The temporary media directory is removed at the end.
+    const cleanupRequest = async (
+      scenario: Scenario,
+      body: string
+    ): Promise<void> => {
+      try {
+        await scenario.cleanup!(ctx, JSON.parse(body));
+      } catch (error) {
+        if (interruptExitCode !== undefined) throw error;
+        cleanupFailed(`${scenario.name} left something behind`, error);
+      }
     };
     // Warm-up: not measured, just primes the JIT, the pool and the database
     // pages. It DOES exercise the `story-write` route (so the first measured
@@ -407,10 +451,7 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
           scenario.cleanup &&
           scenario.expectedStatuses.includes(response.status)
         )
-          await scenario.cleanup(
-            ctx,
-            JSON.parse(new TextDecoder().decode(buffer))
-          );
+          await cleanupRequest(scenario, new TextDecoder().decode(buffer));
         if (scenario.name === 'story-write') warmupWrites += 1;
       }
     }
@@ -443,7 +484,8 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
               measuredStoryIds = extractStoryIds(body);
             }
           : undefined,
-        announceMeasured
+        announceMeasured,
+        (body) => cleanupRequest(scenario, body)
       );
       summaries.push({
         name: scenario.name,
@@ -473,7 +515,9 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
           `scenario ${summary.name} produced no samples; refusing to emit a pass-like report`
         );
 
+    // The same array the final cleanup appends to, in `finally` below.
     return {
+      cleanupFailures,
       scenarioVersion: SCENARIO_VERSION,
       profile,
       gitSha: gitSha(),
@@ -640,7 +684,11 @@ async function main(): Promise<void> {
   }
   const report = await runLoad(options);
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  if (options.enforce && report.breaches.length > 0) process.exitCode = 1;
+  if (
+    report.cleanupFailures.length > 0 ||
+    (options.enforce && report.breaches.length > 0)
+  )
+    process.exitCode = 1;
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {

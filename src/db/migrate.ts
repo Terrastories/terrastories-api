@@ -54,6 +54,14 @@ export const DEFAULT_MIGRATION_LOCK_TIMEOUT_MS = 10 * 60_000;
  */
 export const POSTGRES_MIGRATION_LOCK_KEY = 249_149_000_000_001;
 
+/**
+ * How long the runner waits for its PostgreSQL lock session to end before it
+ * destroys the connection, in seconds. A session that still answers ends at
+ * once; only one that cannot, because its backend was terminated or the
+ * server is gone, uses up the whole time.
+ */
+const LOCK_SESSION_END_TIMEOUT_SECONDS = 5;
+
 /** Another runner held the lock for the whole wait; nothing was changed. */
 export class MigrationLockError extends Error {
   constructor(waitedMs: number) {
@@ -207,17 +215,37 @@ async function withPostgresMigrationLock<T>(
 ): Promise<T> {
   // One dedicated connection: the lock belongs to the session, and the
   // migrator runs its transaction on other connections of the pool.
+  let lockHeld = false;
+  let endingSession = false;
   const lock = createPostgresClient(config.database.url, {
     max: 1,
+    // The lock lives exactly as long as this session. postgres.js would
+    // otherwise close the connection by itself after 30-60 minutes, or after
+    // an idle timeout set on it, and take the lock with it while the
+    // migration still runs. Zero is "no idle timeout".
+    max_lifetime: null,
+    idle_timeout: 0,
     ssl: resolvePostgresSsl(config.database),
     onnotice: () => undefined,
+    onclose: () => {
+      // postgres.js reports every closed connection here, this session's own
+      // end included, and says nothing about why. Only a session that held
+      // the lock has lost something; the migration itself goes on untouched.
+      if (!lockHeld || endingSession) return;
+      console.error(
+        '⚠️ Lost the connection holding the migration lock while migrations were running: this runner no longer keeps other copies out, so one that starts now can apply migrations to the same database at the same time. This runner finishes the migration it has begun.'
+      );
+    },
   });
   try {
-    // lock_timeout bounds the wait of the blocking lock statement below. The
-    // setting goes first on purpose: postgres.js applies its connect timeout
-    // to a connection's first statement, and the lock statement must not be
-    // that first statement, or a long wait would end as a lost connection.
-    await lock`select set_config('lock_timeout', ${`${timeoutMs}ms`}, false)`;
+    // lock_timeout bounds the wait of the blocking lock statement below, and
+    // statement_timeout must not cut that wait shorter: a timeout set on the
+    // database or the role would otherwise cancel the statement, and the
+    // runner would report that instead of its own refusal. Both settings go
+    // first on purpose: postgres.js applies its connect timeout to a
+    // connection's first statement, and the lock statement must not be that
+    // first statement, or a long wait would end as a lost connection.
+    await lock`select set_config('lock_timeout', ${`${timeoutMs}ms`}, false), set_config('statement_timeout', '0', false)`;
     const lockStartedAt = Date.now();
     try {
       await lock`select pg_advisory_lock(${POSTGRES_MIGRATION_LOCK_KEY})`;
@@ -227,12 +255,22 @@ async function withPostgresMigrationLock<T>(
       }
       throw error;
     }
+    lockHeld = true;
     reportLockWait(lockStartedAt);
     return await migrate();
   } finally {
+    endingSession = true;
     // Ending the session releases the lock on every path: a failed migration, a
     // lock that was never taken, or a connection that was already lost.
-    await lock.end();
+    try {
+      // Bounded, because that last case does not settle on its own: postgres.js
+      // closes a connection only after the reply to its running statement, and
+      // a backend terminated while the lock statement waited never sends one.
+      await lock.end({ timeout: LOCK_SESSION_END_TIMEOUT_SECONDS });
+    } catch (error) {
+      // An error here must not hide the error that led here.
+      console.error('⚠️ Ending the migration lock session failed:', error);
+    }
   }
 }
 
@@ -265,6 +303,11 @@ export async function migrateDatabase(): Promise<void> {
 }
 
 async function runMigrations() {
+  // Only the success path ends the process with 0. A promise that never
+  // settles drains the event loop instead, and Node would then exit with the
+  // default code, 0, as if the migrations had run: the image would start its
+  // server on a database that was never migrated.
+  process.exitCode = 1;
   try {
     console.log('🔄 Running database migrations...');
 

@@ -66,7 +66,19 @@ const WATCHDOG_MS = 120_000;
 const PARKED_GRACE_MS = 1_000;
 /** The lock wait the bounded-wait scenarios give the runner. */
 const SHORT_LOCK_WAIT_MS = 1_500;
+/**
+ * Slack under a measured wait: the runner's start line is polled for, not
+ * signalled, so a wait timed from it can read a little shorter than it was.
+ */
+const WAIT_SLACK_MS = 100;
 const LOCK_ERROR = /Another migration holds the database lock/;
+/**
+ * A statement timeout set on the database for one scenario: far under
+ * SHORT_LOCK_WAIT_MS, and far over the time a trivial statement needs.
+ */
+const DATABASE_STATEMENT_TIMEOUT_MS = 500;
+/** The runner's line for a lock connection lost under a running migration. */
+const LOCK_LOST = /Lost the connection holding the migration lock/;
 
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -189,7 +201,7 @@ function expectLockRefusal(result: RunResult, waitedMs: number): void {
   expect(result.output).toContain(`${SHORT_LOCK_WAIT_MS} ms`);
   // Not at once, and not the default wait, nor better-sqlite3's own five
   // seconds: the setting reached the lock.
-  expect(waitedMs).toBeGreaterThanOrEqual(SHORT_LOCK_WAIT_MS);
+  expect(waitedMs).toBeGreaterThanOrEqual(SHORT_LOCK_WAIT_MS - WAIT_SLACK_MS);
   expect(waitedMs).toBeLessThan(SHORT_LOCK_WAIT_MS * 3);
 }
 
@@ -583,6 +595,56 @@ describePostgres('concurrent migration processes (PostgreSQL)', () => {
     );
   };
 
+  /**
+   * Terminate a backend and require that it was really ended: a refused
+   * termination must not pass for the scenario that depends on it.
+   */
+  const terminateBackend = async (pid: number): Promise<void> => {
+    const [row] = await liveAdmin().unsafe(
+      'SELECT pg_terminate_backend($1) AS terminated',
+      [pid]
+    );
+    expect(row?.terminated, `terminating backend ${pid}`).toBe(true);
+  };
+
+  /** Backends of the database that are blocked on a lock. */
+  const lockWaiterPids = async (name: string): Promise<number[]> =>
+    (
+      await liveAdmin().unsafe(
+        `SELECT pid::int AS pid FROM pg_stat_activity
+          WHERE datname = $1 AND wait_event_type = 'Lock' ORDER BY pid`,
+        [name]
+      )
+    ).map((row) => Number(row.pid));
+
+  /** Sessions that hold the migration advisory lock of the database. */
+  const lockHolderPids = async (name: string): Promise<number[]> =>
+    (
+      await liveAdmin().unsafe(
+        `SELECT l.pid::int AS pid FROM pg_locks l
+          WHERE l.locktype = 'advisory' AND l.granted
+            AND l.database = (SELECT oid FROM pg_database WHERE datname = $1)
+          ORDER BY l.pid`,
+        [name]
+      )
+    ).map((row) => Number(row.pid));
+
+  /** True when no migration ever wrote to the database. */
+  const migrationNeverWrote = async (url: string): Promise<boolean> => {
+    const probe = connect(url);
+    try {
+      const [schema] =
+        await probe`SELECT count(*)::int AS n FROM information_schema.schemata
+                      WHERE schema_name = 'drizzle'`;
+      const [tables] =
+        await probe`SELECT count(*)::int AS n FROM information_schema.tables
+                      WHERE table_schema = 'public'`;
+      return schema?.n === 0 && tables?.n === 0;
+    } finally {
+      await probe.end();
+    }
+  };
+
   beforeAll(async () => {
     admin = createPostgresClient(pgUrl, {
       max: 1,
@@ -746,22 +808,149 @@ describePostgres('concurrent migration processes (PostgreSQL)', () => {
     }
     expectLockRefusal(refusal.result, refusal.waitedMs);
     // The refused runner changed nothing, and the lock is free again.
+    expect(await migrationNeverWrote(url)).toBe(true);
+
+    expectSuccess(await startRunner(url).done, 'runner after the refusal');
+    expect(await readState(url)).toEqual(reference);
+  }, 120_000);
+
+  it('a runner whose lock connection is terminated while it waits exits non-zero and changes nothing', async () => {
+    const url = await createDatabase('terminated');
+    // Another session holds the migration lock of this database, so the
+    // runner's own lock session can do nothing but wait.
+    const holder = connect(url);
+    let result: RunResult;
+    try {
+      await holder`select pg_advisory_lock(${POSTGRES_MIGRATION_LOCK_KEY})`;
+      const runner = startRunner(url);
+      try {
+        await runner.printed(STARTED);
+        let waiting: number[] = [];
+        await waitFor(
+          async () =>
+            (waiting = await lockWaiterPids(nameOf(url))).length > 0 ||
+            hasExited(runner),
+          'the runner to wait for the advisory lock',
+          30_000,
+          () => backendsOf(nameOf(url))
+        );
+        // The one session blocked on a lock is the runner's.
+        expect(waiting).toHaveLength(1);
+        expectStillRunning(runner);
+        await terminateBackend(waiting[0]!);
+        result = await runner.done;
+      } finally {
+        if (!hasExited(runner)) {
+          runner.child.kill('SIGKILL');
+          await runner.done;
+        }
+      }
+    } finally {
+      // Ending the session releases the advisory lock.
+      await holder.end();
+    }
+
+    // Exit 0 here would start the image's server on an unmigrated database.
+    expect(result.code, result.output).toBe(1);
+    expect(result.output).toMatch(/Migration failed/);
+    expect(result.output).toMatch(
+      /terminating connection due to administrator command/
+    );
+    expect(await migrationNeverWrote(url)).toBe(true);
+
+    // The dead session left nothing behind: the lock is free and a run completes.
+    expectSuccess(
+      await startRunner(url).done,
+      'runner after the terminated wait'
+    );
+    expect(await readState(url)).toEqual(reference);
+  }, 120_000);
+
+  it('a statement timeout set on the database does not cut the documented wait for the lock', async () => {
+    const url = await createDatabase('statement_timeout');
+    // Shorter than the runner's wait: it would cancel the lock statement
+    // itself, well before the runner's own bound.
+    await liveAdmin().unsafe(
+      `ALTER DATABASE "${nameOf(url)}" SET statement_timeout = '${DATABASE_STATEMENT_TIMEOUT_MS}ms'`
+    );
     const probe = connect(url);
     try {
-      expect(
-        await probe`SELECT count(*)::int AS n FROM information_schema.schemata
-                      WHERE schema_name = 'drizzle'`
-      ).toEqual([{ n: 0 }]);
-      expect(
-        await probe`SELECT count(*)::int AS n FROM information_schema.tables
-                      WHERE table_schema = 'public'`
-      ).toEqual([{ n: 0 }]);
+      // The setting reaches new sessions, the runner's included.
+      expect(await probe`SHOW statement_timeout`).toEqual([
+        { statement_timeout: `${DATABASE_STATEMENT_TIMEOUT_MS}ms` },
+      ]);
     } finally {
       await probe.end();
     }
 
-    expectSuccess(await startRunner(url).done, 'runner after the refusal');
-    expect(await readState(url)).toEqual(reference);
+    const holder = connect(url);
+    let refusal: { result: RunResult; waitedMs: number };
+    try {
+      await holder`select pg_advisory_lock(${POSTGRES_MIGRATION_LOCK_KEY})`;
+      refusal = await refuseAfterShortWait(url);
+    } finally {
+      // Ending the session releases the advisory lock.
+      await holder.end();
+    }
+    // The whole documented wait, then the runner's own refusal: not a
+    // statement cancelled by the database.
+    expectLockRefusal(refusal.result, refusal.waitedMs);
+    expect(refusal.result.output).not.toMatch(/statement timeout/);
+  }, 120_000);
+
+  it('a runner that loses its lock connection mid-migration warns and still finishes its migration', async () => {
+    const url = await createDatabase('locklost');
+    const holder = connect(url);
+    let runner: Runner | undefined;
+    let exit: Promise<RunResult> | undefined;
+    try {
+      await createJournalTable(holder);
+      // Returning from the callback ends the holder's transaction, and with
+      // it the barrier: the runner's journal insert then goes through.
+      await holder.begin(async (tx) => {
+        // As in the kill scenario: the runner applies the first migration
+        // and blocks on its first journal insert, mid-transaction, under the
+        // lock.
+        await tx.unsafe(
+          'LOCK TABLE drizzle.__drizzle_migrations IN SHARE MODE'
+        );
+        const started = startRunner(url);
+        runner = started;
+        exit = started.done;
+        await started.printed(STARTED);
+        await waitFor(
+          // At least: an autovacuum worker may queue on the same barrier. A
+          // runner that exits early ends the wait as well.
+          async () =>
+            (await lockWaiters(nameOf(url))) >= 1 || hasExited(started),
+          'the runner to wait inside its migration transaction',
+          30_000,
+          () => backendsOf(nameOf(url))
+        );
+        expectStillRunning(started);
+        // The one session holding the advisory lock is the runner's own.
+        const sessions = await lockHolderPids(nameOf(url));
+        expect(sessions).toHaveLength(1);
+        await terminateBackend(sessions[0]!);
+        // Losing the lock does not stop the migration: still held up here,
+        // and already saying what it no longer has.
+        await sleep(PARKED_GRACE_MS);
+        expectStillRunning(started);
+        expect(started.output()).toMatch(LOCK_LOST);
+      });
+      if (!exit) throw new Error('the runner was never started');
+      const result = await exit;
+      expectSuccess(result);
+      // Nothing was cut short: the whole set is applied, exactly as after an
+      // uninterrupted run.
+      expect(await readState(url)).toEqual(reference);
+    } finally {
+      if (runner && !hasExited(runner)) {
+        runner.child.kill('SIGKILL');
+        await runner.done;
+      }
+      await holder.end();
+    }
   }, 120_000);
 
   it('one process leaves the advisory lock free after success, failure and a timed-out wait', async () => {

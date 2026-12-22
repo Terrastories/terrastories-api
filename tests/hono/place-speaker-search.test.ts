@@ -37,7 +37,34 @@ const pgDecision = resolvePostgresQaTarget(
   process.env.ALLOW_POSTGRES_TEST_RESET
 );
 
-function registerSuite(getDb: () => Database) {
+/** Rows each SQLite statement returned (the S21 counting-client idea). */
+type Statement = { sql: string; rows: number };
+
+function countingClient(
+  sqlite: Sqlite.Database,
+  records: Statement[]
+): Sqlite.Database {
+  const wrap = <T extends object>(target: T, source?: string): T =>
+    new Proxy(target, {
+      get(object, property) {
+        const value = Reflect.get(object, property);
+        if (typeof value !== 'function') return value;
+        return (...args: unknown[]) => {
+          const result = value.apply(object, args);
+          if (property === 'prepare') return wrap(result, args[0] as string);
+          if (property === 'raw') return wrap(result, source);
+          if (source && (property === 'all' || property === 'get')) {
+            const rows = Array.isArray(result) ? result.length : result ? 1 : 0;
+            records.push({ sql: source, rows });
+          }
+          return result;
+        };
+      },
+    });
+  return wrap(sqlite);
+}
+
+function registerSuite(getDb: () => Database, statements?: Statement[]) {
   let app: ReturnType<typeof createHonoApp>;
   const cookies: Record<string, string> = {};
 
@@ -309,6 +336,35 @@ function registerSuite(getDb: () => Database) {
     }
   });
 
+  // Statement recording exists for SQLite only; the query code is shared.
+  it.runIf(statements)(
+    'reads full rows for the requested page only',
+    async () => {
+      for (const [kind, term] of [
+        ['places', 'page'],
+        ['speakers', 'page'],
+        ['stories', 'e'],
+      ] as const) {
+        statements!.length = 0;
+        const res = await app.request(
+          `${API_ORIGIN}/v2/${kind}?search=${term}&limit=1&offset=1`,
+          { headers: { cookie: cookies.editor! } }
+        );
+        const json = (await res.json()) as any;
+        expect(json.meta.total).toBeGreaterThan(1);
+        const fullRows = statements!
+          .filter(({ sql }) => {
+            const [columns, from = ''] = sql.split(' from ');
+            return (
+              from.startsWith(`"${kind}"`) && columns!.includes('created_at')
+            );
+          })
+          .reduce((sum, { rows }) => sum + rows, 0);
+        expect(fullRows).toBe(1);
+      }
+    }
+  );
+
   it('ignores a blank term and rejects repeated or oversized ones', async () => {
     for (const kind of ['places', 'speakers'] as const) {
       const all = await search(kind, '', 'admin', '&limit=100');
@@ -323,12 +379,13 @@ function registerSuite(getDb: () => Database) {
 describe('place and speaker search (SQLite)', () => {
   const sqlite = new Sqlite(':memory:');
   sqlite.pragma('foreign_keys = ON');
-  const db = drizzle(sqlite) as unknown as Database;
+  const statements: Statement[] = [];
+  const db = drizzle(countingClient(sqlite, statements)) as unknown as Database;
   beforeAll(() => {
     migrate(db as any, { migrationsFolder: 'src/db/migrations' });
   });
   afterAll(() => sqlite.close());
-  registerSuite(() => db);
+  registerSuite(() => db, statements);
 });
 
 describe.skipIf(pgDecision.status !== 'ready')(
@@ -355,7 +412,7 @@ describe.skipIf(pgDecision.status !== 'ready')(
       await migratePostgres(pgDb as any, {
         migrationsFolder: 'src/db/migrations/postgres',
       });
-    });
+    }, 300_000);
     afterAll(async () => {
       await client?.end();
       if (admin) {

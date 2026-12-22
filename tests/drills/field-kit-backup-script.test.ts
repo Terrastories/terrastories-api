@@ -330,4 +330,82 @@ describe('field-kit-backup.sh status file (#143 S19)', () => {
     expect(readStatus(dirs).exit_code).toBe(143);
     expect(archives(dirs)).toHaveLength(0);
   }, 30_000);
+
+  /**
+   * A PATH directory whose `mv` (and optionally `rm`) fail when they target
+   * the status file, like a full or read-only volume. It works as root too.
+   */
+  function brokenVolume(commands: Array<'mv' | 'rm'>) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-broken-'));
+    for (const command of commands) {
+      const real = spawnSync('sh', ['-c', `command -v ${command}`], {
+        encoding: 'utf8',
+      }).stdout.trim();
+      writeFileSync(
+        path.join(dir, command),
+        `#!/bin/sh\nfor a; do case "$a" in */backup-status.json) exit 1 ;; esac; done\nexec ${real} "$@"\n`
+      );
+      chmodSync(path.join(dir, command), 0o755);
+    }
+    return dir;
+  }
+
+  const withPath = (stubs: string) => ({
+    PATH: `${stubs}:${process.env.PATH ?? ''}`,
+  });
+
+  /** A tree holding a successful status from an earlier run. */
+  function treeWithEarlierSuccess() {
+    const dirs = tree();
+    mkdirSync(dirs.backups, { recursive: true });
+    writeFileSync(
+      path.join(dirs.backups, 'backup-status.json'),
+      JSON.stringify({ exit_code: 0, finished_at: new Date().toISOString() })
+    );
+    return dirs;
+  }
+  const hasStatus = (dirs: ReturnType<typeof tree>) =>
+    existsSync(path.join(dirs.backups, 'backup-status.json'));
+
+  it('exits non-zero and drops the old success when publication fails', () => {
+    const dirs = treeWithEarlierSuccess();
+    const r = run(['sh'], dirs, withPath(brokenVolume(['mv'])));
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain('WARNING: could not publish backup status');
+    expect(hasStatus(dirs)).toBe(false);
+    expect(
+      readdirSync(dirs.backups).filter((f) => f.includes('.tmp.'))
+    ).toEqual([]);
+  });
+
+  it('warns that an unremovable old status is not to be trusted', () => {
+    const dirs = treeWithEarlierSuccess();
+    const r = run(['sh'], dirs, withPath(brokenVolume(['mv', 'rm'])));
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain('could not publish backup status');
+    expect(r.stderr).toContain('could not remove the previous backup status');
+  });
+
+  it('keeps the backup failure code when publication also fails', () => {
+    const dirs = treeWithEarlierSuccess();
+    const helper = path.join(dirs.root, 'failing-helper.mjs');
+    writeFileSync(helper, 'process.exit(7);\n');
+    const r = run(['sh'], dirs, {
+      ...withPath(brokenVolume(['mv'])),
+      SQLITE_BACKUP_HELPER: helper,
+    });
+    expect(r.status, r.stderr).toBe(7);
+    expect(r.stderr).toContain('could not publish backup status');
+    expect(hasStatus(dirs)).toBe(false);
+  });
+
+  it('treats a directory at the status path as a failed publication', () => {
+    const dirs = tree();
+    const statusDir = path.join(dirs.backups, 'backup-status.json');
+    mkdirSync(statusDir, { recursive: true });
+    const r = run(['sh'], dirs);
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stderr).toContain('could not publish backup status');
+    expect(readdirSync(statusDir)).toEqual([]);
+  });
 });

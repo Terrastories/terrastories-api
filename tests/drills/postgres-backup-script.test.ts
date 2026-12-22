@@ -1042,4 +1042,107 @@ describe('backup.sh status file (#143 S19)', () => {
     expect(status.manifest_sha256).toBeNull();
     expect(status.archive_sha256).toBeNull();
   }, 30_000);
+
+  /**
+   * A PATH directory whose `mv` (and optionally `rm`) fail when they target
+   * the status file, like a full or read-only volume. It works as root too.
+   */
+  function brokenVolume(commands: Array<'mv' | 'rm'>) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-broken-'));
+    roots.push(dir);
+    for (const command of commands) {
+      const real = spawnSync('sh', ['-c', `command -v ${command}`], {
+        encoding: 'utf8',
+      }).stdout.trim();
+      writeFileSync(
+        path.join(dir, command),
+        `#!/bin/sh\nfor a; do case "$a" in */backup-status.json) exit 1 ;; esac; done\nexec ${real} "$@"\n`
+      );
+      chmodSync(path.join(dir, command), 0o755);
+    }
+    return dir;
+  }
+
+  function runBackup(
+    tree: ReturnType<typeof backupTree>,
+    env: Record<string, string> = {},
+    pathPrefix: string[] = []
+  ) {
+    return runScript([], {
+      BACKUP_DIR: tree.backups,
+      UPLOADS_DIR: tree.uploads,
+      POSTGRES_PASSWORD: 'synthetic',
+      PATH: [...pathPrefix, pgStubDir(), process.env.PATH ?? ''].join(':'),
+      ...env,
+    });
+  }
+
+  /** A successful run, then a pause past the one-second backup name. */
+  function treeWithEarlierSuccess() {
+    const tree = backupTree();
+    const run = runBackup(tree);
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+    return tree;
+  }
+
+  function hook(root: string, body: string) {
+    const file = path.join(root, 'after-dump-hook.sh');
+    writeFileSync(file, `#!/bin/sh\n${body}\n`);
+    chmodSync(file, 0o755);
+    return file;
+  }
+
+  it('removes the previous success before the run does any work', () => {
+    const tree = treeWithEarlierSuccess();
+    const run = runBackup(tree, {
+      BACKUP_AFTER_DUMP_HOOK: hook(
+        tree.root,
+        `[ ! -e "${statusPath(tree.backups)}" ] && echo NO-STATUS-MID-RUN`
+      ),
+    });
+    expect(run.status, run.stdout + run.stderr).toBe(0);
+    expect(run.stdout).toContain('NO-STATUS-MID-RUN');
+    expect(readStatus(tree.backups).exit_code).toBe(0);
+  });
+
+  it('exits non-zero and drops the old success when publication fails', () => {
+    const tree = treeWithEarlierSuccess();
+    const run = runBackup(tree, {}, [brokenVolume(['mv'])]);
+    expect(run.status, run.stdout + run.stderr).toBe(1);
+    expect(run.stderr).toContain('WARNING: could not publish backup status');
+    expect(existsSync(statusPath(tree.backups))).toBe(false);
+    expect(
+      readdirSync(tree.backups).filter((f) => f.includes('.tmp.'))
+    ).toEqual([]);
+  });
+
+  it('warns that an unremovable old status is not to be trusted', () => {
+    const tree = treeWithEarlierSuccess();
+    const run = runBackup(tree, {}, [brokenVolume(['mv', 'rm'])]);
+    expect(run.status, run.stdout + run.stderr).toBe(1);
+    expect(run.stderr).toContain('could not publish backup status');
+    expect(run.stderr).toContain('could not remove the previous backup status');
+  });
+
+  it('keeps the backup failure code when publication also fails', () => {
+    const tree = treeWithEarlierSuccess();
+    const run = runBackup(
+      tree,
+      { BACKUP_AFTER_DUMP_HOOK: hook(tree.root, 'kill -TERM "$PPID"') },
+      [brokenVolume(['mv'])]
+    );
+    expect(run.status, run.stdout + run.stderr).toBe(143);
+    expect(run.stderr).toContain('could not publish backup status');
+    expect(existsSync(statusPath(tree.backups))).toBe(false);
+  });
+
+  it('treats a directory at the status path as a failed publication', () => {
+    const tree = backupTree();
+    mkdirSync(statusPath(tree.backups));
+    const run = runBackup(tree);
+    expect(run.status, run.stdout + run.stderr).toBe(1);
+    expect(run.stderr).toContain('could not publish backup status');
+    expect(readdirSync(statusPath(tree.backups))).toEqual([]);
+  });
 });

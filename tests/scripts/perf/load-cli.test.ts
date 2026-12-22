@@ -225,6 +225,15 @@ describe('parseArgs', () => {
     });
   });
 
+  it('trims --pg-database-name like the PERF_PG_DATABASE_NAME value', () => {
+    expect(parseArgs(['--pg-database-name', '  perf_load_ci  '])).toEqual({
+      databaseName: 'perf_load_ci',
+    });
+    expect(parseArgs(['--pg-database-name=\tperf_load_ci\n'])).toEqual({
+      databaseName: 'perf_load_ci',
+    });
+  });
+
   it('recognizes --enforce, --enforce=true, and --enforce=false', () => {
     expect(parseArgs(['--enforce']).enforce).toBe(true);
     expect(parseArgs(['--enforce=true']).enforce).toBe(true);
@@ -254,6 +263,10 @@ describe('parseArgs', () => {
     );
     expect(() => parseArgs(['--iterations', '   '])).toThrow(
       /empty value for --iterations/
+    );
+    // Trimming a value never turns whitespace into a usable database name.
+    expect(() => parseArgs(['--pg-database-name', '   '])).toThrow(
+      /empty value for --pg-database-name/
     );
   });
 });

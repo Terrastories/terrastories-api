@@ -3,19 +3,20 @@
  *
  *   npm run perf:load:sqlite                 # report only, never fails CI
  *   npm run perf:load:sqlite -- --enforce    # exit non-zero on a breach
- *   npx tsx scripts/perf/load.ts --backend postgres   # needs QA_POSTGRES_URL
+ *   npm run perf:load:postgres               # needs QA_POSTGRES_URL
  *   npm run perf:load:sqlite -- --iterations 200 --concurrency 8 --warmup 20
  *
  * Runs entirely in-process (no network, no staging): a warm-up pass, then each
  * versioned scenario with C parallel loops. `--backend sqlite` (the default)
- * uses an in-memory SQLite app; `--backend postgres` builds the same app on a
- * throwaway PostgreSQL database created from QA_POSTGRES_URL and dropped
- * afterwards (see `lib/pg-app.ts`). Both emit the SAME JSON report shape
- * (scenarioVersion, profile, git SHA, `transport: 'in-process'`, per-scenario
- * percentiles/throughput/error rate, CPU/memory) to stdout. Exits non-zero
- * ONLY when `--enforce` is passed AND a threshold breaks; thresholds are not
- * enforced in CI yet. `PERF_PLACES` sizes the dataset the search, spatial and
- * list scenarios read (default 200; 12000 for the large-dataset run).
+ * uses an in-memory SQLite app; `--backend postgres` (`npm run
+ * perf:load:postgres`) builds the same app on a throwaway PostgreSQL database
+ * created from QA_POSTGRES_URL and dropped afterwards (see `lib/pg-app.ts`).
+ * Both emit the SAME JSON report shape (scenarioVersion, profile, git SHA,
+ * `transport: 'in-process'`, per-scenario percentiles/throughput/error rate,
+ * CPU/memory) to stdout. Exits non-zero ONLY when `--enforce` is passed AND a
+ * threshold breaks; thresholds are not enforced in CI yet. `PERF_PLACES` sizes
+ * the dataset the search, spatial and list scenarios read (default 200; 12000
+ * for the large-dataset run).
  */
 import { execSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -156,13 +157,20 @@ function extractStoryIds(body: unknown): number[] {
     .filter((id): id is number => typeof id === 'number');
 }
 
+/**
+ * With `PERF_ANNOUNCE_MEASURED=1`, the first measured request writes this line
+ * to stderr, so a caller can tell setup and warm-up are over.
+ */
+export const MEASURED_MARKER = 'perf-load: measured request started';
+
 /** Run one scenario's `total` requests across `concurrency` parallel loops. */
 async function runScenario(
   ctx: HarnessContext,
   scenario: Scenario,
   total: number,
   concurrency: number,
-  onFirstResponse?: (body: unknown) => void
+  onFirstResponse?: (body: unknown) => void,
+  onStart?: () => void
 ): Promise<{ summary: SampleSummary; concurrency: number }> {
   const samples: Sample[] = [];
   const created: unknown[] = [];
@@ -175,11 +183,13 @@ async function runScenario(
       if (iteration >= total) return;
       const request = scenario.buildRequest(ctx, iteration);
       const requestStarted = performance.now();
-      const response = await ctx.request(request.path, {
+      const pending = ctx.request(request.path, {
         method: request.method,
         headers: request.headers,
         body: request.body,
       });
+      onStart?.();
+      const response = await pending;
       const durationMs = performance.now() - requestStarted;
       // Drain the body so keep-alive and timing reflect a full round-trip.
       const buffer = await response.arrayBuffer();
@@ -381,6 +391,13 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
     if (warmupWrites > 0 && seededIds.length > 0)
       await harness.removeStoriesExcept(seededIds);
 
+    let announced = process.env.PERF_ANNOUNCE_MEASURED !== '1';
+    const announceMeasured = (): void => {
+      if (announced) return;
+      announced = true;
+      process.stderr.write(`${MEASURED_MARKER}\n`);
+    };
+
     const cpuStart = resourceSnapshot();
     const results: ScenarioResult[] = [];
     const summaries: ScenarioSummary[] = [];
@@ -396,7 +413,8 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
           ? (body) => {
               measuredStoryIds = extractStoryIds(body);
             }
-          : undefined
+          : undefined,
+        announceMeasured
       );
       summaries.push({
         name: scenario.name,
@@ -409,6 +427,7 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
       results.push({
         profile,
         scenario: scenario.thresholdKey,
+        name: scenario.name,
         p95Ms: summary.duration?.p95 ?? null,
         p99Ms: summary.duration?.p99 ?? null,
         unexpectedErrorRate: summary.unexpectedErrorRate,
@@ -480,7 +499,9 @@ export async function runLoad(options: LoadOptions = {}): Promise<LoadReport> {
  *   --iterations <n>     integer >= 1 (validated later)
  *   --concurrency <n>    integer >= 1 (validated later)
  *   --warmup <n>         integer >= 0 (validated later)
- *   --pg-database-name <name>  perf_load_* identifier (postgres backend only)
+ *   --pg-database-name <name>  perf_load_* identifier (postgres backend only;
+ *                             surrounding whitespace is ignored, as it is for
+ *                             PERF_PG_DATABASE_NAME)
  *
  * Any UNKNOWN flag, a value-taking flag with no value, a blank/whitespace-only
  * value, or a non-boolean `--enforce=` value throws. The raw string is validated
@@ -566,7 +587,7 @@ export function parseArgs(argv: readonly string[]): LoadOptions {
       }
       case '--pg-database-name': {
         const { raw, next } = takeValue(arg, inline, i);
-        options.databaseName = requireNonBlank(arg, raw);
+        options.databaseName = requireNonBlank(arg, raw).trim();
         i = next;
         break;
       }

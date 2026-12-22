@@ -152,9 +152,13 @@ export interface ScenarioResult {
   p95Ms: number | null;
   p99Ms: number | null;
   unexpectedErrorRate: number;
+  /** Scenario name; several scenarios may share one threshold key. */
+  name?: string;
 }
 
 export interface Breach {
+  /** Which scenario exceeded the bound (set on advisories). */
+  name?: string;
   profile: string;
   scenario: string;
   metric: 'p95' | 'p99' | 'unexpectedErrorRate';
@@ -179,11 +183,14 @@ export function listAdvisories(
   results: readonly ScenarioResult[],
   rows: readonly ThresholdRow[] = THRESHOLDS
 ): Breach[] {
-  return listBreaches(
-    results,
-    rows
-      .filter((row) => row.reportOnly)
-      .map((row) => ({ ...row, enforced: true }))
+  const advisoryRows = rows
+    .filter((row) => row.reportOnly)
+    .map((row) => ({ ...row, enforced: true }));
+  return results.flatMap((result) =>
+    listBreaches([result], advisoryRows).map((breach) => ({
+      ...breach,
+      ...(result.name !== undefined && { name: result.name }),
+    }))
   );
 }
 

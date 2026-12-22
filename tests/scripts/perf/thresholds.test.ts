@@ -3,6 +3,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  listAdvisories,
   listBreaches,
   THRESHOLDS,
   type ScenarioResult,
@@ -195,5 +196,26 @@ describe('listBreaches', () => {
       actual: 60,
       missing: false,
     });
+  });
+});
+
+describe('listAdvisories', () => {
+  it('names the scenario when two share a threshold key', () => {
+    const slow = (name: string): ScenarioResult => ({
+      profile: 'node-sqlite',
+      scenario: 'spatial',
+      name,
+      p95Ms: 9999,
+      p99Ms: 1,
+      unexpectedErrorRate: 0,
+    });
+    const advisories = listAdvisories([
+      slow('place-near'),
+      slow('place-bounds'),
+    ]);
+    expect(advisories.map((a) => [a.scenario, a.name, a.metric])).toEqual([
+      ['spatial', 'place-near', 'p95'],
+      ['spatial', 'place-bounds', 'p95'],
+    ]);
   });
 });

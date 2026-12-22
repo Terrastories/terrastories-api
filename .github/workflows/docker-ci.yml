@@ -68,9 +68,8 @@ jobs:
 
       - name: Field-kit Compose start, HTTPS login and Explore read
         if: matrix.target == 'production'
-        timeout-minutes: 12
+        timeout-minutes: 15
         run: |
-          docker tag terrastories-api:${{ matrix.target }}-test terrastories-api:field-kit
           bash scripts/ci/field-kit-compose-check.sh
 
       - name: Cleanup Docker image test

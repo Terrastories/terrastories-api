@@ -129,7 +129,11 @@ Upload routes must stay within the Free CPU budget (about 10 ms per invocation).
 
 ### C. Capacity envelopes
 
-Recorded 2026-12-01, before benchmarking. The offline harness `npm run perf:load:sqlite` (`scripts/perf/load.ts`, scenarios `scripts/perf/scenarios/v1.ts`, thresholds `scripts/perf/thresholds.ts`) runs in-process on Node+SQLite with no network or staging and writes a JSON report. It exits non-zero only with `--enforce`, which CI does not pass yet. Node numbers are proposals; throughput floors and the field-kit hardware owner are TBD. The Workers rows restate section 5 / `SPEC-V2.md` §12.
+Recorded 2026-12-01, before benchmarking. The offline harness `npm run perf:load:sqlite` (`scripts/perf/load.ts`, scenarios `scripts/perf/scenarios/v1.ts`, thresholds `scripts/perf/thresholds.ts`) runs in-process on Node+SQLite with no network or staging and writes a JSON report. It exits non-zero when a cleanup fails (listed under `cleanupFailures`), or on a breach with `--enforce`, which CI does not pass yet. Node numbers are proposals; throughput floors and the field-kit hardware owner are TBD. The Workers rows restate section 5 / `SPEC-V2.md` §12.
+
+`npm run perf:load:postgres` runs the same scenarios on PostgreSQL. `QA_POSTGRES_URL` must name a server whose role may create databases (`CREATEDB`): each run creates and drops its own `perf_load_*` database. No PostgreSQL threshold is enforced, so `--enforce` only warns there.
+
+The search, deep place list, spatial (`near`, `bbox`) and media upload scenarios read a separate private community, so they leave the older scenarios' dataset unchanged. It holds 200 places by default; `PERF_PLACES=12000 npm run perf:load:sqlite` runs them on the large dataset (add `-- --backend postgres` with `QA_POSTGRES_URL` for PostgreSQL). Uploads are deleted after timing. Their bounds in `scripts/perf/thresholds.ts` are report-only proposals (search p95 250 ms, place list 100 ms, spatial 150 ms, upload 250 ms): a run lists exceedances under `advisories` and never fails on them, pending an owner decision. `tests/scripts/perf/scenario-bounds.test.ts` checks that place paging stays in SQL.
 
 | Profile         | Scenario             | p95    | p99                | Unexpected errors | Budget                                                          |
 | --------------- | -------------------- | ------ | ------------------ | ----------------- | --------------------------------------------------------------- |
@@ -284,7 +288,7 @@ After DNS switch, within the retention window:
 ## 10. Known gaps
 
 - **V2 frontend not built.** The Rails UI cannot be retired and Heroku shutdown is blocked until the frontend ships and is accepted (section 0).
-- **#282: CSV import media on Workers.** The import preview no longer parses or hashes media on Workers: media is staged first with `POST /v2/media` and listed by file id (`mediaFileIds`). Commit still re-hashes every held media file in TypeScript (`verifyStagedMediaChecksum`), which does not fit the Free CPU budget. Do not promise bulk import with media on Free until that is replaced.
+- **#282: CSV import media on Workers.** The import preview no longer parses or hashes media on Workers: media is staged first with `POST /v2/media` and listed by file id (`mediaFileIds`). Commit compares the SHA-256 and size R2 holds for each verified `POST /v2/media` upload and reads no body; only an object R2 holds no SHA-256 for is still hashed in TypeScript. A direct multipart upload completed on Workers has no verified digest and still cannot be imported there. Prove a bulk import with media on the staging Free account before promising it.
 - **Per-community storage quota** is open (SPEC-V2 open question 15).
 - **R2 multipart integrity.** R2 verifies each part against the signed SHA-256 payload hash and length. The API checks the assembled size and sniffs the media type. `File.checksum` is null for multipart uploads on Workers.
 - **R2 Free 10 GB** versus 30 GB media (decision A).

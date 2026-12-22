@@ -34,9 +34,8 @@ import {
   dialectOf,
   haversineRadiusThreshold,
   haversineTerm,
-  orderWithTiebreak,
+  orderText,
   tablesFor,
-  textOrder,
   type DialectTables,
 } from '../db/dialect.js';
 import {
@@ -520,15 +519,17 @@ export class PublicContentRepository {
   private storyOrderClauses(sort: PublicStorySort): SQL[] {
     const dialect = dialectOf(this.database);
     if (sort === 'title_asc') {
-      return orderWithTiebreak(
-        textOrder(dialect, this.tables.stories.title, 'asc'),
+      return orderText(
+        dialect,
+        this.tables.stories.title,
         this.tables.stories.id,
         'asc'
       );
     }
     if (sort === 'title_desc') {
-      return orderWithTiebreak(
-        textOrder(dialect, this.tables.stories.title, 'desc'),
+      return orderText(
+        dialect,
+        this.tables.stories.title,
         this.tables.stories.id,
         'desc'
       );

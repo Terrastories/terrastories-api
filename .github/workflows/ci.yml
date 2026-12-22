@@ -161,6 +161,9 @@ jobs:
     env:
       DATABASE_URL: postgresql://terrastories:terrastories-test@localhost:5432/terrastories_test
       ALLOW_POSTGRES_TEST_RESET: 'true'
+      # Dedicated selector for the Vitest PostgreSQL suites: the Vitest
+      # environment pins DATABASE_URL to in-memory SQLite inside every worker.
+      QA_POSTGRES_URL: postgresql://terrastories:terrastories-test@localhost:5432/terrastories_test
       # Non-UTC host time zone: timestamp decoding must not depend on the
       # runner being UTC (the gate once passed only on UTC hosts).
       TZ: America/Sao_Paulo
@@ -189,6 +192,10 @@ jobs:
           # Without a server the PostgreSQL suites skip. Fail (never skip)
           # when they cannot run, so this step can never pass on skips alone.
           QA_REQUIRE_POSTGRES: 'true'
+      - name: Run cross-dialect text ordering on PostgreSQL
+        # The suite skips without a target in local runs; the npm script sets
+        # QA_REQUIRE_POSTGRES so a missing URL fails this job instead.
+        run: npm run test:db:postgres:ordering
 
   restore-drills:
     name: Restore drills (SQLite, D1, PostgreSQL 13)

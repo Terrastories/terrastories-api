@@ -23,6 +23,7 @@
     "test:ci": "node scripts/run-test-shards.mjs",
     "test:db:sqlite": "tsx scripts/test-db-backend.ts sqlite && tsx scripts/test-migration-metadata.ts",
     "test:db:postgres": "tsx scripts/test-db-backend.ts postgres && tsx scripts/test-postgres-migration-regressions.ts",
+    "test:db:postgres:ordering": "QA_REQUIRE_POSTGRES=true vitest run tests/db/dialect-text-order.test.ts --maxWorkers=1",
     "lint": "eslint . --max-warnings 0",
     "audit:baseline": "node scripts/check-audit-baseline.mjs",
     "openapi:generate": "tsx scripts/openapi/generate.ts",

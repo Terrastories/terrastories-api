@@ -288,7 +288,7 @@ After DNS switch, within the retention window:
 ## 10. Known gaps
 
 - **V2 frontend not built.** The Rails UI cannot be retired and Heroku shutdown is blocked until the frontend ships and is accepted (section 0).
-- **#282: CSV import media on Workers.** The import preview no longer parses or hashes media on Workers: media is staged first with `POST /v2/media` and listed by file id (`mediaFileIds`). Commit still re-hashes every held media file in TypeScript (`verifyStagedMediaChecksum`), which does not fit the Free CPU budget. Do not promise bulk import with media on Free until that is replaced.
+- **#282: CSV import media on Workers.** The import preview no longer parses or hashes media on Workers: media is staged first with `POST /v2/media` and listed by file id (`mediaFileIds`). Commit compares the SHA-256 and size R2 holds for each verified `POST /v2/media` upload and reads no body; only an object R2 holds no SHA-256 for is still hashed in TypeScript. A direct multipart upload completed on Workers has no verified digest and still cannot be imported there. Prove a bulk import with media on the staging Free account before promising it.
 - **Per-community storage quota** is open (SPEC-V2 open question 15).
 - **R2 multipart integrity.** R2 verifies each part against the signed SHA-256 payload hash and length. The API checks the assembled size and sniffs the media type. `File.checksum` is null for multipart uploads on Workers.
 - **R2 Free 10 GB** versus 30 GB media (decision A).

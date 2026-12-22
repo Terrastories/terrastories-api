@@ -14743,6 +14743,11 @@
                     "type": "string",
                     "enum": ["error", "skip"]
                   },
+                  "listDelimiter": {
+                    "type": "string",
+                    "enum": [","],
+                    "description": "Separator for the placeNames, speakerNames and media columns (including photo and nameAudio). Omit to split on | and ; only; send , for legacy Rails CSV files. externalMediaLinks always splits on | and ; only, because URLs may contain commas"
+                  },
                   "mediaFileIds": {
                     "type": "string",
                     "description": "JSON string: array of media file ids staged via POST /v2/media or the direct-upload flow (ImportStagedMediaIdsSchema)"

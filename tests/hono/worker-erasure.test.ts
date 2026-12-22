@@ -60,7 +60,7 @@ it('cron aborts journaled non-export multipart bytes and removes rows before rec
     await bucket.put('communities/2/media/object', new Uint8Array([5]));
     for (let pass = 0; pass < 3; pass++) {
       const response = await mf.dispatchFetch(
-        `http://localhost/cdn-cgi/handler/scheduled?cron=*/1+*+*+*+*&time=${now + pass * 60000}`,
+        `http://localhost/cdn-cgi/local/scheduled?cron=*/1+*+*+*+*&time=${now + pass * 60000}`,
         { method: 'POST' }
       );
       expect(response.status).toBe(200);
@@ -155,7 +155,7 @@ it('cron keeps shared and foreign-tenant bytes, clears unaddressable legacy rows
     await bucket.put('uploads/rails-blob', new Uint8Array([4]));
     for (let pass = 0; pass < 4; pass++) {
       const response = await mf.dispatchFetch(
-        `http://localhost/cdn-cgi/handler/scheduled?cron=*/1+*+*+*+*&time=${now + pass * 60000}`,
+        `http://localhost/cdn-cgi/local/scheduled?cron=*/1+*+*+*+*&time=${now + pass * 60000}`,
         { method: 'POST' }
       );
       expect(response.status).toBe(200);

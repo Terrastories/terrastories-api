@@ -3,7 +3,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { Miniflare } from 'miniflare';
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare';
 import { describe, expect, it } from 'vitest';
 import {
   ATTACHMENT_OWNER_TYPES,
@@ -697,11 +697,13 @@ describe('Slice 2: Canonical File, Attachment, ExternalMediaLink, and CommunityM
     });
 
     it('applies 0010 cleanly in Miniflare D1 and preserves sqlite_sequence', async () => {
-      const mf = new Miniflare({
-        modules: true,
-        script: 'export default { fetch() { return new Response("ok"); } }',
-        d1Databases: ['DB'],
-      });
+      const mf = new Miniflare(
+        convertV4MiniflareOptions({
+          modules: true,
+          script: 'export default { fetch() { return new Response("ok"); } }',
+          d1Databases: ['DB'],
+        })
+      );
 
       try {
         const d1 = await mf.getD1Database('DB');

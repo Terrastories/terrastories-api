@@ -65,7 +65,7 @@ export const BootstrapRequestSchema = z
     admin: z
       .object({
         username: z.string().trim().min(1).max(254),
-        email: z.string().trim().email().max(254),
+        email: z.string().trim().email().max(254).nullable().optional(),
         displayName: z.string().trim().min(1).max(255).nullable().optional(),
         password: VerifierMaterialSchema,
       })
@@ -110,7 +110,8 @@ export type BootstrapCommunityProjection = z.infer<
 /** Initial administrator projection returned on bootstrap / claim. */
 export const BootstrapAdminProjectionSchema = z.object({
   id: z.number().int().positive().max(MAX_DATABASE_ID),
-  email: z.string(),
+  // Null for an administrator created without an email (login by username).
+  email: z.string().nullable(),
   username: z.string().nullable(),
   displayName: z.string().nullable(),
   role: z.literal('admin'),
@@ -141,7 +142,7 @@ export const BootstrapClaimRequestSchema = z
   .object({
     token: z.string().min(1).max(256),
     username: z.string().trim().min(1).max(254),
-    email: z.string().trim().email().max(254),
+    email: z.string().trim().email().max(254).nullable().optional(),
     displayName: z.string().trim().min(1).max(255).nullable().optional(),
     password: VerifierMaterialSchema,
     deviceSession: z.boolean().optional(),

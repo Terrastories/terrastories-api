@@ -166,7 +166,7 @@ export function runCli(
 ): number {
   let statusFile =
     env.BACKUP_STATUS_FILE ||
-    path.join(env.BACKUP_DIR ?? '/backups', 'backup-status.json');
+    path.join(env.BACKUP_DIR || '/backups', 'backup-status.json');
   let maxAge = DEFAULT_MAX_AGE;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];

@@ -25,6 +25,9 @@ umask 077
 BACKUP_DIR="${BACKUP_DIR:-/backups}"
 # Run status written next to the backups on every run (see write_backup_status).
 BACKUP_STATUS_FILE="${BACKUP_STATUS_FILE:-$BACKUP_DIR/backup-status.json}"
+# Absolute from here on: the compression step runs after cd "$BACKUP_DIR".
+case "$BACKUP_DIR" in /*) ;; *) BACKUP_DIR="$PWD/$BACKUP_DIR" ;; esac
+case "$BACKUP_STATUS_FILE" in /*) ;; *) BACKUP_STATUS_FILE="$PWD/$BACKUP_STATUS_FILE" ;; esac
 DATA_DIR="${DATA_DIR:-/data}"
 UPLOADS_DIR="${UPLOADS_DIR:-/uploads}"
 TILES_DIR="${TILES_DIR:-/tiles}"

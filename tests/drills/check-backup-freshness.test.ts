@@ -8,7 +8,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   checkBackupFreshness,
   evaluateStatusFile,
@@ -171,6 +171,18 @@ describe('check-backup-freshness (#143 S19)', () => {
       2
     );
     expect(runCli(['--bogus'], {}, NOW)).toBe(2);
+  });
+
+  it('CLI treats an empty $BACKUP_DIR as /backups, like the scripts', () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(runCli([], { BACKUP_DIR: '' }, NOW)).toBe(1);
+      expect(error.mock.calls.join('\n')).toContain(
+        '/backups/backup-status.json'
+      );
+    } finally {
+      error.mockRestore();
+    }
   });
 
   it('CLI defaults to $BACKUP_DIR/backup-status.json, then $BACKUP_STATUS_FILE', () => {

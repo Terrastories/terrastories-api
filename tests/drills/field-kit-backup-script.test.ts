@@ -408,4 +408,50 @@ describe('field-kit-backup.sh status file (#143 S19)', () => {
     expect(r.stderr).toContain('could not publish backup status');
     expect(readdirSync(statusDir)).toEqual([]);
   });
+
+  it('removes the previous success before the run does any work', () => {
+    const dirs = treeWithEarlierSuccess();
+    const statusFile = path.join(dirs.backups, 'backup-status.json');
+    const marker = path.join(dirs.root, 'no-status-mid-run');
+    const helper = path.join(dirs.root, 'probing-helper.mjs');
+    writeFileSync(
+      helper,
+      [
+        "import { spawnSync } from 'node:child_process';",
+        "import { existsSync, writeFileSync } from 'node:fs';",
+        `if (!existsSync(${JSON.stringify(statusFile)}))`,
+        `  writeFileSync(${JSON.stringify(marker)}, '');`,
+        `const args = [${JSON.stringify(HELPER)}, ...process.argv.slice(2)];`,
+        "const r = spawnSync(process.execPath, args, { stdio: 'inherit' });",
+        'process.exit(r.status ?? 1);',
+      ].join('\n')
+    );
+    const r = run(['sh'], dirs, { SQLITE_BACKUP_HELPER: helper });
+    expect(r.status, r.stderr).toBe(0);
+    expect(existsSync(marker)).toBe(true);
+    expect(hasStatus(dirs)).toBe(true);
+  });
+
+  it('resolves relative backup and status paths from the start directory', () => {
+    const dirs = treeWithEarlierSuccess();
+    const statusFile = path.join(dirs.root, 'status.json');
+    writeFileSync(statusFile, '{"exit_code":0}');
+    const r = spawnSync('sh', [SCRIPT], {
+      cwd: dirs.root,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        BACKUP_DIR: path.relative(dirs.root, dirs.backups),
+        BACKUP_STATUS_FILE: 'status.json',
+        DATA_DIR: dirs.data,
+        UPLOADS_DIR: dirs.uploads,
+        TILES_DIR: path.join(dirs.root, 'no-tiles'),
+        SQLITE_BACKUP_HELPER: HELPER,
+      },
+    });
+    expect(r.status, r.stderr).toBe(0);
+    const status = JSON.parse(readFileSync(statusFile, 'utf8'));
+    expect(status.archive_sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(existsSync(path.join(dirs.backups, 'status.json'))).toBe(false);
+  });
 });

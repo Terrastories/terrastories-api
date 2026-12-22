@@ -186,7 +186,7 @@ describe('persona QA CI release gate', () => {
       'vitest run tests/scripts/qa/ --maxWorkers=2'
     );
 
-    expect(job.steps).toHaveLength(5);
+    expect(job.steps).toHaveLength(6);
 
     const install = stepNamed(job.steps, 'Install dependencies');
     expect(stepValue(install, 'run')).toBe('npm ci --legacy-peer-deps');

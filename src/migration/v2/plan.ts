@@ -931,22 +931,41 @@ export function planTransform(
   const refCheck = (
     map: Map<number, Entity>,
     refText: string | null,
-    community: number
+    community: number,
+    invalidIds?: ReadonlySet<string>
   ): RefKind => {
     if (refText === null) return 'null';
     const id = toId(refText);
     const entity = id === null ? undefined : map.get(id);
-    if (!entity) return 'missing';
+    // A row rejected as `invalid_id` exists in the source but not in the map.
+    if (!entity) return invalidIds?.has(refText) ? 'excluded' : 'missing';
     if (entity.community !== community) return 'cross';
     if (entity.status !== 'imported') return 'excluded';
     return 'ok';
   };
 
+  // Rails declares these references `optional: true` with no foreign key and
+  // serves the row with the field nil when the target is gone, so the column is
+  // imported as NULL and the source id is kept in the archive.
+  const clearMissing = (
+    table: string,
+    row: SourceRow,
+    columns: readonly string[]
+  ): void => {
+    for (const column of columns) {
+      archiveField(table, row, column, 'ARCHIVE');
+      event(table + '.' + column + ':reference_missing');
+      warn('optional_reference_missing:' + column, table, row.id ?? null);
+    }
+  };
+
   // ---- places ------------------------------------------------------------
   const placeMap = new Map<number, Entity>();
+  const invalidPlaceIds = new Set<string>();
   for (const row of rows('places')) {
     const id = toId(row.id);
     if (id === null) {
+      invalidPlaceIds.add(row.id ?? '');
       reject('places', row, 'manual', 'invalid_id');
       continue;
     }
@@ -1007,9 +1026,11 @@ export function planTransform(
 
   // ---- speakers ----------------------------------------------------------
   const speakerMap = new Map<number, Entity>();
+  const invalidSpeakerIds = new Set<string>();
   for (const row of rows('speakers')) {
     const id = toId(row.id);
     if (id === null) {
+      invalidSpeakerIds.add(row.id ?? '');
       reject('speakers', row, 'manual', 'invalid_id');
       continue;
     }
@@ -1031,9 +1052,16 @@ export function planTransform(
       else birthDate = new Date(parsed.ms).toISOString().slice(0, 10);
     }
     let status: Rejected = 'manual';
+    const cleared: string[] = [];
     if (code === null) {
-      const check = refCheck(placeMap, row.birthplace_id, result.id);
-      if (check === 'missing' || check === 'cross' || check === 'excluded') {
+      const check = refCheck(
+        placeMap,
+        row.birthplace_id,
+        result.id,
+        invalidPlaceIds
+      );
+      if (check === 'missing') cleared.push('birthplace_id');
+      else if (check === 'cross' || check === 'excluded') {
         [status, code] = refOutcome(check);
       }
     }
@@ -1051,12 +1079,15 @@ export function planTransform(
     speakerMap.set(id, { community: result.id, status: 'imported' });
     setStatus('speakers', row.id ?? '', 'imported');
     archiveField('speakers', row, 'birthdate', 'ARCHIVE');
+    clearMissing('speakers', row, cleared);
     canonical.speakers.push({
       id,
       name,
       community_id: result.id,
       birth_date: birthDate,
-      birthplace_id: toId(row.birthplace_id),
+      birthplace_id: cleared.includes('birthplace_id')
+        ? null
+        : toId(row.birthplace_id),
       affiliation: row.speaker_community,
       created_at: stamps[0] as number,
       updated_at: stamps[1] as number,
@@ -1102,13 +1133,15 @@ export function planTransform(
         archiveField('stories', row, 'date_interviewed', 'ARCHIVE');
       }
     }
+    const cleared: string[] = [];
     if (code === null) {
-      for (const [map, column] of [
-        [placeMap, 'interview_location_id'],
-        [speakerMap, 'interviewer_id'],
+      for (const [map, column, invalidIds] of [
+        [placeMap, 'interview_location_id', invalidPlaceIds],
+        [speakerMap, 'interviewer_id', invalidSpeakerIds],
       ] as const) {
-        const check = refCheck(map, row[column] ?? null, result.id);
-        if (check === 'missing' || check === 'cross' || check === 'excluded') {
+        const check = refCheck(map, row[column] ?? null, result.id, invalidIds);
+        if (check === 'missing') cleared.push(column);
+        else if (check === 'cross' || check === 'excluded') {
           [status, code] = refOutcome(check);
           break;
         }
@@ -1147,6 +1180,7 @@ export function planTransform(
       createdMs: stamps[0] as number,
     });
     setStatus('stories', row.id ?? '', 'imported');
+    clearMissing('stories', row, cleared);
     canonical.stories.push({
       id,
       title,
@@ -1163,8 +1197,12 @@ export function planTransform(
       language,
       tags: '[]',
       date_interviewed: interviewed ? interviewed.ms : null,
-      interview_location_id: toId(row.interview_location_id),
-      interviewer_id: toId(row.interviewer_id),
+      interview_location_id: cleared.includes('interview_location_id')
+        ? null
+        : toId(row.interview_location_id),
+      interviewer_id: cleared.includes('interviewer_id')
+        ? null
+        : toId(row.interviewer_id),
       created_at: stamps[0] as number,
       updated_at: stamps[1] as number,
     });

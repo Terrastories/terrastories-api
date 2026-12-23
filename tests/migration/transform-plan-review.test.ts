@@ -770,3 +770,200 @@ describe('slugless private communities', () => {
     }
   });
 });
+
+describe('optional references to deleted rows', () => {
+  const place = (id: string, communityId: string): SourceRow => ({
+    id,
+    name: 'Place ' + id,
+    description: null,
+    community_id: communityId,
+    lat: null,
+    long: null,
+    type_of_place: null,
+    region: null,
+    created_at: STAMP,
+    updated_at: STAMP,
+  });
+  const speaker = (
+    id: string,
+    communityId: string,
+    birthplaceId: string | null = null
+  ): SourceRow => ({
+    id,
+    name: 'Speaker ' + id,
+    community_id: communityId,
+    birthdate: null,
+    birthplace_id: birthplaceId,
+    speaker_community: null,
+    created_at: STAMP,
+    updated_at: STAMP,
+  });
+  const communities = [community('1', 'one'), community('2', 'two')];
+  const run = (tables: Tables) =>
+    planTransform(bundleOf({ communities, ...tables }));
+  const columns = (plan: ReturnType<typeof planTransform>, table: string) =>
+    plan.archivedFields
+      .filter((f) => f.table === table && f.column.endsWith('_id'))
+      .map((f) => [f.id, f.column, f.disposition, f.value]);
+  const cleared = (plan: ReturnType<typeof planTransform>) =>
+    plan.warnings.filter((w) =>
+      w.code.startsWith('optional_reference_missing:')
+    );
+
+  it('clears a missing speaker birthplace and keeps the speaker story link', () => {
+    const plan = run({
+      speakers: [speaker('20', '1', '999')],
+      stories: [story('50', '1')],
+      speaker_stories: [{ id: '1', story_id: '50', speaker_id: '20' }],
+    });
+    expect(plan.manual).toEqual([]);
+    expect(plan.canonical.speakers).toMatchObject([
+      { id: 20, birthplace_id: null },
+    ]);
+    expect(plan.canonical.story_speakers).toMatchObject([
+      { story_id: 50, speaker_id: 20 },
+    ]);
+    expect(columns(plan, 'speakers')).toEqual([
+      ['20', 'birthplace_id', 'ARCHIVE', '999'],
+    ]);
+    expect(cleared(plan)).toEqual([
+      {
+        code: 'optional_reference_missing:birthplace_id',
+        table: 'speakers',
+        id: '20',
+      },
+    ]);
+    expect(plan.events['speakers.birthplace_id:reference_missing']).toBe(1);
+  });
+
+  it.each([
+    ['interview_location_id', 'interviewer_id'],
+    ['interviewer_id', 'interview_location_id'],
+  ])('clears a missing story %s and keeps the other', (column, other) => {
+    const plan = run({
+      places: [place('30', '1')],
+      speakers: [speaker('20', '1')],
+      stories: [
+        {
+          ...story('50', '1'),
+          interview_location_id: '30',
+          interviewer_id: '20',
+          [column]: '999',
+        },
+      ],
+    });
+    expect(plan.manual).toEqual([]);
+    expect(plan.canonical.stories).toMatchObject([
+      {
+        id: 50,
+        [column]: null,
+        [other]: other === 'interviewer_id' ? 20 : 30,
+      },
+    ]);
+    expect(columns(plan, 'stories')).toEqual([
+      ['50', column, 'ARCHIVE', '999'],
+    ]);
+    expect(cleared(plan)).toHaveLength(1);
+    expect(plan.events['stories.' + column + ':reference_missing']).toBe(1);
+  });
+
+  it('clears both missing story references, deterministically', () => {
+    const tables: Tables = {
+      stories: [
+        {
+          ...story('50', '1'),
+          interview_location_id: '998',
+          interviewer_id: '999',
+        },
+      ],
+    };
+    const plan = run(tables);
+    expect(plan.manual).toEqual([]);
+    expect(plan.canonical.stories).toMatchObject([
+      { id: 50, interview_location_id: null, interviewer_id: null },
+    ]);
+    expect(columns(plan, 'stories')).toEqual([
+      ['50', 'interview_location_id', 'ARCHIVE', '998'],
+      ['50', 'interviewer_id', 'ARCHIVE', '999'],
+    ]);
+    expect(cleared(plan).map((w) => w.code)).toEqual([
+      'optional_reference_missing:interview_location_id',
+      'optional_reference_missing:interviewer_id',
+    ]);
+    expect(JSON.stringify(run(tables))).toBe(JSON.stringify(plan));
+  });
+
+  const badPlace: SourceRow = { ...place('31', '1'), lat: '999' };
+  it.each([
+    ['cross', 'manual', 'cross_community_reference', '21', '32'],
+    ['excluded', 'excluded_dependency', 'reference_excluded', '22', '31'],
+  ])(
+    'still rejects a %s reference, also next to a missing one',
+    (_kind, status, code, speakerId, placeId) => {
+      const plan = run({
+        places: [badPlace, place('32', '2')],
+        speakers: [
+          speaker('21', '2'),
+          { ...speaker('22', '1'), birthdate: 'not a date' },
+          speaker('23', '1', placeId),
+        ],
+        stories: [
+          {
+            ...story('50', '1'),
+            interview_location_id: '999',
+            interviewer_id: speakerId,
+          },
+          {
+            ...story('51', '1'),
+            interview_location_id: placeId,
+            interviewer_id: '999',
+          },
+        ],
+      });
+      expect(plan.canonical.stories).toEqual([]);
+      expect(plan.manual).toEqual(
+        expect.arrayContaining([
+          { table: 'speakers', id: '23', code },
+          { table: 'stories', id: '50', code },
+          { table: 'stories', id: '51', code },
+        ])
+      );
+      expect(plan.statusCounts.stories?.[status as 'manual']).toBe(2);
+      // A rejected row is archived whole; nothing is recorded as cleared.
+      expect(cleared(plan)).toEqual([]);
+      expect(columns(plan, 'stories')).toEqual([]);
+    }
+  );
+
+  it('still rejects a reference to an existing row with an invalid id', () => {
+    const plan = run({
+      places: [place('0', '1')],
+      speakers: [speaker('-1', '1'), speaker('20', '1', '0')],
+      stories: [
+        { ...story('50', '1'), interview_location_id: '0' },
+        { ...story('51', '1'), interviewer_id: '-1' },
+        { ...story('52', '1'), interviewer_id: '-2' },
+      ],
+    });
+    expect(plan.manual).toEqual(
+      expect.arrayContaining([
+        { table: 'places', id: '0', code: 'invalid_id' },
+        { table: 'speakers', id: '-1', code: 'invalid_id' },
+        { table: 'speakers', id: '20', code: 'reference_excluded' },
+        { table: 'stories', id: '50', code: 'reference_excluded' },
+        { table: 'stories', id: '51', code: 'reference_excluded' },
+      ])
+    );
+    // No source row has id -2, so that reference is missing, not rejected.
+    expect(plan.canonical.stories).toMatchObject([
+      { id: 52, interviewer_id: null },
+    ]);
+    expect(cleared(plan)).toEqual([
+      {
+        code: 'optional_reference_missing:interviewer_id',
+        table: 'stories',
+        id: '52',
+      },
+    ]);
+  });
+});

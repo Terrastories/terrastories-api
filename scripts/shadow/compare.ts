@@ -7,9 +7,13 @@
  * Steps run in order: status, content type, structure, values. A step with a
  * difference that is not allowed (or changed since the copy) ends the
  * comparison. A Difference never holds a value from either answer.
+ *
+ * "changed" covers only a value that differs inside a row whose updatedAt is
+ * after the capture, and rows only V1 has whose createdAt is after it. Never a
+ * missing or extra field, a type, a media URL, createdAt or an id.
  */
 import { createHash } from 'node:crypto';
-import { RULES, type AllowedReason, type Context } from './allowed.js';
+import { RULES, type AllowedReason, type At, type Context } from './allowed.js';
 
 export const ROUTES = {
   communities: '/api/communities',
@@ -56,19 +60,30 @@ export interface Difference {
   v2: Shape;
   verdict: Verdict;
   reason?: AllowedReason;
+  /** For list members: lost by V2, or only in V2. */
+  direction?: 'missing' | 'extra';
 }
 
 export interface CompareOptions extends Context {
-  /** When the copy was taken; V1 rows updated later are "changed". */
+  /** When the copy was taken. */
   capturedAt?: Date;
   /** Receives each allowed media URL pair, for sampling. */
-  onMedia?: (v1Url: string, v2Url: string) => void;
+  onMedia?: (media: MediaPair) => void;
+}
+
+export interface MediaPair {
+  v1: string;
+  v2: string;
+  path: string;
+  /** contentType V1 states beside the URL, when it does. */
+  contentType?: string;
 }
 
 /** One bug, one id: lengths and request ids are left out. Stable over runs. */
 export function fingerprint(d: Difference): string {
   const parts = [d.route, d.step, d.kind, d.path];
   for (const side of [d.v1, d.v2]) parts.push(side.type, String(side.status));
+  if (d.direction) parts.push(d.direction);
   return createHash('sha256')
     .update(JSON.stringify(parts))
     .digest('hex')
@@ -118,7 +133,13 @@ function keyed(list: Json[]): Map<string, Json> | null {
   const rows = new Map<string, Json>();
   for (const item of list) {
     if (!isObject(item)) return null;
-    const key = item.id ?? item.slug;
+    // Filter options have neither id nor slug.
+    const key =
+      item.id ??
+      item.slug ??
+      (typeof item.category === 'string' && item.value !== undefined
+        ? JSON.stringify([item.category, item.value])
+        : undefined);
     if (typeof key !== 'number' && typeof key !== 'string') return null;
     rows.set(String(key), item);
   }
@@ -137,21 +158,28 @@ export function compareAnswers(
     options.capturedAt !== undefined &&
     row > options.capturedAt;
 
+  const answered: { root?: unknown } = {};
   const add = (
     step: Step,
     kind: Kind,
     path: string,
     a: unknown,
     b: unknown,
-    changed = false,
-    shapes: [Shape, Shape] = [shapeOf(a), shapeOf(b)]
+    extra: {
+      changed?: boolean;
+      direction?: Difference['direction'];
+      shapes?: [Shape, Shape];
+      at?: Omit<At, 'root'>;
+    } = {}
   ): Difference => {
+    const at: At = { siblings: {}, ...extra.at, root: answered.root };
     const rule = RULES.find(
       (r) =>
         r.kind === kind &&
         r.paths[route]?.includes(path) &&
-        r.when(a, b, options)
+        r.when(a, b, options, at)
     );
+    const shapes = extra.shapes ?? [shapeOf(a), shapeOf(b)];
     const difference: Difference = {
       route,
       step,
@@ -159,28 +187,37 @@ export function compareAnswers(
       path,
       v1: shapes[0],
       v2: shapes[1],
-      verdict: rule ? 'allowed' : changed ? 'changed' : 'unexplained',
+      verdict: rule ? 'allowed' : extra.changed ? 'changed' : 'unexplained',
       ...(rule ? { reason: rule.reason } : {}),
+      ...(extra.direction ? { direction: extra.direction } : {}),
     };
     found.push(difference);
-    if (rule?.reason === 'mediaUrl')
-      options.onMedia?.(a as string, b as string);
+    if (rule?.reason === 'mediaUrl') {
+      const type = at.siblings.contentType;
+      options.onMedia?.({
+        v1: a as string,
+        v2: b as string,
+        path,
+        ...(typeof type === 'string' ? { contentType: type } : {}),
+      });
+    }
     return difference;
   };
 
   if (v1.status !== v2.status) {
-    add('status', 'status', '', v1.status, v2.status, false, [
-      { type: 'status', status: v1.status },
-      { type: 'status', status: v2.status },
-    ]);
+    add('status', 'status', '', v1.status, v2.status, {
+      shapes: [
+        { type: 'status', status: v1.status },
+        { type: 'status', status: v2.status },
+      ],
+    });
     return found;
   }
   const types = [essence(v1.contentType), essence(v2.contentType)] as const;
   if (types[0] !== types[1]) {
-    add('content-type', 'content-type', '', ...types, false, [
-      { type: types[0] },
-      { type: types[1] },
-    ]);
+    add('content-type', 'content-type', '', ...types, {
+      shapes: [{ type: types[0] }, { type: types[1] }],
+    });
     return found;
   }
   if (!types[0].includes('json')) {
@@ -197,64 +234,112 @@ export function compareAnswers(
     return found;
   }
 
-  const walk = (a: Json, b: Json, path: string, row: Row): void => {
+  answered.root = a;
+
+  /** The row, slug and V1 object that a value sits in. */
+  interface Place {
+    row: Row;
+    slug?: string;
+    siblings: Record<string, unknown>;
+  }
+  const enter = (value: Json, from: Place, inList: boolean): Place => ({
+    row: rowOf(value, from.row, inList),
+    // Only the list of communities spans several communities.
+    slug:
+      route !== 'communities'
+        ? from.slug
+        : isObject(value) && typeof value.slug === 'string'
+          ? value.slug
+          : from.slug,
+    siblings: from.siblings,
+  });
+
+  const createdLater = (value: Json) =>
+    isObject(value) &&
+    typeof value.createdAt === 'string' &&
+    newer(new Date(value.createdAt));
+
+  const walk = (a: Json, b: Json, path: string, here: Place): void => {
+    // An edit cannot alter these, so it explains no difference in them.
+    const fixed =
+      /(^|\.)(createdAt|id|slug|blob|blobId)$/.test(path) ||
+      RULES.some(
+        (r) => r.reason === 'mediaUrl' && r.paths[route]?.includes(path)
+      );
     if (shapeOf(a).type !== shapeOf(b).type) {
-      add('structure', 'type', path, a, b, newer(row));
+      add('structure', 'type', path, a, b, { at: here });
     } else if (isObject(a) && isObject(b)) {
       for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
         const next = path ? `${path}.${field(key)}` : field(key);
+        const at = { ...here, siblings: a };
         if (!Object.hasOwn(b, key))
-          add('structure', 'missing', next, a[key], undefined, newer(row));
+          add('structure', 'missing', next, a[key], undefined, { at });
         else if (!Object.hasOwn(a, key))
-          add('structure', 'extra', next, undefined, b[key], newer(row));
-        else walk(a[key]!, b[key]!, next, rowOf(a[key]!, row, false));
+          add('structure', 'extra', next, undefined, b[key], { at });
+        else walk(a[key]!, b[key]!, next, enter(a[key]!, at, false));
       }
     } else if (Array.isArray(a) && Array.isArray(b)) {
-      list(a, b, path, row);
+      list(a, b, path, here);
     } else if (a !== b) {
-      add('value', 'value', path, a, b, newer(row));
+      add('value', 'value', path, a, b, {
+        at: here,
+        changed: !fixed && newer(here.row),
+      });
     }
   };
 
-  const list = (a: Json[], b: Json[], path: string, row: Row): void => {
+  const list = (a: Json[], b: Json[], path: string, here: Place): void => {
     const item = `${path}[]`;
-    const pair = (x: Json, y: Json) => walk(x, y, item, rowOf(x, row, true));
+    const pair = (x: Json, y: Json) => walk(x, y, item, enter(x, here, true));
+    let counted = false;
     if (a.length > b.length) {
       const once = [...new Map(a.map((x) => [JSON.stringify(x), x])).values()];
       if (once.length < a.length && once.length === b.length) {
-        const d = add('structure', 'length', path, a, once, newer(row), [
-          shapeOf(a),
-          shapeOf(b),
-        ]);
+        const d = add('structure', 'length', path, a, once, {
+          at: here,
+          direction: 'missing',
+          shapes: [shapeOf(a), shapeOf(b)],
+        });
         if (d.verdict === 'allowed') a = once;
+        else counted = true;
       }
     }
     const left = keyed(a);
     const right = keyed(b);
     if (!left || !right) {
       if (a.length === b.length) a.forEach((x, i) => pair(x, b[i]!));
-      else if (!found.some((d) => d.path === path && d.kind === 'length'))
-        add('structure', 'length', path, a, b, newer(row));
+      else if (!counted)
+        add('structure', 'length', path, a, b, {
+          at: here,
+          direction: a.length > b.length ? 'missing' : 'extra',
+        });
       return;
     }
     const onlyV1 = [...left.keys()].filter((key) => !right.has(key));
     const onlyV2 = [...right.keys()].filter((key) => !left.has(key));
-    // Rows only V1 has are explained when all were written after the copy.
-    const changed =
-      onlyV1.length > 0 &&
-      onlyV2.length === 0 &&
-      onlyV1.every((key) => newer(rowOf(left.get(key)!, undefined, true)));
-    if (a.length !== b.length)
-      add('structure', 'length', path, a, b, changed || newer(row));
-    else if (onlyV1.length > 0) add('value', 'rows', item, a, b, newer(row));
+    // Lost and leaked rows are separate differences, never one.
+    const [step, kind, at] =
+      a.length !== b.length
+        ? (['structure', 'length', path] as const)
+        : (['value', 'rows', item] as const);
+    if (onlyV1.length > 0)
+      add(step, kind, at, a, b, {
+        at: here,
+        direction: 'missing',
+        // Rows written after the copy was taken are not in it.
+        changed: onlyV1.every((key) => createdLater(left.get(key)!)),
+      });
+    if (onlyV2.length > 0)
+      add(step, kind, at, a, b, { at: here, direction: 'extra' });
     const shared = [...left.keys()].filter((key) => right.has(key));
     const order = [...right.keys()].filter((key) => left.has(key));
     if (shared.some((key, i) => key !== order[i]))
-      add('value', 'order', item, a, b, newer(row));
+      add('value', 'order', item, a, b, { at: here });
     for (const key of shared) pair(left.get(key)!, right.get(key)!);
   };
 
-  walk(a, b, '', rowOf(a, undefined, false));
+  const top = { row: undefined, slug: options.community, siblings: {} };
+  walk(a, b, '', enter(a, top, false));
   const stopped = found.some(
     (d) => d.step === 'structure' && d.verdict === 'unexplained'
   );

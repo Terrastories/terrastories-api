@@ -8,7 +8,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { ALLOWED, RULES } from '../../scripts/shadow/allowed.js';
+import { ALLOWED, DOCUMENTED, RULES } from '../../scripts/shadow/allowed.js';
 import { run } from '../../scripts/shadow/cli.js';
 import {
   compareAnswers,
@@ -376,7 +376,7 @@ describe('compareAnswers', () => {
 
   it('reports a row added after the copy as changed, reordering as not', () => {
     const list = (...rows: object[]) => json({ data: { stories: rows } });
-    const added = { ...story(2), updatedAt: '2026-07-01T00:00:00.000Z' };
+    const added = { ...story(2), createdAt: '2026-07-01T00:00:00.000Z' };
     expect(
       compareAnswers('stories', list(added, story(1)), list(story(1)), {
         capturedAt: CAPTURED,
@@ -436,7 +436,7 @@ describe('compareAnswers', () => {
 
   it('has a narrow rule for every allowed difference', () => {
     expect([...new Set(RULES.map((r) => r.reason))].sort()).toEqual(
-      Object.keys(ALLOWED).sort()
+      Object.keys({ ...ALLOWED, ...DOCUMENTED }).sort()
     );
     for (const rule of RULES) {
       expect(rule.kind).toBeDefined();
@@ -444,5 +444,257 @@ describe('compareAnswers', () => {
         for (const path of paths)
           expect(path !== '' || route === 'place').toBe(true);
     }
+  });
+});
+
+describe('review findings', () => {
+  const LATER = '2026-07-01T00:00:00.000Z';
+  const V1 = 'http://v1.test';
+  const V2 = 'http://v2.test';
+  const blob = (name: string) => `${V1}/rails/active_storage/blobs/x/${name}`;
+  const served = (slug = 'c', origin = V2) =>
+    `${origin}/v2/public/communities/${slug}/media/${UUID}`;
+  const compare = (
+    route: Parameters<typeof compareAnswers>[0],
+    a: unknown,
+    b: unknown,
+    options: Parameters<typeof compareAnswers>[3] = {}
+  ) =>
+    compareAnswers(route, json(a), json(b), {
+      capturedAt: CAPTURED,
+      community: 'c',
+      v2Origin: V2,
+      ...options,
+    });
+  const verdicts = (...args: Parameters<typeof compare>) =>
+    compare(...args).map((d) => d.verdict);
+  const open = (...args: Parameters<typeof compare>) =>
+    compare(...args).filter((d) => d.verdict === 'unexplained');
+
+  it('counts a length difference in every row', () => {
+    const rows = (...types: string[][]) => ({
+      data: {
+        stories: types.map((mediaContentTypes, i) => ({
+          id: i,
+          mediaContentTypes,
+        })),
+      },
+    });
+    expect(
+      open('stories', rows(['image'], ['audio']), rows([], []))
+    ).toHaveLength(2);
+  });
+
+  it('never excuses fields, types or createdAt by updatedAt', () => {
+    const card = (more: object) => ({
+      data: [{ slug: 'c', updatedAt: LATER, name: 'a', ...more }],
+    });
+    for (const [a, b] of [
+      [{ extraOne: 1 }, {}],
+      [{}, { leaked: 1 }],
+      [{ description: 'x' }, { description: null }],
+      [{ createdAt: 'a' }, { createdAt: 'b' }],
+    ])
+      expect(verdicts('communities', card(a!), card(b!))).toEqual([
+        'unexplained',
+      ]);
+    expect(
+      verdicts('communities', card({ name: 'a' }), card({ name: 'b' }))
+    ).toEqual(['changed']);
+    const media = (url: string) => card({ displayImage: url });
+    expect(
+      verdicts('communities', media(blob('a')), media(served('other')))
+    ).toEqual(['unexplained']);
+  });
+
+  it('explains a missing row only by a later createdAt', () => {
+    const list = (...rows: object[]) => ({ data: { stories: rows } });
+    const edited = { ...story(2), updatedAt: LATER };
+    const added = { ...edited, createdAt: LATER };
+    expect(verdicts('stories', list(story(1), edited), list(story(1)))).toEqual(
+      ['unexplained']
+    );
+    expect(verdicts('stories', list(story(1), added), list(story(1)))).toEqual([
+      'changed',
+    ]);
+  });
+
+  it('withholds Mapbox settings only as expected', () => {
+    const card = (token: string | null, style: string | null) => ({
+      data: [
+        {
+          slug: 'c',
+          mapConfig: { mapboxAccessToken: token, mapboxStyle: style },
+        },
+      ],
+    });
+    const lost = (
+      token: string,
+      style: string,
+      options: Parameters<typeof compare>[3] = {}
+    ) =>
+      open('communities', card(token, style), card(null, null), options).length;
+    const own = 'mapbox://styles/example';
+    expect(lost('pk.a', own)).toBe(2);
+    expect(lost('pk.a', own, { mapboxExposed: { c: true } })).toBe(2);
+    expect(lost('pk.a', own, { mapboxExposed: { c: false } })).toBe(0);
+    expect(lost('sk.a', own)).toBe(0);
+  });
+
+  it('knows each form of the Rails default style', () => {
+    const card = (style: string | null) => ({
+      data: [
+        {
+          slug: 'c',
+          mapConfig: { mapboxAccessToken: null, mapboxStyle: style },
+        },
+      ],
+    });
+    const lost = (style: string, v1DefaultStyle?: string) =>
+      open('communities', card(style), card(null), { v1DefaultStyle }).length;
+    expect(lost('https://api.protomaps.com/tiles/v3.json?key=k')).toBe(0);
+    expect(lost('http://tiles.local/style.json')).toBe(1);
+    expect(
+      lost('http://tiles.local/style.json', 'http://tiles.local/style.json')
+    ).toBe(0);
+  });
+
+  it('wants the V2 origin and the requested community in media URLs', () => {
+    const photo = (url: string) => ({ data: { placenameAudio: url } });
+    const count = (url: string) =>
+      open('place', photo(blob('a')), photo(url)).length;
+    expect(count(served())).toBe(0);
+    expect(count(served('other'))).toBe(1);
+    expect(count(served('c', 'http://elsewhere.test'))).toBe(1);
+  });
+
+  it('keeps a lost row and a leaked row apart', () => {
+    const list = (...ids: number[]) => ({
+      data: { stories: ids.map(story) },
+    });
+    const [lost] = compare('stories', list(1, 2), list(1));
+    const [leaked] = compare('stories', list(1), list(1, 2));
+    expect(fingerprint(lost!)).not.toBe(fingerprint(leaked!));
+    expect(
+      compare('stories', list(1, 2), list(1, 3)).map((d) => fingerprint(d))
+    ).toHaveLength(2);
+  });
+
+  it('matches filters by category and value', () => {
+    const filters = (...values: string[]) => ({
+      data: {
+        filters: values.map((value) => ({
+          category: 'topic',
+          value,
+          label: value,
+        })),
+      },
+    });
+    expect(
+      compare('community', filters('a', 'b', 'c'), filters('b', 'c'))
+    ).toMatchObject([{ kind: 'length', direction: 'missing' }]);
+  });
+
+  it('allows only the documented media conversions', () => {
+    const media = (contentType: string) => ({
+      data: { media: [{ contentType }] },
+    });
+    const count = (a: string, b: string) =>
+      open('story', media(a), media(b)).length;
+    expect(count('image/svg+xml', 'image/png')).toBe(0);
+    expect(count('video/mpeg', 'video/webm')).toBe(0);
+    expect(count('audio/mpeg', 'video/webm')).toBe(1);
+  });
+
+  it('allows a null preview for video and PDF only', () => {
+    const row = (type: string, mediaPreviewUrl: string | null) => ({
+      data: {
+        stories: [{ id: 1, mediaContentTypes: [type], mediaPreviewUrl }],
+      },
+    });
+    const count = (type: string) =>
+      open('stories', row(type, blob('p')), row(type, null)).length;
+    expect(count('video')).toBe(0);
+    expect(count('pdf')).toBe(0);
+    expect(count('image')).toBe(1);
+  });
+
+  it('allows only the documented point and title orders', () => {
+    const points = (...ids: number[]) => ({
+      data: { points: ids.map((id) => ({ id })) },
+    });
+    expect(open('community', points(2, 1), points(1, 2))).toEqual([]);
+    expect(open('community', points(1, 2), points(2, 1))).toHaveLength(1);
+    expect(open('community', points(3, 2, 1), points(1, 2))).toHaveLength(1);
+    const titled = (sort_by: string, ...titles: string[]) => ({
+      data: {
+        stories: titles.map((title) => ({ id: title.codePointAt(0), title })),
+      },
+      meta: { nextPageMeta: { sort_by, sort_dir: 'asc' } },
+    });
+    const order = (by: string, a: string[], b: string[]) =>
+      open('stories', titled(by, ...a), titled(by, ...b)).length;
+    expect(order('title', ['z', 'ñ'], ['ñ', 'z'])).toBe(0);
+    expect(order('title', ['ñ', 'z'], ['z', 'ñ'])).toBe(1);
+    expect(order('created_at', ['z', 'ñ'], ['ñ', 'z'])).toBe(1);
+  });
+
+  it('samples media by field, converted types always, and says how many', async () => {
+    const lines: string[] = [];
+    const extra = (body: Json, side: Side) => {
+      body.data.media = [1, 2, 3].map((n) => ({
+        contentType:
+          n === 3
+            ? side === 'v1'
+              ? 'image/svg+xml'
+              : 'image/png'
+            : 'image/png',
+        // Only the third V1 file name says it is a type V2 converts.
+        url:
+          side === 'v1' && n < 3
+            ? media(side, 'm' + n).replace(/svg$/, 'png')
+            : media(side, 'm' + n),
+      }));
+    };
+    world = {
+      ...same,
+      change: (side, path, body) => {
+        if (path === '/communities/c/stories/1') extra(body, side);
+        return body;
+      },
+      mediaType: () => 'image/png',
+    };
+    const dir = await mkdtemp(join(tmpdir(), 'shadow-'));
+    await run(
+      [
+        ...['--v1', origins.v1, '--v2', origins.v2, '--community', 'c'],
+        ...['--captured-at', CAPTURED.toISOString(), '--delay-ms', '0'],
+        ...['--out', join(dir, 'r'), '--media-samples', '1'],
+      ],
+      (line) => lines.push(line)
+    );
+    expect(lines).toContain(
+      'media /api/communities/:slug/stories/:id data.media[].url: sampled 2/3'
+    );
+  });
+
+  it('counts stories that Rails does not list', async () => {
+    const result = await cli({
+      change: (_side, path, body) => {
+        if (path === '/communities/c') body.data.storiesCount = 5;
+        return body;
+      },
+    });
+    expect(result.lines).toContain(
+      'coverage gap: 2 stories not listed, community#1'
+    );
+  });
+
+  it('runs the golden contract when the allowlist changes', async () => {
+    const workflow = await readFile(
+      '.github/workflows/rails-migration-contract.yml',
+      'utf8'
+    );
+    expect(workflow.match(/'scripts\/shadow\/allowed\.ts'/g)).toHaveLength(2);
   });
 });

@@ -15,7 +15,8 @@ import { crawl, RefusedError, type Report, type Where } from './crawl.js';
 const USAGE =
   'usage: shadow:compare --v1 URL --v2 URL --community SLUG [--community SLUG] ' +
   '--captured-at ISO_TIME --out FILE [--media-origin URL] [--delay-ms N] ' +
-  '[--timeout-ms N] [--page-size 1-100]';
+  '[--timeout-ms N] [--page-size 1-100] [--media-samples N] ' +
+  '[--mapbox-exposed SLUG] [--mapbox-hidden SLUG] [--v1-default-style URL]';
 
 const where = (at: Where) =>
   ROUTES[at.route] +
@@ -45,6 +46,12 @@ export function summarize(report: Report): string[] {
         `first: ${where(d.request)}`
     );
   }
+  for (const { route, path, sampled, total } of report.media)
+    lines.push(`media ${ROUTES[route]} ${path}: sampled ${sampled}/${total}`);
+  for (const { community, count } of report.unlisted)
+    lines.push(
+      `coverage gap: ${count} stories not listed, community#${community}`
+    );
   for (const failure of report.failures)
     lines.push(`failed ${failure.side} ${failure.code} ${where(failure)}`);
   for (const community of report.skipped)
@@ -75,6 +82,10 @@ export async function run(
         'delay-ms': { type: 'string' },
         'timeout-ms': { type: 'string' },
         'page-size': { type: 'string' },
+        'media-samples': { type: 'string' },
+        'mapbox-exposed': { type: 'string', multiple: true },
+        'mapbox-hidden': { type: 'string', multiple: true },
+        'v1-default-style': { type: 'string' },
       },
     });
     const capturedAt = new Date(values['captured-at'] ?? '');
@@ -93,7 +104,17 @@ export async function run(
       Number.isNaN(capturedAt.getTime())
     )
       throw new RefusedError(USAGE);
+    const exposed = values['mapbox-exposed'] ?? [];
+    const hidden = values['mapbox-hidden'] ?? [];
+    if (exposed.some((slug) => hidden.includes(slug)))
+      throw new RefusedError(USAGE);
     const report = await crawl({
+      mapboxExposed: Object.fromEntries([
+        ...exposed.map((slug) => [slug, true]),
+        ...hidden.map((slug) => [slug, false]),
+      ]),
+      v1DefaultStyle: values['v1-default-style'],
+      mediaSamples: number(values['media-samples'], 0, 100_000),
       v1: values.v1,
       v2: values.v2,
       communities: values.community,

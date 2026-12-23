@@ -2,26 +2,26 @@
  * Read-only crawl of every public Explore route on two servers (#428). Sends
  * GET only, without cookies or credentials, one request at a time per server.
  */
+import { CONVERTED, type Context } from './allowed.js';
 import {
   compareAnswers,
   essence,
   fingerprint,
   type Answer,
-  type CompareOptions,
   type Difference,
+  type MediaPair,
   type Route,
 } from './compare.js';
 
 /** The live app. Run against the private V1, never against these. */
 const REFUSED_HOSTS = ['our.terrastories.app', 'terrastories.herokuapp.com'];
 
-/** Media that V2 serves converted (src/migration/v2/conversion-policy.ts). */
-const CONVERTED: Record<string, string> = {
-  'image/svg+xml': 'image/png',
-  'video/mpeg': 'video/webm',
-};
-
 const MAX_PAGES = 500;
+
+/** A V1 file that V2 should have converted; always sampled. */
+const isConverted = ({ v1, contentType = '' }: MediaPair) =>
+  Object.hasOwn(CONVERTED, contentType) ||
+  /\.(svgz?|mpe?g|mpe|m2v)$/i.test(v1.split('?')[0]!);
 
 /** Messages are fixed text: they are safe to print. */
 export class RefusedError extends Error {}
@@ -54,7 +54,10 @@ export interface CrawlOptions {
   timeoutMs?: number;
   pageSize?: number;
   filterSamples?: number;
+  /** Media URLs checked per community and field path. */
   mediaSamples?: number;
+  mapboxExposed?: Context['mapboxExposed'];
+  v1DefaultStyle?: string;
 }
 
 /** Where a request was made: positions and ids, never slugs or queries. */
@@ -85,6 +88,15 @@ export type Record_ = Difference & { fingerprint: string; request: Where };
 export interface Report {
   requests: number;
   mediaChecked: number;
+  /** Distinct media URLs per route and field path, and how many were read. */
+  media: Array<{
+    route: Route;
+    path: string;
+    sampled: number;
+    total: number;
+  }>;
+  /** Stories counted by V1 that its list does not serve, per community. */
+  unlisted: Array<{ community: number; count: number }>;
   records: Record_[];
   failures: Failure[];
   /** 1-based positions of communities that could not be compared. */
@@ -109,6 +121,8 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
   const report: Report = {
     requests: 0,
     mediaChecked: 0,
+    media: [],
+    unlisted: [],
     records: [],
     failures: [],
     skipped: [],
@@ -153,14 +167,27 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     }
   };
 
-  const media = new Map<string, { v2: string; where: Where }>();
-  const sampled = new Map<number | undefined, number>();
+  /** Media seen, by field (community, route, path) and then by V1 URL. */
+  const fields = new Map<
+    string,
+    { where: Where; path: string; urls: Map<string, MediaPair> }
+  >();
+  const seeMedia = (where: Where, pair: MediaPair) => {
+    const key = [where.community, where.route, pair.path].join(' ');
+    const seen = fields.get(key) ?? {
+      where,
+      path: pair.path,
+      urls: new Map<string, MediaPair>(),
+    };
+    if (!seen.urls.has(pair.v1)) seen.urls.set(pair.v1, pair);
+    fields.set(key, seen);
+  };
 
   /** Request both sides and compare; returns the parsed 200 bodies. */
   const pair = async (
     where: Where,
     path: string,
-    context: CompareOptions = {}
+    community?: string
   ): Promise<{ v1?: Body; v2?: Body } | null> => {
     await pause();
     const [v1, v2] = await Promise.all([
@@ -173,14 +200,12 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       report.failures.push({ ...where, side: 'v2', code: v2.code });
     if ('code' in v1 || 'code' in v2) return null;
     const differences = compareAnswers(where.route, v1.answer, v2.answer, {
-      ...context,
       capturedAt: options.capturedAt,
-      onMedia: (from, to) => {
-        const count = sampled.get(where.community) ?? 0;
-        if (count >= mediaSamples || media.has(from)) return;
-        sampled.set(where.community, count + 1);
-        media.set(from, { v2: to, where });
-      },
+      community,
+      v2Origin: bases.v2.origin,
+      mapboxExposed: options.mapboxExposed,
+      v1DefaultStyle: options.v1DefaultStyle,
+      onMedia: (media) => seeMedia(where, media),
     });
     for (const d of differences)
       report.records.push({
@@ -218,10 +243,11 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     if (typeof card?.name === 'string')
       await pair(
         { route: 'communities', community },
-        '/communities?' + new URLSearchParams({ search: card.name })
+        '/communities?' + new URLSearchParams({ search: card.name }),
+        slug
       );
 
-    const show = await pair({ route: 'community', community }, root);
+    const show = await pair({ route: 'community', community }, root, slug);
     if (!show?.v1 || !show.v2) {
       report.skipped.push(community);
       continue;
@@ -277,7 +303,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         const params = new URLSearchParams(query);
         params.set('limit', String(pageSize));
         params.set('offset', String(page * pageSize));
-        const bodies = await pair(where, root + '/stories?' + params);
+        const bodies = await pair(where, root + '/stories?' + params, slug);
         if (!bodies?.v1 || !bodies.v2) {
           complete = false;
           break;
@@ -295,6 +321,16 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         }
       }
       if (!complete) continue;
+      // Rails counts every public story but lists only those with a place.
+      const counted = show.v1.data?.storiesCount;
+      const listed = walked.v1.total;
+      if (
+        query.length === 0 &&
+        typeof counted === 'number' &&
+        typeof listed === 'number' &&
+        counted > listed
+      )
+        report.unlisted.push({ community, count: counted - listed });
       // Following the pages must reach every row the total announces.
       for (const side of ['v1', 'v2'] as const)
         if (walked[side].seen.size !== walked[side].total)
@@ -305,13 +341,18 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     for (const id of [...stories].sort((a, b) => a - b)) {
       const bodies = await pair(
         { route: 'story', community, id },
-        `${root}/stories/${id}`
+        `${root}/stories/${id}`,
+        slug
       );
       for (const body of [bodies?.v1, bodies?.v2])
         for (const place of ids(body?.data?.places)) places.add(place);
     }
     for (const id of [...places].sort((a, b) => a - b))
-      await pair({ route: 'place', community, id }, `${root}/places/${id}`);
+      await pair(
+        { route: 'place', community, id },
+        `${root}/places/${id}`,
+        slug
+      );
   }
 
   // ---- media sample: status and content type, not bytes --------------------
@@ -344,7 +385,31 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     }
   };
 
-  for (const [from, { v2: to, where }] of media) {
+  // A quota per field, so that one page cannot use up the sample.
+  const sample = new Map<string, { to: string; where: Where }>();
+  for (const { where, urls } of fields.values()) {
+    let taken = 0;
+    for (const pair of urls.values()) {
+      if (!isConverted(pair) && taken++ >= mediaSamples) continue;
+      if (!sample.has(pair.v1)) sample.set(pair.v1, { to: pair.v2, where });
+    }
+  }
+  const coverage = new Map<string, Report['media'][number]>();
+  for (const { where, path, urls } of fields.values()) {
+    const key = where.route + ' ' + path;
+    const row = coverage.get(key) ?? {
+      route: where.route,
+      path,
+      sampled: 0,
+      total: 0,
+    };
+    row.total += urls.size;
+    row.sampled += [...urls.keys()].filter((url) => sample.has(url)).length;
+    coverage.set(key, row);
+  }
+  report.media = [...coverage.values()];
+
+  for (const [from, { to, where }] of sample) {
     await pause();
     report.mediaChecked++;
     const [a, b] = await Promise.all([head('v1', from), head('v2', to)]);

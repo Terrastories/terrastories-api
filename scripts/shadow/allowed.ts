@@ -5,9 +5,13 @@
  * RULES, each narrowed to routes, field paths, one kind of difference and a
  * check of the two values. No rule may cover a whole route.
  */
+import { sortByText } from '../../src/shared/utils/text-sort.js';
 import type { Kind, Route } from './compare.js';
 
-/** Every difference from the Jbuilder output, with why. */
+/**
+ * Differences from the Jbuilder output that the golden contract declares and
+ * exercises, with why.
+ */
 export const ALLOWED = {
   mediaUrl:
     'media is served by the V2 public media route, which re-authorizes each read; no ActiveStorage URLs or derived variants (thumbnail is the photo)',
@@ -16,7 +20,7 @@ export const ALLOWED = {
     'Rails encodes decimal columns as JSON strings; V2 serves JSON numbers',
   birthDate: 'the birth timestamp migrates to a calendar date',
   withheldStyle:
-    'mapbox:// styles without an exposable pk.* token, and the Rails server default style, are not served (SPEC 6.6)',
+    'mapbox:// styles and tokens V1 served are not served without an exposable pk.* token, nor is the Rails server default style (Map.default_style: a Mapbox, Protomaps or tile server URL) (SPEC 6.6)',
   protomaps:
     'V2 adds the Protomaps key, basemap style and the pmBasemapStyle name the client reads',
   nullProperties:
@@ -28,9 +32,41 @@ export const ALLOWED = {
     'a place with no publicly readable story answers 404; Rails served any place of a public community (docs/EXPLORE-ADAPTER.md)',
 } as const;
 
-export type AllowedReason = keyof typeof ALLOWED;
+/**
+ * Differences the documents state that the golden fixtures do not exercise.
+ * Each reason names the document section.
+ */
+export const DOCUMENTED = {
+  convertedType:
+    'SVG is served as PNG and MPEG video as WebM (docs/RAILS-MIGRATION.md, "Legacy type conversion (SVG, MPEG)")',
+  noPreview:
+    'video and PDF have no preview (docs/EXPLORE-ADAPTER.md, "Deliberately not served")',
+  pointOrder:
+    'points come in place id order (docs/EXPLORE-ADAPTER.md, "Stories index": deterministic lowest place ids)',
+  titleOrder:
+    'title sort and filter lists use the application text order (docs/EXPLORE-ADAPTER.md, "Text order")',
+} as const;
+
+export type AllowedReason = keyof typeof ALLOWED | keyof typeof DOCUMENTED;
+
+/** Media that V2 serves converted (src/migration/v2/conversion-policy.ts). */
+export const CONVERTED: Record<string, string> = {
+  'image/svg+xml': 'image/png',
+  'video/mpeg': 'video/webm',
+};
 
 export interface Context {
+  /** The requested community; the list of communities uses each card's. */
+  community?: string;
+  /** Origin that V2 media URLs must have. */
+  v2Origin?: string;
+  /**
+   * Whether each community (by slug) exposes its Mapbox credentials. An
+   * unlisted community is unknown, so a lost pk.* token stays unexplained.
+   */
+  mapboxExposed?: Record<string, boolean>;
+  /** The private V1's Map.default_style, when it is a tile server URL. */
+  v1DefaultStyle?: string;
   /**
    * Set to false only when the caller knows no public story links the
    * requested place. Unknown (undefined) never allows a 404.
@@ -43,11 +79,21 @@ export interface Rule {
   kind: Kind;
   /** Field paths per route, list positions written as []. */
   paths: Partial<Record<Route, readonly string[]>>;
-  when: (v1: unknown, v2: unknown, context: Context) => boolean;
+  when: (v1: unknown, v2: unknown, context: Context, at: At) => boolean;
+}
+
+/** Where in the V1 answer the difference is. */
+export interface At {
+  /** Slug the value belongs to. */
+  slug?: string;
+  /** The V1 object holding the field. */
+  siblings: Record<string, unknown>;
+  /** The whole V1 answer. */
+  root: unknown;
 }
 
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
-const V2_MEDIA = new RegExp(`^/v2/public/communities/[^/]+/media/${UUID}$`);
+const V2_MEDIA = new RegExp(`^/v2/public/communities/([^/]+)/media/${UUID}$`);
 
 const pathOf = (value: string) => {
   try {
@@ -55,6 +101,67 @@ const pathOf = (value: string) => {
   } catch {
     return '';
   }
+};
+
+/** The V2 public media URL of this community, on the V2 origin. */
+const isV2Media = (value: string, context: Context, slug?: string) => {
+  try {
+    const url = new URL(value);
+    const match = V2_MEDIA.exec(url.pathname);
+    return (
+      url.origin === context.v2Origin &&
+      match !== null &&
+      decodeURIComponent(match[1]!) === slug
+    );
+  } catch {
+    return false;
+  }
+};
+
+const activeStorage = (value: unknown) =>
+  typeof value === 'string' &&
+  pathOf(value).startsWith('/rails/active_storage/');
+
+const exposure = (context: Context, at: At) =>
+  at.slug === undefined ? undefined : context.mapboxExposed?.[at.slug];
+
+const isPublicToken = (value: unknown) =>
+  typeof value === 'string' && value.startsWith('pk.');
+
+/** The forms Map.default_style takes (rails/app/services/map.rb). */
+const isDefaultStyle = (value: string, context: Context) =>
+  value === context.v1DefaultStyle ||
+  value === 'mapbox://styles/mapbox/streets-v11' ||
+  /^https:\/\/api\.protomaps\.com\/tiles\/v3\.json\?key=[^&]*$/.test(value);
+
+type Item = Record<string, any>;
+
+const same = (a: unknown[], b: unknown[]) => a.every((x, i) => x === b[i]);
+
+/** The documented order of one filter list, category by category. */
+const inTextOrder = (v1: Item[], v2: Item[]) => {
+  const categories = (list: Item[]) => [
+    ...new Set(list.map((o) => o.category)),
+  ];
+  const theirs = categories(v1);
+  const ours = categories(v2);
+  return (
+    same(
+      theirs.filter((c) => ours.includes(c)),
+      ours.filter((c) => theirs.includes(c))
+    ) &&
+    ours.every((category) => {
+      const group = v2.filter((o) => o.category === category);
+      return same(
+        group,
+        sortByText(
+          group,
+          (o) => String(o.label),
+          (o) => (typeof o.value === 'number' ? o.value : 0)
+        )
+      );
+    })
+  );
 };
 
 const under = (prefix: string, fields: string[]) =>
@@ -106,11 +213,10 @@ export const RULES: readonly Rule[] = [
       ],
       place: ['data.placenameAudio', ...pointMedia],
     },
-    when: (v1, v2) =>
-      typeof v1 === 'string' &&
+    when: (v1, v2, context, at) =>
+      activeStorage(v1) &&
       typeof v2 === 'string' &&
-      pathOf(v1).startsWith('/rails/active_storage/') &&
-      V2_MEDIA.test(pathOf(v2)),
+      isV2Media(v2, context, at.slug),
   },
   {
     reason: 'fileId',
@@ -147,14 +253,22 @@ export const RULES: readonly Rule[] = [
     reason: 'withheldStyle',
     kind: 'type',
     paths: mapConfig(['mapboxAccessToken']),
-    when: (v1, v2) => typeof v1 === 'string' && v2 === null,
+    when: (v1, v2, context, at) =>
+      typeof v1 === 'string' &&
+      v2 === null &&
+      (!isPublicToken(v1) || exposure(context, at) === false),
   },
   {
     reason: 'withheldStyle',
     kind: 'type',
     paths: mapConfig(['mapboxStyle']),
-    when: (v1, v2) =>
-      typeof v1 === 'string' && v1.startsWith('mapbox://') && v2 === null,
+    when: (v1, v2, context, at) => {
+      if (typeof v1 !== 'string' || v2 !== null) return false;
+      // The style of a community with a public token follows its exposure.
+      if (isPublicToken(at.siblings.mapboxAccessToken))
+        return exposure(context, at) === false;
+      return v1.startsWith('mapbox://') || isDefaultStyle(v1, context);
+    },
   },
   {
     reason: 'protomaps',
@@ -197,6 +311,63 @@ export const RULES: readonly Rule[] = [
     },
     when: (v1, v2) =>
       typeof v1 === 'string' && /^\d+$/.test(v1) && Number(v1) === v2,
+  },
+  {
+    reason: 'convertedType',
+    kind: 'value',
+    paths: { story: ['data.media[].contentType'] },
+    when: (v1, v2) => typeof v1 === 'string' && CONVERTED[v1] === v2,
+  },
+  {
+    reason: 'noPreview',
+    kind: 'type',
+    paths: { stories: ['data.stories[].mediaPreviewUrl'] },
+    when: (v1, v2, _context, at) => {
+      const types = at.siblings.mediaContentTypes;
+      return (
+        activeStorage(v1) &&
+        v2 === null &&
+        Array.isArray(types) &&
+        !types.includes('image') &&
+        (types.includes('video') || types.includes('pdf'))
+      );
+    },
+  },
+  // Order rules see both whole lists. Lost, extra and changed members are
+  // separate differences.
+  {
+    reason: 'pointOrder',
+    kind: 'order',
+    paths: { community: ['data.points[]'], stories: ['data.points[]'] },
+    when: (_v1, v2) =>
+      (v2 as Item[]).every((p, i, all) => i === 0 || all[i - 1]!.id < p.id),
+  },
+  {
+    reason: 'titleOrder',
+    kind: 'order',
+    paths: { stories: ['data.stories[]'] },
+    when: (_v1, v2, _context, at) => {
+      const sort = (at.root as Item).meta?.nextPageMeta;
+      const list = v2 as Item[];
+      return (
+        sort?.sort_by === 'title' &&
+        same(
+          list,
+          sortByText(
+            list,
+            (s) => String(s.title),
+            (s) => s.id,
+            sort.sort_dir === 'desc' ? 'desc' : 'asc'
+          )
+        )
+      );
+    },
+  },
+  {
+    reason: 'titleOrder',
+    kind: 'order',
+    paths: { community: ['data.filters[]'] },
+    when: (v1, v2) => inTextOrder(v1 as Item[], v2 as Item[]),
   },
   {
     // The only status rule: it needs the caller's knowledge of the place.

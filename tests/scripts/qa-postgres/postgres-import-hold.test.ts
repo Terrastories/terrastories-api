@@ -30,7 +30,9 @@ import {
   decidePostgresPersonaQa,
   openPersonaQaDatabase,
 } from '../../../scripts/qa/qa-database.js';
+import { drizzle } from 'drizzle-orm/postgres-js';
 import { tablesFor } from '../../../src/db/dialect.js';
+import { createPostgresClient } from '../../../src/db/index.js';
 import { createHonoApp } from '../../../src/hono-app.js';
 import { CommunityWritesRepository } from '../../../src/repositories/community-writes.repository.js';
 import { HonoFoundationRepository } from '../../../src/repositories/hono-foundation.repository.js';
@@ -953,6 +955,13 @@ describe(
           );
         const scene = await openNamedUploadScene('Speaker consent race');
         const { app, cookie, db, qa, tables } = scene;
+        // The scene's pool has two connections, which the withdrawal and the
+        // commit need: hold the row and read the locks from outside it.
+        const sideClient = createPostgresClient(decision.target.url, {
+          max: 2,
+          onnotice: () => undefined,
+        });
+        const side = drizzle(sideClient);
         const pending: Array<Promise<unknown>> = [];
         let release: () => void = () => undefined;
         try {
@@ -1000,22 +1009,20 @@ describe(
             held = resolve;
           });
           pending.push(
-            db.transaction(async (tx: typeof db) => {
-              await tx
-                .select({ id: tables.speakers.id })
-                .from(tables.speakers)
-                .where(eq(tables.speakers.id, speaker.id))
-                .for('update');
+            side.transaction(async (tx) => {
+              await tx.execute(
+                sql`select id from speakers where id = ${speaker.id} for update`
+              );
               held();
               await released;
             })
           );
           await holding;
           const waiting = async (advisory: boolean) => {
-            const rows = await db.execute(
+            const rows = await side.execute(
               sql`select 1 from pg_locks where not granted and (locktype = 'advisory') = ${advisory}`
             );
-            return rows.length as number;
+            return rows.length;
           };
           const withdrawal = new CommunityWritesRepository(db).updateSpeaker(
             editor.communityId,
@@ -1062,6 +1069,7 @@ describe(
         } finally {
           release();
           await Promise.allSettled(pending);
+          await sideClient.end();
           await qa.close();
         }
       },

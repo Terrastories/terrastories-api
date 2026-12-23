@@ -1135,7 +1135,7 @@ A place `visibility: public | community | editors` field, with Fastify `isRestri
   Built on 2026-12-23 (WF-05):
 
   - Same-community editors and admins set `status` with `PATCH /v2/speakers/:id`. Only they receive the `status` key, on speaker reads and on the speakers and interviewer of a story. A new speaker is always `active`.
-  - Each real change writes one audit entry, `speaker.status.inactive` or `speaker.status.active`, in the same transaction, with ids and outcome only. Repeating the current status writes none.
+  - Each real change writes one audit entry, `speaker.status.inactive` or `speaker.status.active`, in the same transaction, with ids and outcome only. Repeating the current status writes none. The route has no precondition: concurrent status changes are last write wins, and each one that changes the stored status is audited.
   - The photo file of a withdrawn speaker is refused to every other reader, whole or by Range, even when a readable story, place, community image or static map also uses the same file. Projections for those readers omit the file, so a client gets no broken image link. This narrows the Section 6.7 rule that one authorized relation permits the bytes. Media responses are `no-store` and no read URL is presigned, so the refusal takes effect on the next request. A copy a client already downloaded is outside this control.
   - Explore lists only stories with at least one visible place and one visible speaker, so a story whose only speakers are withdrawn also leaves `/explore/*`. It stays readable on `/v2`.
   - The community export keeps the row and its relations, and records the state as `isActive`.

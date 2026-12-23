@@ -219,6 +219,11 @@ describe('speaker withdrawal (SPEC-V2 A.4)', () => {
           );
           expect(response.headers.get('cache-control')).toBe('no-store');
         }
+        if (cookie)
+          expect(
+            (await f.get(`/v2/media/${f.photo}/metadata`, cookie)).status,
+            `${label} metadata`
+          ).toBe(expected);
       }
       const probe = JSON.parse(
         (await f.get(`${EXPLORE}/stories?speakers[]=${speakerA}`)).text

@@ -4,6 +4,15 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+export function hasCommand(command: string): boolean {
+  try {
+    execFileSync(command, ['--version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function hasFfmpeg(): boolean {
   try {
     execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' });
@@ -19,9 +28,15 @@ export function hasFfmpeg(): boolean {
  * default. `extra` adds output options (B-frames, a start offset).
  */
 export function generateMpeg(
-  options: { seconds?: number; size?: string; extra?: string[] } = {}
+  options: {
+    seconds?: number;
+    size?: string;
+    extra?: string[];
+    /** A disc format preset, which sets codecs, sizes and sector muxing. */
+    target?: 'pal-vcd' | 'ntsc-vcd' | 'pal-svcd' | 'pal-dvd';
+  } = {}
 ): Buffer {
-  const { seconds = 1, size = '64x48', extra = [] } = options;
+  const { seconds = 1, size = '64x48', extra = [], target } = options;
   const out = join(mkdtempSync(join(tmpdir(), 'mpeg-fixture-')), 'clip.mpg');
   execFileSync(
     'ffmpeg',
@@ -39,13 +54,9 @@ export function generateMpeg(
       'sine=frequency=440:duration=' + seconds,
       '-metadata',
       'title=SECRET-TAG',
-      '-c:v',
-      'mpeg1video',
-      '-c:a',
-      'mp2',
-      ...extra,
-      '-f',
-      'mpeg',
+      ...(target
+        ? ['-target', target, ...extra]
+        : ['-c:v', 'mpeg1video', '-c:a', 'mp2', ...extra, '-f', 'mpeg']),
       out,
     ],
     { stdio: 'ignore' }

@@ -32,6 +32,9 @@ import {
 
 export type ConversionFailure =
   | SvgRejection
+  | 'svg_embedded_image'
+  | 'svg_missing_font'
+  | 'svg_blank'
   | 'ffmpeg_unavailable'
   | 'input_too_large'
   | 'dimensions_too_large'
@@ -42,6 +45,25 @@ export type ConversionFailure =
   | 'output_truncated'
   | 'output_too_large'
   | 'output_invalid';
+
+/** What the render child may report; anything else is not echoed. */
+const CHILD_REASONS: ReadonlySet<string> = new Set<ConversionFailure>([
+  'svg_not_utf8',
+  'svg_not_well_formed',
+  'svg_entity_declaration',
+  'svg_script',
+  'svg_external_reference',
+  'svg_too_complex',
+  'svg_unsupported_content',
+  'svg_embedded_image',
+  'svg_missing_font',
+  'svg_blank',
+  'dimensions_too_large',
+]);
+
+/** A line naming the demuxer or a decoder: the fault is in the source. */
+const SOURCE_ERROR =
+  /\[(?:mpeg|mpeg1video|mpeg2video|mpegvideo|mpeg4|h264|mp1|mp1float|mp2|mp2float|mp3|mp3float|ac3|pcm_dvd|in#|dec:|vist#|aist#)[^\]]*\]|error while decoding|invalid data found/i;
 
 export interface ConversionLimits {
   svgInputBytes: number;
@@ -200,7 +222,7 @@ async function renderSvg(
     String(SVG_MAX_INTRINSIC_SIDE),
   ]);
   const finished = await run(command!, args, limits.svgTimeoutMs);
-  if (finished.code === 3) {
+  if (finished.code === 3 && CHILD_REASONS.has(finished.stdout)) {
     throw new Failed(finished.stdout as ConversionFailure);
   }
   if (finished.code !== 0) throw new Failed('conversion_failed');
@@ -223,6 +245,8 @@ export interface FfmpegTools {
   ffmpeg: string;
   ffprobe: string;
   version: string;
+  /** `-fps_mode` arrived in ffmpeg 5.1; older builds spell it `-vsync`. */
+  syncOption: '-fps_mode' | '-vsync';
 }
 
 /** Null when ffmpeg, ffprobe or a required encoder is not available. */
@@ -243,7 +267,9 @@ export async function detectFfmpeg(
     await output(ffprobe, ['-version'], 10_000);
     if (!version || !/\blibvpx-vp9\b/.test(encoders)) return null;
     if (!/\blibopus\b/.test(encoders)) return null;
-    return { ffmpeg, ffprobe, version };
+    const help = await output(ffmpeg, ['-hide_banner', '-h', 'long'], 10_000);
+    const syncOption = /^-fps_mode\b/m.test(help) ? '-fps_mode' : '-vsync';
+    return { ffmpeg, ffprobe, version, syncOption };
   } catch {
     return null;
   }
@@ -253,7 +279,8 @@ export async function detectFfmpeg(
 export function ffmpegArguments(
   source: string,
   output: string,
-  maxBytes: number
+  maxBytes: number,
+  syncOption: FfmpegTools['syncOption'] = '-fps_mode'
 ): string[] {
   return [
     '-nostdin',
@@ -286,8 +313,11 @@ export function ffmpegArguments(
     '-vf',
     'yadif=deint=interlaced',
     // one output frame per decoded frame, so the two can be counted
-    '-fps_mode',
+    syncOption,
     'passthrough',
+    // DVD audio timestamps jitter by a few ms, which the muxer refuses
+    '-af',
+    'aresample=async=1',
     '-pix_fmt',
     'yuv420p',
     '-c:v',
@@ -332,6 +362,7 @@ interface Probe {
     width?: number;
     height?: number;
     nb_read_packets?: string;
+    sample_aspect_ratio?: string;
   }>;
   format?: { duration?: string };
 }
@@ -355,7 +386,7 @@ async function probePackets(
         demuxer,
         '-count_packets',
         '-show_entries',
-        'stream=codec_type,codec_name,width,height,nb_read_packets:format=duration',
+        'stream=codec_type,codec_name,width,height,sample_aspect_ratio,nb_read_packets:format=duration',
         '-of',
         'json',
         'file:' + path,
@@ -379,13 +410,18 @@ async function encodeWebm(
   }
   const encoded = await run(
     tools.ffmpeg,
-    ffmpegArguments(source, target, limits.videoOutputBytes),
+    ffmpegArguments(source, target, limits.videoOutputBytes, tools.syncOption),
     limits.videoTimeoutMs
   );
   // At -loglevel error every line is a decode, demux or encode failure, even
   // when ffmpeg goes on and exits 0 with part of the video.
-  if (encoded.stderr.trim() !== '') throw new Failed('source_decode_errors');
-  if (encoded.code !== 0) throw new Failed('conversion_failed');
+  // An encoder or muxer complaint refuses the file too, under another name.
+  if (SOURCE_ERROR.test(encoded.stderr)) {
+    throw new Failed('source_decode_errors');
+  }
+  if (encoded.code !== 0 || encoded.stderr.trim() !== '') {
+    throw new Failed('conversion_failed');
+  }
   if ((await stat(target)).size > limits.videoOutputBytes) {
     throw new Failed('output_too_large');
   }
@@ -411,8 +447,14 @@ async function encodeWebm(
   ) {
     throw new Failed('output_truncated');
   }
+  // Width as displayed: DVD and Video CD pixels are not square.
+  const [num, den] = (video.sample_aspect_ratio ?? '').split(':').map(Number);
+  const width =
+    num! > 0 && den! > 0
+      ? Math.round((video.width * num!) / den!)
+      : video.width;
   return {
-    metadata: { width: video.width, height: video.height, duration },
+    metadata: { width, height: video.height, duration },
     tool: 'ffmpeg',
     toolVersion: tools.version,
   };

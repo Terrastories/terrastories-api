@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { chmod, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import sharp from 'sharp';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -21,11 +22,13 @@ import type {
 import { checkSvg, SvgRejected } from '../../src/migration/v2/svg-policy.js';
 import {
   generateMpeg,
+  hasCommand,
   hasFfmpeg,
   ILLUSTRATOR_SVG,
   INKSCAPE_SVG,
   SMALL_SVG,
 } from './media-fixtures.js';
+import { isIntactProgramStream } from '../../src/migration/v2/mpeg-structure.js';
 
 // CI must run these: only a developer machine without ffmpeg may skip them.
 const describeFfmpeg = hasFfmpeg() || process.env.CI ? describe : describe.skip;
@@ -240,9 +243,62 @@ describe('SVG to PNG', () => {
     ['another root element', '<html/>', 'svg_not_well_formed'],
     ['a truncated document', '<svg><g>', 'svg_not_well_formed'],
     [
-      'UTF-16',
-      Buffer.from(String.fromCharCode(0xfeff) + '<svg/>', 'utf16le'),
+      'bytes that are not UTF-8',
+      Buffer.from([0x3c, 0x73, 0x76, 0x67, 0xc3, 0x28]),
       'svg_not_utf8',
+    ],
+    ['a drawing with nothing visible', svg(''), 'svg_blank'],
+    [
+      'an @media rule',
+      svg('<style>@media screen{rect{fill:red}}</style><rect/>'),
+      'svg_unsupported_content',
+    ],
+    [
+      'a CSS variable',
+      svg('<rect style="fill:var(--c)"/>'),
+      'svg_unsupported_content',
+    ],
+    [
+      'nested CSS rules',
+      svg('<style>g{rect{fill:red}}</style>'),
+      'svg_unsupported_content',
+    ],
+    [
+      'transform-origin',
+      svg('<rect transform="scale(.5)" transform-origin="5 5"/>'),
+      'svg_unsupported_content',
+    ],
+    [
+      'text on a path',
+      svg('<text><textPath href="#p">Hi</textPath></text>'),
+      'svg_unsupported_content',
+    ],
+    [
+      'an animation',
+      svg('<rect width="5" height="5"><animate attributeName="x"/></rect>'),
+      'svg_unsupported_content',
+    ],
+    [
+      'flowed text',
+      svg('<flowRoot><flowPara>Hi</flowPara></flowRoot>'),
+      'svg_unsupported_content',
+    ],
+    [
+      'a <switch> fallback that draws nothing',
+      svg('<switch><foreignObject/><title>t</title><g/></switch>'),
+      'svg_external_reference',
+    ],
+    [
+      'a <switch> fallback behind a condition',
+      svg(
+        '<switch><foreignObject/><g systemLanguage="fr"><rect width="5" height="5"/></g></switch>'
+      ),
+      'svg_external_reference',
+    ],
+    [
+      'a prefixed paint server',
+      svg('<rect xmlns:x="urn:x" x:fill="url(file:///x)"/>'),
+      'svg_external_reference',
     ],
     [
       'huge dimensions',
@@ -276,7 +332,7 @@ describe('SVG to PNG', () => {
   });
 
   it('hands the renderer the checked tree, not the source bytes', () => {
-    const { text } = checkSvg(Buffer.from(ILLUSTRATOR_SVG));
+    const text = checkSvg(Buffer.from(ILLUSTRATOR_SVG)).text();
     for (const gone of [
       'DOCTYPE',
       'ENTITY',
@@ -287,7 +343,7 @@ describe('SVG to PNG', () => {
       expect(text).not.toContain(gone);
     }
     expect(text).toContain('xmlns="http://www.w3.org/2000/svg"');
-    expect(checkSvg(Buffer.from(INKSCAPE_SVG)).text).not.toContain(
+    expect(checkSvg(Buffer.from(INKSCAPE_SVG)).text()).not.toContain(
       'https://example.org/river'
     );
   });
@@ -320,14 +376,254 @@ describe('SVG to PNG', () => {
     60_000
   );
 
-  it('limits the memory of the render process', async () => {
-    expect(
-      await convert(SMALL_SVG, 'image/svg+xml', {
-        // Far below what node needs: proves the limit reaches the child.
-        limits: { svgMemoryBytes: 256 * 1024 * 1024 },
-      })
-    ).toEqual({ ok: false, reason: 'conversion_failed' });
+  it.skipIf(!hasCommand('prlimit'))(
+    'limits the memory of the render process',
+    async () => {
+      expect(
+        await convert(SMALL_SVG, 'image/svg+xml', {
+          // Far below what any Node needs; the short deadline ends a start
+          // that hangs instead of failing.
+          limits: {
+            svgMemoryBytes: 8 * 1024 * 1024,
+            svgTimeoutMs: 20_000,
+          },
+        })
+      ).toMatchObject({
+        ok: false,
+        reason: expect.stringMatching(/^conversion_(failed|timeout)$/),
+      });
+    }
+  );
+
+  /** A 20x20 drawing filled by one embedded image. */
+  const embedded = (type: string, payload: string): string =>
+    '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><image width="20" height="20" href="data:' +
+    type +
+    ';base64,' +
+    payload +
+    '"/></svg>';
+  const redImage = (
+    format: 'png' | 'jpeg' | 'gif' | 'webp',
+    side = 20
+  ): Promise<Buffer> =>
+    sharp({
+      create: {
+        width: side,
+        height: side,
+        channels: 3,
+        background: '#ff0000',
+      },
+    })
+      .toFormat(format)
+      .toBuffer();
+  const centre = async (outcome: ConversionOutcome): Promise<number[]> => {
+    if (!outcome.ok) throw new Error('not converted: ' + outcome.reason);
+    const { data, info } = await sharp(await readFile(outcome.path))
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const at =
+      (Math.floor(info.height / 2) * info.width + Math.floor(info.width / 2)) *
+      info.channels;
+    return [...data.subarray(at, at + 4)];
+  };
+  const expectRed = (pixel: number[]): void => {
+    expect(pixel[0]).toBeGreaterThan(240);
+    expect(pixel[1]).toBeLessThan(15);
+    expect(pixel[2]).toBeLessThan(15);
+    expect(pixel[3]).toBe(255);
+  };
+
+  it.each([
+    ['PNG', 'image/png', 'png'],
+    ['JPEG', 'image/jpeg', 'jpeg'],
+    ['GIF', 'image/gif', 'gif'],
+    ['WebP', 'image/webp', 'webp'],
+    ['PNG labelled as JPEG', 'image/jpeg', 'png'],
+  ] as const)('draws an embedded %s', async (_name, type, format) => {
+    const payload = (await redImage(format)).toString('base64');
+    expectRed(
+      await centre(await convert(embedded(type, payload), 'image/svg+xml'))
+    );
   });
+
+  it('draws a large embedded photo and a percent-encoded payload', async () => {
+    // A small JPEG that is far over libxml's attribute limit once it is PNG.
+    const noise = await sharp({
+      create: {
+        width: 2000,
+        height: 2000,
+        channels: 3,
+        background: '#000',
+        noise: { type: 'gaussian', mean: 128, sigma: 60 },
+      },
+    })
+      .jpeg()
+      .toBuffer();
+    expect(noise.length).toBeLessThan(5_000_000);
+    expect((await sharp(noise).png().toBuffer()).length).toBeGreaterThan(
+      8_000_000
+    );
+    expect(
+      await convert(
+        embedded('image/jpeg', noise.toString('base64')),
+        'image/svg+xml'
+      )
+    ).toMatchObject({ ok: true });
+    const encoded = (await redImage('png'))
+      .toString('base64')
+      .replace(/\+/g, '%2B')
+      .replace(/=/g, '%3D');
+    expectRed(
+      await centre(
+        await convert(embedded('image/png', '%0A' + encoded), 'image/svg+xml')
+      )
+    );
+  });
+
+  it.each(['png', 'jpeg', 'gif', 'webp'] as const)(
+    'refuses a truncated embedded %s',
+    async (format) => {
+      const whole = await sharp({
+        create: {
+          width: 64,
+          height: 64,
+          channels: 3,
+          background: '#000',
+          noise: { type: 'gaussian', mean: 128, sigma: 60 },
+        },
+      })
+        .toFormat(format)
+        .toBuffer();
+      const cut = whole.subarray(0, Math.floor(whole.length * 0.6));
+      expect(
+        await convert(
+          embedded('image/' + format, cut.toString('base64')),
+          'image/svg+xml'
+        )
+      ).toEqual({ ok: false, reason: 'svg_embedded_image' });
+    }
+  );
+
+  it('counts the pixels the renderer would see behind percent encoding', async () => {
+    // Base64 skips '%', so a decoder that does not percent-decode reads a
+    // different image than the renderer.
+    const big = (await redImage('jpeg', 5000)).toString('base64');
+    const disguised = [...big.slice(0, 400)]
+      .map((c) => '%' + c.charCodeAt(0).toString(16).padStart(2, '0'))
+      .join('');
+    expect(
+      await convert(
+        embedded('image/jpeg', disguised + big.slice(400)),
+        'image/svg+xml'
+      )
+    ).toEqual({ ok: false, reason: 'dimensions_too_large' });
+  });
+
+  const R = '<rect width="20" height="20" fill="#ff0000"/>';
+  const wrap = (inner: string): string =>
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="20" height="20">' +
+    inner +
+    '</svg>';
+  const latin1 = Buffer.from(
+    '<?xml version="1.0" encoding="ISO-8859-1"?>' +
+      wrap('<title>R' + String.fromCharCode(0xed) + 'o</title>' + R),
+    'latin1'
+  );
+
+  it.each([
+    ['a UTF-8 BOM', String.fromCharCode(0xfeff) + wrap(R)],
+    [
+      'UTF-16',
+      Buffer.from(
+        String.fromCharCode(0xfeff) +
+          '<?xml version="1.0" encoding="UTF-16"?>' +
+          wrap(R),
+        'utf16le'
+      ),
+    ],
+    ['declared Latin-1', latin1],
+    ['.svgz content', gzipSync(wrap(R))],
+    [
+      'a nested <svg>',
+      wrap(
+        '<svg width="20" height="20" viewBox="0 0 2 2"><rect width="2" height="2" fill="#f00"/></svg>'
+      ),
+    ],
+    [
+      '<use> of a symbol',
+      wrap(
+        '<defs><symbol id="s" viewBox="0 0 20 20">' +
+          R +
+          '</symbol></defs><use xlink:href="#s" width="20" height="20"/>'
+      ),
+    ],
+    [
+      'an inherited gradient',
+      wrap(
+        '<defs><linearGradient id="a"><stop offset="0" stop-color="#f00"/></linearGradient><linearGradient id="b" xlink:href="#a"/></defs><rect width="20" height="20" fill="url(#b)"/>'
+      ),
+    ],
+    [
+      'a clip path',
+      wrap(
+        '<clipPath id="c">' +
+          R +
+          '</clipPath><g clip-path="url(#c)">' +
+          R +
+          '</g>'
+      ),
+    ],
+    [
+      'CSS classes',
+      wrap(
+        '<style type="text/css">.st0{fill:#FF0000;}</style><rect class="st0" width="20" height="20"/>'
+      ),
+    ],
+    [
+      'metadata larger than it draws',
+      wrap('<metadata><anything/></metadata>' + R),
+    ],
+  ])('draws a file with %s', async (_name, body) => {
+    expectRed(await centre(await convert(body, 'image/svg+xml')));
+  });
+
+  it('draws the href image, as a browser does, when xlink:href differs', async () => {
+    const blue = await sharp({
+      create: { width: 2, height: 2, channels: 3, background: '#0000ff' },
+    })
+      .png()
+      .toBuffer();
+    const red = await redImage('png', 2);
+    const pixel = await centre(
+      await convert(
+        wrap(
+          '<image width="20" height="20" xlink:href="data:image/png;base64,' +
+            blue.toString('base64') +
+            '" href="data:image/png;base64,' +
+            red.toString('base64') +
+            '"/>'
+        ),
+        'image/svg+xml'
+      )
+    );
+    expectRed(pixel);
+  });
+
+  // The check needs fontconfig's fc-list.
+  it.skipIf(!hasCommand('fc-list'))(
+    'refuses text that no installed font can draw',
+    async () => {
+      expect(
+        await convert(
+          wrap(R + '<text>' + String.fromCodePoint(0x10fffd) + '</text>'),
+          'image/svg+xml'
+        )
+      ).toEqual({ ok: false, reason: 'svg_missing_font' });
+      expect(
+        await convert(wrap(R + '<text>Hi</text>'), 'image/svg+xml')
+      ).toMatchObject({ ok: true });
+    }
+  );
 
   it('enforces the input byte limit and the deadline', async () => {
     expect(
@@ -433,6 +729,84 @@ describeFfmpeg('MPEG to WebM', () => {
         ok: false,
         reason,
       });
+    });
+
+    // Video CD pads after every audio packet: the allowance is per gap. Only the
+    // structure check runs, so that a long clip stays cheap.
+    it.each([
+      ['pal-vcd', 20],
+      ['ntsc-vcd', 3],
+      ['pal-svcd', 3],
+      ['pal-dvd', 3],
+    ] as const)('accepts an intact %s stream', async (target, seconds) => {
+      const path = join(work, target + '.mpg');
+      await writeFile(path, generateMpeg({ seconds, target }));
+      expect(await isIntactProgramStream(path)).toBe(true);
+    });
+
+    it('accepts trailing padding up to one gap and 0xFF stuffing', async () => {
+      const path = join(work, 'padded.mpg');
+      for (const [tail, intact] of [
+        [Buffer.alloc(2324), true],
+        [Buffer.alloc(2324, 0xff), true],
+        [Buffer.alloc(8192), false],
+      ] as const) {
+        await writeFile(path, Buffer.concat([clip, tail]));
+        expect(await isIntactProgramStream(path)).toBe(intact);
+      }
+    });
+
+    // Full conversions: frames spread over several packets must still count.
+    it.each(['pal-vcd', 'pal-svcd', 'pal-dvd'] as const)(
+      'converts a short %s clip',
+      async (target) => {
+        expect(
+          await convert(generateMpeg({ seconds: 2, target }), 'video/mpeg')
+        ).toMatchObject({
+          ok: true,
+          // 4:3 pixels of 352x288, 480x576 and 720x576 alike
+          metadata: { width: expect.any(Number), height: expect.any(Number) },
+        });
+      },
+      300_000
+    );
+
+    // From about 8 seconds on, DVD audio timestamps jitter enough for the WebM
+    // muxer to stop without `aresample=async=1`.
+    it('converts a DVD clip whose audio timestamps jitter', async () => {
+      const dvd = generateMpeg({
+        seconds: 12,
+        target: 'pal-dvd',
+        extra: ['-s', '96x64'],
+      });
+      expect(await convert(dvd, 'video/mpeg')).toMatchObject({ ok: true });
+    }, 300_000);
+
+    it('works with an ffmpeg that predates -fps_mode', async () => {
+      const old = join(work, 'old-ffmpeg');
+      await writeFile(
+        old,
+        '#!/bin/sh\nfor a; do [ "$a" = -fps_mode ] && { echo "Unrecognized option fps_mode" >&2; exit 1; }; done\ncase " $* " in *" -h long "*) ffmpeg "$@" | grep -v fps_mode; exit 0;; esac\nexec ffmpeg "$@"\n'
+      );
+      await chmod(old, 0o700);
+      expect((await detectFfmpeg({ ffmpegPath: old }))?.syncOption).toBe(
+        '-vsync'
+      );
+      expect(
+        await convert(clip, 'video/mpeg', { ffmpegPath: old })
+      ).toMatchObject({ ok: true });
+    });
+
+    it('does not blame the source for an encoder error', async () => {
+      const failing = join(work, 'failing-ffmpeg');
+      await writeFile(
+        failing,
+        '#!/bin/sh\ncase "$*" in *file:*) echo "[libvpx-vp9 @ 0x1] Failed to encode frame" >&2; exit 1;; esac\nexec ffmpeg "$@"\n'
+      );
+      await chmod(failing, 0o700);
+      expect(
+        await convert(clip, 'video/mpeg', { ffmpegPath: failing })
+      ).toEqual({ ok: false, reason: 'conversion_failed' });
     });
 
     it('refuses corrupted picture data inside intact packets', async () => {

@@ -5,7 +5,11 @@
  * stays archived). The renderer never sees the source bytes, only the checked
  * tree written out again, so the two cannot read the document differently.
  * Every step is linear in the input; it runs inside the killable render child.
+ *
+ * Constructs the renderer (librsvg) silently skips or misdraws are refused too:
+ * a PNG with part of the drawing missing must not count as converted.
  */
+import { gunzipSync } from 'node:zlib';
 
 export type SvgRejection =
   | 'svg_not_utf8'
@@ -13,7 +17,8 @@ export type SvgRejection =
   | 'svg_entity_declaration'
   | 'svg_script'
   | 'svg_external_reference'
-  | 'svg_too_complex';
+  | 'svg_too_complex'
+  | 'svg_unsupported_content';
 
 export class SvgRejected extends Error {
   constructor(readonly reason: SvgRejection) {
@@ -28,12 +33,19 @@ const MAX_DEPTH = 200;
 const MAX_ENTITIES = 16;
 const MAX_ENTITY_LENGTH = 200;
 const MAX_ENTITY_REFERENCES = 1000;
+/** Largest .svgz content; the compressed file has the same cap. */
+const MAX_INFLATED_BYTES = 10 * 1024 * 1024;
 
 export interface CheckedSvg {
-  /** The checked tree written out again: what the renderer is given. */
-  text: string;
-  /** Base64 payloads of embedded raster images, for the caller to bound. */
+  /**
+   * The checked tree written out again: what the renderer is given. Embedded
+   * images are written from `images`, in the order of `rasters`.
+   */
+  text(images?: string[]): string;
+  /** Base64 payloads of embedded raster images, for the caller to re-encode. */
   rasters: string[];
+  /** Code points drawn as text, for the caller to check against the fonts. */
+  characters: Set<number>;
 }
 
 const NAME = /[A-Za-z_][\w.:-]*/y;
@@ -58,7 +70,48 @@ const CSS_ATTRIBUTES = new Set([
   'marker-mid',
   'marker-end',
   'cursor',
+  'color',
+  'stop-color',
+  'flood-color',
+  'lighting-color',
 ]);
+/** Not drawn by the renderer, or only in a state a still image cannot show. */
+const UNSUPPORTED_ELEMENTS = new Set([
+  'textpath',
+  'tref',
+  'altglyph',
+  'animate',
+  'animatecolor',
+  'animatemotion',
+  'animatetransform',
+  'set',
+]);
+const DRAWN_ELEMENTS = new Set([
+  'circle',
+  'ellipse',
+  'image',
+  'line',
+  'path',
+  'polygon',
+  'polyline',
+  'rect',
+  'text',
+  'use',
+]);
+/** Their content is only drawn where something else refers to it. */
+const DEFINITION_ELEMENTS = new Set([
+  'clippath',
+  'defs',
+  'marker',
+  'mask',
+  'pattern',
+  'symbol',
+]);
+const CONDITIONAL_ATTRIBUTES = [
+  'requiredExtensions',
+  'requiredFeatures',
+  'systemLanguage',
+];
 const DATA_RASTER = /^data:image\/(?:png|jpe?g|gif|webp);base64,/i;
 
 function reject(reason: SvgRejection): never {
@@ -121,6 +174,9 @@ function checkCss(css: string): void {
   const parts: string[] = [];
   let from = 0;
   let at = 0;
+  let depth = 0;
+  let prelude = 0;
+  let atRule = false;
   while (at < css.length) {
     const char = css[at]!;
     if (char === '/' && css[at + 1] === '*') {
@@ -147,6 +203,17 @@ function checkCss(css: string): void {
         reject('svg_external_reference');
       } else at += 1;
     } else {
+      if (char === '{') {
+        if (depth === 0) atRule = css.slice(prelude, at).includes('@');
+        // Nested rules are dropped by the renderer.
+        else if (!atRule) reject('svg_unsupported_content');
+        depth += 1;
+      } else if (char === '}') {
+        depth -= 1;
+        if (depth === 0) prelude = at + 1;
+      } else if (char === ';' && depth === 0) {
+        prelude = at + 1;
+      }
       at += 1;
     }
   }
@@ -155,37 +222,57 @@ function checkCss(css: string): void {
   if (/@import|image-set\s*\(|image\s*\(|src\s*\(/i.test(plain)) {
     reject('svg_external_reference');
   }
+  // Ignored by the renderer, so what they style would be lost or misplaced.
+  if (
+    /var\s*\(|@(?:media|supports|container|layer)|transform-origin/i.test(plain)
+  ) {
+    reject('svg_unsupported_content');
+  }
 }
 
-/** False when the attribute is harmless but must not reach the renderer. */
+/** A base64 payload as a renderer reads it: percent-decoded, no whitespace. */
+function rasterPayload(raw: string): string {
+  const payload = raw
+    .replace(/%([0-9a-f]{2})/gi, (_match, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16))
+    )
+    .replace(/\s/g, '');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(payload)) reject('svg_not_well_formed');
+  return payload;
+}
+
+/**
+ * What to write for an attribute: its value, nothing (harmless but kept from
+ * the renderer), or the embedded image to re-encode.
+ */
 function checkAttribute(
   element: string,
   name: string,
-  value: string,
-  rasters: string[]
-): boolean {
+  value: string
+): 'keep' | 'omit' | { raster: string } {
   const colon = name.indexOf(':');
   const prefix = colon < 0 ? '' : name.slice(0, colon);
   const local = name.slice(colon + 1).toLowerCase();
   if (prefix === '' && local.startsWith('on')) reject('svg_script');
   if (name === 'xml:base') reject('svg_external_reference');
+  if (local === 'transform-origin') reject('svg_unsupported_content');
   if (local === 'href' || local === 'src') {
     const target = value.trim();
     if (/^(?:java|vb)script:/i.test(target.replace(/\s/g, ''))) {
       reject('svg_script');
     }
-    if (target.startsWith('#') || target === '') return true;
+    if (target.startsWith('#') || target === '') return 'keep';
     // A hyperlink draws nothing: accepted on <a> and removed.
-    if (element === 'a' && /^(?:https?|mailto):/i.test(target)) return false;
+    if (element === 'a' && /^(?:https?|mailto):/i.test(target)) return 'omit';
     const header = DATA_RASTER.exec(target);
     if (!header) reject('svg_external_reference');
-    rasters.push(target.slice(header[0].length).replace(/\s/g, ''));
-    return true;
+    return { raster: rasterPayload(target.slice(header[0].length)) };
   }
-  if (prefix === '' && (CSS_ATTRIBUTES.has(local) || /url\s*\(/i.test(value))) {
+  // Whatever the prefix: the renderer may match on the local name alone.
+  if (CSS_ATTRIBUTES.has(local) || /url\s*\(/i.test(value)) {
     checkCss(value);
   }
-  return true;
+  return 'keep';
 }
 
 function escapeXml(value: string, attribute: boolean): string {
@@ -255,19 +342,58 @@ interface Element {
   style: string[] | null;
   /** A <switch> that lost a foreignObject needs another child to show. */
   lostForeign: boolean;
-  children: number;
+  /** Whether this element or a descendant puts something on the canvas. */
+  draws: boolean;
+  /** Carries a test the renderer may fail, hiding the element. */
+  conditional: boolean;
+  /** <switch>: whether the child it would show draws anything. */
+  shown: boolean | null;
+  inText: boolean;
+  hasText: boolean;
+}
+
+/** UTF-8 (with or without BOM), UTF-16 with BOM, declared Latin-1, or gzip. */
+function decodeDocument(bytes: Uint8Array): { text: string; utf16: boolean } {
+  let data = bytes;
+  if (data[0] === 0x1f && data[1] === 0x8b) {
+    try {
+      data = gunzipSync(data, { maxOutputLength: MAX_INFLATED_BYTES });
+    } catch (error) {
+      reject(
+        (error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE'
+          ? 'svg_too_complex'
+          : 'svg_not_well_formed'
+      );
+    }
+  }
+  const utf16 =
+    data[0] === 0xff && data[1] === 0xfe
+      ? 'utf-16le'
+      : data[0] === 0xfe && data[1] === 0xff
+        ? 'utf-16be'
+        : null;
+  const head = Buffer.from(data.subarray(0, 200)).toString('latin1');
+  const latin =
+    /^<\?xml\s[^>]*encoding\s*=\s*["'](?:iso-8859-1|windows-1252)["']/i.test(
+      head
+    );
+  try {
+    const encoding = utf16 ?? (latin ? 'windows-1252' : 'utf-8');
+    const text = new TextDecoder(encoding, { fatal: true }).decode(data);
+    if (text.includes('\0')) reject('svg_not_utf8');
+    return { text, utf16: utf16 !== null };
+  } catch (error) {
+    if (error instanceof SvgRejected) throw error;
+    return reject('svg_not_utf8');
+  }
 }
 
 export function checkSvg(bytes: Uint8Array): CheckedSvg {
-  let source: string;
-  try {
-    source = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch {
-    reject('svg_not_utf8');
-  }
-  if (source.includes('\0')) reject('svg_not_utf8');
+  const { text: source, utf16 } = decodeDocument(bytes);
 
   const rasters: string[] = [];
+  const images: number[] = [];
+  const characters = new Set<number>();
   const open: Element[] = [];
   const output: string[] = [];
   const entities: Entities = { declared: new Map(), used: 0 };
@@ -284,16 +410,39 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
   const addText = (text: string): void => {
     const element = open.at(-1)!;
     if (element.dropped) return;
+    if (/\S/.test(text)) element.hasText = true;
+    if (element.inText) {
+      for (const char of text) characters.add(char.codePointAt(0)!);
+    }
     // Held back: a <style> is checked and written as one string at its end.
     if (element.style) element.style.push(text);
     else output.push(escapeXml(text, false));
   };
   const close = (element: Element): void => {
     if (open.length === 0) rootClosed = true;
-    if (element.lostForeign && element.children === 0) {
+    if (element.lostForeign && element.shown !== true) {
       reject('svg_external_reference');
     }
     if (element.dropped) return;
+    // Flowed text is not drawn.
+    if (element.local === 'flowroot' && element.hasText) {
+      reject('svg_unsupported_content');
+    }
+    const parent = open.at(-1);
+    if (parent && !DEFINITION_ELEMENTS.has(element.local)) {
+      parent.draws ||= element.draws;
+      parent.hasText ||= element.hasText;
+      // <switch> shows its first child whose conditions pass.
+      if (
+        parent.local === 'switch' &&
+        parent.shown === null &&
+        !element.conditional &&
+        element.local !== 'title' &&
+        element.local !== 'desc'
+      ) {
+        parent.shown = element.draws;
+      }
+    }
     if (element.style) {
       const css = element.style.join('');
       checkCss(css);
@@ -340,7 +489,14 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
       // Only the XML declaration: xml-stylesheet and friends load resources.
       if (!/^<\?xml\s/.test(instruction)) reject('svg_external_reference');
       const encoding = /encoding\s*=\s*["']([^"']*)["']/.exec(instruction)?.[1];
-      if (encoding !== undefined && !/^(utf-8|us-ascii)$/i.test(encoding)) {
+      if (
+        encoding !== undefined &&
+        !(
+          utf16
+            ? /^utf-16(le|be)?$/i
+            : /^(utf-8|us-ascii|iso-8859-1|windows-1252)$/i
+        ).test(encoding)
+      ) {
         reject('svg_not_utf8');
       }
       at = end;
@@ -368,7 +524,9 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
     const parent = open.at(-1);
     // Character data only: the renderer's reading of anything else is unknown.
     if (parent?.style) reject('svg_not_well_formed');
-    let dropped = parent?.dropped === true;
+    // Never drawn, and large enough in Illustrator files to matter.
+    let dropped =
+      parent?.dropped === true || local === 'metadata' || tag === 'i:pgf';
     if (!dropped) {
       if (local === 'script' || local === 'handler' || local === 'listener') {
         reject('svg_script');
@@ -376,14 +534,13 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
       if (local === 'include' || local === 'iframe') {
         reject('svg_external_reference');
       }
+      if (UNSUPPORTED_ELEMENTS.has(local)) reject('svg_unsupported_content');
       if (local === 'foreignobject') {
         // The renderer does not draw it. Inside <switch> there is a drawn
         // alternative (Illustrator); anywhere else content would vanish.
         if (parent?.local !== 'switch') reject('svg_external_reference');
         parent.lostForeign = true;
         dropped = true;
-      } else if (parent) {
-        parent.children += 1;
       }
     }
     if (!dropped) output.push('<' + tag);
@@ -403,9 +560,17 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
         (attribute[2] ?? attribute[3]!).replace(/\r\n|[\t\n\r]/g, ' '),
         entities
       );
-      if (checkAttribute(local, name, value, rasters)) {
-        output.push(' ' + name + '="' + escapeXml(value, true) + '"');
+      const written = checkAttribute(local, name, value);
+      if (written === 'omit') continue;
+      output.push(' ' + name + '="');
+      if (written === 'keep') {
+        output.push(escapeXml(value, true));
+      } else {
+        rasters.push(written.raster);
+        images.push(output.length);
+        output.push('');
       }
+      output.push('"');
     }
     const tagEnd = /\s*(\/?)>/y;
     tagEnd.lastIndex = next;
@@ -417,7 +582,11 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
       dropped,
       style: local === 'style' && !dropped ? [] : null,
       lostForeign: false,
-      children: 0,
+      draws: DRAWN_ELEMENTS.has(local),
+      conditional: CONDITIONAL_ATTRIBUTES.some((name) => names.has(name)),
+      shown: null,
+      inText: local === 'text' || parent?.inText === true,
+      hasText: false,
     };
     if (!dropped) output.push('>');
     if (ending[1] === '') {
@@ -430,5 +599,14 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
   }
   if (!rootClosed || open.length > 0) reject('svg_not_well_formed');
 
-  return { text: output.join(''), rasters };
+  return {
+    text: (replacements = []) => {
+      images.forEach((index, n) => {
+        output[index] = replacements[n] ?? '';
+      });
+      return output.join('');
+    },
+    rasters,
+    characters,
+  };
 }

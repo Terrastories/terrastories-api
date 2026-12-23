@@ -246,7 +246,9 @@ export function conversionCandidates(
 /** The served name must match the served bytes. */
 function convertedName(name: string, mimeType: string): string {
   const extension = MEDIA_MIME_RULES[mimeType]!.extensions[0]!;
-  return name.replace(/\.(svg|mpg|mpeg|mpe|m2p|vob)$/i, '') + '.' + extension;
+  return (
+    name.replace(/\.(svg|svgz|mpg|mpeg|mpe|m2p|vob)$/i, '') + '.' + extension
+  );
 }
 
 export function planMedia(

@@ -6,7 +6,10 @@
  */
 import { open } from 'node:fs/promises';
 
-/** Sector padding some muxers leave between packets. */
+/**
+ * Longest run of padding accepted between two packets (and at the end):
+ * Video CD leaves 20 bytes after audio packets and whole 2324-byte sectors.
+ */
 const MAX_PADDING_BYTES = 4096;
 const WINDOW = 1 << 20;
 
@@ -53,7 +56,13 @@ export async function isIntactProgramStream(path: string): Promise<boolean> {
         first = false;
         if (at + step > size) return false;
         at += step;
-      } else if (!first && head[0] === 0 && ++padding <= MAX_PADDING_BYTES) {
+        padding = 0;
+      } else if (
+        !first &&
+        // zero padding, or the 0xFF stuffing some MPEG-1 packs are filled with
+        (head[0] === 0 || head[0] === 0xff) &&
+        ++padding <= MAX_PADDING_BYTES
+      ) {
         at += 1;
       } else {
         return false;

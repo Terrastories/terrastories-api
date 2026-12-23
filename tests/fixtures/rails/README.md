@@ -17,8 +17,9 @@ Stage-1 capture accepts exactly two pinned Rails revisions selected from observe
    - Provenance file: `schema-2025_11_20.rb`
    - Executable delta SQL: `schema-2025_11_20.delta.sql` (adds `themes.expose_mapbox_credentials boolean DEFAULT false NOT NULL` and inserts `20251120170000`)
 
-`golden-data.sql` is hand-written and loaded only by
-`tests/migration/explore-golden.integration.test.ts`.
+`golden-data.sql` is hand-written. It is loaded by
+`tests/migration/explore-golden.integration.test.ts` and by the V1/V2 sandbox
+(`scripts/shadow/sandbox`).
 
 ## Synthetic fixture data (`data.sql` and `edge-data.sql`)
 

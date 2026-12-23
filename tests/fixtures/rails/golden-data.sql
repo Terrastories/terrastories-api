@@ -1,5 +1,5 @@
--- Hand-written. Loaded only by tests/migration/explore-golden.integration.test.ts
--- on top of data.sql and edge-data.sql: rows that make Explore ordering, filters
+-- Hand-written. Loaded by tests/migration/explore-golden.integration.test.ts and
+-- by scripts/shadow/sandbox, on top of data.sql and edge-data.sql: rows that make Explore ordering, filters
 -- and omitted keys observable. A second public community, and two more public
 -- stories in community 10.
 BEGIN;

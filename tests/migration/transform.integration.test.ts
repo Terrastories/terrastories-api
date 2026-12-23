@@ -229,6 +229,7 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
       expect(codes['users#29']).toBe('identifier_cross_kind_collision');
       expect(codes['users#203']).toBe('password_hash_malformed');
       expect(codes['stories#33']).toBe('permission_missing');
+      // private, but its Cyrillic name gives no usable slug
       expect(codes['communities#12']).toBe('slug_missing');
       expect(codes['media_links#81']).toBe('url_missing');
       const db = open(run);

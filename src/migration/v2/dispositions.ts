@@ -30,7 +30,7 @@ export const COLUMN_DISPOSITIONS: Record<string, TableDispositions> = {
     updated_at: 'TRANSFORM>communities.updated_at',
     beta: 'PRESERVE>communities.beta',
     public: 'TRANSFORM>communities.public_stories',
-    slug: 'PRESERVE>communities.slug',
+    slug: 'TRANSFORM+ARCHIVE>communities.slug',
     description:
       'TRANSFORM>communities.description,communities.description_plain',
   },

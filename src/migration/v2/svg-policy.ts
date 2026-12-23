@@ -234,26 +234,15 @@ function checkCss(css: string): string {
   return plain;
 }
 
-/** A background the renderer does not paint; browsers do on the root. */
-function paintsBackground(declarations: string): boolean {
-  return /(?:^|;)\s*background(?:-color|-image)?\s*:(?!\s*(?:none|transparent)\s*(?:!\s*important\s*)?(?:;|$))/i.test(
-    declarations
+/**
+ * A background declaration that paints. The renderer draws none, and browsers
+ * draw it on the root; which element a style rule reaches is not worth
+ * working out, since it does nothing on any other SVG element.
+ */
+function paintsBackground(css: string): boolean {
+  return /(?:^|[;{])\s*background(?:-color|-image)?\s*:(?!\s*(?:none|transparent)\s*(?:!\s*important\s*)?(?:[;}]|$))/i.test(
+    css
   );
-}
-
-/** Refuses a style sheet rule that gives the root a background. */
-function checkRootRules(css: string): void {
-  // Split, not one regex over the sheet: stays linear.
-  for (const rule of css.split('}')) {
-    const brace = rule.lastIndexOf('{');
-    if (
-      brace >= 0 &&
-      /(?:^|[\s,>{])(?:svg|:root)(?![\w-])/i.test(rule.slice(0, brace)) &&
-      paintsBackground(rule.slice(brace + 1))
-    ) {
-      reject('svg_unsupported_content');
-    }
-  }
 }
 
 /** A base64 payload as a renderer reads it: percent-decoded, no whitespace. */
@@ -477,7 +466,7 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
     }
     if (element.style) {
       const css = element.style.join('');
-      checkRootRules(checkCss(css));
+      if (paintsBackground(checkCss(css))) reject('svg_unsupported_content');
       output.push(escapeXml(css, false));
     }
     output.push('</' + element.tag + '>');
@@ -571,9 +560,10 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
       if (UNSUPPORTED_ELEMENTS.has(local)) reject('svg_unsupported_content');
       if (foreign) {
         // The renderer does not draw it. Browsers skip it too only when it
-        // requires an extension (Illustrator): then the <switch> alternative
-        // is what everyone sees. draw.io's is the visible label itself, and
-        // its alternative a placeholder.
+        // requires an extension they do not have, as Illustrator's Adobe one
+        // (they do have XHTML): then the <switch> alternative is what everyone
+        // sees. draw.io's is the visible label itself, and its alternative a
+        // placeholder.
         if (parent?.local !== 'switch') reject('svg_external_reference');
         parent.lostForeign = true;
         dropped = true;
@@ -592,7 +582,10 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
       names.add(name);
       if (foreign && name === 'requiredExtensions') {
         const required = decode(attribute[2] ?? attribute[3]!, entities);
-        extensions = required.trim() !== '';
+        const names = required.split(/\s+/).filter(Boolean);
+        extensions =
+          names.length > 0 &&
+          names.every((uri) => uri.startsWith('http://ns.adobe.com/'));
       }
       if (dropped) continue;
       // XML attribute-value normalization, then references.

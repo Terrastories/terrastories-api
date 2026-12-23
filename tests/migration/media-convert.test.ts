@@ -174,7 +174,7 @@ describe('SVG to PNG', () => {
     [
       'a <switch> whose only child is a foreignObject',
       svg(
-        '<switch><foreignObject requiredExtensions="x"><p>text</p></foreignObject></switch>'
+        '<switch><foreignObject requiredExtensions="http://ns.adobe.com/AdobeIllustrator/10.0/"><p>text</p></foreignObject></switch>'
       ),
       'svg_external_reference',
     ],
@@ -288,14 +288,14 @@ describe('SVG to PNG', () => {
     [
       'a <switch> fallback that draws nothing',
       svg(
-        '<switch><foreignObject requiredExtensions="x"/><title>t</title><g/></switch>'
+        '<switch><foreignObject requiredExtensions="http://ns.adobe.com/AdobeIllustrator/10.0/"/><title>t</title><g/></switch>'
       ),
       'svg_external_reference',
     ],
     [
       'a <switch> fallback behind a condition',
       svg(
-        '<switch><foreignObject requiredExtensions="x"/><g systemLanguage="fr"><rect width="5" height="5"/></g></switch>'
+        '<switch><foreignObject requiredExtensions="http://ns.adobe.com/AdobeIllustrator/10.0/"/><g systemLanguage="fr"><rect width="5" height="5"/></g></switch>'
       ),
       'svg_external_reference',
     ],
@@ -337,6 +337,48 @@ describe('SVG to PNG', () => {
       'a background on the root by style sheet',
       svg('<style>svg{background:red}</style><rect width="5" height="5"/>'),
       'svg_unsupported_content',
+    ],
+    [
+      'a background through the selector .bg',
+      svg(
+        '<style>.bg{fill:red;background-color:red}</style><rect id="page" class="bg" width="5" height="5"/>'
+      ),
+      'svg_unsupported_content',
+    ],
+    [
+      'a background through the selector #page',
+      svg(
+        '<style>#page{fill:red;background-color:red}</style><rect id="page" class="bg" width="5" height="5"/>'
+      ),
+      'svg_unsupported_content',
+    ],
+    [
+      'a background through the selector *',
+      svg(
+        '<style>*{fill:red;background-color:red}</style><rect id="page" class="bg" width="5" height="5"/>'
+      ),
+      'svg_unsupported_content',
+    ],
+    [
+      'a background through the selector svg.bg',
+      svg(
+        '<style>svg.bg{fill:red;background-color:red}</style><rect id="page" class="bg" width="5" height="5"/>'
+      ),
+      'svg_unsupported_content',
+    ],
+    [
+      'a background through the selector rect, .bg',
+      svg(
+        '<style>rect, .bg{fill:red;background-color:red}</style><rect id="page" class="bg" width="5" height="5"/>'
+      ),
+      'svg_unsupported_content',
+    ],
+    [
+      'a foreignObject that requires XHTML, which browsers support',
+      svg(
+        '<switch><foreignObject requiredExtensions="http://www.w3.org/1999/xhtml"/><rect width="5" height="5"/></switch>'
+      ),
+      'svg_external_reference',
     ],
     [
       'a prefixed paint server',
@@ -625,7 +667,7 @@ describe('SVG to PNG', () => {
     [
       'harmless background declarations',
       wrap(
-        '<style>svg{enable-background:new 0 0 20 20;background:none}</style>' +
+        '<style>svg{enable-background:new 0 0 20 20;background:none}.a{background-color:transparent !important}*{background-image:none}</style>' +
           R
       ),
     ],

@@ -1,5 +1,9 @@
 # Terrastories API Production Readiness Roadmap (2026)
 
+## Current milestone
+
+**Milestone 1: shadow V1 with the V2 API.** Replay the public requests that the live Rails app receives against V2 and a private Rails instance, both loaded from one copy of its data, and compare the answers. Signed-in reads and writes are compared in a sandbox. V1 stays the only system communities use. This comes before the cutover in Phase 9 and does not replace any gate there. The definition, open work and exit criteria are in the tracking issue [#426](https://github.com/Terrastories/terrastories-api/issues/426). In that issue "V1" means the Rails app, not the Fastify V1 code in this repository.
+
 ## Status
 
 **Current assessment: active migration / pre-production.**
@@ -11,7 +15,7 @@ Current baseline as of 2026-11-29:
 - Hono V2 domain routes are on main; production and field-kit images use Hono (#285). Fastify is frozen legacy/development evidence, not a supported production writer. PR #132 is superseded.
 - Launch profiles remain as specified in SPEC-V2 §5: Workers Free default/staging, Paid approved production option, Node self-hosted SQLite/PostgreSQL, and offline SQLite field kit. No profile is declared production-ready here.
 - Merged implementation evidence: #307 OpenAPI/drift, #308 readiness/shutdown, #309 security headers, #312/#316 role/route coverage, #313 adversarial media, #314 sessions, #315 restore drills, #323 resilience, #324 observability. Remaining acceptance criteria are tracked in the reconciled issues; implementation evidence is not exact-profile release proof.
-- Outstanding work includes staged CSV media (#282/#322), orphan sweep wiring (#326), PostgreSQL restore replay (#325), capacity/abuse evidence (#144/#295), and final release integration (#147). This is not an exhaustive replacement for the gates below.
+- Outstanding work includes the shadow run (#426), capacity/abuse evidence (#144/#295), a restore drill on deployed D1 and R2 (#136), and final release integration (#147). Staged CSV media (#282), orphan sweep wiring (#326) and PostgreSQL restore replay (#325) have since landed. This is not an exhaustive replacement for the gates below.
 - #194 measured Workers Free authentication limits; client stretching passed. Preserve the approved protocol and profile-specific evidence.
 
 Historical 2026-08-22 baseline:

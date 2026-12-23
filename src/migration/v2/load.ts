@@ -197,7 +197,10 @@ export async function verifyTransformOutput(
   const ledger = new Map<string, string>();
   for (const entry of manifest.media.blobs) {
     for (const destination of entry.destinations) {
-      ledger.set(destination.fileId, entry.sha256 ?? '');
+      ledger.set(
+        destination.fileId,
+        entry.conversion?.sha256 ?? entry.sha256 ?? ''
+      );
     }
   }
   if (ledger.size !== objects.length) {

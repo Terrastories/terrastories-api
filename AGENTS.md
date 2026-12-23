@@ -4,6 +4,8 @@ This file is the repository-wide execution contract for coding agents. Provider-
 
 ## 1. Read the source of truth first
 
+**Current milestone:** Milestone 1, shadow the live Rails app with the V2 API. Its goal, open work and safety rules are in issue [#426](https://github.com/Terrastories/terrastories-api/issues/426).
+
 Before planning, editing, reviewing, or implementing an issue:
 
 1. Read `docs/SOURCE-OF-TRUTH.md`.

@@ -147,7 +147,11 @@ beforeEach(() => {
 });
 
 /** Run the command line tool and collect everything it writes. */
-async function cli(changes: Partial<World> = {}, slugs = ['c']) {
+async function cli(
+  changes: Partial<World> = {},
+  slugs = ['c'],
+  args: string[] = []
+) {
   world = { ...same, ...changes };
   const dir = await mkdtemp(join(tmpdir(), 'shadow-'));
   const out = join(dir, 'records.jsonl');
@@ -158,6 +162,7 @@ async function cli(changes: Partial<World> = {}, slugs = ['c']) {
       ...['--captured-at', CAPTURED.toISOString()],
       ...['--delay-ms', '0', '--page-size', '2'],
       ...slugs.flatMap((slug) => ['--community', slug]),
+      ...args,
     ],
     (line) => lines.push(line)
   );
@@ -696,5 +701,96 @@ describe('review findings', () => {
       'utf8'
     );
     expect(workflow.match(/'scripts\/shadow\/allowed\.ts'/g)).toHaveLength(2);
+  });
+});
+
+describe('credential leaks (SPEC 6.6)', () => {
+  const PUBLIC = 'pk.eyJ' + MARK;
+  const SECRET = 'sk.eyJ' + MARK;
+  const card = (token: string | null, style: string | null, more = {}) => ({
+    data: [
+      {
+        slug: 'c',
+        mapConfig: { mapboxAccessToken: token, mapboxStyle: style },
+        ...more,
+      },
+    ],
+  });
+  const leaked = (
+    v1: unknown,
+    v2: unknown,
+    mapboxExposed?: Record<string, boolean>
+  ) =>
+    compareAnswers('communities', json(v1), json(v2), {
+      mapboxExposed,
+    }).filter((d) => d.kind === 'leak');
+
+  it('reports what a hidden community serves, though V1 serves it too', () => {
+    const both = card(PUBLIC, 'mapbox://styles/a/b');
+    const found = leaked(both, both, { c: false });
+    expect(found.map((d) => [d.path, d.verdict])).toEqual([
+      ['data[].mapConfig.mapboxAccessToken', 'unexplained'],
+      ['data[].mapConfig.mapboxStyle', 'unexplained'],
+    ]);
+    expect(JSON.stringify(found)).not.toContain(MARK);
+    expect(leaked(both, both, { c: true })).toEqual([]);
+    expect(leaked(both, both)).toEqual([]);
+    // A token elsewhere than in its own field.
+    const url = card(null, null, {
+      u: `https://t.test/?access_token=${PUBLIC}`,
+    });
+    expect(leaked(url, url, { c: false })).toHaveLength(1);
+  });
+
+  it.each([undefined, { c: true }, { c: false }])(
+    'reports a secret token in V2 whatever the flags: %o',
+    (flags) => {
+      for (const body of [
+        card('sk.short', null),
+        card(null, null, { u: `https://t.test/?access_token=${SECRET}` }),
+        card(null, null, { description: `key ${SECRET}` }),
+      ])
+        expect(leaked(body, body, flags).length).toBeGreaterThan(0);
+    }
+  );
+
+  it('reports a leak beside earlier differences, apart from a lost token', () => {
+    const both = card(SECRET, null);
+    for (const other of [json({}, 404), json({ data: [{}] })])
+      expect(
+        compareAnswers('communities', other, json(both)).map((d) => d.kind)
+      ).toContain('leak');
+    const [leak] = leaked(both, both);
+    const lost = compareAnswers(
+      'communities',
+      json(both),
+      json(card(null, null))
+    );
+    expect(lost.map(fingerprint)).not.toContain(fingerprint(leak!));
+  });
+
+  const exposing: Partial<World> = {
+    change: (_side, path, body) => {
+      if (path === '/communities/c') body.data.mapConfig.token = PUBLIC;
+      return body;
+    },
+  };
+
+  it('fails the run for a hidden community', async () => {
+    const result = await cli(exposing, ['c'], ['--mapbox-hidden', 'c']);
+    expect(result.code).toBe(1);
+    expect(result.unexplained.map((r) => r.kind)).toContain('leak');
+  });
+
+  it('checks V2 even when V1 did not answer', async () => {
+    const result = await cli({
+      status: (s, p) =>
+        s === 'v1' && p === '/communities/c' ? 500 : undefined,
+      change: (_side, path, body) => {
+        if (path === '/communities/c') body.data.description = SECRET;
+        return body;
+      },
+    });
+    expect(result.unexplained.map((r) => r.kind)).toContain('leak');
   });
 });

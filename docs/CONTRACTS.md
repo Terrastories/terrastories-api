@@ -31,6 +31,8 @@ State what each community is expected to expose with `--mapbox-exposed SLUG` or 
 
 Each difference is `allowed` (a rule in [`scripts/shadow/allowed.ts`](../scripts/shadow/allowed.ts), which also holds the golden test's list), `changed` or `unexplained`. `changed` excuses two things only: a value that differs inside a V1 row whose `updatedAt` is later than the capture, and list rows that only V1 has whose `createdAt` is later. It never excuses a missing or extra field, a type, a media URL, `createdAt`, an id, row order or a row only V2 has. Rails updates a community's `updatedAt` when its stories, places, speakers or theme change, so after any such edit a changed value on the community card is excused, including one the edit did not cause.
 
+A `leak` is reported from the V2 answer alone, even when V1 serves the same value: a secret `sk.*` token on any community, and any Mapbox token or `mapbox://` style of a community passed as `--mapbox-hidden` (SPEC-V2 6.6). A community not passed as hidden is not checked for public tokens.
+
 The run covers these only in part:
 
 - **Filters:** every filter option is compared in the community answer, but the story list is requested for only two values of each category, one at a time.

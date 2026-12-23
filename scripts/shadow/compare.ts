@@ -3,6 +3,7 @@
  * answer (#428). The crawl, the traffic replay and the sandbox share it.
  *
  *   compareAnswers(route, v1, v2, options) -> Difference[]
+ *   leaks(route, v2, options) -> Difference[], also part of compareAnswers
  *
  * Steps run in order: status, content type, structure, values. A step with a
  * difference that is not allowed (or changed since the copy) ends the
@@ -42,7 +43,8 @@ export type Kind =
   | 'length'
   | 'rows' // same length, different ids or slugs
   | 'order'
-  | 'value';
+  | 'value'
+  | 'leak'; // V2 serves a credential it must not (SPEC-V2 6.6)
 export type Verdict = 'allowed' | 'changed' | 'unexplained';
 
 export interface Shape {
@@ -146,7 +148,81 @@ function keyed(list: Json[]): Map<string, Json> | null {
   return rows.size === list.length ? rows : null;
 }
 
+const SECRET_TOKEN = /^sk\.|access_token=sk\.|\bsk\.eyJ/;
+const PUBLIC_TOKEN = /^pk\.|access_token=pk\.|\bpk\.eyJ/;
+
+/**
+ * Credentials the V2 answer must not serve, whatever V1 serves: a secret
+ * token anywhere, and any Mapbox token or mapbox:// style of a community
+ * marked as not exposing them.
+ */
+export function leaks(
+  route: Route,
+  v2: Answer,
+  options: CompareOptions = {}
+): Difference[] {
+  const found: Difference[] = [];
+  let body: unknown;
+  try {
+    body = JSON.parse(v2.body);
+  } catch {
+    body = v2.body;
+  }
+  const visit = (
+    value: unknown,
+    path: string,
+    key: string,
+    slug: string | undefined
+  ): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, `${path}[]`, key, slug);
+    } else if (isObject(value)) {
+      // Only the list of communities spans several communities.
+      const own =
+        route === 'communities' && typeof value.slug === 'string'
+          ? value.slug
+          : slug;
+      for (const [name, item] of Object.entries(value))
+        visit(item, path ? `${path}.${field(name)}` : field(name), name, own);
+    } else if (typeof value === 'string' && value !== '') {
+      const hidden =
+        slug !== undefined && options.mapboxExposed?.[slug] === false;
+      if (
+        SECRET_TOKEN.test(value) ||
+        (hidden &&
+          (key === 'mapboxAccessToken' ||
+            value.startsWith('mapbox://') ||
+            PUBLIC_TOKEN.test(value)))
+      )
+        found.push({
+          route,
+          step: 'value',
+          kind: 'leak',
+          path,
+          v1: { type: 'not-compared' },
+          v2: shapeOf(value),
+          verdict: 'unexplained',
+        });
+    }
+  };
+  visit(body, '', '', options.community);
+  return found;
+}
+
 export function compareAnswers(
+  route: Route,
+  v1: Answer,
+  v2: Answer,
+  options: CompareOptions = {}
+): Difference[] {
+  // Kept apart from the steps: equality or an early stop must not hide one.
+  return [
+    ...compareSteps(route, v1, v2, options),
+    ...leaks(route, v2, options),
+  ];
+}
+
+function compareSteps(
   route: Route,
   v1: Answer,
   v2: Answer,

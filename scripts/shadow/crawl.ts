@@ -7,6 +7,7 @@ import {
   compareAnswers,
   essence,
   fingerprint,
+  leaks,
   type Answer,
   type Difference,
   type MediaPair,
@@ -198,21 +199,28 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       report.failures.push({ ...where, side: 'v1', code: v1.code });
     if ('code' in v2)
       report.failures.push({ ...where, side: 'v2', code: v2.code });
-    if ('code' in v1 || 'code' in v2) return null;
-    const differences = compareAnswers(where.route, v1.answer, v2.answer, {
+    const context = {
       capturedAt: options.capturedAt,
       community,
       v2Origin: bases.v2.origin,
       mapboxExposed: options.mapboxExposed,
       v1DefaultStyle: options.v1DefaultStyle,
-      onMedia: (media) => seeMedia(where, media),
-    });
-    for (const d of differences)
-      report.records.push({
-        ...d,
-        fingerprint: fingerprint(d),
-        request: where,
-      });
+      onMedia: (media: MediaPair) => seeMedia(where, media),
+    };
+    const record = (differences: Difference[]) => {
+      for (const d of differences)
+        report.records.push({
+          ...d,
+          fingerprint: fingerprint(d),
+          request: where,
+        });
+    };
+    if ('code' in v1 || 'code' in v2) {
+      // V2 is still checked for leaks when only V1 failed.
+      if ('answer' in v2) record(leaks(where.route, v2.answer, context));
+      return null;
+    }
+    record(compareAnswers(where.route, v1.answer, v2.answer, context));
     const parse = ({ status, body }: Answer) =>
       status === 200 ? (JSON.parse(body) as Body) : undefined;
     // Matching errors on a list route would compare nothing and still pass.

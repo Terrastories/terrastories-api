@@ -80,8 +80,8 @@ export class CommunityReadsRepository {
       languages,
       affiliations,
     ] = await Promise.all([
-      this.communitiesRepo.communityMapConfig(community.id, true),
-      this.communitiesRepo.communityBranding(community.id, true),
+      this.communitiesRepo.communityMapConfig(community.id, viewer),
+      this.communitiesRepo.communityBranding(community.id, viewer),
       this.communitiesRepo.publicStoriesCount(community.id, viewer),
       this.communitiesRepo.publicPlacesOfCommunityStories(community.id, viewer),
       this.communitiesRepo.filterPlaces(community.id, viewer),
@@ -109,8 +109,11 @@ export class CommunityReadsRepository {
     };
   }
 
-  getMapConfig(communityId: number): Promise<PublicMapConfigRow | null> {
-    return this.communitiesRepo.communityMapConfig(communityId, true);
+  getMapConfig(
+    communityId: number,
+    viewer: OwnCommunityReadViewer
+  ): Promise<PublicMapConfigRow | null> {
+    return this.communitiesRepo.communityMapConfig(communityId, viewer);
   }
 
   listStories(

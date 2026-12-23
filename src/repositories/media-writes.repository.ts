@@ -28,6 +28,7 @@ import {
   readableSpeakerConditionForViewer,
   storyConditionForViewer,
   storedCulturalRestrictionsPresent,
+  withdrawnSpeakerPhotoGate,
 } from './public-visibility.js';
 import { readRuleOutcome, type ReadRuleViewer } from '../policy/read-rules.js';
 import { communityFromPhysical } from '../policy/canonical-state.js';
@@ -1165,6 +1166,20 @@ export class MediaWritesRepository {
     const communityActive = await this.isCommunityActive(actor.communityId);
     if (!communityActive) {
       return null;
+    }
+
+    // 0. A withdrawn speaker's photo is absent for viewers and members, even
+    // when another owner they can read names the same file (Appendix A.4).
+    const photoGate = withdrawnSpeakerPhotoGate(this.db, this.tables, viewer);
+    if (photoGate) {
+      const [servable] = await this.db
+        .select({ id: this.tables.files.id })
+        .from(this.tables.files)
+        .where(and(eq(this.tables.files.id, fileId), photoGate))
+        .limit(1);
+      if (!servable) {
+        return null;
+      }
     }
 
     const communityId = actor.communityId;

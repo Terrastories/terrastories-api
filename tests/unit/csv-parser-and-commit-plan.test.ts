@@ -17,6 +17,8 @@ import {
   NODE_MAX_BOUND_PARAMS_PER_STATEMENT,
   planImportCommit,
   utcDayWindowMs,
+  WITHDRAWN_SPEAKER_GUARD_OVERHEAD_BYTES,
+  withdrawnSpeakerGuardRanges,
 } from '../../src/shared/utils/import-commit-plan.js';
 import type {
   NormalizedPlaceRow,
@@ -627,5 +629,86 @@ describe('D1 commit-plan budget validator', () => {
         (c) => c.length
       )
     ).toEqual([8, 8, 8, 1]);
+  });
+});
+
+describe('withdrawn speaker guard ranges', () => {
+  // Two entries with one-digit ids fill a statement exactly: each costs its
+  // JSON string (two quotes, "N:", the name) and a comma.
+  const fill =
+    (D1_MAX_STATEMENT_BYTES - WITHDRAWN_SPEAKER_GUARD_OVERHEAD_BYTES) / 2;
+  const speakers = (ids: number[], extraOnFirst = 0) =>
+    ids.map((id, index) => ({
+      id,
+      name: 'x'.repeat(fill - 5 + (index === 0 ? extraOnFirst : 0)),
+    }));
+  const idsOf = (judged: string) =>
+    (JSON.parse(judged) as string[]).map((entry) =>
+      Number(entry.split(':')[0])
+    );
+  const summary = (withdrawn: Array<{ id: number; name: string }>) =>
+    withdrawnSpeakerGuardRanges(withdrawn).map((range) => [
+      range.afterId,
+      range.throughId,
+      idsOf(range.judged),
+    ]);
+
+  it('covers every id once in contiguous ranges that fit a statement', () => {
+    const last = Number.MAX_SAFE_INTEGER;
+    expect(summary([])).toEqual([[0, last, []]]);
+    expect(summary(speakers([2, 3]))).toEqual([[0, last, [2, 3]]]);
+    expect(summary(speakers([2, 3, 5, 7, 9]))).toEqual([
+      [0, 3, [2, 3]],
+      [3, 7, [5, 7]],
+      [7, last, [9]],
+    ]);
+    // One byte more in the first name moves its neighbour to the next range.
+    expect(summary(speakers([2, 3, 5, 7, 9], 1))).toEqual([
+      [0, 2, [2]],
+      [2, 5, [3, 5]],
+      [5, last, [7, 9]],
+    ]);
+    for (const range of withdrawnSpeakerGuardRanges(speakers([2, 3, 5, 7, 9])))
+      expect(
+        WITHDRAWN_SPEAKER_GUARD_OVERHEAD_BYTES +
+          new TextEncoder().encode(range.judged).byteLength -
+          2
+      ).toBeLessThanOrEqual(D1_MAX_STATEMENT_BYTES);
+  });
+
+  it('counts every guard statement of a commit in its plan', () => {
+    const plan = (withdrawnSpeakers?: Array<{ id: number; name: string }>) =>
+      planImportCommit({
+        normalizedData: {
+          kind: 'speakers',
+          relatedPlacesToCreate: [],
+          relatedSpeakersToCreate: [],
+          skippedDuplicates: 0,
+          rows: [
+            {
+              name: 'New',
+              normalizedName: 'new',
+              birthDate: null,
+              affiliation: null,
+              birthplaceRef: null,
+              attachments: [],
+            },
+          ],
+        } as never,
+        stagedFileIds: [],
+        sourceFileName: null,
+        manifestPayloadBytes: 0,
+        sourceFilePayloadBytes: 0,
+        withdrawnSpeakers,
+      });
+    const guards = (p: ReturnType<typeof plan>) =>
+      p.commitStatements.filter(
+        (statement) => statement.label === 'commit.withdrawn_speaker_guard'
+      ).length;
+    expect(guards(plan())).toBe(1);
+    const three = plan(speakers([2, 3, 5, 7, 9]));
+    expect(guards(three)).toBe(3);
+    expect(three.summary.withinD1Budget).toBe(true);
+    expect(three.summary.maxStatementBytes).toBeGreaterThan(100_000);
   });
 });

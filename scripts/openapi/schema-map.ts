@@ -54,6 +54,8 @@ import {
 import {
   CommunityMapConfigResponseSchema,
   CommunityReadDetailResponseSchema,
+  CommunitySpeakerDetailResponseSchema,
+  CommunitySpeakersListResponseSchema,
   CommunityStoriesListResponseSchema,
   CommunityStoryDetailResponseSchema,
 } from '../../src/shared/schemas/community-reads.js';
@@ -394,9 +396,9 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
     request: ReorderExternalMediaLinksRequestSchema,
     response: ExternalMediaLinksListResponseSchema,
   },
-  // Authenticated community reads reuse the public place/speaker
-  // projections (community-reads.service.ts validates with the same zod
-  // schemas the public routes use).
+  // Authenticated community reads reuse the public place projections; the
+  // speaker ones add the editor/admin-only `status` (community-reads.service.ts
+  // validates with the same zod schemas).
   'GET /v2/places': {
     response: PublicPlacesListResponseSchema,
     parameters: [
@@ -406,10 +408,12 @@ export const SCHEMA_MAP: Record<string, RouteSchemas> = {
   },
   'GET /v2/places/:id': { response: PublicPlaceDetailResponseSchema },
   'GET /v2/speakers': {
-    response: PublicSpeakersListResponseSchema,
+    response: CommunitySpeakersListResponseSchema,
     parameters: [...pageParameters, searchParameter('name or affiliation')],
   },
-  'GET /v2/speakers/:id': { response: PublicSpeakerDetailResponseSchema },
+  'GET /v2/speakers/:id': {
+    response: CommunitySpeakerDetailResponseSchema,
+  },
   'POST /v2/places': {
     request: CreatePlaceRequestSchema,
     response: PlaceWriteResponseSchema,

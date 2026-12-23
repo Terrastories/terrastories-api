@@ -98,6 +98,9 @@ exact and ranged reads, restriction, republishing and deletion.
 `tenant_denials` has another community try the change, delete, upload-session,
 account and account-recovery id routes, expects 404 and proves the target unchanged; the
 acting account is otherwise allowed, so the community check is what refuses it.
+`speaker_withdrawal` withdraws a speaker of a public story, expects anonymous,
+viewer and member to lose the speaker, the relation and the photo bytes while the
+story and the editor view stay, then reactivates and expects everything back.
 `session_expiry` ages the
 stored session row (idle, absolute, renewal). `anonymous_denied` expects 401
 from every `/v2` route that is not in its explicit public list; those steps set

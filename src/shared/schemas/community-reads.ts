@@ -65,6 +65,44 @@ export const CommunityStoryVisibilitySchema = z.enum([
   'editors',
 ]);
 
+/** Speaker consent state (SPEC-V2 Appendix A.4): `inactive` is withdrawn. */
+export const CommunitySpeakerStatusSchema = z.enum(['active', 'inactive']);
+
+export type CommunitySpeakerStatus = z.infer<
+  typeof CommunitySpeakerStatusSchema
+>;
+
+/**
+ * Own-community speaker projection. `status` is present only for editors and
+ * admins; viewers and members get the public shape without the key.
+ */
+export const CommunitySpeakerSummarySchema = PublicSpeakerSummarySchema.extend({
+  status: CommunitySpeakerStatusSchema.optional().describe(
+    'Editors and admins only; omitted for viewers and members.'
+  ),
+});
+
+export type CommunitySpeakerSummary = z.infer<
+  typeof CommunitySpeakerSummarySchema
+>;
+
+export const CommunitySpeakersListResponseSchema =
+  PublicSpeakersListResponseSchema.extend({
+    data: z.array(CommunitySpeakerSummarySchema),
+  });
+
+export type CommunitySpeakersListResponse = z.infer<
+  typeof CommunitySpeakersListResponseSchema
+>;
+
+export const CommunitySpeakerDetailResponseSchema = z.object({
+  data: CommunitySpeakerSummarySchema,
+});
+
+export type CommunitySpeakerDetailResponse = z.infer<
+  typeof CommunitySpeakerDetailResponseSchema
+>;
+
 /**
  * Resolved render block for map clients. Unlike the raw `mapConfig` fields
  * (exactly what is stored, safe to round-trip through the admin edit form),
@@ -134,9 +172,9 @@ export const CommunityStorySummarySchema = z.object({
   language: z.string(),
   dateInterviewed: z.string().datetime().nullable(),
   interviewLocation: PublicPlaceSummarySchema.nullable(),
-  interviewer: PublicSpeakerSummarySchema.nullable(),
+  interviewer: CommunitySpeakerSummarySchema.nullable(),
   places: z.array(PublicPlaceSummarySchema),
-  speakers: z.array(PublicSpeakerSummarySchema),
+  speakers: z.array(CommunitySpeakerSummarySchema),
   attachments: z.array(PublicStoryAttachmentSchema),
   externalMediaLinks: z.array(PublicExternalMediaLinkSchema),
   createdAt: z.string().datetime(),

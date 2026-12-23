@@ -211,6 +211,16 @@ These have no Rails UI. The new UI must add them. Routes were checked against th
 | V20 | Readiness/health, password-reset email (optional, not launch)                       | n/a                                             | GET /health, GET /ready; POST /v2/auth/password-reset/request (not launch scope)                                             | Ops only; email reset is optional adapter.                                                                                                                                                                                                                                                                                       |
 | V21 | Field-kit / offline install specifics                                               | ADM                                             | plain-HTTP trusted-LAN opt-in with persistent warning banner (SPEC-V2.md:660); field-kit bootstrap + import with local media | Browser/offline proof is still out of scope of the API journeys (F:12236 comment).                                                                                                                                                                                                                                               |
 
+### 5.1 Withdraw a speaker (EDI, ADM)
+
+A speaker who takes back consent is withdrawn with `PATCH /v2/speakers/:id` and `{ "status": "inactive" }`; `{ "status": "active" }` restores them. SPEC-V2.md Appendix A.4 has the full rule.
+
+- `status` is present on `/v2/speakers*` and on `speakers[]` and `interviewer` of `/v2/stories*` for editors and admins only. Viewers, members and public routes never get the key, so treat a missing key as "not a manager", not as "active".
+- For everyone else the speaker is absent: `404` on the detail and the photo, no list row, count, filter option or story relation. A public story may therefore have an empty `speakers` array and a null `interviewer`.
+- The confirmation dialog must say that the story and its recording stay visible, and offer to restrict the story (`PATCH /v2/stories/:id` with `visibility: "editors"`).
+- Show withdrawn speakers with a badge in the editor lists and in the story form. Saving the story's speakers without them removes the relation.
+- Do not keep speaker photos in a service worker or other client cache.
+
 ## 6. Map and tiles
 
 ### 6.1 What the API gives the client

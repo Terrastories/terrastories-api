@@ -7,6 +7,7 @@ import {
   communityVisibilityToPhysical,
   type CommunityVisibility,
 } from '../policy/canonical-state.js';
+import type { CommunitySpeakerStatus } from '../shared/schemas/community-reads.js';
 import type { PublicMapConfigRow } from './public-communities.repository.js';
 import { validateContentFreeAuditEntry } from '../shared/utils/audit-entry.js';
 import { buildAuditEntryInsert } from './audit-entry.repository.js';
@@ -89,6 +90,23 @@ function buildVisibilityAuditEntry(
   });
 }
 
+/**
+ * PostgreSQL only: one transaction-scoped lock per community that serialises a
+ * speaker withdrawal or rename with an import commit that creates speakers.
+ * The commit reads the withdrawn names under it, so a change that got the lock
+ * first is seen and a later one waits for the commit (SPEC-V2 Appendix A.4).
+ * Take it after the community row and before any speaker row.
+ */
+export async function lockSpeakerConsent(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  tx: any,
+  communityId: number
+): Promise<void> {
+  await tx.execute(
+    sql`select pg_advisory_xact_lock(hashtext('speaker:consent'), ${communityId})`
+  );
+}
+
 export interface PlaceCreateInput {
   name: string;
   description: string | null;
@@ -123,6 +141,8 @@ export interface SpeakerUpdateInput {
   birthDate?: string | null;
   birthplaceId?: number | null;
   affiliation?: string | null;
+  /** `inactive` withdraws the speaker (SPEC-V2 Appendix A.4). */
+  status?: CommunitySpeakerStatus;
 }
 
 export type SpeakerDeleteOutcome = 'deleted' | 'not_found' | 'conflict';
@@ -1289,12 +1309,19 @@ export class CommunityWritesRepository {
     return rows[0] ?? null;
   }
 
+  /**
+   * Update a speaker. A `status` that changes the stored state writes one
+   * content-free audit entry in the same atomic unit; repeating the current
+   * state writes none.
+   */
   async updateSpeaker(
     communityId: number,
+    actorId: number,
     speakerId: number,
     input: SpeakerUpdateInput,
     now: Date = new Date()
   ): Promise<boolean> {
+    const { auditEntries, communities, speakers } = this.tables;
     const setPayload: Record<string, unknown> = {
       updatedAt: now,
     };
@@ -1311,17 +1338,108 @@ export class CommunityWritesRepository {
       setPayload.affiliation = input.affiliation;
     }
 
-    const rows = await this.db
-      .update(this.tables.speakers)
-      .set(setPayload)
-      .where(
-        and(
-          eq(this.tables.speakers.id, speakerId),
-          eq(this.tables.speakers.communityId, communityId)
-        )
-      )
-      .returning({ id: this.tables.speakers.id });
-    return rows.length > 0;
+    const scope = and(
+      eq(speakers.id, speakerId),
+      eq(speakers.communityId, communityId)
+    );
+    const buildUpdate = (executor: typeof this.db) =>
+      executor
+        .update(speakers)
+        .set(setPayload)
+        .where(scope)
+        .returning({ id: speakers.id });
+
+    const isPg = dialectOf(this.connection) === 'postgresql';
+    // PostgreSQL lock order: communities (FOR KEY SHARE, which the audit entry
+    // needs anyway) -> speaker consent -> speakers.
+    const lockConsent = async (tx: typeof this.db) => {
+      await tx
+        .select({ id: communities.id })
+        .from(communities)
+        .where(eq(communities.id, communityId))
+        .for('key share');
+      await lockSpeakerConsent(tx, communityId);
+    };
+
+    if (input.status === undefined) {
+      const rows =
+        isPg && input.name !== undefined
+          ? await this.db.transaction(async (tx: typeof this.db) => {
+              await lockConsent(tx);
+              return buildUpdate(tx);
+            })
+          : await buildUpdate(this.db);
+      return rows.length > 0;
+    }
+
+    const nextActive = input.status === 'active';
+    setPayload.isActive = nextActive;
+    const audit = validateContentFreeAuditEntry({
+      communityId,
+      actorId,
+      action: `speaker.status.${input.status}`,
+      resourceType: 'speaker',
+      resourceIds: [speakerId],
+      outcome: 'success',
+      ipAddress: null,
+      userAgent: null,
+    });
+
+    if (isPg) {
+      return this.db.transaction(async (tx: typeof this.db) => {
+        await lockConsent(tx);
+        const [existing] = await tx
+          .select({ isActive: speakers.isActive })
+          .from(speakers)
+          .where(scope)
+          .limit(1)
+          .for('update');
+        if (!existing) return false;
+        const rows = await buildUpdate(tx);
+        if (rows.length === 0) return false;
+        if (existing.isActive !== nextActive) {
+          await buildAuditEntryInsert(tx, audit, now);
+        }
+        return true;
+      });
+    }
+
+    // SQLite and D1: the audit insert runs BEFORE the update in the same
+    // atomic unit, so its SQL condition still sees the previous state.
+    const buildTransitionAudit = (executor: typeof this.db) =>
+      executor.insert(auditEntries).select(
+        executor
+          .select({
+            id: sql`NULL`.as('id'),
+            communityId: speakers.communityId,
+            actorId: sql`${audit.actorId}`.as('actor_id'),
+            action: sql`${audit.action}`.as('action'),
+            resourceType: sql`${audit.resourceType}`.as('resource_type'),
+            resourceIds: sql`${JSON.stringify(audit.resourceIds)}`.as(
+              'resource_ids'
+            ),
+            outcome: sql`${audit.outcome}`.as('outcome'),
+            ipAddress: sql`NULL`.as('ip_address'),
+            userAgent: sql`NULL`.as('user_agent'),
+            createdAt: sql`${now.getTime()}`.as('created_at'),
+          })
+          .from(speakers)
+          .where(and(scope, ne(speakers.isActive, nextActive)))
+      );
+
+    if (this.hasD1Batch()) {
+      const [, rows] = await this.db.batch([
+        buildTransitionAudit(this.db),
+        buildUpdate(this.db),
+      ]);
+      return Array.isArray(rows) && rows.length > 0;
+    }
+
+    // better-sqlite3 transactions are synchronous
+    return this.db.transaction((tx: typeof this.db) => {
+      buildTransitionAudit(tx).run();
+      return buildUpdate(tx).all().length > 0;
+    });
   }
 
   async deleteSpeaker(

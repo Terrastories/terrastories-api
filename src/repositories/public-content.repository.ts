@@ -89,6 +89,7 @@ import {
   storyConditionForViewer,
   storyMediaAllowedForViewer,
   validPointCoordinatesCondition,
+  withdrawnSpeakerPhotoGate,
 } from './public-visibility.js';
 
 const IN_CHUNK_SIZE = 80;
@@ -137,6 +138,7 @@ export interface PublicSpeakerRecord {
   birthDate: string | null;
   birthplaceId: number | null;
   affiliation: string | null;
+  isActive: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -1316,6 +1318,7 @@ export class PublicContentRepository {
           birthDate: this.tables.speakers.birthDate,
           birthplaceId: this.tables.speakers.birthplaceId,
           affiliation: this.tables.speakers.affiliation,
+          isActive: this.tables.speakers.isActive,
           createdAt: this.tables.speakers.createdAt,
           updatedAt: this.tables.speakers.updatedAt,
         })
@@ -1405,6 +1408,7 @@ export class PublicContentRepository {
         birthDate: this.tables.speakers.birthDate,
         birthplaceId: this.tables.speakers.birthplaceId,
         affiliation: this.tables.speakers.affiliation,
+        isActive: this.tables.speakers.isActive,
         createdAt: this.tables.speakers.createdAt,
         updatedAt: this.tables.speakers.updatedAt,
       })
@@ -1470,7 +1474,8 @@ export class PublicContentRepository {
       .where(
         and(
           eq(this.tables.files.id, fileId),
-          activeUnrestrictedFileCondition(this.tables.files, community.id)
+          activeUnrestrictedFileCondition(this.tables.files, community.id),
+          withdrawnSpeakerPhotoGate(this.database, this.tables, ANON_PUBLIC)
         )
       )
       .limit(1);
@@ -1700,6 +1705,7 @@ export class PublicContentRepository {
           birthDate: this.tables.speakers.birthDate,
           birthplaceId: this.tables.speakers.birthplaceId,
           affiliation: this.tables.speakers.affiliation,
+          isActive: this.tables.speakers.isActive,
           createdAt: this.tables.speakers.createdAt,
           updatedAt: this.tables.speakers.updatedAt,
         })
@@ -1734,6 +1740,7 @@ export class PublicContentRepository {
           birthDate: row.birthDate,
           birthplaceId: row.birthplaceId,
           affiliation: row.affiliation,
+          isActive: row.isActive,
           createdAt: row.createdAt,
           updatedAt: row.updatedAt,
         });
@@ -1852,6 +1859,7 @@ export class PublicContentRepository {
           birthDate: this.tables.speakers.birthDate,
           birthplaceId: this.tables.speakers.birthplaceId,
           affiliation: this.tables.speakers.affiliation,
+          isActive: this.tables.speakers.isActive,
           createdAt: this.tables.speakers.createdAt,
           updatedAt: this.tables.speakers.updatedAt,
         })
@@ -1907,6 +1915,7 @@ export class PublicContentRepository {
             eq(this.tables.attachments.ownerType, 'story'),
             eq(this.tables.attachments.role, 'story_media'),
             activeUnrestrictedFileCondition(this.tables.files, communityId),
+            withdrawnSpeakerPhotoGate(this.database, this.tables, viewer),
             inArray(this.tables.attachments.ownerId, chunk)
           )
         )
@@ -2014,6 +2023,7 @@ export class PublicContentRepository {
               'place_name_audio',
             ]),
             activeUnrestrictedFileCondition(this.tables.files, communityId),
+            withdrawnSpeakerPhotoGate(this.database, this.tables, viewer),
             inArray(this.tables.attachments.ownerId, chunk)
           )
         )
@@ -2068,6 +2078,7 @@ export class PublicContentRepository {
             eq(this.tables.attachments.ownerType, 'speaker'),
             eq(this.tables.attachments.role, 'speaker_photo'),
             activeUnrestrictedFileCondition(this.tables.files, communityId),
+            withdrawnSpeakerPhotoGate(this.database, this.tables, viewer),
             inArray(this.tables.attachments.ownerId, chunk)
           )
         )

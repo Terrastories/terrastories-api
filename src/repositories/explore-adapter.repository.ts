@@ -61,6 +61,7 @@ import {
   communityToPhysical,
   storyVisibilityToPhysical,
 } from '../policy/canonical-state.js';
+import { withdrawnSpeakerPhotoGate } from './public-visibility.js';
 
 export interface ExploreCommunityRow {
   id: number;
@@ -1060,6 +1061,11 @@ export class ExploreAdapterRepository {
           eq(files.communityId, media.communityId),
           eq(files.isActive, true),
           isNull(files.culturalRestrictions),
+          withdrawnSpeakerPhotoGate(
+            this.database,
+            this.tables,
+            'anonymous-public'
+          ),
           this.publicCommunityGate()
         )
       )

@@ -90,6 +90,23 @@ function buildVisibilityAuditEntry(
   });
 }
 
+/**
+ * PostgreSQL only: one transaction-scoped lock per community that serialises a
+ * speaker withdrawal or rename with an import commit that creates speakers.
+ * The commit reads the withdrawn names under it, so a change that got the lock
+ * first is seen and a later one waits for the commit (SPEC-V2 Appendix A.4).
+ * Take it after the community row and before any speaker row.
+ */
+export async function lockSpeakerConsent(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  tx: any,
+  communityId: number
+): Promise<void> {
+  await tx.execute(
+    sql`select pg_advisory_xact_lock(hashtext('speaker:consent'), ${communityId})`
+  );
+}
+
 export interface PlaceCreateInput {
   name: string;
   description: string | null;
@@ -1304,7 +1321,7 @@ export class CommunityWritesRepository {
     input: SpeakerUpdateInput,
     now: Date = new Date()
   ): Promise<boolean> {
-    const { auditEntries, speakers } = this.tables;
+    const { auditEntries, communities, speakers } = this.tables;
     const setPayload: Record<string, unknown> = {
       updatedAt: now,
     };
@@ -1332,8 +1349,26 @@ export class CommunityWritesRepository {
         .where(scope)
         .returning({ id: speakers.id });
 
+    const isPg = dialectOf(this.connection) === 'postgresql';
+    // PostgreSQL lock order: communities (FOR KEY SHARE, which the audit entry
+    // needs anyway) -> speaker consent -> speakers.
+    const lockConsent = async (tx: typeof this.db) => {
+      await tx
+        .select({ id: communities.id })
+        .from(communities)
+        .where(eq(communities.id, communityId))
+        .for('key share');
+      await lockSpeakerConsent(tx, communityId);
+    };
+
     if (input.status === undefined) {
-      const rows = await buildUpdate(this.db);
+      const rows =
+        isPg && input.name !== undefined
+          ? await this.db.transaction(async (tx: typeof this.db) => {
+              await lockConsent(tx);
+              return buildUpdate(tx);
+            })
+          : await buildUpdate(this.db);
       return rows.length > 0;
     }
 
@@ -1350,8 +1385,9 @@ export class CommunityWritesRepository {
       userAgent: null,
     });
 
-    if (dialectOf(this.connection) === 'postgresql') {
+    if (isPg) {
       return this.db.transaction(async (tx: typeof this.db) => {
+        await lockConsent(tx);
         const [existing] = await tx
           .select({ isActive: speakers.isActive })
           .from(speakers)

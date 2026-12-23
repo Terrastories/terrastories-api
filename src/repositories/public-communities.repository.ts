@@ -33,6 +33,8 @@ import {
   storyConditionForViewer,
   storedCulturalRestrictionsPresent,
   validPointCoordinatesCondition,
+  withdrawnSpeakerPhotoGate,
+  type OwnCommunityReadViewer,
 } from './public-visibility.js';
 
 export type PublicCommunityRow = ExploreCommunityRow;
@@ -416,11 +418,16 @@ export class PublicCommunitiesRepository {
     return distinctSortedNonEmpty(rows.map((row) => row.affiliation));
   }
 
+  /**
+   * Without `ownViewer`: the public read. With it, the caller's own community,
+   * which may be private. The viewer also decides whether a withdrawn speaker's
+   * photo may appear as a branding or static-map file (Appendix A.4).
+   */
   async communityMapConfig(
     communityId: number,
-    includePrivateIfActive = false
+    ownViewer?: OwnCommunityReadViewer
   ): Promise<PublicMapConfigRow | null> {
-    const map = await this.queryMapConfigs(communityId, includePrivateIfActive);
+    const map = await this.queryMapConfigs(communityId, ownViewer);
     return map.get(communityId) ?? null;
   }
 
@@ -430,10 +437,15 @@ export class PublicCommunitiesRepository {
 
   private async queryMapConfigs(
     communityId?: number,
-    includePrivateIfActive = false
+    ownViewer?: OwnCommunityReadViewer
   ): Promise<Map<number, PublicMapConfigRow>> {
     const { communities, communityMapConfigs, files } = this.tables;
-    const communityGate = includePrivateIfActive
+    const photoGate = withdrawnSpeakerPhotoGate(
+      this.database,
+      this.tables,
+      ownViewer ?? 'anonymous-public'
+    );
+    const communityGate = ownViewer
       ? activeCommunityCondition(communities)
       : publicCommunityCondition(communities);
     const whereClause =
@@ -477,7 +489,10 @@ export class PublicCommunitiesRepository {
         communities,
         eq(communities.id, communityMapConfigs.communityId)
       )
-      .leftJoin(files, eq(files.id, communityMapConfigs.staticMapFileId))
+      .leftJoin(
+        files,
+        and(eq(files.id, communityMapConfigs.staticMapFileId), photoGate)
+      )
       .where(whereClause);
 
     const byCommunity = new Map<number, PublicMapConfigRow>();
@@ -489,9 +504,9 @@ export class PublicCommunitiesRepository {
 
   async communityBranding(
     communityId: number,
-    includePrivateIfActive = false
+    ownViewer?: OwnCommunityReadViewer
   ): Promise<PublicCommunityBrandingRow> {
-    const map = await this.queryBrandings(communityId, includePrivateIfActive);
+    const map = await this.queryBrandings(communityId, ownViewer);
     return map.get(communityId) ?? emptyBranding();
   }
 
@@ -503,14 +518,19 @@ export class PublicCommunitiesRepository {
 
   private async queryBrandings(
     communityId?: number,
-    includePrivateIfActive = false
+    ownViewer?: OwnCommunityReadViewer
   ): Promise<Map<number, PublicCommunityBrandingRow>> {
     if (!PUBLIC_BRANDING_MEDIA_ALLOWED) {
       return new Map();
     }
     const { attachments, communities, files } = this.tables;
     const media = this.communityMedia;
-    const communityGate = includePrivateIfActive
+    const photoGate = withdrawnSpeakerPhotoGate(
+      this.database,
+      this.tables,
+      ownViewer ?? 'anonymous-public'
+    );
+    const communityGate = ownViewer
       ? activeCommunityCondition(communities)
       : publicCommunityCondition(communities);
 
@@ -518,6 +538,7 @@ export class PublicCommunitiesRepository {
       eq(attachments.ownerType, 'community'),
       inArray(attachments.role, [...COMMUNITY_BRANDING_ROLES]),
       activeUnrestrictedFileCondition(files),
+      photoGate,
       communityGate,
       ...(communityId !== undefined ? [eq(communities.id, communityId)] : [])
     );
@@ -526,6 +547,7 @@ export class PublicCommunitiesRepository {
       eq(media.kind, 'branding'),
       eq(files.communityId, media.communityId),
       activeUnrestrictedFileCondition(files),
+      photoGate,
       communityGate,
       ...(communityId !== undefined ? [eq(communities.id, communityId)] : [])
     );

@@ -4,10 +4,13 @@
  * while the speaker is active, withdrawn and active again, so a surface that
  * never showed the speaker cannot pass as one that hides them.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { asc, eq } from 'drizzle-orm';
+import { communityMediaSqlite } from '../../src/db/schema/sessions.js';
 import { CommunityExportRepository } from '../../src/repositories/community-export.repository.js';
 import { CommunityWritesRepository } from '../../src/repositories/community-writes.repository.js';
+import { ImportsRepository } from '../../src/repositories/imports.repository.js';
+import { planImportCommit } from '../../src/shared/utils/import-commit-plan.js';
 import { deriveUserIdentityColumns } from '../../src/shared/utils/derived-columns.js';
 import {
   closeResilienceFixtures,
@@ -23,7 +26,33 @@ const GUILD = 'Withdrawal Guild';
 const PUBLIC = '/v2/public/communities/resilience-nation';
 const EXPLORE = '/explore/communities/resilience-nation';
 
-afterEach(closeResilienceFixtures);
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await closeResilienceFixtures();
+});
+
+/** The D1 surface over SQLite: a batch runs in one transaction. */
+function d1Over(f: Fixture, beforeBatch: () => void) {
+  const batches: Array<Array<{ sql: string; params: unknown[] }>> = [];
+  const db = Object.assign(Object.create(f.db) as object, {
+    batch: async (
+      statements: Array<{ toSQL(): { sql: string; params: unknown[] } }>
+    ) => {
+      beforeBatch();
+      const queries = statements.map((statement) => statement.toSQL());
+      batches.push(queries);
+      return f.sqlite.transaction(() =>
+        queries.map(({ sql, params }) => {
+          const prepared = f.sqlite.prepare(sql);
+          return prepared.reader
+            ? prepared.all(...params)
+            : prepared.run(...params);
+        })
+      )();
+    },
+  });
+  return { db, batches };
+}
 
 async function addUser(
   fixture: Fixture,
@@ -280,6 +309,82 @@ describe('speaker withdrawal (SPEC-V2 A.4)', () => {
     await check(true);
   });
 
+  // One source at a time: a surface that drops the file for another reason, or
+  // shows it through another source, cannot stand in for the gate under test.
+  it.each([
+    'branding attachment',
+    'community_media row',
+    'static map',
+  ] as const)(
+    'drops the photo from community projections when it is also the %s',
+    async (source) => {
+      const f = await setup();
+      const { admin, editor, member } = f.cookies;
+      if (source === 'branding attachment') {
+        const response = await f.request('POST', '/v2/attachments', {
+          cookie: admin,
+          body: {
+            fileId: f.photo,
+            ownerType: 'community',
+            ownerId: f.ids.own,
+            role: 'community_display_image',
+          },
+        });
+        expect(response.status).toBe(201);
+      } else if (source === 'community_media row') {
+        await f.db.insert(communityMediaSqlite).values({
+          communityId: f.ids.own,
+          fileId: f.photo,
+          kind: 'branding',
+        });
+      } else {
+        await f.db.insert(f.tables.communityMapConfigs).values({
+          communityId: f.ids.own,
+          staticMapFileId: f.photo,
+          createdAt: RESILIENCE_NOW,
+          updatedAt: RESILIENCE_NOW,
+        });
+      }
+      const isMap = source === 'static map';
+      const own = isMap
+        ? ['/v2/community', '/v2/community/map-config']
+        : ['/v2/community'];
+      const gated = [
+        ['/v2/public/communities', undefined],
+        [PUBLIC, undefined],
+        ['/explore/communities', undefined],
+        // The Explore detail has no static map field.
+        ...(isMap ? [] : [[EXPLORE, undefined] as const]),
+        ...own.flatMap((path) => [
+          [path, f.viewer] as const,
+          [path, member] as const,
+        ]),
+      ] as const;
+      const check = async (visible: boolean) => {
+        for (const [path, cookie] of gated) {
+          const { status, text } = await f.get(path, cookie);
+          expect(status, path).toBe(200);
+          expect(text.includes(f.photo), `${path} visible=${visible}`).toBe(
+            visible
+          );
+        }
+        for (const path of own)
+          for (const cookie of [editor, admin])
+            expect((await f.get(path, cookie)).text, path).toContain(f.photo);
+        // Explore serves branding bytes by file id through community_media.
+        if (source === 'community_media row')
+          expect((await f.get(`/explore/media/${f.photo}`)).status).toBe(
+            visible ? 200 : 404
+          );
+      };
+      await check(true);
+      expect((await f.setStatus('inactive')).status).toBe(200);
+      await check(false);
+      expect((await f.setStatus('active')).status).toBe(200);
+      await check(true);
+    }
+  );
+
   it('lets only same-community editors and admins set the status', async () => {
     const f = await setup();
     const denied: Array<[string, string, number]> = [
@@ -351,32 +456,14 @@ describe('speaker withdrawal (SPEC-V2 A.4)', () => {
 
   it('judges the change inside the D1 batch, not on an earlier read', async () => {
     const f = await setup();
-    const batches: string[][] = [];
     let before: (() => void) | undefined;
-    // The D1 surface: every statement of a batch in one SQLite transaction.
-    const d1 = Object.assign(Object.create(f.db) as object, {
-      batch: async (
-        statements: Array<{ toSQL(): { sql: string; params: unknown[] } }>
-      ) => {
-        before?.();
-        const queries = statements.map((statement) => statement.toSQL());
-        batches.push(queries.map(({ sql }) => sql));
-        return f.sqlite.transaction(() =>
-          queries.map(({ sql, params }) => {
-            const prepared = f.sqlite.prepare(sql);
-            return prepared.reader
-              ? prepared.all(...params)
-              : prepared.run(...params);
-          })
-        )();
-      },
-    });
+    const { db: d1, batches } = d1Over(f, () => before?.());
     const repository = new CommunityWritesRepository(d1 as never);
     const set = (speakerId: number, status: 'active' | 'inactive') =>
       repository.updateSpeaker(f.ids.own, f.ids.editor, speakerId, { status });
 
     expect(await set(f.ids.speakerA, 'inactive')).toBe(true);
-    expect(batches).toEqual([
+    expect(batches.map((batch) => batch.map(({ sql }) => sql))).toEqual([
       [
         expect.stringMatching(/^insert into "audit_entries"/i),
         expect.stringMatching(/^update "speakers"/i),
@@ -436,6 +523,38 @@ describe('CSV imports and withdrawn speakers', () => {
       .from(f.tables.speakers)
       .where(eq(f.tables.speakers.name, name));
 
+  /** A speaker created and withdrawn after the preview. */
+  const withdrawLateSpeaker = (
+    f: Awaited<ReturnType<typeof setup>>,
+    name: string
+  ) =>
+    f.db.insert(f.tables.speakers).values({
+      name,
+      communityId: f.ids.own,
+      isActive: false,
+      createdAt: RESILIENCE_NOW,
+      updatedAt: RESILIENCE_NOW,
+    });
+  const expectNothingApplied = async (
+    f: Awaited<ReturnType<typeof setup>>,
+    manifestId: number,
+    withdrawnName: string,
+    status = 'failed'
+  ) => {
+    const speakers = await f.db.select().from(f.tables.speakers);
+    expect(speakers).toHaveLength(3);
+    expect(speakers.at(-1)).toMatchObject({
+      name: withdrawnName,
+      isActive: false,
+    });
+    expect(await f.db.select().from(f.tables.stories)).toHaveLength(1);
+    const [manifest] = await f.db
+      .select()
+      .from(f.tables.importManifests)
+      .where(eq(f.tables.importManifests.id, manifestId));
+    expect(manifest!.status).toBe(status);
+  };
+
   it('links a story row to the withdrawn record, which stays withdrawn', async () => {
     const f = await setup();
     await f.setStatus('inactive');
@@ -480,21 +599,89 @@ describe('CSV imports and withdrawn speakers', () => {
     ],
     ['speakers', 'name\nLate Speaker\n'],
   ] as const)(
-    'refuses a %s commit that would recreate a speaker withdrawn after the preview',
+    'refuses a %s commit when the speaker is withdrawn just before its atomic write',
     async (kind, csv) => {
       const f = await setup();
       const manifest = await preview(f, kind, csv);
-      await f.db.insert(f.tables.speakers).values({
-        name: 'Late Speaker',
-        communityId: f.ids.own,
-        isActive: false,
-        createdAt: RESILIENCE_NOW,
-        updatedAt: RESILIENCE_NOW,
-      });
+      // After every check the service makes, and with another spelling: the
+      // commit itself must judge the name, by the rule the preview used.
+      const commitManifest = ImportsRepository.prototype.commitManifest;
+      const raced = vi
+        .spyOn(ImportsRepository.prototype, 'commitManifest')
+        .mockImplementationOnce(async function (
+          this: ImportsRepository,
+          input
+        ) {
+          await withdrawLateSpeaker(f, 'LATE SPEAKER');
+          return commitManifest.call(this, input);
+        });
       expect((await commit(f, manifest.id)).status).toBe(409);
-      expect(await named(f, 'Late Speaker')).toMatchObject([
-        { isActive: false },
-      ]);
+      expect(raced).toHaveBeenCalledTimes(1);
+      await expectNothingApplied(f, manifest.id, 'LATE SPEAKER');
+    }
+  );
+
+  it.each([
+    ['the same name', 'LATE SPEAKER'],
+    ['a name with JSON and SQL quotes', `L'"\\ate`],
+  ])(
+    'aborts the D1 batch when a speaker with %s is withdrawn after the names were judged',
+    async (_label, name) => {
+      const f = await setup();
+      await f.setStatus('inactive');
+      const manifest = await preview(
+        f,
+        'speakers',
+        `name\n"${name.toLowerCase().replaceAll('"', '""')}"\n`
+      );
+      let race = true;
+      const { db, batches } = d1Over(f, () => {
+        if (race) withdrawLateSpeaker(f, name).run();
+      });
+      const repository = new ImportsRepository(db as never);
+      const row = await repository.getManifestById(f.ids.own, manifest.id);
+      const [actor] = await f.db
+        .select()
+        .from(f.tables.users)
+        .where(eq(f.tables.users.id, f.ids.editor));
+      const run = () =>
+        repository.commitManifest({
+          communityId: f.ids.own,
+          actorId: f.ids.editor,
+          actor: actor as never,
+          manifest: row!,
+          now: RESILIENCE_NOW,
+          dailyLimitWindow: { startMs: 0, endMs: 1 },
+        });
+      expect(await run()).toEqual({ status: 'failed_reference' });
+      await expectNothingApplied(f, manifest.id, name, 'previewed');
+
+      // The statement stays within the plan, and without the race the very
+      // same guard lets the commit through although a speaker is withdrawn.
+      const [guard] = batches[0]!;
+      const planned = planImportCommit({
+        normalizedData: row!.normalizedRows,
+        stagedFileIds: row!.stagedFileIds,
+        sourceFileName: null,
+        manifestPayloadBytes: 0,
+        sourceFilePayloadBytes: 0,
+      }).commitStatements;
+      expect(planned).toHaveLength(batches[0]!.length);
+      expect(planned[0]!.label).toBe('commit.withdrawn_speaker_guard');
+      expect(guard!.params.length).toBeLessThanOrEqual(planned[0]!.boundParams);
+      race = false;
+      await f.db
+        .delete(f.tables.speakers)
+        .where(eq(f.tables.speakers.name, name));
+      await run();
+      expect(
+        (await f.db.select().from(f.tables.speakers)).filter(
+          (speaker) => speaker.isActive
+        )
+      ).toHaveLength(2);
+      expect(
+        (await repository.getManifestById(f.ids.own, manifest.id))!.status
+      ).toBe('committed');
     }
   );
 });

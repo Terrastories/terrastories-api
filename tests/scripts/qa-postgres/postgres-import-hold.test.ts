@@ -17,17 +17,22 @@
  * which case the sweep waits and, once the manifest is committed, keeps the
  * upload.
  *
+ * SPEC-V2 A.4: a speaker withdrawal in flight when an import commits. The
+ * commit waits for it on the community's speaker consent lock and is refused,
+ * instead of recreating the speaker as an active one.
+ *
  * Gated like the persona wrappers: it resets the shared test database, so it
  * runs only under `npm run qa:personas:postgres` against a ready target.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import {
   decidePostgresPersonaQa,
   openPersonaQaDatabase,
 } from '../../../scripts/qa/qa-database.js';
 import { tablesFor } from '../../../src/db/dialect.js';
 import { createHonoApp } from '../../../src/hono-app.js';
+import { CommunityWritesRepository } from '../../../src/repositories/community-writes.repository.js';
 import { HonoFoundationRepository } from '../../../src/repositories/hono-foundation.repository.js';
 import { ImportsRepository } from '../../../src/repositories/imports.repository.js';
 import { MediaWritesRepository } from '../../../src/repositories/media-writes.repository.js';
@@ -933,6 +938,130 @@ describe(
           recheckSpy.mockRestore();
           await pending?.catch(() => undefined);
           await sweeping?.catch(() => undefined);
+          await qa.close();
+        }
+      },
+      120000
+    );
+
+    it.skipIf(!decision.run)(
+      'makes an import commit wait for a speaker withdrawal in flight and refuses it',
+      async () => {
+        if (decision.target.status !== 'ready')
+          throw new Error(
+            `qa:personas:postgres requires a PostgreSQL target: ${decision.target.reason}`
+          );
+        const scene = await openNamedUploadScene('Speaker consent race');
+        const { app, cookie, db, qa, tables } = scene;
+        const pending: Array<Promise<unknown>> = [];
+        let release: () => void = () => undefined;
+        try {
+          const [editor] = await db
+            .select({
+              id: tables.users.id,
+              communityId: tables.users.communityId,
+            })
+            .from(tables.users)
+            .where(eq(tables.users.email, 'pg-named-editor@example.test'));
+          const form = new FormData();
+          form.set('kind', 'speakers');
+          form.set(
+            'file',
+            new File(['name\nlate speaker\n'], 'late.csv', { type: 'text/csv' })
+          );
+          const preview = await app.request(
+            `${API_ORIGIN}/v2/imports/preview`,
+            {
+              method: 'POST',
+              headers: { cookie, origin: CLIENT_ORIGIN },
+              body: form,
+            }
+          );
+          expect(preview.status).toBe(201);
+          const { id } = ImportManifestDetailResponseSchema.parse(
+            await preview.json()
+          ).data;
+          const [speaker] = await db
+            .insert(tables.speakers)
+            .values({
+              name: 'Late Speaker',
+              communityId: editor.communityId,
+              isActive: true,
+            })
+            .returning({ id: tables.speakers.id });
+
+          // Hold the speaker row, so the withdrawal stops after it has taken
+          // the consent lock and before it changes anything.
+          const released = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          let held!: () => void;
+          const holding = new Promise<void>((resolve) => {
+            held = resolve;
+          });
+          pending.push(
+            db.transaction(async (tx: typeof db) => {
+              await tx
+                .select({ id: tables.speakers.id })
+                .from(tables.speakers)
+                .where(eq(tables.speakers.id, speaker.id))
+                .for('update');
+              held();
+              await released;
+            })
+          );
+          await holding;
+          const waiting = async (advisory: boolean) => {
+            const rows = await db.execute(
+              sql`select 1 from pg_locks where not granted and (locktype = 'advisory') = ${advisory}`
+            );
+            return rows.length as number;
+          };
+          const withdrawal = new CommunityWritesRepository(db).updateSpeaker(
+            editor.communityId,
+            editor.id,
+            speaker.id,
+            { status: 'inactive' }
+          );
+          pending.push(withdrawal);
+          await vi.waitFor(
+            async () => expect(await waiting(false)).toBeGreaterThan(0),
+            { timeout: 20_000 }
+          );
+
+          let settled = false;
+          const commit = app
+            .request(`${API_ORIGIN}/v2/imports/${id}/commit`, {
+              method: 'POST',
+              headers: { cookie, origin: CLIENT_ORIGIN },
+            })
+            .then((response) => {
+              settled = true;
+              return response;
+            });
+          pending.push(commit);
+          await vi.waitFor(
+            async () => {
+              expect(settled, 'the commit did not wait').toBe(false);
+              expect(await waiting(true)).toBe(1);
+            },
+            { timeout: 20_000 }
+          );
+
+          release();
+          expect(await withdrawal).toBe(true);
+          expect((await commit).status).toBe(409);
+          expect(
+            await db
+              .select({
+                name: tables.speakers.name,
+                isActive: tables.speakers.isActive,
+              })
+              .from(tables.speakers)
+          ).toEqual([{ name: 'Late Speaker', isActive: false }]);
+        } finally {
+          release();
+          await Promise.allSettled(pending);
           await qa.close();
         }
       },

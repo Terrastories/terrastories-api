@@ -117,6 +117,7 @@ const PREVIEW_AUDIT_SQL_BYTES = 650;
 const COMMIT_AUDIT_SQL_BYTES = 1_100;
 export const PLACE_INSERT_SQL_BYTES = 1_400;
 export const SPEAKER_INSERT_SQL_BYTES = 2_030;
+const WITHDRAWN_SPEAKER_GUARD_SQL_BYTES = 2_048;
 const STORY_INSERT_SQL_BYTES = 1_450;
 const STORY_EXISTING_JOIN_SQL_BYTES = 130;
 const STORY_CREATE_JOIN_SQL_BYTES = 200;
@@ -162,6 +163,49 @@ export function utcDayWindowMs(now: Date): { startMs: number; endMs: number } {
     0
   );
   return { startMs, endMs: startMs + 24 * 60 * 60 * 1000 };
+}
+
+/** Every speaker the commit inserts: named by a row, or a row itself. */
+export function importedSpeakersToCreate(
+  normalizedData: StoredNormalizedImportData
+): ReadonlyArray<{ name: string; normalizedName: string }> {
+  return normalizedData.kind === 'speakers'
+    ? [...normalizedData.relatedSpeakersToCreate, ...normalizedData.rows]
+    : normalizedData.relatedSpeakersToCreate;
+}
+
+export interface WithdrawnSpeakerGuardRange {
+  afterId: number;
+  throughId: number;
+  /** JSON array of `id:name`, the withdrawn speakers judged in the range. */
+  judged: string;
+}
+
+/**
+ * Split the withdrawn speakers a D1 commit judged (sorted by id) into id
+ * ranges, one guard statement each, that together cover every id and keep each
+ * statement within `D1_MAX_STATEMENT_BYTES`. One range holds about 90 KB of
+ * names, so a community needs well over a thousand withdrawn speakers for a
+ * second statement; the plan, computed without the database, counts one.
+ */
+export function withdrawnSpeakerGuardRanges(
+  withdrawn: ReadonlyArray<{ id: number; name: string }>
+): WithdrawnSpeakerGuardRange[] {
+  const chunks = chunkImportItemsByBudget(
+    withdrawn,
+    Number.MAX_SAFE_INTEGER,
+    Number.MAX_SAFE_INTEGER,
+    1,
+    WITHDRAWN_SPEAKER_GUARD_SQL_BYTES,
+    ({ id, name }) => utf8ByteLength(JSON.stringify(`${id}:${name}`)) + 1
+  );
+  if (chunks.length === 0) chunks.push([]);
+  return chunks.map((chunk, index) => ({
+    afterId: index === 0 ? 0 : chunks[index - 1]!.at(-1)!.id,
+    throughId:
+      index === chunks.length - 1 ? Number.MAX_SAFE_INTEGER : chunk.at(-1)!.id,
+    judged: JSON.stringify(chunk.map(({ id, name }) => `${id}:${name}`)),
+  }));
 }
 
 export function estimateRelatedRecordBytes(item: { name: string }): number {
@@ -449,6 +493,16 @@ export function planImportCommit(input: {
       s.name,
     ])
   );
+
+  if (importedSpeakersToCreate(normalizedData).length > 0) {
+    // Writes nothing unless it aborts the batch (SPEC-V2 Appendix A.4).
+    commitStatements.push({
+      label: 'commit.withdrawn_speaker_guard',
+      boundParams: 10,
+      statementBytes: WITHDRAWN_SPEAKER_GUARD_SQL_BYTES,
+      estimatedRowsWritten: 0,
+    });
+  }
 
   if (normalizedData.relatedPlacesToCreate.length > 0) {
     commitStatements.push(

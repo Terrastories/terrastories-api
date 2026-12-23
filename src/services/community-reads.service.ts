@@ -375,7 +375,10 @@ export class CommunityReadsService {
       return auth.denial;
     }
 
-    const row = await this.repository.getMapConfig(auth.community.id);
+    const row = await this.repository.getMapConfig(
+      auth.community.id,
+      auth.viewer
+    );
     const mediaUrlFor = (fileId: string) =>
       authenticatedMediaUrl(origin, fileId);
     return validateResponse(CommunityMapConfigResponseSchema, {

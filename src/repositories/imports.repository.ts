@@ -61,6 +61,7 @@ import { storyVisibilityToPhysical } from '../policy/canonical-state.js';
 import {
   isForeignKeyConstraintError,
   isNotNullConstraintError,
+  lockSpeakerConsent,
 } from './community-writes.repository.js';
 import {
   COMMIT_CHILD_ROW_CHUNK,
@@ -77,7 +78,10 @@ import {
   estimatePlaceRowBytes,
   estimateRelatedRecordBytes,
   estimateSpeakerRowBytes,
+  importedSpeakersToCreate,
+  withdrawnSpeakerGuardRanges,
 } from '../shared/utils/import-commit-plan.js';
+import { normalizeSearchText } from '../shared/utils/search-normalize.js';
 import {
   lockFileRowsForCleanup,
   notStagedInPreviewedImportManifest,
@@ -651,18 +655,24 @@ export class ImportsRepository {
     };
   }
 
-  /** Names of the community's withdrawn speakers (SPEC-V2 Appendix A.4). */
-  async withdrawnSpeakerNames(communityId: number): Promise<string[]> {
-    const rows: Array<{ name: string }> = await this.db
-      .select({ name: this.tables.speakers.name })
+  /** The community's withdrawn speakers (SPEC-V2 Appendix A.4), by id. */
+  private withdrawnSpeakersQuery(
+    executor: typeof this.db,
+    communityId: number
+  ) {
+    return executor
+      .select({
+        id: this.tables.speakers.id,
+        name: this.tables.speakers.name,
+      })
       .from(this.tables.speakers)
       .where(
         and(
           eq(this.tables.speakers.communityId, communityId),
           eq(this.tables.speakers.isActive, false)
         )
-      );
-    return rows.map((row) => row.name);
+      )
+      .orderBy(asc(this.tables.speakers.id));
   }
 
   /**
@@ -2888,7 +2898,29 @@ export class ImportsRepository {
       outcome: 'success',
     });
 
+    // A preview matches withdrawn speakers by name, so it never plans a second,
+    // active record for one. A speaker withdrawn (or renamed) after the preview
+    // could still be recreated as active. Every branch below judges that inside
+    // its atomic write, with the name rule the preview used.
+    const speakerNamesToCreate = new Set(
+      importedSpeakersToCreate(normalizedData).map((sp) => sp.normalizedName)
+    );
+    const recreatesWithdrawnSpeaker = (
+      withdrawn: ReadonlyArray<{ name: string }>
+    ) =>
+      withdrawn.some((sp) =>
+        speakerNamesToCreate.has(normalizeSearchText(sp.name))
+      );
+
     if (this.hasD1Batch()) {
+      const withdrawn: Array<{ id: number; name: string }> =
+        speakerNamesToCreate.size > 0
+          ? await this.withdrawnSpeakersQuery(this.db, input.communityId)
+          : [];
+      if (recreatesWithdrawnSpeaker(withdrawn)) {
+        return { status: 'failed_reference' };
+      }
+
       const guardSql = input.dailyLimitWindow
         ? sql`im.id = ${manifest.id}
               AND im.community_id = ${input.communityId}
@@ -2927,6 +2959,33 @@ export class ImportsRepository {
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const statements: any[] = [];
+
+      // 0. D1 has no interactive transaction and SQL cannot apply the Unicode
+      // name rule, so the names were judged above, in application code. This
+      // guard makes that verdict hold inside the batch: when any withdrawn
+      // speaker is not exactly one of the rows judged, it writes a NULL
+      // community id and the NOT NULL constraint aborts the whole batch.
+      if (speakerNamesToCreate.size > 0) {
+        for (const range of withdrawnSpeakerGuardRanges(withdrawn)) {
+          statements.push(
+            this.db.insert(this.tables.speakers).select(sql`
+              SELECT NULL, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 0, ${nowMs}, ${nowMs}
+              FROM import_manifests im
+              WHERE ${guardSql}
+                AND EXISTS (
+                  SELECT 1 FROM speakers ws
+                  WHERE ws.community_id = im.community_id
+                    AND ws.is_active = 0
+                    AND ws.id > ${range.afterId}
+                    AND ws.id <= ${range.throughId}
+                    AND ws.id || ':' || ws.name NOT IN (
+                      SELECT je.value FROM json_each(${range.judged}) je
+                    )
+                )
+            `)
+          );
+        }
+      }
 
       // 1. Related places
       const relatedPlaceChunks = chunkImportItemsByBudget(
@@ -3646,7 +3705,7 @@ export class ImportsRepository {
       let reachedCommit = false;
       try {
         return await this.db.transaction(async (tx: typeof this.db) => {
-          // Canonical PG lock order: communities (FOR SHARE) -> advisory -> users (FOR SHARE)
+          // Canonical PG lock order: communities (FOR SHARE) -> advisory (daily, then speaker consent) -> users (FOR SHARE)
           // -> import_manifests (FOR UPDATE) -> places (FOR SHARE sorted) -> speakers (FOR SHARE sorted) -> files (FOR UPDATE sorted)
           const [comm] = await tx
             .select({ id: this.tables.communities.id })
@@ -3664,6 +3723,12 @@ export class ImportsRepository {
             await tx.execute(
               sql`select pg_advisory_xact_lock(hashtext('import:daily:' || ${String(input.dailyLimitWindow.startMs)}))`
             );
+          }
+          if (speakerNamesToCreate.size > 0) {
+            // Wait for a withdrawal or rename in flight and hold off later ones
+            // until this commit ends. READ COMMITTED gives the read below a
+            // snapshot taken after the lock, so it sees every earlier one.
+            await lockSpeakerConsent(tx, input.communityId);
           }
 
           const [actorRow] = await tx
@@ -3706,6 +3771,14 @@ export class ImportsRepository {
               tx
             );
             if (hitDaily) return { status: 'daily_limit' };
+          }
+          if (
+            speakerNamesToCreate.size > 0 &&
+            recreatesWithdrawnSpeaker(
+              await this.withdrawnSpeakersQuery(tx, input.communityId)
+            )
+          ) {
+            return { status: 'failed_reference' };
           }
 
           // Validate & lock referenced existing places
@@ -4340,6 +4413,14 @@ export class ImportsRepository {
               .limit(1)
               .all();
             if (hitDaily.length > 0) return { status: 'daily_limit' };
+          }
+          if (
+            speakerNamesToCreate.size > 0 &&
+            recreatesWithdrawnSpeaker(
+              this.withdrawnSpeakersQuery(tx, input.communityId).all()
+            )
+          ) {
+            return { status: 'failed_reference' };
           }
 
           // Validate referenced places, speakers, and files synchronously

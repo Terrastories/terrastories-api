@@ -886,7 +886,7 @@ export function planTransform(
     for (const column of columns) {
       archiveField(table, row, column, 'ARCHIVE');
       event(table + '.' + column + ':reference_missing');
-      warn('optional_reference_missing', table, row.id ?? null);
+      warn('optional_reference_missing:' + column, table, row.id ?? null);
     }
   };
 

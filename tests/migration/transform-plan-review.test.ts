@@ -667,7 +667,9 @@ describe('optional references to deleted rows', () => {
       .filter((f) => f.table === table && f.column.endsWith('_id'))
       .map((f) => [f.id, f.column, f.disposition, f.value]);
   const cleared = (plan: ReturnType<typeof planTransform>) =>
-    plan.warnings.filter((w) => w.code === 'optional_reference_missing');
+    plan.warnings.filter((w) =>
+      w.code.startsWith('optional_reference_missing:')
+    );
 
   it('clears a missing speaker birthplace and keeps the speaker story link', () => {
     const plan = run({
@@ -686,7 +688,11 @@ describe('optional references to deleted rows', () => {
       ['20', 'birthplace_id', 'ARCHIVE', '999'],
     ]);
     expect(cleared(plan)).toEqual([
-      { code: 'optional_reference_missing', table: 'speakers', id: '20' },
+      {
+        code: 'optional_reference_missing:birthplace_id',
+        table: 'speakers',
+        id: '20',
+      },
     ]);
     expect(plan.events['speakers.birthplace_id:reference_missing']).toBe(1);
   });
@@ -741,7 +747,10 @@ describe('optional references to deleted rows', () => {
       ['50', 'interview_location_id', 'ARCHIVE', '998'],
       ['50', 'interviewer_id', 'ARCHIVE', '999'],
     ]);
-    expect(cleared(plan)).toHaveLength(2);
+    expect(cleared(plan).map((w) => w.code)).toEqual([
+      'optional_reference_missing:interview_location_id',
+      'optional_reference_missing:interviewer_id',
+    ]);
     expect(JSON.stringify(run(tables))).toBe(JSON.stringify(plan));
   });
 

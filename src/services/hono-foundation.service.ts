@@ -236,19 +236,4 @@ export class HonoFoundationService {
       ? { ...context, tokenHash }
       : null;
   }
-
-  async media(id: string, user: FoundationUser) {
-    if (user.role === 'super_admin' || user.communityId === null) return null;
-    const file = await this.repository.brandingFile(id, user.communityId);
-    if (!file) return null;
-    if (
-      !file.storageKey.startsWith(`communities/${user.communityId}/`) ||
-      !validStorageKey(file.storageKey)
-    )
-      return null;
-    const stored = await this.storage.read(file.storageKey);
-    return stored === null
-      ? null
-      : { bytes: stored.body, mimeType: file.mimeType };
-  }
 }

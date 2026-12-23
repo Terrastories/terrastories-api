@@ -17,10 +17,15 @@ import {
 import type { FoundationUser } from '../repositories/hono-foundation.repository.js';
 import {
   ownCommunityViewerForRole,
+  withdrawnSpeakersVisibleToViewer,
   type OwnCommunityReadViewer,
 } from '../repositories/public-visibility.js';
 import type { PublicCommunityRow } from '../repositories/public-communities.repository.js';
-import type { PublicStoryRecord } from '../repositories/public-content.repository.js';
+import type {
+  PublicPlaceRecord,
+  PublicSpeakerRecord,
+  PublicStoryRecord,
+} from '../repositories/public-content.repository.js';
 import { CommunityReadsRepository } from '../repositories/community-reads.repository.js';
 import {
   PUBLIC_COMMUNITY_FILTER_CATEGORIES,
@@ -32,9 +37,6 @@ import type {
   PublicPlaceDetail,
   PublicPlaceDetailResponse,
   PublicPlacesListResponse,
-  PublicSpeakerDetailResponse,
-  PublicSpeakerSummary,
-  PublicSpeakersListResponse,
 } from '../shared/schemas/public-content.js';
 import {
   CommunityMapConfigResponseSchema,
@@ -43,13 +45,16 @@ import {
   CommunityStoryDetailResponseSchema,
   PublicPlaceDetailResponseSchema,
   PublicPlacesListResponseSchema,
-  PublicSpeakerDetailResponseSchema,
-  PublicSpeakersListResponseSchema,
+  CommunitySpeakerDetailResponseSchema,
+  CommunitySpeakersListResponseSchema,
   type CommunityMapConfigResponse,
   type CommunityReadDetailResponse,
   type CommunityStoriesListResponse,
   type CommunityStoriesQuery,
   type CommunityStoryDetailResponse,
+  type CommunitySpeakerDetailResponse,
+  type CommunitySpeakerSummary,
+  type CommunitySpeakersListResponse,
   type CommunityStorySummary,
 } from '../shared/schemas/community-reads.js';
 import { isDatabaseIdString } from '../shared/types/public.js';
@@ -139,6 +144,28 @@ function withSearchParam<T extends object>(
   return search !== undefined ? { ...query, search } : query;
 }
 
+/** Speaker projection for own-community reads; `status` is editor/admin only. */
+function projectCommunitySpeaker(
+  row: PublicSpeakerRecord,
+  viewer: OwnCommunityReadViewer,
+  slug: string,
+  origin: string,
+  birthplacesById: Map<number, PublicPlaceRecord>,
+  photosBySpeakerId: Map<number, string>
+): CommunitySpeakerSummary {
+  const summary = projectSpeakerSummary(
+    row,
+    slug,
+    origin,
+    birthplacesById,
+    photosBySpeakerId,
+    (fileId) => authenticatedMediaUrl(origin, fileId)
+  );
+  return withdrawnSpeakersVisibleToViewer(viewer)
+    ? { ...summary, status: row.isActive ? 'active' : 'inactive' }
+    : summary;
+}
+
 export interface CommunityReadsServiceOptions {
   mapboxAccessToken?: string;
   offlineMode?: boolean;
@@ -174,6 +201,7 @@ export class CommunityReadsService {
 
   private projectStorySummary(
     story: PublicStoryRecord,
+    viewer: OwnCommunityReadViewer,
     slug: string,
     origin: string,
     deps: Parameters<
@@ -205,26 +233,25 @@ export class CommunityReadsService {
         ? projectPlaceSummary(deps.interviewLocation)
         : null,
       interviewer: deps.interviewer
-        ? projectSpeakerSummary(
+        ? projectCommunitySpeaker(
             deps.interviewer,
+            viewer,
             slug,
             origin,
             deps.birthplacesById,
-            deps.speakerPhotosBySpeakerId,
-            mediaUrlFor
+            deps.speakerPhotosBySpeakerId
           )
         : null,
       places: deps.places.map(projectPlaceSummary),
-      speakers: deps.speakers.map(
-        (speaker: Parameters<typeof projectSpeakerSummary>[0]) =>
-          projectSpeakerSummary(
-            speaker,
-            slug,
-            origin,
-            deps.birthplacesById,
-            deps.speakerPhotosBySpeakerId,
-            mediaUrlFor
-          )
+      speakers: deps.speakers.map((speaker: PublicSpeakerRecord) =>
+        projectCommunitySpeaker(
+          speaker,
+          viewer,
+          slug,
+          origin,
+          deps.birthplacesById,
+          deps.speakerPhotosBySpeakerId
+        )
       ),
       attachments: deps.attachments.map(
         (att: Parameters<typeof projectStoryAttachment>[0]) =>
@@ -348,7 +375,10 @@ export class CommunityReadsService {
       return auth.denial;
     }
 
-    const row = await this.repository.getMapConfig(auth.community.id);
+    const row = await this.repository.getMapConfig(
+      auth.community.id,
+      auth.viewer
+    );
     const mediaUrlFor = (fileId: string) =>
       authenticatedMediaUrl(origin, fileId);
     return validateResponse(CommunityMapConfigResponseSchema, {
@@ -387,23 +417,29 @@ export class CommunityReadsService {
     );
 
     const stories = page.stories.map((story) =>
-      this.projectStorySummary(story, auth.community.slug, origin, {
-        places: page.placesByStoryId.get(story.id) ?? [],
-        speakers: page.speakersByStoryId.get(story.id) ?? [],
-        interviewLocation:
-          story.interviewLocationId !== null
-            ? (page.interviewLocationsById.get(story.interviewLocationId) ??
-              null)
-            : null,
-        interviewer:
-          story.interviewerId !== null
-            ? (page.interviewersById.get(story.interviewerId) ?? null)
-            : null,
-        birthplacesById: page.birthplacesById,
-        speakerPhotosBySpeakerId: page.speakerPhotosBySpeakerId,
-        attachments: page.attachmentsByStoryId.get(story.id) ?? [],
-        externalLinks: page.externalLinksByStoryId.get(story.id) ?? [],
-      })
+      this.projectStorySummary(
+        story,
+        auth.viewer,
+        auth.community.slug,
+        origin,
+        {
+          places: page.placesByStoryId.get(story.id) ?? [],
+          speakers: page.speakersByStoryId.get(story.id) ?? [],
+          interviewLocation:
+            story.interviewLocationId !== null
+              ? (page.interviewLocationsById.get(story.interviewLocationId) ??
+                null)
+              : null,
+          interviewer:
+            story.interviewerId !== null
+              ? (page.interviewersById.get(story.interviewerId) ?? null)
+              : null,
+          birthplacesById: page.birthplacesById,
+          speakerPhotosBySpeakerId: page.speakerPhotosBySpeakerId,
+          attachments: page.attachmentsByStoryId.get(story.id) ?? [],
+          externalLinks: page.externalLinksByStoryId.get(story.id) ?? [],
+        }
+      )
     );
 
     return validateResponse(CommunityStoriesListResponseSchema, {
@@ -444,6 +480,7 @@ export class CommunityReadsService {
 
     const summary = this.projectStorySummary(
       detail.story,
+      auth.viewer,
       auth.community.slug,
       origin,
       {
@@ -568,7 +605,7 @@ export class CommunityReadsService {
     actor: FoundationUser,
     searchParams: URLSearchParams,
     origin: string
-  ): Promise<CommunityReadResult<PublicSpeakersListResponse>> {
+  ): Promise<CommunityReadResult<CommunitySpeakersListResponse>> {
     const auth = await this.authorizeCommunityCaller(actor);
     if (!auth.ok) {
       return auth.denial;
@@ -585,20 +622,18 @@ export class CommunityReadsService {
       pagination,
       auth.viewer
     );
-    const mediaUrlFor = (fileId: string) =>
-      authenticatedMediaUrl(origin, fileId);
-    const data: PublicSpeakerSummary[] = page.speakers.map((speaker) =>
-      projectSpeakerSummary(
+    const data: CommunitySpeakerSummary[] = page.speakers.map((speaker) =>
+      projectCommunitySpeaker(
         speaker,
+        auth.viewer,
         auth.community.slug,
         origin,
         page.birthplacesById,
-        page.photosBySpeakerId,
-        mediaUrlFor
+        page.photosBySpeakerId
       )
     );
 
-    return validateResponse(PublicSpeakersListResponseSchema, {
+    return validateResponse(CommunitySpeakersListResponseSchema, {
       data,
       meta: {
         total: page.total,
@@ -613,7 +648,7 @@ export class CommunityReadsService {
     actor: FoundationUser,
     rawSpeakerId: string,
     origin: string
-  ): Promise<CommunityReadResult<PublicSpeakerDetailResponse>> {
+  ): Promise<CommunityReadResult<CommunitySpeakerDetailResponse>> {
     const auth = await this.authorizeCommunityCaller(actor);
     if (!auth.ok) {
       return auth.denial;
@@ -637,17 +672,15 @@ export class CommunityReadsService {
     const photosBySpeakerId = detail.photoFileId
       ? new Map([[detail.speaker.id, detail.photoFileId]])
       : new Map<number, string>();
-    const mediaUrlFor = (fileId: string) =>
-      authenticatedMediaUrl(origin, fileId);
 
-    return validateResponse(PublicSpeakerDetailResponseSchema, {
-      data: projectSpeakerSummary(
+    return validateResponse(CommunitySpeakerDetailResponseSchema, {
+      data: projectCommunitySpeaker(
         detail.speaker,
+        auth.viewer,
         auth.community.slug,
         origin,
         birthplacesById,
-        photosBySpeakerId,
-        mediaUrlFor
+        photosBySpeakerId
       ),
     });
   }

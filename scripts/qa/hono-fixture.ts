@@ -145,6 +145,10 @@ import {
 } from './hono-journeys/content-lifecycle.js';
 import { sessionExpiryJourney } from './hono-journeys/session-expiry.js';
 import {
+  speakerWithdrawalJourney,
+  WITHDRAWAL_CULTURAL_STRINGS,
+} from './hono-journeys/speaker-withdrawal.js';
+import {
   tenantDenialsJourney,
   TENANT_CULTURAL_STRINGS,
 } from './hono-journeys/tenant-denials.js';
@@ -349,6 +353,7 @@ export const HONO_PERSONA_CULTURAL_STRINGS: readonly string[] = [
   'QA private community speaker',
   ...LIFECYCLE_CULTURAL_STRINGS,
   ...TENANT_CULTURAL_STRINGS,
+  ...WITHDRAWAL_CULTURAL_STRINGS,
 ];
 
 /**
@@ -14662,6 +14667,7 @@ export async function createFixture(
       contentLifecycleJourney({ db, verifier, derivedKey, hasMedia }),
       sessionExpiryJourney({ db, verifier, derivedKey }),
       tenantDenialsJourney({ db, verifier, derivedKey, readMedia }),
+      speakerWithdrawalJourney({ db, verifier, derivedKey }),
       anonymousDeniedJourney(routes),
       {
         // Slice 11b-B (#188, SPEC-V2 §4, §7): runs on an isolated unseeded

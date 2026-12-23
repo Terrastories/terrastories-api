@@ -692,9 +692,6 @@ describe('Slice 3b HonoFoundationRepository & session middleware context (#137)'
     ]);
     expect(await repository.session(elderHash, now)).toBeNull();
     expect(await repository.session(disabledViewerHash, now)).toBeNull();
-
-    // brandingFile fails closed on null communityId or disabled community.
-    expect(await repository.brandingFile('any-id', null)).toBeNull();
   });
 
   it('middleware, /v2/auth/me, renewal/revocation, and fail-closed /v2/media/:id work for all Slice 3b contexts', async () => {

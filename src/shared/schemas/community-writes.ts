@@ -9,6 +9,9 @@ import {
   CommunityMapRenderSchema,
   CommunityReadDetailResponseSchema,
   CommunityReadVisibilitySchema,
+  CommunitySpeakerDetailResponseSchema,
+  CommunitySpeakerStatusSchema,
+  type CommunitySpeakerDetailResponse,
 } from './community-reads.js';
 import { V2ErrorResponseSchema } from './public-communities.js';
 import {
@@ -22,9 +25,7 @@ import {
 } from '../utils/map-config.js';
 import {
   PublicPlaceDetailResponseSchema,
-  PublicSpeakerDetailResponseSchema,
   type PublicPlaceDetailResponse,
-  type PublicSpeakerDetailResponse,
 } from './public-content.js';
 import { MAX_DATABASE_ID } from '../types/public.js';
 
@@ -533,6 +534,9 @@ export const PatchSpeakerRequestSchema = z
     birthDate: NullableCalendarDateSchema.optional(),
     birthplaceId: NullableBirthplaceIdSchema.optional(),
     affiliation: NullableTrimmedText('Affiliation', 200).optional(),
+    status: CommunitySpeakerStatusSchema.optional().describe(
+      '`inactive` withdraws the speaker and their photo from every public, viewer and member read; `active` restores them. Related stories and recordings stay readable.'
+    ),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -547,5 +551,5 @@ export const PatchSpeakerRequestSchema = z
 
 export type PatchSpeakerRequest = z.infer<typeof PatchSpeakerRequestSchema>;
 
-export const SpeakerWriteResponseSchema = PublicSpeakerDetailResponseSchema;
-export type SpeakerWriteResponse = PublicSpeakerDetailResponse;
+export const SpeakerWriteResponseSchema = CommunitySpeakerDetailResponseSchema;
+export type SpeakerWriteResponse = CommunitySpeakerDetailResponse;

@@ -8,6 +8,7 @@
  * attachment gates stay fail-closed and single-sourced across all public routes.
  */
 import {
+  aliasedTable,
   and,
   eq,
   exists,
@@ -15,6 +16,7 @@ import {
   inArray,
   isNull,
   lte,
+  notExists,
   or,
   sql,
   type SQL,
@@ -244,6 +246,24 @@ export function publicPlaceBaseCondition(
 }
 
 /**
+ * Whether `viewer` manages speakers and so sees withdrawn ones and their
+ * `status` (SPEC-V2 Appendix A.4): own-community editors and admins only.
+ */
+export function withdrawnSpeakersVisibleToViewer(
+  viewer: ReadRuleViewer
+): boolean {
+  return (
+    readRuleOutcome({
+      resource: 'speaker',
+      association: 'story-less',
+      viewer,
+      privacyEvidence: 'clear',
+      viewerIsOwner: false,
+    }) === 'visible'
+  );
+}
+
+/**
  * Role-parameterised same-community speaker base gate (§6.4a, §6.5).
  * Viewer/member/anonymous callers see only active (`isActive = true`) speakers;
  * own-community editors/admins (`story-less === 'visible'`) see withdrawn
@@ -311,6 +331,49 @@ export function activeUnrestrictedFileCondition(
     eq(files.isActive, true),
     isNull(files.culturalRestrictions)
   )!;
+}
+
+/**
+ * Withdrawn speaker photo gate (SPEC-V2 Appendix A.4). One file may have
+ * several owners, so a withdrawn speaker's photo could still be served as the
+ * media of a readable story, place or community. For every viewer who may not
+ * see withdrawn speakers, the file is absent whichever owner names it.
+ * Undefined (no condition) for own-community editors and admins.
+ *
+ * Constants are inlined rather than bound: callers already combine this with
+ * id chunks close to D1's 100-parameter limit.
+ */
+export function withdrawnSpeakerPhotoGate(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  database: any,
+  tables: DialectTables,
+  viewer: ReadRuleViewer
+): SQL | undefined {
+  if (withdrawnSpeakersVisibleToViewer(viewer)) {
+    return undefined;
+  }
+  const photo = aliasedTable(tables.attachments, 'withdrawn_photo');
+  const owner = aliasedTable(tables.speakers, 'withdrawn_photo_speaker');
+  return notExists(
+    database
+      .select({ one: sql`1` })
+      .from(photo)
+      .innerJoin(
+        owner,
+        and(
+          eq(owner.id, photo.ownerId),
+          eq(owner.communityId, photo.communityId)
+        )
+      )
+      .where(
+        and(
+          eq(photo.fileId, tables.files.id),
+          sql`${photo.ownerType} = 'speaker'`,
+          sql`${photo.role} = 'speaker_photo'`,
+          sql`not ${owner.isActive}`
+        )
+      )
+  );
 }
 
 /**

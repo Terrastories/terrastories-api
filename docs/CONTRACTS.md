@@ -27,7 +27,19 @@ npm run shadow:compare -- --v1 http://private-v1:3000 --v2 http://shadow:3000 \
 
 `--captured-at` is when the copy was taken. Repeat `--community` for each community. Add `--media-origin` when V1 redirects media to a separate file store; other origins are not read. The tool refuses the live V1 hosts, but it cannot recognise another DNS name for them, so check the address first.
 
-Each difference is `allowed` (a rule in [`scripts/shadow/allowed.ts`](../scripts/shadow/allowed.ts), the list the golden test also uses), `changed` (the V1 row's `updatedAt` is later than the capture) or `unexplained`. `--out` receives one JSON record per difference, without values; the summary counts them by fingerprint. The exit code is 1 for any unexplained difference, failed request or skipped community, and 2 if the run did not happen.
+State what each community is expected to expose with `--mapbox-exposed SLUG` or `--mapbox-hidden SLUG`; for an unlisted community a lost `pk.*` token or its style is unexplained. Pass `--v1-default-style` when the private V1's default map style is a tile server URL. V2 media URLs must use the origin given to `--v2`.
+
+Each difference is `allowed` (a rule in [`scripts/shadow/allowed.ts`](../scripts/shadow/allowed.ts), which also holds the golden test's list), `changed` or `unexplained`. `changed` excuses two things only: a value that differs inside a V1 row whose `updatedAt` is later than the capture, and list rows that only V1 has whose `createdAt` is later. It never excuses a missing or extra field, a type, a media URL, `createdAt`, an id, row order or a row only V2 has. Rails updates a community's `updatedAt` when its stories, places, speakers or theme change, so after any such edit a changed value on the community card is excused, including one the edit did not cause.
+
+The run covers these only in part:
+
+- **Filters:** every filter option is compared in the community answer, but the story list is requested for only two values of each category, one at a time.
+- **Media:** status and content type only, never bytes, for `--media-samples` URLs (default 10) per community and field path, plus every SVG and MPEG file found. Only URL pairs that passed the media rule are sampled. The summary prints sampled and total.
+- **Stories:** V1 lists only stories with a mapped place, and stories are found through the lists. The summary counts, as a coverage gap, the stories that `storiesCount` includes and the list does not; they are not compared and do not fail the run.
+- **Places:** only places that a story or community answer names are requested.
+- **Title order:** rows are compared page by page, so a title sort that moves stories between pages is unexplained.
+
+`--out` receives one JSON record per difference, without values; the summary counts them by fingerprint. The exit code is 1 for any unexplained difference, failed request or skipped community, and 2 if the run did not happen.
 
 The replay and the sandbox import `compareAnswers` from [`scripts/shadow/compare.ts`](../scripts/shadow/compare.ts).
 

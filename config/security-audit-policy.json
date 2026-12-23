@@ -5,9 +5,9 @@
   "review": {
     "status": "accepted",
     "reviewedBy": "Repository writer/admin approval recorded externally under issue #141",
-    "reviewedOn": "2026-12-01",
-    "advisoriesSha256": "df2c879b7425566c2ce362f44419743469846b526921a15097fa2c766daccf3d",
-    "policySha256": "c294011a37dd4aa478eb562bbc1df7392f33fe481f6063ee3b09ca42f6300766",
-    "rationale": "Temporary exception for the exact moderate-or-higher advisory set and normalized npm installation paths captured in the reviewed baseline. CI verifies a matching external approval from a GitHub repository writer or administrator under issue #141 before accepting this policy. The policy digest binds the advisory identities, path-aware advisory digest, expiry date, severity threshold, and tracking issue; any advisory, path, expiry, threshold, or issue change invalidates both the in-repository digest and external approval and must fail closed until explicitly reviewed again."
+    "reviewedOn": "2026-12-23",
+    "advisoriesSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "policySha256": "634eaa9748c3f4582e398e8a84250352a007a1c201f125884a5bde534ac0d34e",
+    "rationale": "No accepted exceptions: the esbuild advisory GHSA-67mh-4wv8-2f99 was removed by an npm override. The empty set stays bound to a digest, and CI verifies a matching external approval from a GitHub repository writer or administrator under issue #141 before accepting this policy. Any advisory, path, expiry, threshold, or issue change invalidates both the in-repository digest and external approval and must fail closed until explicitly reviewed again."
   }
 }

@@ -24,14 +24,42 @@ jobs:
   sandbox:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      SANDBOX_OUT: /tmp/shadow-records
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      # For the comparison tool, which runs on the runner against the two
+      # published ports. V1 and V2 stay on the internal network.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.x
+          cache: 'npm'
+
+      - run: npm ci --legacy-peer-deps
+
       - name: Start V1 and V2 and check both
+        id: up
         run: scripts/shadow/sandbox/sandbox.sh up
+
+      - name: Compare V1 and V2 (fails on any unexplained difference)
+        run: scripts/shadow/sandbox/sandbox.sh compare
+
+      # Also after a failed comparison: it judges only what the fault adds.
+      - name: Prove that a planted V2 fault is reported
+        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
+        run: scripts/shadow/sandbox/sandbox.sh prove
+
+      # Records hold routes, field names, types, lengths and ids, no content.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: shadow-records
+          path: ${{ env.SANDBOX_OUT }}/*.jsonl
+          if-no-files-found: ignore
 
       - name: Stop
         if: always()

@@ -60,6 +60,8 @@ services:
       RAILS_LOG_TO_STDOUT: '1'
       DATABASE_URL: postgresql://postgres@db:5432/terrastories
       ACTIVE_STORAGE_SRC: local
+      # V1 builds story preview URLs from this, not from the request.
+      HOST_HOSTNAME: 127.0.0.1:${SANDBOX_V1_PORT:-3300}
       # Fixed dummy value for a throwaway container; not a secret.
       SECRET_KEY_BASE: '0000000000000000000000000000000000000000000000000000000000000000'
     volumes:

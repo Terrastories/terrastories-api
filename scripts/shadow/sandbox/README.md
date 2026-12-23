@@ -6,6 +6,8 @@ Terms and safety rules: #426. **Synthetic data only.**
 ```bash
 scripts/shadow/sandbox/sandbox.sh up     # build, start from empty, check
 scripts/shadow/sandbox/sandbox.sh check  # repeat the checks
+scripts/shadow/sandbox/sandbox.sh compare  # compare every public answer (needs npm ci)
+scripts/shadow/sandbox/sandbox.sh prove    # after compare: a planted fault is reported
 scripts/shadow/sandbox/sandbox.sh down   # stop and delete the data
 ```
 
@@ -37,6 +39,32 @@ installs the V2 packages: allow several minutes and several GB of free disk.
 
 It also prints the rows that are not in V2. It does **not** compare V1 answers
 with V2 answers, sign in, write, or fetch media.
+
+## Compare V1 and V2
+
+`compare` runs `npm run shadow:compare` (`docs/CONTRACTS.md`) on this machine
+against the two published ports, for both public fixture communities,
+`rio_verde` and `lago_azul`:
+
+- `--captured-at 9999-01-01T00:00:00Z`. The tool excuses a difference as
+  `changed` when the V1 row is newer than the copy. Here both sides hold the same
+  rows, so this time after every row excuses nothing.
+- `--mapbox-hidden` for both: neither has a public (`pk.*`) Mapbox token.
+- No `--v1-default-style`: this V1 has no default map style configured.
+
+The summary has one line per fingerprint: the fingerprint, the verdict, the
+count, the step and kind of the difference, the field path, the types or status
+on V1 and V2, and the first request that showed it. The records (one JSON line
+per difference, without values) are in `SANDBOX_OUT`, by default
+`$TMPDIR/shadow-sandbox-<number>/records.jsonl`. Exit code 1 means unexplained
+differences, failed requests or skipped communities; 2 means the run did not
+finish. **A difference is a finding.** Fix V2, or have the difference decided;
+do not add an allowed rule or change a fixture to hide it.
+
+`prove` makes the sandbox proxy change `typeOfPlace` of place 50 in the V2
+answer, runs the comparison again and removes the change. It passes only if that
+run fails and its records differ from those of `compare` by one record,
+fingerprint `1300436c242f`. Run `compare` first. Nothing in `src/` changes.
 
 ## What runs
 
@@ -81,6 +109,9 @@ ids. Match them by content.
 ## Differences from production V1, and limits
 
 - HTTPS is not forced (`v1-sandbox.rb`).
+- V1 builds story preview URLs from `HOST_HOSTNAME` and the protocol in
+  `v1-sandbox.rb`, not from the request. Both point at the published V1 port, as
+  `HONO_PUBLIC_ORIGIN` does for V2 media URLs. All are fixed at `up`.
 - No Node packages or asset build: HTML pages do not render. Signed-in reads and
   writes need the pages, so add the asset build first.
 - Every fixture blob labelled `image/png` is replaced by one 32 by 32 PNG, on both

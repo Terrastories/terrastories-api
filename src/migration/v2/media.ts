@@ -776,9 +776,7 @@ export function planMedia(
           ? {
               archiveObject: original,
               conversion: {
-                sourceMimeType: normalizeMediaMimeType(
-                  row?.content_type ?? ''
-                ),
+                sourceMimeType: normalizeMediaMimeType(row?.content_type ?? ''),
                 mimeType: converted.mimeType,
                 sha256: converted.sha256,
                 byteSize: String(converted.byteSize),

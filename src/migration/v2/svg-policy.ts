@@ -31,8 +31,7 @@ export interface CheckedSvg {
 }
 
 const NAME = /[A-Za-z_][\w.:-]*/y;
-const ATTRIBUTE =
-  /\s+([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')/y;
+const ATTRIBUTE = /\s+([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')/y;
 const PREDEFINED: Record<string, string> = {
   amp: '&',
   lt: '<',

@@ -18,12 +18,7 @@ import {
 import { sessionRenewalInterval } from '../shared/session-policy.js';
 import type { Database } from '../db/index.js';
 import { dialectOf, tablesFor } from '../db/dialect.js';
-import {
-  sessionsPg,
-  sessionsSqlite,
-  communityMediaPg,
-  communityMediaSqlite,
-} from '../db/schema/sessions.js';
+import { sessionsPg, sessionsSqlite } from '../db/schema/sessions.js';
 
 // SQLite returns 0/1 for `exists(...)`; Postgres returns a boolean.
 const isTruthy = (v: unknown): boolean => v === true || v === 1 || v === '1';
@@ -112,7 +107,6 @@ export function userAuthorityConditions(
 export class HonoFoundationRepository {
   private readonly tables;
   private readonly sessions;
-  private readonly communityMedia;
   // Both dialects expose the same surface with incompatible TS overloads.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly database: any;
@@ -123,11 +117,6 @@ export class HonoFoundationRepository {
     this.sessions = (
       dialectOf(database) === 'postgresql' ? sessionsPg : sessionsSqlite
     ) as typeof sessionsSqlite;
-    this.communityMedia = (
-      dialectOf(database) === 'postgresql'
-        ? communityMediaPg
-        : communityMediaSqlite
-    ) as typeof communityMediaSqlite;
   }
 
   /** Shared connection for the transitional Explore read adapter (#198). */
@@ -947,45 +936,6 @@ export class HonoFoundationRepository {
       )
       .limit(1);
     return rows.length > 0;
-  }
-
-  async brandingFile(
-    fileId: string,
-    communityId: number | null
-  ): Promise<{
-    storageKey: string;
-    mimeType: string;
-  } | null> {
-    if (
-      communityId === null ||
-      !Number.isInteger(communityId) ||
-      communityId <= 0
-    ) {
-      return null;
-    }
-    const { files, communities } = this.tables;
-    const media = this.communityMedia;
-    const rows = await this.database
-      .select({
-        storageKey: files.path,
-        mimeType: files.mimeType,
-      })
-      .from(media)
-      .innerJoin(files, eq(media.fileId, files.id))
-      .innerJoin(communities, eq(media.communityId, communities.id))
-      .where(
-        and(
-          eq(media.fileId, fileId),
-          eq(media.communityId, communityId),
-          eq(media.kind, 'branding'),
-          eq(files.communityId, media.communityId),
-          eq(files.isActive, true),
-          eq(communities.isActive, communityStatusToPhysical('active')),
-          isNull(files.culturalRestrictions)
-        )
-      )
-      .limit(1);
-    return rows[0] ?? null;
   }
 
   async readiness(): Promise<void> {

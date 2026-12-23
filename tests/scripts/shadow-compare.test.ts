@@ -1,0 +1,448 @@
+/**
+ * Shadow comparison (#428): two local servers with synthetic answers stand in
+ * for the private V1 and V2.
+ */
+import { mkdtemp, readFile } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { ALLOWED, RULES } from '../../scripts/shadow/allowed.js';
+import { run } from '../../scripts/shadow/cli.js';
+import {
+  compareAnswers,
+  fingerprint,
+  type Answer,
+} from '../../scripts/shadow/compare.js';
+import { checkUrl, crawl } from '../../scripts/shadow/crawl.js';
+
+/** Everything that must never appear in output holds this marker. */
+const MARK = 'ZZSECRET';
+const UUID = '0b0f6c3e-1111-4222-8333-944445555666';
+const CAPTURED = new Date('2026-06-01T00:00:00.000Z');
+
+const json = (body: unknown, status = 200): Answer => ({
+  status,
+  contentType: 'application/json; charset=utf-8',
+  body: JSON.stringify(body),
+});
+
+type Side = 'v1' | 'v2';
+type Json = any;
+
+interface World {
+  /** Rewrites a JSON answer before it is sent. */
+  change: (side: Side, path: string, body: Json, query: URLSearchParams) => any;
+  status: (side: Side, path: string) => number | undefined;
+  mediaType: (side: Side, name: string) => string;
+}
+const same: World = {
+  change: (_side, _path, body) => body,
+  status: () => undefined,
+  mediaType: (side) => (side === 'v1' ? 'image/svg+xml' : 'image/png'),
+};
+let world = same;
+const seen: Array<{ method: string; cookie?: string; auth?: string }> = [];
+
+const origins = {} as Record<Side, string>;
+const media = (side: Side, name: string) =>
+  side === 'v1'
+    ? `${origins.v1}/rails/active_storage/blobs/${name}/${MARK}.svg`
+    : `${origins.v2}/v2/public/communities/c/media/${UUID}?n=${name}`;
+
+const story = (id: number) => ({
+  id,
+  title: `${MARK} title ${id}`,
+  createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: '2026-01-01T00:00:00.000Z',
+});
+
+function answer(side: Side, path: string, query: URLSearchParams): Json {
+  const card = {
+    name: MARK + ' community',
+    slug: 'c',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    mapConfig: {
+      zoom: side === 'v1' ? '8.5' : 8.5,
+      ...(side === 'v2' ? { protomapsApiKey: null } : {}),
+    },
+  };
+  const point = {
+    id: 50,
+    geometry: { coordinates: [12.345678, -9.876543] },
+    properties: { name: MARK, photo: media(side, 'p') },
+  };
+  if (path === '/communities') return { data: [card] };
+  if (path === '/communities/c')
+    return {
+      data: {
+        ...card,
+        points: [point],
+        filters: [{ category: 'topic', value: MARK, label: MARK }],
+      },
+    };
+  if (path === '/communities/c/stories') {
+    const limit = Number(query.get('limit'));
+    const offset = Number(query.get('offset'));
+    const all = [1, 2, 3].map(story);
+    return {
+      data: { points: [point], stories: all.slice(offset, offset + limit) },
+      meta: { total: 3, hasNextPage: offset + limit < 3 },
+    };
+  }
+  const id = Number(path.split('/').at(-1));
+  if (path.startsWith('/communities/c/stories/'))
+    return { data: { id, title: MARK, places: [{ id: 50, name: MARK }] } };
+  if (path === '/communities/c/places/50')
+    return { data: { id, name: MARK, points: [point] } };
+  return undefined;
+}
+
+const servers: Server[] = [];
+
+beforeAll(async () => {
+  for (const side of ['v1', 'v2'] as const) {
+    const server = createServer((req, res) => {
+      seen.push({
+        method: req.method!,
+        cookie: req.headers.cookie,
+        auth: req.headers.authorization,
+      });
+      const url = new URL(req.url!, origins[side]);
+      if (/^\/(rails|v2\/public)\//.test(url.pathname)) {
+        const name = url.searchParams.get('n') ?? url.pathname.split('/')[4]!;
+        res.writeHead(200, { 'Content-Type': world.mediaType(side, name) });
+        return res.end('x');
+      }
+      const path = url.pathname.replace(/^\/(api|explore)/, '');
+      const status = world.status(side, path);
+      const body = answer(side, path, url.searchParams);
+      res.writeHead(status ?? (body ? 200 : 404), {
+        'Content-Type': 'application/json',
+        ...(status === 302
+          ? { Location: 'https://our.terrastories.app/api/communities' }
+          : {}),
+      });
+      res.end(
+        JSON.stringify(
+          body
+            ? world.change(side, path, body, url.searchParams)
+            : { error: 'Not Found' }
+        )
+      );
+    });
+    await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+    const { port } = server.address() as AddressInfo;
+    origins[side] = `http://127.0.0.1:${port}`;
+    servers.push(server);
+  }
+});
+afterAll(() => {
+  for (const server of servers) server.close();
+});
+beforeEach(() => {
+  world = same;
+  seen.length = 0;
+});
+
+/** Run the command line tool and collect everything it writes. */
+async function cli(changes: Partial<World> = {}, slugs = ['c']) {
+  world = { ...same, ...changes };
+  const dir = await mkdtemp(join(tmpdir(), 'shadow-'));
+  const out = join(dir, 'records.jsonl');
+  const lines: string[] = [];
+  const code = await run(
+    [
+      ...['--v1', origins.v1, '--v2', origins.v2, '--out', out],
+      ...['--captured-at', CAPTURED.toISOString()],
+      ...['--delay-ms', '0', '--page-size', '2'],
+      ...slugs.flatMap((slug) => ['--community', slug]),
+    ],
+    (line) => lines.push(line)
+  );
+  const records = (await readFile(out, 'utf8'))
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  const output = lines.join('\n') + JSON.stringify(records);
+  expect(output).not.toContain(MARK);
+  expect(output).not.toMatch(
+    /12\.345678|9\.876543|active_storage|127\.0\.0\.1/
+  );
+  return {
+    code,
+    lines,
+    unexplained: records.filter((r) => r.verdict === 'unexplained'),
+    records,
+  };
+}
+
+/** Change V2 answers only, on one path. */
+const onV2 = (
+  match: string,
+  edit: (body: Json, query: URLSearchParams) => void
+): Partial<World> => ({
+  change: (side, path, body, query) => {
+    if (side === 'v2' && path === match) edit(body, query);
+    return body;
+  },
+});
+
+describe('shadow:compare over two servers', () => {
+  it('passes matching answers with only allowed differences', async () => {
+    const result = await cli();
+    expect(result.unexplained).toEqual([]);
+    expect(result.code).toBe(0);
+    expect(new Set(result.records.map((r) => r.reason))).toEqual(
+      new Set(['mediaUrl', 'decimal', 'protomaps'])
+    );
+    expect(result.lines).toContain('failures: 0, skipped communities: 0');
+    expect(result.lines[0]).toMatch(/media checked: [1-9]/);
+    expect(seen.every((r) => r.method === 'GET')).toBe(true);
+    expect(seen.some((r) => r.cookie || r.auth)).toBe(false);
+  });
+
+  it.each<[string, Partial<World>, string]>([
+    [
+      'status',
+      { status: (s, p) => (s === 'v2' && p.endsWith('/50') ? 404 : undefined) },
+      'status',
+    ],
+    ['structure', onV2('/communities/c', (b) => delete b.data.slug), 'missing'],
+    [
+      'an unlisted extra field',
+      onV2('/communities/c', (b) => (b.data.extra = MARK)),
+      'extra',
+    ],
+    ['a type', onV2('/communities/c', (b) => (b.data.name = 1)), 'type'],
+    ['a value', onV2('/communities/c', (b) => (b.data.name = MARK)), 'value'],
+    [
+      'a wrong decimal',
+      onV2('/communities/c', (b) => (b.data.mapConfig.zoom = 9)),
+      'type',
+    ],
+    [
+      'list length',
+      onV2('/communities/c', (b) => b.data.points.pop()),
+      'length',
+    ],
+  ])('fails on a mismatch in %s', async (_name, changes, kind) => {
+    const result = await cli(changes);
+    expect(result.code).toBe(1);
+    expect(result.unexplained.map((r) => r.kind)).toContain(kind);
+  });
+
+  it('gives one bug over many rows one fingerprint', async () => {
+    const result = await cli({
+      change: (side, path, body) => {
+        if (side === 'v2' && /\/stories\/\d+$/.test(path))
+          body.data.title += 'x';
+        return body;
+      },
+    });
+    expect(result.unexplained).toHaveLength(3);
+    expect(new Set(result.unexplained.map((r) => r.fingerprint)).size).toBe(1);
+    expect(result.lines.join('\n')).toContain('count=3 value value data.title');
+  });
+
+  it('detects paging that hides rows', async () => {
+    // Both sides agree and stop early, so only the total gives it away.
+    const result = await cli({
+      change: (_side, path, body) => {
+        if (path === '/communities/c/stories') body.meta.hasNextPage = false;
+        return body;
+      },
+    });
+    expect(result.unexplained).toEqual([]);
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain(
+      'failed v2 paging /api/communities/:slug/stories community#1'
+    );
+  });
+
+  it.each([
+    [500, 'server-error'],
+    [302, 'redirect'],
+  ])('fails on a %i answer without following it', async (status, code) => {
+    const result = await cli({
+      status: (s, p) =>
+        s === 'v1' && p === '/communities' ? status : undefined,
+    });
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain(`failed v1 ${code}`);
+  });
+
+  it('fails when a community is skipped, without naming it', async () => {
+    const result = await cli({}, ['c', MARK]);
+    expect(result.code).toBe(1);
+    expect(result.lines).toContain('skipped community#2');
+  });
+
+  it('checks the media content type, allowing the converted formats', async () => {
+    const result = await cli({
+      mediaType: (s) => (s === 'v1' ? 'audio/mpeg' : 'text/html'),
+    });
+    expect(result.code).toBe(1);
+    expect(result.unexplained.map((r) => r.route)).toContain('media');
+  });
+
+  it('counts a failed connection as a failure', async () => {
+    const report = await crawl({
+      v1: 'http://127.0.0.1:1',
+      v2: origins.v2,
+      communities: ['c'],
+      capturedAt: CAPTURED,
+      delayMs: 0,
+    });
+    expect(report.failures).toContainEqual(
+      expect.objectContaining({ side: 'v1', code: 'network' })
+    );
+    expect(report.skipped).toEqual([1]);
+  });
+});
+
+describe('the live V1 app', () => {
+  it.each([
+    'https://our.terrastories.app',
+    'https://OUR.Terrastories.app./api',
+    'http://terrastories.herokuapp.com:80',
+  ])('is refused: %s', async (live) => {
+    expect(() => checkUrl(live)).toThrow('live V1');
+    for (const [v1, v2] of [
+      [live, origins.v2],
+      [origins.v1, live],
+    ]) {
+      const lines: string[] = [];
+      const code = await run(
+        [
+          ...['--v1', v1!, '--v2', v2!, '--community', 'c', '--out', 'unused'],
+          ...['--captured-at', CAPTURED.toISOString()],
+        ],
+        (line) => lines.push(line)
+      );
+      expect(code).toBe(2);
+      expect(lines).toEqual(['refusing to run against the live V1 app']);
+    }
+    expect(seen).toEqual([]);
+  });
+
+  it('does not repeat bad arguments back', async () => {
+    const lines: string[] = [];
+    expect(await run(['--' + MARK], (line) => lines.push(line))).toBe(2);
+    expect(await run(['--v1', MARK], (line) => lines.push(line))).toBe(2);
+    expect(lines.join()).not.toContain(MARK);
+  });
+});
+
+describe('compareAnswers', () => {
+  const v1 = (row: object) => json({ data: { stories: [row] } });
+
+  it('stops at the first step that differs', () => {
+    expect(
+      compareAnswers('stories', json({ a: 1 }), json({ a: 2 }, 404))
+    ).toMatchObject([{ step: 'status' }]);
+    expect(
+      compareAnswers('stories', json({ a: 1 }), {
+        ...json({ a: 2 }),
+        contentType: 'text/html',
+      })
+    ).toMatchObject([{ step: 'content-type' }]);
+    expect(
+      compareAnswers('stories', json({ a: 1, b: 1 }), json({ a: 2 }))
+    ).toMatchObject([{ step: 'structure', path: 'b' }]);
+  });
+
+  it('calls a row written after the copy changed, and no other', () => {
+    const before = story(1);
+    const after = { ...before, updatedAt: '2026-07-01T00:00:00.000Z' };
+    const verdicts = (row: object) =>
+      compareAnswers('stories', v1({ ...row, title: 'new' }), v1(before), {
+        capturedAt: CAPTURED,
+      })
+        .filter((d) => d.path === 'data.stories[].title')
+        .map((d) => d.verdict);
+    expect(verdicts(after)).toEqual(['changed']);
+    expect(verdicts(before)).toEqual(['unexplained']);
+    // A nested row with no updatedAt cannot be placed.
+    const nested = (name: string) =>
+      v1({ ...after, places: [{ id: 9, name }] });
+    expect(
+      compareAnswers('story', nested('a'), nested('b'), {
+        capturedAt: CAPTURED,
+      }).map((d) => d.verdict)
+    ).toEqual(['unexplained']);
+  });
+
+  it('reports a row added after the copy as changed, reordering as not', () => {
+    const list = (...rows: object[]) => json({ data: { stories: rows } });
+    const added = { ...story(2), updatedAt: '2026-07-01T00:00:00.000Z' };
+    expect(
+      compareAnswers('stories', list(added, story(1)), list(story(1)), {
+        capturedAt: CAPTURED,
+      }).map((d) => d.verdict)
+    ).toEqual(['changed']);
+    expect(
+      compareAnswers(
+        'stories',
+        list(story(1), story(3)),
+        list(story(3), story(1))
+      )
+    ).toMatchObject([{ kind: 'order', verdict: 'unexplained' }]);
+  });
+
+  it('allows a 404 place only when the caller knows it has no story', () => {
+    const answers = [json({}), json({}, 404)] as const;
+    const verdict = (placeHasPublicStory?: boolean) =>
+      compareAnswers('place', ...answers, { placeHasPublicStory })[0]!.verdict;
+    expect(verdict()).toBe('unexplained');
+    expect(verdict(true)).toBe('unexplained');
+    expect(verdict(false)).toBe('allowed');
+    expect(
+      compareAnswers('story', ...answers, { placeHasPublicStory: false })[0]!
+        .verdict
+    ).toBe('unexplained');
+  });
+
+  it('allows a repeated place only when nothing else is missing', () => {
+    const places = (...ids: number[]) =>
+      json({ data: { places: ids.map((id) => ({ id })) } });
+    expect(
+      compareAnswers('story', places(1, 1, 2), places(1, 2))
+    ).toMatchObject([{ reason: 'duplicateEdge', verdict: 'allowed' }]);
+    expect(
+      compareAnswers('story', places(1, 1, 2), places(1)).some(
+        (d) => d.verdict === 'unexplained'
+      )
+    ).toBe(true);
+  });
+
+  it('keeps fingerprints stable and free of lengths and field content', () => {
+    const [short] = compareAnswers('story', json({ t: 'a' }), json({ t: 'b' }));
+    const [long] = compareAnswers(
+      'story',
+      json({ t: 'aaaa' }),
+      json({ t: 'bb' })
+    );
+    expect(fingerprint(short!)).toBe(fingerprint(long!));
+    expect(fingerprint(short!)).toBe('e3078b80b737');
+    const [keyed] = compareAnswers(
+      'story',
+      json({ [MARK + ' x']: 1 }),
+      json({})
+    );
+    expect(keyed!.path).toBe('?');
+  });
+
+  it('has a narrow rule for every allowed difference', () => {
+    expect([...new Set(RULES.map((r) => r.reason))].sort()).toEqual(
+      Object.keys(ALLOWED).sort()
+    );
+    for (const rule of RULES) {
+      expect(rule.kind).toBeDefined();
+      for (const [route, paths] of Object.entries(rule.paths))
+        for (const path of paths)
+          expect(path !== '' || route === 'place').toBe(true);
+    }
+  });
+});

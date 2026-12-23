@@ -16,6 +16,21 @@ Both classes fail closed on status mismatches, body-check failures, or uncovered
 
 [`tests/migration/explore-golden.integration.test.ts`](../tests/migration/explore-golden.integration.test.ts) is the evidence that data migrated from Rails serves the legacy Explore client and that migrated users can work afterwards, on SQLite, PostgreSQL and Workers/D1. Its expected payloads are written by hand from the Rails Jbuilder views, and every deliberate difference is in its allowlist. It runs in [`rails-migration-contract.yml`](../.github/workflows/rails-migration-contract.yml). `api-comparison.yml` compares the retired Fastify V1 with a mock and is not legacy evidence.
 
+## Comparing a running V1 with V2
+
+`npm run shadow:compare` sends the same `GET` requests for every public Explore route to two servers, normally the private Rails copy and the V2 shadow, and compares status, content type, structure and then values (#428, #426).
+
+```bash
+npm run shadow:compare -- --v1 http://private-v1:3000 --v2 http://shadow:3000 \
+  --community SLUG --captured-at 2026-12-01T00:00:00Z --out records.jsonl
+```
+
+`--captured-at` is when the copy was taken. Repeat `--community` for each community. Add `--media-origin` when V1 redirects media to a separate file store; other origins are not read. The tool refuses the live V1 hosts, but it cannot recognise another DNS name for them, so check the address first.
+
+Each difference is `allowed` (a rule in [`scripts/shadow/allowed.ts`](../scripts/shadow/allowed.ts), the list the golden test also uses), `changed` (the V1 row's `updatedAt` is later than the capture) or `unexplained`. `--out` receives one JSON record per difference, without values; the summary counts them by fingerprint. The exit code is 1 for any unexplained difference, failed request or skipped community, and 2 if the run did not happen.
+
+The replay and the sandbox import `compareAnswers` from [`scripts/shadow/compare.ts`](../scripts/shadow/compare.ts).
+
 ## Adding a canonical contract case
 
 1. **Seed and assert in [`scripts/qa/hono-fixture.ts`](../scripts/qa/hono-fixture.ts).** Add any isolated fixture data (one fixture per gate) and a `Step` with its `expected` status and exact `check` predicate to the relevant persona journey.

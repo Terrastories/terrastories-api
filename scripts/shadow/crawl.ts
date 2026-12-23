@@ -1,0 +1,390 @@
+/**
+ * Read-only crawl of every public Explore route on two servers (#428). Sends
+ * GET only, without cookies or credentials, one request at a time per server.
+ */
+import {
+  compareAnswers,
+  essence,
+  fingerprint,
+  type Answer,
+  type CompareOptions,
+  type Difference,
+  type Route,
+} from './compare.js';
+
+/** The live app. Run against the private V1, never against these. */
+const REFUSED_HOSTS = ['our.terrastories.app', 'terrastories.herokuapp.com'];
+
+/** Media that V2 serves converted (src/migration/v2/conversion-policy.ts). */
+const CONVERTED: Record<string, string> = {
+  'image/svg+xml': 'image/png',
+  'video/mpeg': 'video/webm',
+};
+
+const MAX_PAGES = 500;
+
+/** Messages are fixed text: they are safe to print. */
+export class RefusedError extends Error {}
+
+export function checkUrl(value: string): URL {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new RefusedError('a base URL is not a valid URL');
+  }
+  if (!['http:', 'https:'].includes(url.protocol))
+    throw new RefusedError('a base URL must use http or https');
+  if (url.username || url.password)
+    throw new RefusedError('a base URL must not hold credentials');
+  const host = url.hostname.toLowerCase().replace(/\.+$/, '');
+  if (REFUSED_HOSTS.some((h) => host === h || host.endsWith('.' + h)))
+    throw new RefusedError('refusing to run against the live V1 app');
+  return url;
+}
+
+export interface CrawlOptions {
+  v1: string;
+  v2: string;
+  communities: string[];
+  capturedAt: Date;
+  /** Other origins media may be read from (the private V1's file store). */
+  mediaOrigins?: string[];
+  delayMs?: number;
+  timeoutMs?: number;
+  pageSize?: number;
+  filterSamples?: number;
+  mediaSamples?: number;
+}
+
+/** Where a request was made: positions and ids, never slugs or queries. */
+export interface Where {
+  route: Route;
+  /** 1-based position in the community list the caller gave. */
+  community?: number;
+  id?: number;
+}
+
+export type Side = 'v1' | 'v2';
+export type Failure = Where & {
+  side: Side;
+  code:
+    | 'network'
+    | 'timeout'
+    | 'redirect'
+    | 'rate-limited'
+    | 'server-error'
+    | 'bad-json'
+    | 'unexpected-status' // a list route did not answer 200
+    | 'paging'
+    | 'media-origin'
+    | 'media-unavailable';
+};
+export type Record_ = Difference & { fingerprint: string; request: Where };
+
+export interface Report {
+  requests: number;
+  mediaChecked: number;
+  records: Record_[];
+  failures: Failure[];
+  /** 1-based positions of communities that could not be compared. */
+  skipped: number[];
+}
+
+type Fetched = { answer: Answer } | { code: Failure['code'] };
+type Body = Record<string, any>;
+
+export async function crawl(options: CrawlOptions): Promise<Report> {
+  const bases = { v1: checkUrl(options.v1), v2: checkUrl(options.v2) };
+  const mediaOrigins = (options.mediaOrigins ?? []).map(
+    (value) => checkUrl(value).origin
+  );
+  const {
+    delayMs = 250,
+    timeoutMs = 15_000,
+    pageSize = 50,
+    filterSamples = 2,
+    mediaSamples = 10,
+  } = options;
+  const report: Report = {
+    requests: 0,
+    mediaChecked: 0,
+    records: [],
+    failures: [],
+    skipped: [],
+  };
+
+  const request = async (url: URL, accept: string) => {
+    checkUrl(url.href);
+    report.requests++;
+    return fetch(url, {
+      method: 'GET',
+      redirect: 'manual',
+      credentials: 'omit',
+      headers: { Accept: accept },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  };
+  const errorCode = (error: unknown) =>
+    (error as Error).name === 'TimeoutError' ? 'timeout' : 'network';
+  const pause = () => new Promise((done) => setTimeout(done, delayMs));
+
+  const get = async (side: Side, path: string): Promise<Fetched> => {
+    const base = bases[side];
+    const url = new URL(base.pathname.replace(/\/$/, '') + path, base);
+    try {
+      const response = await request(url, 'application/json');
+      const { status } = response;
+      const body = await response.text();
+      if (status >= 300 && status < 400) return { code: 'redirect' };
+      if (status === 429) return { code: 'rate-limited' };
+      if (status >= 500) return { code: 'server-error' };
+      const contentType = response.headers.get('content-type');
+      if (status === 200) {
+        try {
+          JSON.parse(body);
+        } catch {
+          return { code: 'bad-json' };
+        }
+      }
+      return { answer: { status, contentType, body } };
+    } catch (error) {
+      return { code: errorCode(error) };
+    }
+  };
+
+  const media = new Map<string, { v2: string; where: Where }>();
+  const sampled = new Map<number | undefined, number>();
+
+  /** Request both sides and compare; returns the parsed 200 bodies. */
+  const pair = async (
+    where: Where,
+    path: string,
+    context: CompareOptions = {}
+  ): Promise<{ v1?: Body; v2?: Body } | null> => {
+    await pause();
+    const [v1, v2] = await Promise.all([
+      get('v1', '/api' + path),
+      get('v2', '/explore' + path),
+    ]);
+    if ('code' in v1)
+      report.failures.push({ ...where, side: 'v1', code: v1.code });
+    if ('code' in v2)
+      report.failures.push({ ...where, side: 'v2', code: v2.code });
+    if ('code' in v1 || 'code' in v2) return null;
+    const differences = compareAnswers(where.route, v1.answer, v2.answer, {
+      ...context,
+      capturedAt: options.capturedAt,
+      onMedia: (from, to) => {
+        const count = sampled.get(where.community) ?? 0;
+        if (count >= mediaSamples || media.has(from)) return;
+        sampled.set(where.community, count + 1);
+        media.set(from, { v2: to, where });
+      },
+    });
+    for (const d of differences)
+      report.records.push({
+        ...d,
+        fingerprint: fingerprint(d),
+        request: where,
+      });
+    const parse = ({ status, body }: Answer) =>
+      status === 200 ? (JSON.parse(body) as Body) : undefined;
+    // Matching errors on a list route would compare nothing and still pass.
+    if (where.route === 'communities' || where.route === 'stories')
+      for (const [side, { status }] of [
+        ['v1', v1.answer],
+        ['v2', v2.answer],
+      ] as const)
+        if (status !== 200)
+          report.failures.push({ ...where, side, code: 'unexpected-status' });
+    return { v1: parse(v1.answer), v2: parse(v2.answer) };
+  };
+
+  const ids = (list: unknown, key = 'id'): number[] =>
+    Array.isArray(list)
+      ? list.map((item) => item?.[key]).filter(Number.isSafeInteger)
+      : [];
+
+  // ---- community list and search ------------------------------------------
+  const index = await pair({ route: 'communities' }, '/communities');
+
+  for (const [position, slug] of options.communities.entries()) {
+    const community = position + 1;
+    const root = '/communities/' + encodeURIComponent(slug);
+    const card = (index?.v1?.data as Body[] | undefined)?.find(
+      (item) => item?.slug === slug
+    );
+    if (typeof card?.name === 'string')
+      await pair(
+        { route: 'communities', community },
+        '/communities?' + new URLSearchParams({ search: card.name })
+      );
+
+    const show = await pair({ route: 'community', community }, root);
+    if (!show?.v1 || !show.v2) {
+      report.skipped.push(community);
+      continue;
+    }
+
+    const stories = new Set<number>();
+    const places = new Set<number>();
+    for (const body of [show.v1, show.v2]) {
+      for (const id of ids(body.data?.points)) places.add(id);
+      const filters = (body.data?.filters ?? []) as Body[];
+      for (const id of ids(
+        filters.filter((o) => o?.category === 'places'),
+        'value'
+      ))
+        places.add(id);
+    }
+
+    // ---- story list: every sort, a few values of every filter -------------
+    const queries: Array<Array<[string, string]>> = [[]];
+    for (const [by, dir] of [
+      ['title', 'asc'],
+      ['title', 'desc'],
+      ['updated_at', 'desc'],
+      ['created_at', 'asc'],
+    ] as const)
+      queries.push([
+        ['sort_by', by],
+        ['sort_dir', dir],
+      ]);
+    const used = new Map<string, number>();
+    for (const option of (show.v1.data?.filters ?? []) as Body[]) {
+      const category = String(option?.category);
+      const count = used.get(category) ?? 0;
+      if (count >= filterSamples) continue;
+      used.set(category, count + 1);
+      queries.push([[category + '[]', String(option.value)]]);
+    }
+
+    for (const query of queries) {
+      const where: Where = { route: 'stories', community };
+      const walked = {
+        v1: { seen: new Set<number>(), total: undefined as unknown },
+        v2: { seen: new Set<number>(), total: undefined as unknown },
+      };
+      let more = true;
+      let complete = true;
+      for (let page = 0; more; page++) {
+        if (page === MAX_PAGES) {
+          complete = false;
+          report.failures.push({ ...where, side: 'v1', code: 'paging' });
+          break;
+        }
+        const params = new URLSearchParams(query);
+        params.set('limit', String(pageSize));
+        params.set('offset', String(page * pageSize));
+        const bodies = await pair(where, root + '/stories?' + params);
+        if (!bodies?.v1 || !bodies.v2) {
+          complete = false;
+          break;
+        }
+        more = false;
+        for (const side of ['v1', 'v2'] as const) {
+          const body = bodies[side]!;
+          for (const id of ids(body.data?.stories)) {
+            walked[side].seen.add(id);
+            stories.add(id);
+          }
+          for (const id of ids(body.data?.points)) places.add(id);
+          walked[side].total = body.meta?.total;
+          more ||= body.meta?.hasNextPage === true;
+        }
+      }
+      if (!complete) continue;
+      // Following the pages must reach every row the total announces.
+      for (const side of ['v1', 'v2'] as const)
+        if (walked[side].seen.size !== walked[side].total)
+          report.failures.push({ ...where, side, code: 'paging' });
+    }
+
+    // ---- details ----------------------------------------------------------
+    for (const id of [...stories].sort((a, b) => a - b)) {
+      const bodies = await pair(
+        { route: 'story', community, id },
+        `${root}/stories/${id}`
+      );
+      for (const body of [bodies?.v1, bodies?.v2])
+        for (const place of ids(body?.data?.places)) places.add(place);
+    }
+    for (const id of [...places].sort((a, b) => a - b))
+      await pair({ route: 'place', community, id }, `${root}/places/${id}`);
+  }
+
+  // ---- media sample: status and content type, not bytes --------------------
+  const head = async (
+    side: Side,
+    value: string
+  ): Promise<{ status: number; type: string } | { code: Failure['code'] }> => {
+    try {
+      let url = new URL(value, bases[side]);
+      for (let hop = 0; hop < 4; hop++) {
+        if (
+          url.origin !== bases[side].origin &&
+          !mediaOrigins.includes(url.origin)
+        )
+          return { code: 'media-origin' };
+        const response = await request(url, '*/*');
+        await response.body?.cancel();
+        const location = response.headers.get('location');
+        if (response.status < 300 || response.status >= 400 || !location)
+          return {
+            status: response.status,
+            type: essence(response.headers.get('content-type')),
+          };
+        url = new URL(location, url);
+      }
+      return { code: 'redirect' };
+    } catch (error) {
+      if (error instanceof RefusedError) return { code: 'media-origin' };
+      return { code: errorCode(error) };
+    }
+  };
+
+  for (const [from, { v2: to, where }] of media) {
+    await pause();
+    report.mediaChecked++;
+    const [a, b] = await Promise.all([head('v1', from), head('v2', to)]);
+    const request_: Where = { ...where, route: 'media' };
+    if ('code' in a)
+      report.failures.push({ ...request_, side: 'v1', code: a.code });
+    if ('code' in b)
+      report.failures.push({ ...request_, side: 'v2', code: b.code });
+    if ('code' in a || 'code' in b) continue;
+    let difference: Difference | undefined;
+    const base = { route: 'media', path: '', verdict: 'unexplained' } as const;
+    if (a.status !== b.status)
+      difference = {
+        ...base,
+        step: 'status',
+        kind: 'status',
+        v1: { type: 'status', status: a.status },
+        v2: { type: 'status', status: b.status },
+      };
+    else if (a.status !== 200 && a.status !== 206)
+      for (const side of ['v1', 'v2'] as const)
+        report.failures.push({
+          ...request_,
+          side,
+          code: 'media-unavailable',
+        });
+    else if (a.type !== b.type && CONVERTED[a.type] !== b.type)
+      difference = {
+        ...base,
+        step: 'content-type',
+        kind: 'content-type',
+        v1: { type: a.type },
+        v2: { type: b.type },
+      };
+    if (difference)
+      report.records.push({
+        ...difference,
+        fingerprint: fingerprint(difference),
+        request: request_,
+      });
+  }
+  return report;
+}

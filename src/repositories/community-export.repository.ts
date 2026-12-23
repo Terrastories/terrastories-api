@@ -961,9 +961,11 @@ export class CommunityExportRepository {
         // `files`; consumers must not expect that file in the archive.
         sourceFilePurged: tombstonedSourceFileIds.has(String(row.sourceFileId)),
         mappings: parseJsonColumn(row.mappings) as ImportManifest['mappings'],
-        normalizedRows: parseJsonColumn(
-          row.normalizedRows
-        ) as ImportManifest['normalizedRows'],
+        normalizedRows: withoutObjectBindings(
+          parseJsonColumn(
+            row.normalizedRows
+          ) as ImportManifest['normalizedRows']
+        ),
         rowCount: Number(row.rowCount),
         rowErrors: parseJsonColumn(
           row.rowErrors
@@ -2093,4 +2095,12 @@ export class CommunityExportRepository {
       cleanedUpAt: toOptionalNumber(row.cleanedUpAt),
     };
   }
+}
+
+/** Import object bindings hold storage keys, which stay out of the export. */
+function withoutObjectBindings<T>(data: T): T {
+  if (data && typeof data === 'object') {
+    delete (data as { mediaObjectBindings?: unknown }).mediaObjectBindings;
+  }
+  return data;
 }

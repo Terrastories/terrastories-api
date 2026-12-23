@@ -245,6 +245,18 @@ export interface AdoptableStagedFile {
   uploadedBy: number | null;
 }
 
+export interface AdoptionGuardInput {
+  communityId: number;
+  actorId: number;
+  unchecksummed?: UnchecksummedAdoption | undefined;
+}
+
+/**
+ * Which adoptable uploads may have no checksum: `any` for the read that goes
+ * on to bind them, else exactly the ids the caller has bound.
+ */
+export type UnchecksummedAdoption = 'any' | ReadonlyArray<string>;
+
 export interface CreatePreviewManifestInput {
   communityId: number;
   actorId: number;
@@ -259,6 +271,11 @@ export interface CreatePreviewManifestInput {
    * media staged by the legacy multipart path.
    */
   adoptedMediaFileIds?: string[];
+  /**
+   * Adopted uploads without a checksum that the caller bound to their stored
+   * object's size and ETag. Only these may be held without one.
+   */
+  boundMediaFileIds?: string[];
   /**
    * Existing files the rows name by UUID in a media cell (#326), recorded
    * only in `normalizedRows` as `stagedByManifest: false`. A preview keeps
@@ -765,11 +782,25 @@ export class ImportsRepository {
     return map;
   }
 
+  private checksumCondition(unchecksummed?: UnchecksummedAdoption) {
+    const files = this.tables.files;
+    if (unchecksummed === 'any') return undefined;
+    if (!unchecksummed?.length) return isNotNull(files.checksum);
+    return or(
+      isNotNull(files.checksum),
+      // One parameter on D1 and SQLite, which bound parameters per statement.
+      dialectOf(this.connection) === 'postgresql'
+        ? inArray(files.id, [...unchecksummed])
+        : sql`${files.id} IN (SELECT je.value FROM json_each(${JSON.stringify(unchecksummed)}) je)`
+    );
+  }
+
   /**
    * Guard for holding a pre-staged upload in an import preview (#282). The row
-   * must be an active, unrestricted, checksummed upload of this community with
-   * no relation of any kind (no attachment, static map, branding or manifest
-   * source CSV), not already held by a `previewed` manifest, and private
+   * must be an active, unrestricted upload of this community with a
+   * checksum (or an id that `unchecksummed` lets through) and
+   * with no relation of any kind (no attachment, static map, branding or
+   * manifest source CSV), not already held by a `previewed` manifest, and private
    * staging this actor may attach: its uploader or a same-community admin
    * (SPEC-V2 §6.7, the staging branch of `authorizeAttachReuse`). The admin
    * verdict is read from `users` inside the statement, never trusted from the
@@ -784,7 +815,7 @@ export class ImportsRepository {
   private adoptableStagedFileCondition(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     executor: any,
-    input: { communityId: number; actorId: number }
+    input: AdoptionGuardInput
   ) {
     const files = this.tables.files;
     const users = this.tables.users;
@@ -792,7 +823,7 @@ export class ImportsRepository {
       eq(files.communityId, input.communityId),
       eq(files.isActive, true),
       isNull(files.culturalRestrictions),
-      isNotNull(files.checksum),
+      this.checksumCondition(input.unchecksummed),
       or(
         eq(files.uploadedBy, input.actorId),
         exists(
@@ -840,12 +871,12 @@ export class ImportsRepository {
   /**
    * Resolve declared staged media ids (#282) to the uploads this actor may
    * hold. An id that is missing, belongs to another community, is inactive,
-   * restricted, unchecksummed, attached, a manifest source CSV or already
+   * restricted, without a checksum (unless `unchecksummed` covers it), attached, a manifest source CSV or already
    * held by a preview is simply absent from the result, so the caller answers
    * one uniform not-found and never becomes an existence oracle.
    */
   async findAdoptableStagedFiles(
-    input: { communityId: number; actorId: number },
+    input: AdoptionGuardInput,
     fileIds: ReadonlyArray<string>
   ): Promise<Map<string, AdoptableStagedFile>> {
     const map = new Map<string, AdoptableStagedFile>();
@@ -908,7 +939,7 @@ export class ImportsRepository {
    * statement stays under D1's bound-parameter limit at any list length.
    */
   private adoptableStagedMediaGuard(
-    input: { communityId: number; actorId: number },
+    input: AdoptionGuardInput,
     adoptedMediaFileIds: ReadonlyArray<string>
   ): SQL {
     const adoptable = this.adoptableStagedFileCondition(this.db, input)!;
@@ -931,7 +962,11 @@ export class ImportsRepository {
    * error in D1 and undoes nothing (see `createPreviewManifest`).
    */
   private heldStagedMediaGuard(
-    input: { communityId: number; heldAtMs: number },
+    input: {
+      communityId: number;
+      heldAtMs: number;
+      unchecksummed?: UnchecksummedAdoption | undefined;
+    },
     adoptedMediaFileIds: ReadonlyArray<string>
   ): SQL {
     return sql`(
@@ -940,7 +975,7 @@ export class ImportsRepository {
         AND sf.community_id = ${input.communityId}
         AND sf.is_active = 0
         AND sf.updated_at = ${input.heldAtMs}
-        AND sf.checksum IS NOT NULL
+        AND (sf.checksum IS NOT NULL OR sf.id IN (SELECT je.value FROM json_each(${JSON.stringify(input.unchecksummed ?? [])}) je))
         AND sf.cultural_restrictions IS NULL
         AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.file_id = sf.id)
         AND NOT EXISTS (SELECT 1 FROM import_manifests im WHERE im.source_file_id = sf.id)
@@ -1046,6 +1081,7 @@ export class ImportsRepository {
     const adoptionGuard = {
       communityId: input.communityId,
       actorId: input.actorId,
+      unchecksummed: input.boundMediaFileIds,
     };
 
     if (this.hasD1Batch()) {
@@ -1212,7 +1248,11 @@ export class ImportsRepository {
                   // held, stamped by the hold UPDATEs of this same batch.
                   adoptedMediaFileIds.length > 0
                     ? this.heldStagedMediaGuard(
-                        { communityId: input.communityId, heldAtMs: nowMs },
+                        {
+                          communityId: input.communityId,
+                          heldAtMs: nowMs,
+                          unchecksummed: input.boundMediaFileIds,
+                        },
                         adoptedMediaFileIds
                       )
                     : undefined

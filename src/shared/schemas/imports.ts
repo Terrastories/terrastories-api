@@ -433,6 +433,18 @@ interface StoredNormalizedImportMetadata {
   cleared?: boolean;
   mediaCounts?: NormalizedMediaCounts;
   relatedCounts?: NormalizedRelatedCounts;
+  /**
+   * Held uploads that have no checksum, each bound at preview to its stored
+   * object. Commit refuses the file if any of these values changed.
+   */
+  mediaObjectBindings?: MediaObjectBinding[];
+}
+
+export interface MediaObjectBinding {
+  fileId: string;
+  storageKey: string;
+  size: number;
+  etag: string;
 }
 
 export type StoredNormalizedImportData =

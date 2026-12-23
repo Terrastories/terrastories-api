@@ -476,7 +476,7 @@ Lifecycle:
 - The preview _holds_ the listed files its valid rows reference. `/v2/media/:id` answers `404` for a held file until the manifest is committed (the file is activated and attached) or discarded or expired after 7 days (deleted with its bytes). A held file cannot be used by a second preview.
 - A listed file referenced only by rows with errors is not held; it stays the uploader's staging upload.
 - To redo a preview that has row errors, discard it first. Discard deletes the media it held, so upload those files again.
-- The direct-upload flow of sections 10.1-10.4 works the same way on Node. On Workers it stores no `checksum` (section 10.3), commit re-verifies held media against that checksum, and the preview therefore refuses such a file with the same `404`: on Workers, import media must come from `POST /v2/media` (up to 100 MB per file).
+- The direct-upload flow of sections 10.1-10.4 works the same way on Node. On Workers it stores no `checksum` (section 10.3). The preview accepts such a file too and records its object key, size and R2 ETag; commit fails with `409` `import_commit_failed` if any of them changed. If storage cannot answer, preview or commit returns `503` `import_storage_unavailable` with `Retry-After` and keeps the manifest and files: retry, do not upload again. The binding starts at the preview: it detects an object replaced after the preview, not one replaced between upload completion and the preview, and unlike a `checksum` it does not prove the bytes match what the client read from disk.
 
 ## 11. Media adversarial hardening: decisions (#140)
 

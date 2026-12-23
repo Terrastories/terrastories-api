@@ -57,6 +57,7 @@ import {
   type NormalizedStoryRow,
   type RelatedPlaceToCreate,
   type RelatedSpeakerToCreate,
+  type MediaObjectBinding,
   type StoredNormalizedImportData,
   countNormalizedMediaRefs,
   summarizeNormalizedRelatedRecords,
@@ -192,6 +193,12 @@ const TOO_MANY_OPEN_PREVIEWS_BODY: V2ErrorResponse = {
   code: 'too_many_open_previews',
 };
 
+/** A storage call failed: nothing was judged and nothing changed. */
+const STORAGE_UNAVAILABLE_BODY: V2ErrorResponse = Object.freeze({
+  error: 'Media storage is unavailable; nothing was changed. Try again.',
+  code: 'import_storage_unavailable',
+});
+
 const D1_DAILY_IMPORT_LIMIT_BODY: V2ErrorResponse = {
   error: `Daily D1 database import limit of 1 committed import per UTC day reached. ${D1_BUDGET_ALTERNATIVES_MESSAGE}`,
   code: 'd1_daily_import_limit',
@@ -222,7 +229,7 @@ export function workerDailyImportLimit(plan: WorkersPlan = 'free'): number {
 export type ImportServiceResult<T> =
   | { status: 200 | 201; body: T }
   | {
-      status: 400 | 403 | 404 | 409 | 413 | 415 | 422 | 429 | 500;
+      status: 400 | 403 | 404 | 409 | 413 | 415 | 422 | 429 | 500 | 503;
       body:
         | V2ErrorResponse
         | V2ValidationErrorResponse
@@ -262,7 +269,9 @@ interface StagedMediaUpload {
   mimeType: string;
   category: MediaCategory;
   byteSize: number;
+  /** Empty for a held upload without one; `etag` then binds its object. */
   checksum: string;
+  etag?: string;
 }
 
 interface ParsedCsvUpload {
@@ -909,8 +918,8 @@ export class ImportsService {
 
   /**
    * Resolve the preview's `mediaFileIds` (#282) to the uploads it may hold.
-   * Every id must be an active, checksummed, unattached upload of the caller's
-   * community that the caller may attach (its uploader, or a same-community
+   * Every id must be an active, unattached upload of the caller's
+   * community, with a checksum or else a stored object to bind, that the caller may attach (its uploader, or a same-community
    * admin, SPEC-V2 §6.7) and that no other preview holds. Anything else is one
    * uniform not-found, so the answer never reveals whether an id exists in
    * another community, is attached, or is held by someone else's preview. Each
@@ -961,14 +970,18 @@ export class ImportsService {
     | { ok: true; files: StagedMediaUpload[]; index: StagedMediaIndex }
     | {
         ok: false;
-        status: 400 | 404;
+        status: 400 | 404 | 503;
         body: V2ErrorResponse | V2ValidationErrorResponse;
       }
   > {
     const files: StagedMediaUpload[] = [];
     if (input.ids.length > 0) {
       const adoptable = await this.repository.findAdoptableStagedFiles(
-        { communityId: input.communityId, actorId: input.actorId },
+        {
+          communityId: input.communityId,
+          actorId: input.actorId,
+          unchecksummed: this.storage.objectVersion ? 'any' : undefined,
+        },
         input.ids
       );
       // Availability comes first and covers the whole list: an id that is
@@ -979,7 +992,23 @@ export class ImportsService {
         if (!file || !rule) {
           return { ok: false, status: 404, body: NOT_FOUND_BODY };
         }
+        // A completed upload without a checksum (direct upload on Workers) is
+        // usable only while its stored object is there at the recorded size.
+        let etag: string | undefined;
+        if (!file.checksum) {
+          let object;
+          try {
+            object = await this.storage.objectVersion?.(file.storageKey);
+          } catch {
+            return { ok: false, status: 503, body: STORAGE_UNAVAILABLE_BODY };
+          }
+          if (!object || object.size !== file.byteSize) {
+            return { ok: false, status: 404, body: NOT_FOUND_BODY };
+          }
+          etag = object.etag;
+        }
         files.push({
+          ...(etag !== undefined ? { etag } : {}),
           fileId: file.id,
           storageKey: file.storageKey,
           rawFilename: file.originalName,
@@ -1764,6 +1793,22 @@ export class ImportsService {
         );
       }
 
+      const mediaObjectBindings = stagedMedia.files.flatMap((staged) =>
+        staged.etag !== undefined && referencedStagedIds.has(staged.fileId)
+          ? [
+              {
+                fileId: staged.fileId,
+                storageKey: staged.storageKey,
+                size: staged.byteSize,
+                etag: staged.etag,
+              },
+            ]
+          : []
+      );
+      if (mediaObjectBindings.length > 0) {
+        normalizedData.mediaObjectBindings = mediaObjectBindings;
+      }
+
       const storedMappings: ImportStoredMappings = {
         headerMappings: mappingResult.headerMappings,
         unmappedHeaders: mappingResult.unmappedHeaders,
@@ -1837,6 +1882,7 @@ export class ImportsService {
           },
           stagedMediaFiles: keptMediaFiles,
           adoptedMediaFileIds: heldStagedMediaIds,
+          boundMediaFileIds: mediaObjectBindings.map((b) => b.fileId),
           namedExistingFileIds,
           mappings: storedMappings,
           normalizedRows: normalizedData,
@@ -2164,6 +2210,10 @@ export class ImportsService {
     return { status: 200, body: checked.data };
   }
 
+  /**
+   * False for a missing object or other bytes. Throws when storage cannot
+   * read, which says nothing about the object.
+   */
   private async verifyStagedMediaChecksum(
     storageKey: string,
     expectedByteSize: number,
@@ -2182,12 +2232,7 @@ export class ImportsService {
         held.sha256.toLowerCase() === expectedChecksum.toLowerCase()
       );
     }
-    let stored: Awaited<ReturnType<FoundationStorage['read']>>;
-    try {
-      stored = await this.storage.read(storageKey);
-    } catch {
-      return false;
-    }
+    const stored = await this.storage.read(storageKey);
     if (!stored) return false;
 
     const hasher = new StreamingSha256();
@@ -2207,9 +2252,9 @@ export class ImportsService {
             hasher.update(value);
           }
         }
-      } catch {
+      } catch (error) {
         await reader.cancel().catch(() => {});
-        return false;
+        throw error;
       } finally {
         reader.releaseLock();
       }
@@ -2219,6 +2264,25 @@ export class ImportsService {
       totalBytes === expectedByteSize &&
       hasher.digestHex().toLowerCase() === expectedChecksum.toLowerCase()
     );
+  }
+
+  /**
+   * True while the stored object is the one the preview bound. Throws when
+   * storage cannot answer, which says nothing about the object.
+   */
+  private async verifyStagedMediaBinding(
+    row: { storageKey: string; byteSize: number },
+    binding: MediaObjectBinding | undefined
+  ): Promise<boolean> {
+    if (
+      !binding ||
+      binding.storageKey !== row.storageKey ||
+      binding.size !== row.byteSize
+    ) {
+      return false;
+    }
+    const object = await this.storage.objectVersion?.(row.storageKey);
+    return object?.size === binding.size && object.etag === binding.etag;
   }
 
   async commitImport(
@@ -2467,17 +2531,29 @@ export class ImportsService {
           storedCulturalRestrictionsPresent(
             row.hasStoredCulturalRestrictions,
             row.culturalRestrictions
-          ) ||
-          row.checksum === null
+          )
         ) {
           stagedInvalid = true;
           break;
         }
-        const bytesOk = await this.verifyStagedMediaChecksum(
-          row.storageKey,
-          row.byteSize,
-          row.checksum
-        );
+        let bytesOk: boolean;
+        try {
+          bytesOk =
+            row.checksum === null
+              ? await this.verifyStagedMediaBinding(
+                  row,
+                  manifest.normalizedRows.mediaObjectBindings?.find(
+                    (binding) => binding.fileId === fileId
+                  )
+                )
+              : await this.verifyStagedMediaChecksum(
+                  row.storageKey,
+                  row.byteSize,
+                  row.checksum
+                );
+        } catch {
+          return { status: 503, body: STORAGE_UNAVAILABLE_BODY };
+        }
         if (!bytesOk) {
           stagedInvalid = true;
           break;

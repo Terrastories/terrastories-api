@@ -148,6 +148,11 @@ export interface FoundationStorage {
    * change underneath them (local disk) leave this out.
    */
   digest?(key: string): Promise<{ size: number; sha256: string } | null>;
+  /**
+   * Size and provider ETag of the stored object, without reading the body. An
+   * import uses them to notice that a file with no checksum was replaced.
+   */
+  objectVersion?(key: string): Promise<{ size: number; etag: string } | null>;
   put?(
     key: string,
     body: Uint8Array | ReadableStream<Uint8Array>,

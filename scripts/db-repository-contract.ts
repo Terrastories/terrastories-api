@@ -3558,6 +3558,41 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
         .where(eq(dialectTables.files.id, fileId))
     )[0]?.isActive;
 
+  // A declared upload without a checksum is held only when the caller bound
+  // its stored object (`boundMediaFileIds`); the guard runs in SQL.
+  const unchecksummedId = crypto.randomUUID();
+  await insertPreviewFile(unchecksummedId);
+  const actorGuard = {
+    communityId: namedCommunity.id,
+    actorId: namedEditor.id,
+  };
+  assert.equal(
+    (await imports.findAdoptableStagedFiles(actorGuard, [unchecksummedId]))
+      .size,
+    0,
+    'an upload without a checksum is not adoptable by default'
+  );
+  assert.equal(
+    (
+      await imports.findAdoptableStagedFiles(
+        { ...actorGuard, unchecksummed: [unchecksummedId] },
+        [unchecksummedId]
+      )
+    ).size,
+    1,
+    'a bound upload without a checksum is adoptable'
+  );
+  assert.equal(
+    (
+      await imports.findAdoptableStagedFiles(
+        { ...actorGuard, unchecksummed: [previewIds.declared] },
+        [unchecksummedId]
+      )
+    ).size,
+    0,
+    'a binding for another file does not let this one through'
+  );
+
   // The sweep took the named upload after the preview resolved it and before
   // the write. The preview is refused; a declared upload of the same preview
   // is not held either, or nothing would ever release it.
@@ -3636,4 +3671,36 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
     'a closed preview no longer holds the upload it named'
   );
   assert.equal(await previewFileIsActive(previewIds.kept), undefined);
+
+  // The hold itself takes a declared upload without a checksum only when the
+  // caller says it bound it.
+  const holdSourceId = crypto.randomUUID();
+  const holdInput = (
+    extra: Partial<CreatePreviewManifestInput>
+  ): CreatePreviewManifestInput =>
+    previewInput(unchecksummedId, {
+      sourceFile: {
+        id: holdSourceId,
+        storageKey: `communities/${namedCommunity.id}/imports/${holdSourceId}`,
+        originalName: 'rows.csv',
+        mimeType: 'text/csv',
+        byteSize: 3,
+        checksum: 'preview-hold-checksum',
+      },
+      namedExistingFileIds: [],
+      adoptedMediaFileIds: [unchecksummedId],
+      stagedFileIds: [unchecksummedId],
+      ...extra,
+    });
+  assert.deepEqual(
+    await imports.createPreviewManifest(holdInput({})),
+    { status: 'staged_media_unavailable' },
+    'an unbound upload without a checksum must not be held'
+  );
+  assert.equal(await previewFileIsActive(unchecksummedId), true);
+  const boundPreview = await imports.createPreviewManifest(
+    holdInput({ boundMediaFileIds: [unchecksummedId] })
+  );
+  assert.equal(boundPreview.status, 'created');
+  assert.equal(await previewFileIsActive(unchecksummedId), false);
 }

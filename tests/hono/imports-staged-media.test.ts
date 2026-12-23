@@ -119,6 +119,11 @@ const DUPLICATE_PART_MESSAGE =
 
 type MemEntry = { bytes: Uint8Array; contentType?: string; uploaded: Date };
 
+/** Makes `objectVersion` throw, as a failed R2 `head` does. */
+let storageDown = false;
+/** Makes `read` fail, on the call itself or partway through the body. */
+let readFault: 'call' | 'body' | null = null;
+
 function createListableMemoryStorage(): {
   store: Map<string, MemEntry>;
   storage: FoundationStorage;
@@ -126,14 +131,34 @@ function createListableMemoryStorage(): {
   const store = new Map<string, MemEntry>();
   const storage: FoundationStorage = {
     async read(storageKey, range) {
+      if (readFault === 'call') throw new Error('storage unavailable');
       const entry = store.get(storageKey);
       if (!entry) return null;
+      if (readFault === 'body') {
+        return {
+          size: entry.bytes.byteLength,
+          body: new ReadableStream<Uint8Array>({
+            pull: (controller) =>
+              controller.error(new Error('storage unavailable')),
+          }),
+        };
+      }
       return {
         size: entry.bytes.byteLength,
         body: range
           ? entry.bytes.subarray(range.start, range.end + 1)
           : entry.bytes,
       };
+    },
+    async objectVersion(storageKey) {
+      if (storageDown) throw new Error('storage unavailable');
+      const entry = store.get(storageKey);
+      return entry
+        ? {
+            size: entry.bytes.byteLength,
+            etag: createHash('md5').update(entry.bytes).digest('hex'),
+          }
+        : null;
     },
     async put(storageKey, body, opts) {
       // The direct-upload journal is written as plain bytes (Node api mode).
@@ -673,7 +698,7 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
     expect(new Uint8Array(await served.arrayBuffer())).toEqual(PNG_BYTES);
   });
 
-  it('holds a file staged through the direct-upload flow when its whole-file checksum was verified, and refuses one without a checksum', async () => {
+  it('holds a file staged through the direct-upload flow with a verified checksum, and one without a checksum only with a matching object', async () => {
     // Node api mode: the assembled digest is verified natively and stored.
     const create = await app.request(`${API_ORIGIN}/v2/media/uploads`, {
       method: 'POST',
@@ -745,8 +770,8 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
     ).toBe(1);
     expect((await fileRow(directFile.id))?.isActive).toBe(false);
 
-    // A file with no stored checksum (a direct upload completed on Workers)
-    // cannot be held: commit re-verifies held bytes against that checksum.
+    // A file with no stored checksum is usable only when its stored object is
+    // there to bind (see the workerd test); this row has no object.
     const uncheckedId = randomUUID();
     const uncheckedKey = `communities/${ids.ownCommunity}/media/${uncheckedId}`;
     const now = new Date('2026-06-15T12:00:00.000Z');
@@ -762,19 +787,166 @@ describe('POST /v2/imports/preview with media staged ahead of the request (#282)
       byteSize: PNG_BYTES.byteLength,
       checksum: null,
       communityId: ids.ownCommunity,
+      // The caller's own upload, so only the object check can refuse it.
+      uploadedBy: (
+        await db
+          .select({ id: tables.users.id })
+          .from(tables.users)
+          .where(eq(tables.users.email, 'staged-editor@example.test'))
+      )[0]!.id,
       isActive: true,
       createdAt: now,
       updatedAt: now,
     });
-    const before = await snapshotState();
-    const unchecked = await postPreview(app, {
-      cookie: cookies.editor,
-      csvText: `name,photo\nUnchecked Place,${uncheckedId}\n`,
-      fields: { kind: 'places', ...declared([uncheckedId]) },
+    const previewUnchecked = () =>
+      postPreview(app, {
+        cookie: cookies.editor,
+        csvText: `name,photo\nUnchecked Place,${uncheckedId}\n`,
+        fields: { kind: 'places', ...declared([uncheckedId]) },
+      });
+    const expectRefused = async () => {
+      const before = await snapshotState();
+      const refused = await previewUnchecked();
+      expect(refused.status).toBe(404);
+      expect(await refused.json()).toEqual(NOT_FOUND);
+      expect(await snapshotState()).toEqual(before);
+    };
+    // No stored object, then one of the wrong size.
+    await expectRefused();
+    memStore.set(uncheckedKey, {
+      bytes: PNG_BYTES.subarray(1),
+      uploaded: APP_NOW,
     });
-    expect(unchecked.status).toBe(404);
-    expect(await unchecked.json()).toEqual(NOT_FOUND);
-    expect(await snapshotState()).toEqual(before);
+    await expectRefused();
+    memStore.set(uncheckedKey, { bytes: PNG_BYTES, uploaded: APP_NOW });
+    expect((await previewUnchecked()).status).toBe(201);
+  });
+
+  it('binds an upload without a checksum to its object and checks it again at commit', async () => {
+    const previewUnchecksummed = async (name: string) => {
+      const id = await stageMedia(cookies.editor, `${name}.png`);
+      await db
+        .update(tables.files)
+        .set({ checksum: null })
+        .where(eq(tables.files.id, id));
+      const res = await postPreview(app, {
+        cookie: cookies.editor,
+        csvText: `name,photo\n${name},${id}\n`,
+        fields: { kind: 'places', ...declared([id]) },
+      });
+      expect(res.status).toBe(201);
+      const manifest = ImportManifestDetailResponseSchema.parse(
+        await res.json()
+      ).data;
+      const key = (await fileRow(id))!.storageKey!;
+      return { id, key, manifestId: manifest.id };
+    };
+
+    const replaced = await previewUnchecksummed('node-replaced');
+    const changed = Uint8Array.from(PNG_BYTES);
+    changed[changed.length - 1] = changed[changed.length - 1]! ^ 0xff;
+    memStore.set(replaced.key, { bytes: changed, uploaded: APP_NOW });
+    expect(
+      (await commitManifest(cookies.editor, replaced.manifestId)).status
+    ).toBe(409);
+
+    const removed = await previewUnchecksummed('node-removed');
+    memStore.delete(removed.key);
+    expect(
+      (await commitManifest(cookies.editor, removed.manifestId)).status
+    ).toBe(409);
+
+    const kept = await previewUnchecksummed('node-kept');
+    // The bindings carry storage keys and ETags: no response shows them.
+    for (const path of ['', `/${kept.manifestId}`]) {
+      const read = await app.request(`${API_ORIGIN}/v2/imports${path}`, {
+        headers: { cookie: cookies.editor },
+      });
+      expect(read.status).toBe(200);
+      const text = await read.text();
+      expect(text).not.toContain('mediaObjectBindings');
+      expect(text).not.toContain(kept.key);
+    }
+    expect((await commitManifest(cookies.editor, kept.manifestId)).status).toBe(
+      200
+    );
+    expect((await fileRow(kept.id))?.isActive).toBe(true);
+  });
+
+  it('answers a retryable 503 and keeps everything when storage fails', async () => {
+    const id = await stageMedia(cookies.editor, 'storage-down.png');
+    await db
+      .update(tables.files)
+      .set({ checksum: null })
+      .where(eq(tables.files.id, id));
+    const preview = () =>
+      postPreview(app, {
+        cookie: cookies.editor,
+        csvText: `name,photo\nStorage Down,${id}\n`,
+        fields: { kind: 'places', ...declared([id]) },
+      });
+    const expectUnavailable = async (res: Response) => {
+      expect(res.status).toBe(503);
+      expect(res.headers.get('retry-after')).toBe('5');
+      expect(await res.json()).toMatchObject({
+        code: 'import_storage_unavailable',
+      });
+    };
+    try {
+      const before = await snapshotState();
+      storageDown = true;
+      await expectUnavailable(await preview());
+      expect(await snapshotState()).toEqual(before);
+
+      storageDown = false;
+      const res = await preview();
+      expect(res.status).toBe(201);
+      const manifestId = ImportManifestDetailResponseSchema.parse(
+        await res.json()
+      ).data.id;
+      const held = await snapshotState();
+      storageDown = true;
+      await expectUnavailable(await commitManifest(cookies.editor, manifestId));
+      expect(await snapshotState()).toEqual(held);
+
+      storageDown = false;
+      expect((await commitManifest(cookies.editor, manifestId)).status).toBe(
+        200
+      );
+    } finally {
+      storageDown = false;
+    }
+  });
+
+  it('keeps a checksummed file through a read error and drops it when the object is gone', async () => {
+    const id = await stageMedia(cookies.editor, 'read-fault.png');
+    const res = await postPreview(app, {
+      cookie: cookies.editor,
+      csvText: `name,photo\nRead Fault,${id}\n`,
+      fields: { kind: 'places', ...declared([id]) },
+    });
+    expect(res.status).toBe(201);
+    const manifestId = ImportManifestDetailResponseSchema.parse(
+      await res.json()
+    ).data.id;
+    const held = await snapshotState();
+    try {
+      for (const fault of ['call', 'body'] as const) {
+        readFault = fault;
+        const failed = await commitManifest(cookies.editor, manifestId);
+        expect(failed.status).toBe(503);
+        expect(await failed.json()).toMatchObject({
+          code: 'import_storage_unavailable',
+        });
+        expect(await snapshotState()).toEqual(held);
+      }
+    } finally {
+      readFault = null;
+    }
+
+    memStore.delete((await fileRow(id))!.storageKey!);
+    expect((await commitManifest(cookies.editor, manifestId)).status).toBe(409);
+    expect(await fileRow(id)).toBeUndefined();
   });
 
   it('lets an admin hold another editor’s staging upload', async () => {
@@ -3029,6 +3201,11 @@ describe('POST /v2/imports/preview staged media on workerd D1/R2 (#282)', () => 
       {
         ENVIRONMENT: 'test',
         AUTH_SERVER_SECRET: randomBytes(24).toString('hex'),
+        // Direct uploads need R2 S3 credentials: per-run random, never literals.
+        R2_ACCOUNT_ID: randomBytes(8).toString('hex'),
+        R2_ACCESS_KEY_ID: randomBytes(10).toString('hex'),
+        R2_SECRET_ACCESS_KEY: randomBytes(20).toString('hex'),
+        R2_BUCKET_NAME: 'media-test',
       }
     );
     try {
@@ -3230,6 +3407,82 @@ describe('POST /v2/imports/preview staged media on workerd D1/R2 (#282)', () => 
       expect(served.status).toBe(200);
       expect(new Uint8Array(await served.arrayBuffer())).toEqual(PNG_BYTES);
       expect(await keys('communities/1/media/')).toEqual([mediaKey]);
+
+      // 5. A direct upload completed on Workers: R2 multipart object, no
+      // checksum. The preview binds it by key, size and ETag. The presigned
+      // S3 host is unreachable here, so the binding plays R2's part endpoint.
+      const json = (path: string, body: unknown) =>
+        post(
+          path,
+          { 'content-type': 'application/json' },
+          new TextEncoder().encode(JSON.stringify(body))
+        );
+      const previewDirect = async (name: string) => {
+        const create = await json('/v2/media/uploads', {
+          filename: `${name}.png`,
+          contentType: 'image/png',
+          size: PNG_BYTES.byteLength,
+          sha256: sha256Hex(PNG_BYTES),
+          partSha256: [sha256Hex(PNG_BYTES)],
+        });
+        expect(create.status).toBe(201);
+        const session = DirectUploadSessionResponseSchema.parse(
+          await create.json()
+        ).data;
+        const url = new URL(session.parts[0]!.url);
+        const key = decodeURIComponent(
+          url.pathname.slice('/media-test/'.length)
+        );
+        const part = await bucket
+          .resumeMultipartUpload(key, url.searchParams.get('uploadId')!)
+          .uploadPart(1, PNG_BYTES);
+        const done = await json(`/v2/media/uploads/${session.id}/complete`, {
+          parts: [{ partNumber: 1, etag: part.etag }],
+        });
+        expect(done.status).toBe(201);
+        const uploaded = MediaUploadResponseSchema.parse(
+          await done.json()
+        ).data;
+        expect(uploaded.checksum).toBeNull();
+        const directForm = buildPreviewForm({
+          csvText: `name,photo\n${name},${uploaded.id}\n`,
+          fields: { kind: 'places', ...declared([uploaded.id]) },
+        });
+        const res = await post(
+          '/v2/imports/preview',
+          { 'content-type': directForm.contentTypeHeader },
+          directForm.bytes
+        );
+        expect(res.status).toBe(201);
+        const manifest = ImportManifestDetailResponseSchema.parse(
+          await res.json()
+        ).data;
+        return { id: uploaded.id, key, manifestId: manifest.id };
+      };
+      // One import commit per day on this profile: age out the one above.
+      await d1
+        .prepare(
+          'UPDATE import_manifests SET committed_at = 0 WHERE committed_at IS NOT NULL'
+        )
+        .run();
+
+      const replaced = await previewDirect('replaced');
+      const overwrite = await bucket.createMultipartUpload(replaced.key);
+      await overwrite.complete([await overwrite.uploadPart(1, tampered)]);
+      expect(
+        (await post(`/v2/imports/${replaced.manifestId}/commit`, {})).status
+      ).toBe(409);
+
+      const kept = await previewDirect('kept');
+      expect(
+        (await post(`/v2/imports/${kept.manifestId}/commit`, {})).status
+      ).toBe(200);
+      expect(
+        await d1
+          .prepare('SELECT is_active, checksum FROM files WHERE id = ?')
+          .bind(kept.id)
+          .first()
+      ).toEqual({ is_active: 1, checksum: null });
     } finally {
       await mf.dispose();
     }

@@ -17,7 +17,8 @@ Usage:
     --output <new-output-directory> \
     [--community <id|slug> ...] \
     [--include-system-users] \
-    [--allow-manual]
+    [--allow-manual] \
+    [--require-media-conversion]
 
 Verifies the Stage-1 bundle (archive, row digests, blob checksums) and fails
 closed, then writes to a new owner-only directory (never overwritten):
@@ -35,9 +36,14 @@ Options:
                           other rows get disposition not_selected.
   --include-system-users  Also import null-community super_admin users.
   --allow-manual          Exclude MANUAL items and list them instead of failing.
+  --require-media-conversion
+                          Fail if an SVG or MPEG attachment cannot be converted
+                          (default: keep it archive-only and report it).
 
 Media: blobs become files + attachments (one file per destination community);
-orphan/derived payloads are archived. Load the result with migrate:rails:load.
+SVG is converted to PNG and MPEG video to WebM (needs ffmpeg and ffprobe with
+libvpx-vp9 and libopus), with the original archived; orphan/derived payloads
+are archived. Load the result with migrate:rails:load.
 `;
 }
 
@@ -46,6 +52,7 @@ export function parseArgs(argv: string[]): ParsedTransformArgs {
   let outputDir: string | undefined;
   let includeSystemUsers = false;
   let allowManual = false;
+  let requireMediaConversion = false;
   const communities: string[] = [];
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -57,6 +64,10 @@ export function parseArgs(argv: string[]): ParsedTransformArgs {
     }
     if (argument === '--allow-manual') {
       allowManual = true;
+      continue;
+    }
+    if (argument === '--require-media-conversion') {
+      requireMediaConversion = true;
       continue;
     }
     const value = argv[index + 1];
@@ -87,6 +98,7 @@ export function parseArgs(argv: string[]): ParsedTransformArgs {
     outputDir,
     includeSystemUsers,
     allowManual,
+    requireMediaConversion,
     ...(communities.length > 0 ? { communities } : {}),
   };
 }

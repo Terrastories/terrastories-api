@@ -35,6 +35,14 @@ import {
   ARGON2ID_PARAMS,
 } from '../../src/shared/auth-policy.js';
 import { makeDerivedKey, makeVerifierSalt } from '../hono/auth-test-utils.js';
+import { generateMpeg, SMALL_SVG } from './media-fixtures.js';
+import {
+  d1Target,
+  ORIGIN,
+  postgresTarget,
+  sqliteTarget,
+  type Target,
+} from './serving-targets.js';
 import {
   fixtureDir,
   loadFixtureSql,
@@ -74,8 +82,33 @@ const EXTRA_BLOBS = [
     id: 123,
     key: 'extrasvgblob',
     name: 'speaker-vector.svg',
-    body: '<svg>vector photo</svg>',
+    // hostile: conversion is refused, so it stays archived
+    body: '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
     type: 'image/svg+xml',
+  },
+  // Converted: an SVG and (generated in beforeAll) an MPEG video, plus a
+  // video/mpeg payload that no converter can read.
+  {
+    id: 126,
+    key: 'extrasvgconv',
+    name: 'river-map.svg',
+    body: SMALL_SVG,
+    type: 'image/svg+xml',
+    metadata: '{"identified":true,"width":20,"height":10,"analyzed":true}',
+  },
+  {
+    id: 127,
+    key: 'extrampegvid',
+    name: 'interview.mpg',
+    body: '',
+    type: 'video/mpeg',
+  },
+  {
+    id: 128,
+    key: 'extrampegbad',
+    name: 'broken.mpg',
+    body: 'not an mpeg stream',
+    type: 'video/mpeg',
   },
   // One blob shared by two communities, with non-JSON metadata and a
   // sub-millisecond creation time: archived once per source blob.
@@ -102,6 +135,8 @@ interface Run {
 }
 
 describeWithPostgres('Rails -> V2 media stage (S3)', () => {
+  // No ffmpeg skip: where this suite runs, the MPEG conversion must be proven.
+  let mpeg: Buffer;
   let workDir: string;
   let bundleDir: string;
   let full: Run;
@@ -129,8 +164,11 @@ describeWithPostgres('Rails -> V2 media stage (S3)', () => {
     bundleDir = join(workDir, 'bundle');
     const blobRoot = join(workDir, 'blob-root');
     await cp(join(fixtureDir, 'blobs'), blobRoot, { recursive: true });
+    mpeg = generateMpeg();
+    const bodyOf = (blob: (typeof EXTRA_BLOBS)[number]): Buffer =>
+      blob.key === 'extrampegvid' ? mpeg : Buffer.from(blob.body);
     for (const blob of EXTRA_BLOBS) {
-      await writeFile(join(blobRoot, blob.key), blob.body);
+      await writeFile(join(blobRoot, blob.key), bodyOf(blob));
     }
     await withIsolatedRailsDatabase(sourceUrl!, async (dbUrl, pool) => {
       await loadFixtureSql(pool, '2024');
@@ -143,13 +181,16 @@ describeWithPostgres('Rails -> V2 media stage (S3)', () => {
             blob.name,
             'type' in blob ? blob.type : 'image/png',
             'metadata' in blob ? blob.metadata : '{"identified":true}',
-            Buffer.byteLength(blob.body),
-            md5b64(blob.body),
+            bodyOf(blob).length,
+            md5b64(bodyOf(blob)),
             'createdAt' in blob ? blob.createdAt : '2020-11-01 00:00:00',
             'local',
           ]
         );
       }
+      await pool.query(
+        "INSERT INTO media(id, story_id, created_at, updated_at) VALUES (80, 30, '2020-07-01 00:00:00', '2024-07-01 00:00:00'), (81, 30, '2020-07-02 00:00:00', '2024-07-02 00:00:00'), (82, 30, '2020-07-03 00:00:00', '2024-07-03 00:00:00')"
+      );
       await pool.query(
         "INSERT INTO media(id, story_id, created_at, updated_at) VALUES (69, 30, '2020-05-31 00:00:00', '2024-05-31 00:00:00'), (74, 30, '2020-06-05 00:00:00', '2024-06-05 00:00:00')"
       );
@@ -165,7 +206,12 @@ describeWithPostgres('Rails -> V2 media stage (S3)', () => {
           "(143, 'photo', 'Speaker', 41, 123, '2020-11-02 00:00:00')," +
           "(144, 'photo', 'Speaker', 42, 124, '2020-11-02 00:00:00')," +
           "(145, 'sponsor_logos', 'Community', 10, 125, '2020-11-02 00:00:00.654321')," +
-          "(146, 'sponsor_logos', 'Community', 11, 125, '2020-11-02 00:00:00')"
+          "(146, 'sponsor_logos', 'Community', 11, 125, '2020-11-02 00:00:00')," +
+          "(147, 'media', 'Media', 80, 126, '2020-11-02 00:00:00')," +
+          "(148, 'media', 'Media', 81, 127, '2020-11-02 00:00:00')," +
+          // a video is never a photo: not converted for this role
+          "(149, 'photo', 'Speaker', 41, 127, '2020-11-02 00:00:00')," +
+          "(150, 'media', 'Media', 82, 128, '2020-11-02 00:00:00')"
       );
       await captureRailsToBundle({
         sourceUrl: dbUrl,
@@ -174,7 +220,7 @@ describeWithPostgres('Rails -> V2 media stage (S3)', () => {
       });
     });
     full = await transform({ allowManual: true, includeSystemUsers: true });
-  }, 120_000);
+  }, 240_000);
 
   afterAll(() => undefined);
 
@@ -257,7 +303,7 @@ describeWithPostgres('Rails -> V2 media stage (S3)', () => {
       .filter((w) => w.code === 'media_type_not_supported_runtime')
       .map((w) => w.id)
       .sort();
-    expect(flagged).toEqual(['143', '144']);
+    expect(flagged).toEqual(['143', '144', '149', '150']);
     // counted per content type in the manifest summary
     expect(
       full.manifest.fieldEvents[
@@ -370,6 +416,8 @@ describeWithPostgres('Rails -> V2 media stage (S3)', () => {
     expect(story).toEqual([
       { id: 140, ordinal: 0 },
       { id: 101, ordinal: 1 },
+      { id: 147, ordinal: 2 },
+      { id: 148, ordinal: 3 },
     ]);
   });
 
@@ -491,8 +539,12 @@ describeWithPostgres('Rails -> V2 media stage (S3)', () => {
     expect(keys.sort()).toEqual(
       [
         'extraaudiopic',
+        'extrampegbad',
+        // untouched originals of the converted files
+        'extrampegvid',
         'extranoattach',
         'extrasvgblob',
+        'extrasvgconv',
         'orphanblob01',
         'previewimg01',
         'variantblob1',
@@ -557,13 +609,17 @@ describeWithPostgres('Rails -> V2 media stage (S3)', () => {
     for (const entry of ledger) {
       if (entry.disposition === 'canonical') {
         expect(entry.destinations.length).toBeGreaterThan(0);
-        expect(entry.archiveObject).toBeUndefined();
+        expect(entry.archiveObject !== undefined).toBe(
+          entry.conversion !== undefined
+        );
         for (const dest of entry.destinations) {
           const row = db
             .prepare('SELECT checksum, size FROM files WHERE id = ?')
             .get(dest.fileId) as { checksum: string; size: number };
-          expect(row.checksum).toBe(entry.sha256);
-          expect(String(row.size)).toBe(entry.byteSize);
+          expect(row.checksum).toBe(entry.conversion?.sha256 ?? entry.sha256);
+          expect(String(row.size)).toBe(
+            entry.conversion?.byteSize ?? entry.byteSize
+          );
         }
       } else {
         expect(entry.destinations).toEqual([]);
@@ -595,6 +651,187 @@ describeWithPostgres('Rails -> V2 media stage (S3)', () => {
       includeSystemUsers: true,
     });
     expect(JSON.stringify(again.manifest)).toBe(JSON.stringify(full.manifest));
+  });
+
+  describe('legacy type conversion', () => {
+    const converted = (run: Run) =>
+      run.manifest.media.blobs.filter((b) => b.conversion);
+
+    it('imports the converted copy in place and archives the untouched original', async () => {
+      expect(converted(full).map((b) => b.blobId)).toEqual(['126', '127']);
+      const originals: Record<string, Buffer> = {
+        '126': Buffer.from(SMALL_SVG),
+        '127': mpeg,
+      };
+      const expected = {
+        '126': ['image/svg+xml', 'image/png', 'sharp', 'river-map.png', 147],
+        '127': ['video/mpeg', 'video/webm', 'ffmpeg', 'interview.webm', 148],
+      } as const;
+      for (const entry of converted(full)) {
+        const [from, to, tool, name, attachmentId] =
+          expected[entry.blobId as keyof typeof expected];
+        expect(entry.disposition).toBe('canonical');
+        expect(entry.sha256).toBe(sha256(originals[entry.blobId]!));
+        expect(entry.conversion).toMatchObject({
+          sourceMimeType: from,
+          mimeType: to,
+          tool,
+          toolVersion: expect.stringMatching(/\d/),
+        });
+        const original = await readFile(join(full.dir, entry.archiveObject!));
+        expect(original.equals(originals[entry.blobId]!)).toBe(true);
+        const [file] = rows(
+          full,
+          'SELECT f.* FROM files f JOIN attachments a ON a.file_id = f.id WHERE a.id = ' +
+            attachmentId
+        );
+        const bytes = await readFile(
+          join(full.dir, 'v2-media', file!.storage_key as string)
+        );
+        expect(file).toMatchObject({
+          mime_type: to,
+          original_name: name,
+          checksum: sha256(bytes),
+          size: bytes.length,
+          byte_size: bytes.length,
+        });
+        expect(entry.conversion!.sha256).toBe(file!.checksum);
+      }
+      const metadata = (id: number): unknown =>
+        JSON.parse(
+          rows(
+            full,
+            'SELECT f.metadata FROM files f JOIN attachments a ON a.file_id = f.id WHERE a.id = ' +
+              id
+          )[0]!.metadata as string
+        );
+      expect(metadata(147)).toEqual({
+        identified: true,
+        analyzed: true,
+        width: 1024,
+        height: 512,
+      });
+      expect(metadata(148)).toMatchObject({
+        width: 64,
+        height: 48,
+        duration: expect.any(Number),
+      });
+      const archive = new Database(join(full.dir, 'legacy-archive.sqlite'), {
+        readonly: true,
+      });
+      try {
+        expect(
+          archive
+            .prepare(
+              "SELECT source_id FROM archived_rows WHERE reason = 'converted_source' ORDER BY source_id"
+            )
+            .all()
+        ).toEqual([{ source_id: '126' }, { source_id: '127' }]);
+      } finally {
+        archive.close();
+      }
+    });
+
+    it('counts conversions and each failure reason in the summary', async () => {
+      const summary = await readFile(
+        join(full.dir, 'validation-summary.txt'),
+        'utf8'
+      );
+      expect(summary).toContain(
+        'Attachments converted, by source type:\n  - image/svg+xml: 1\n  - video/mpeg: 1'
+      );
+      expect(summary).toContain(
+        'by reason:\n  - source_container_unsupported: 1\n  - svg_script: 1'
+      );
+    });
+
+    it('keeps today behaviour with a reason when ffmpeg is missing', async () => {
+      const run = await transform({
+        allowManual: true,
+        conversion: { ffmpegPath: join(workDir, 'no-ffmpeg') },
+      });
+      expect(converted(run).map((b) => b.blobId)).toEqual(['126']);
+      expect(
+        run.manifest.fieldEvents['media_conversion_failed:ffmpeg_unavailable']
+      ).toBe(2);
+      expect(
+        rows(run, 'SELECT id FROM attachments WHERE id IN (148, 150)')
+      ).toEqual([]);
+      expect(
+        (await readFile(join(run.dir, 'archive-media', 'extrampegvid'))).equals(
+          mpeg
+        )
+      ).toBe(true);
+    });
+
+    it('fails before writing anything with requireMediaConversion', async () => {
+      const out = nextOutput();
+      await expect(
+        transformRailsBundle({
+          bundleDir,
+          outputDir: out,
+          allowManual: true,
+          requireMediaConversion: true,
+        })
+      ).rejects.toThrow(
+        /active_storage_blobs#128 source_container_unsupported/
+      );
+      const leftovers = (await readdir(workDir)).filter((name) =>
+        name.startsWith(out.split('/').pop()!)
+      );
+      expect(leftovers).toEqual([]);
+    });
+
+    describe.each([
+      ['SQLite', sqliteTarget],
+      ['PostgreSQL', postgresTarget],
+      ['Workers/D1', d1Target],
+    ] as const)('served after the load on %s', (_name, open) => {
+      let target: Target;
+
+      beforeAll(async () => {
+        target = await open(full.dir, await mkdtemp(join(workDir, 'serve-')));
+      }, 300_000);
+
+      afterAll(async () => {
+        await target?.close();
+      });
+
+      it('serves PNG and WebM through Explore and /v2/public', async () => {
+        const response = await target.request(
+          '/explore/communities/rio_verde/stories/30'
+        );
+        expect(response.status).toBe(200);
+        const { data } = (await response.json()) as {
+          data: {
+            media: Array<{ blob: string; contentType: string; url: string }>;
+          };
+        };
+        for (const [attachmentId, type] of [
+          [147, 'image/png'],
+          [148, 'video/webm'],
+        ] as const) {
+          const [file] = rows(
+            full,
+            'SELECT f.id, f.checksum FROM files f JOIN attachments a ON a.file_id = f.id WHERE a.id = ' +
+              attachmentId
+          );
+          const item = data.media.find((m) => m.blob === file!.id)!;
+          expect(item.contentType).toBe(type);
+          for (const path of [
+            item.url.slice(ORIGIN.length),
+            '/v2/public/communities/rio_verde/media/' + String(file!.id),
+          ]) {
+            const served = await target.request(path);
+            expect(served.status, path).toBe(200);
+            expect(served.headers.get('content-type')).toBe(type);
+            expect(sha256(Buffer.from(await served.arrayBuffer()))).toBe(
+              file!.checksum
+            );
+          }
+        }
+      });
+    });
   });
 
   it('raises the attachments sequence above every source attachment id', () => {

@@ -89,7 +89,7 @@ permissions:
 jobs:
   rails-source-capture:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     strategy:
       fail-fast: false
@@ -127,6 +127,10 @@ jobs:
           cache: 'npm'
 
       - run: npm ci --legacy-peer-deps
+
+      # The legacy MPEG conversion tests fail, never skip, without ffmpeg.
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       # Includes the Stage-3 PostgreSQL load on this PostgreSQL 13 service
       # (tests/migration/load-postgres.integration.test.ts) and the legacy golden

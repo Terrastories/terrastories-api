@@ -28,11 +28,14 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { openVerifiedBundle } from './bundle-reader.js';
+import { convertMedia, type ConversionOptions } from './convert.js';
+import type { ConversionOutcome } from './conversion-policy.js';
 import { fsyncDirectoryTree, fsyncPath } from '../rails/fsync.js';
 import {
   ARCHIVE_MEDIA_DIRECTORY,
   MEDIA_DIRECTORY,
   MEDIA_TABLES,
+  conversionCandidates,
   planMedia,
   writeMediaObjects,
   type BlobLedgerEntry,
@@ -58,6 +61,10 @@ export interface TransformRailsOptions {
   communities?: string[];
   includeSystemUsers?: boolean;
   allowManual?: boolean;
+  /** Fail instead of archiving a convertible attachment that cannot convert. */
+  requireMediaConversion?: boolean;
+  /** Converter executables and limits (defaults: PATH and built-in limits). */
+  conversion?: ConversionOptions;
   /** Test seam: replaces the post-rename parent-directory fsync. */
   syncParentDirectory?: (directory: string) => Promise<void>;
   /** Test seam: runs after each media object is written, before read-back. */
@@ -77,6 +84,7 @@ export interface TransformManifest {
     communities: string[];
     includeSystemUsers: boolean;
     allowManual: boolean;
+    requireMediaConversion: boolean;
   };
   selection: TransformPlan['selection'];
   sourceCounts: Record<string, number>;
@@ -120,6 +128,20 @@ export class ManualReviewRequiredError extends Error {
     );
     this.name = 'ManualReviewRequiredError';
     this.items = items;
+  }
+}
+
+export class MediaConversionError extends Error {
+  constructor(failures: Array<{ blobId: string; reason: string }>) {
+    super(
+      'Media conversion failed for ' +
+        failures.length +
+        ' blob(s) and --require-media-conversion is set:\n' +
+        failures
+          .map((f) => '  active_storage_blobs#' + f.blobId + ' ' + f.reason)
+          .join('\n')
+    );
+    this.name = 'MediaConversionError';
   }
 }
 
@@ -299,6 +321,24 @@ function unsupportedMediaLines(events: Record<string, number>): string[] {
       ];
 }
 
+/** Attachment counts of converted media and of conversions not done, by reason. */
+function conversionLines(events: Record<string, number>): string[] {
+  const section = (prefix: string, title: string): string[] => {
+    const lines = Object.entries(events)
+      .filter(([key]) => key.startsWith(prefix))
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([key, count]) => '  - ' + key.slice(prefix.length) + ': ' + count);
+    return lines.length === 0 ? [] : [title, ...lines];
+  };
+  return [
+    ...section('media_converted:', 'Attachments converted, by source type:'),
+    ...section(
+      'media_conversion_failed:',
+      'Attachments NOT converted, archived only (media_conversion_failed), by reason:'
+    ),
+  ];
+}
+
 export function buildTransformSummary(manifest: TransformManifest): string {
   const lines = [
     'Terrastories Rails Stage-2 Transform Validation Summary',
@@ -314,6 +354,7 @@ export function buildTransformSummary(manifest: TransformManifest): string {
     'MANUAL items: ' + manifest.manual.length,
     'Warnings: ' + manifest.warnings.length,
     ...unsupportedMediaLines(manifest.fieldEvents),
+    ...conversionLines(manifest.fieldEvents),
     '',
     'Canonical row counts:',
     ...Object.entries(manifest.canonicalCounts).map(
@@ -398,6 +439,7 @@ export async function transformRailsBundle(
   const bundle = await openVerifiedBundle(options.bundleDir);
   let temporaryDir: string | null = null;
   let destinationClaimed = false;
+  let stagingDir: string | null = null;
   try {
     const plan = planTransform(bundle, {
       ...(options.communities ? { communities: options.communities } : {}),
@@ -407,7 +449,29 @@ export async function transformRailsBundle(
       throw new ManualReviewRequiredError(plan.manual);
     }
 
-    const media = planMedia(bundle, plan);
+    const candidates = conversionCandidates(bundle, plan);
+    let conversions = new Map<string, ConversionOutcome>();
+    if (candidates.length > 0) {
+      await mkdir(dirname(outputDir), { recursive: true });
+      stagingDir = outputDir + '.convert-' + randomUUID();
+      await mkdir(stagingDir, { mode: 0o700 });
+      conversions = await convertMedia(
+        candidates.map((c) => ({
+          blobId: c.blobId,
+          type: c.type,
+          path: resolve(bundle.dir, 'blobs', c.sourceKey),
+        })),
+        stagingDir,
+        options.conversion
+      );
+    }
+    const failures = [...conversions].flatMap(([blobId, outcome]) =>
+      outcome.ok ? [] : [{ blobId, reason: outcome.reason }]
+    );
+    if (failures.length > 0 && options.requireMediaConversion === true) {
+      throw new MediaConversionError(failures);
+    }
+    const media = planMedia(bundle, plan, conversions);
     for (const row of plan.canonical.community_map_configs) {
       row.static_map_file_id =
         media.staticMaps.get(row.community_id as number) ?? null;
@@ -484,6 +548,7 @@ export async function transformRailsBundle(
         communities: plan.selection.selectors,
         includeSystemUsers: plan.selection.includeSystemUsers,
         allowManual: options.allowManual === true,
+        requireMediaConversion: options.requireMediaConversion === true,
       },
       selection: plan.selection,
       sourceCounts: plan.sourceCounts,
@@ -584,6 +649,9 @@ export async function transformRailsBundle(
     return manifest;
   } finally {
     bundle.close();
+    if (stagingDir !== null) {
+      await rm(stagingDir, { recursive: true, force: true });
+    }
     if (temporaryDir !== null) {
       await rm(temporaryDir, { recursive: true, force: true });
     }

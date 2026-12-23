@@ -492,7 +492,7 @@ Lifecycle:
 
 Covered by `tests/hono/media-adversarial.test.ts` and the `media_editor` persona steps.
 
-- SVG, HTML and JS are rejected with 400 at upload (never stored). Nothing active can be served inline.
+- SVG, HTML and JS are rejected with 400 at upload (never stored). Nothing active can be served inline. Legacy Rails SVG and MPEG attachments reach V2 only as PNG and WebM, converted by the offline migration (`docs/RAILS-MIGRATION.md`, Legacy type conversion).
 - Every download is `Content-Disposition: attachment` with no filename, `nosniff`, `Content-Security-Policy: default-src 'none'; sandbox` and `no-store`. Stored filenames are display metadata only and are never reflected in a header, so CRLF, quote and unicode names cannot inject headers.
 - Filenames are reduced to `[A-Za-z0-9._ -]` (max 180) and the storage key is server generated. A name whose extension is lost by truncation, or that has no extension, is rejected with 400.
 - Polyglots (valid image/PDF header plus an HTML, JS or zip tail) are accepted: only the first 8 KiB is sniffed. Safety rests on the download headers above, not on rejecting them. Out of scope: deep content validation or re-encoding.

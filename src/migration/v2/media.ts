@@ -28,6 +28,13 @@ import {
   MEDIA_MIME_RULES,
   normalizeMediaMimeType,
 } from '../../shared/schemas/media-v2.js';
+import {
+  CONVERSION_TARGETS,
+  isConvertibleType,
+  type ConversionOutcome,
+  type ConvertedMedia,
+  type ConvertibleType,
+} from './conversion-policy.js';
 import { classifyAttachment } from './dispositions.js';
 import {
   parseTimestamp,
@@ -80,6 +87,18 @@ export interface BlobLedgerEntry {
   archiveReason?: ArchiveReason;
   /** Path of the protected archive object relative to the output directory. */
   archiveObject?: string;
+  /**
+   * Set when the destinations hold a converted copy (their checksum is this
+   * one); sha256/byteSize above and archiveObject are the untouched original.
+   */
+  conversion?: {
+    sourceMimeType: string;
+    mimeType: string;
+    sha256: string;
+    byteSize: string;
+    tool: string;
+    toolVersion: string;
+  };
   destinations: LedgerDestination[];
   attachments: LedgerAttachment[];
 }
@@ -91,6 +110,8 @@ export interface MediaCopyJob {
   byteSize: number;
   /** Destination relative to the output directory. */
   path: string;
+  /** Staged converter output to copy instead of the bundle blob. */
+  stagedPath?: string;
 }
 
 export interface MediaPlan {
@@ -171,9 +192,69 @@ function scopeOf(attachment: CanonicalAttachment): string {
     : 'u' + String(attachment.accountUserId);
 }
 
-export function planMedia(
+/** The conversion an attachment qualifies for: unsupported type, allowed role. */
+function conversionFor(
+  contentType: string,
+  role: keyof typeof ATTACHMENT_ROLE_ALLOWED_CATEGORIES
+): ConvertibleType | null {
+  if (!isConvertibleType(contentType)) return null;
+  const target = MEDIA_MIME_RULES[CONVERSION_TARGETS[contentType]]!;
+  return ATTACHMENT_ROLE_ALLOWED_CATEGORIES[role].includes(target.category)
+    ? contentType
+    : null;
+}
+
+/** Selected blobs with at least one attachment that needs a converted copy. */
+export function conversionCandidates(
   bundle: VerifiedBundle,
   plan: TransformPlan
+): Array<{ blobId: string; type: ConvertibleType; sourceKey: string }> {
+  const contentTypes = new Map(
+    bundle
+      .rows('active_storage_blobs')
+      .map((row) => [
+        row.id ?? '',
+        normalizeMediaMimeType(row.content_type ?? ''),
+      ])
+  );
+  const pending = new Set(
+    plan.pendingMedia.attachments
+      .filter((a) => a.status === 'pending_media_slice')
+      .map((a) => a.id)
+  );
+  const keys = new Map(plan.pendingMedia.blobs.map((b) => [b.id, b.key]));
+  const found = new Map<string, ConvertibleType>();
+  for (const row of bundle.rows('active_storage_attachments')) {
+    if (!pending.has(row.id ?? '')) continue;
+    const classification = classifyAttachment(
+      row.record_type ?? '',
+      row.name ?? ''
+    );
+    if (classification === null || classification.kind === 'derived') continue;
+    const blobId = row.blob_id ?? '';
+    const type = conversionFor(
+      contentTypes.get(blobId) ?? '',
+      classification.role
+    );
+    if (type !== null) found.set(blobId, type);
+  }
+  return [...found]
+    .sort(([a], [b]) => compareIds(a, b))
+    .map(([blobId, type]) => ({ blobId, type, sourceKey: keys.get(blobId)! }));
+}
+
+/** The served name must match the served bytes. */
+function convertedName(name: string, mimeType: string): string {
+  const extension = MEDIA_MIME_RULES[mimeType]!.extensions[0]!;
+  return (
+    name.replace(/\.(svg|svgz|mpg|mpeg|mpe|m2p|vob)$/i, '') + '.' + extension
+  );
+}
+
+export function planMedia(
+  bundle: VerifiedBundle,
+  plan: TransformPlan,
+  conversions: ReadonlyMap<string, ConversionOutcome> = new Map()
 ): MediaPlan {
   const archivedRows: ArchivedRow[] = [];
   const archivedFields: ArchivedField[] = [];
@@ -302,7 +383,21 @@ export function planMedia(
         ];
       const allowed: readonly string[] =
         ATTACHMENT_ROLE_ALLOWED_CATEGORIES[classification.role];
-      if (rule === undefined || !allowed.includes(rule.category)) {
+      const convertible = conversionFor(
+        normalizeMediaMimeType(blobRows.get(blobId)?.content_type ?? ''),
+        classification.role
+      );
+      const outcome = convertible ? conversions.get(blobId) : undefined;
+      if (convertible && outcome?.ok) {
+        event('media_converted:' + convertible);
+      } else if (rule === undefined || !allowed.includes(rule.category)) {
+        if (convertible) {
+          warn('media_conversion_failed', 'active_storage_attachments', id);
+          event(
+            'media_conversion_failed:' +
+              (outcome && !outcome.ok ? outcome.reason : 'not_attempted')
+          );
+        }
         finalStatus.active_storage_attachments.set(id, 'archived');
         archivedRows.push({
           table: 'active_storage_attachments',
@@ -384,6 +479,7 @@ export function planMedia(
   const fileIdByDestination = new Map<string, string>();
   const blobFieldsArchived = new Set<string>();
   const destinationsByBlob = new Map<string, LedgerDestination[]>();
+  const convertedBlobs = new Map<string, ConvertedMedia>();
   const blobInfo = new Map(pendingBlobs.map((blob) => [blob.id, blob]));
   const orderedForFiles = [...canonicalAttachments].sort(
     (a, b) =>
@@ -430,6 +526,10 @@ export function planMedia(
         blob.id
       );
     }
+    // Only attachments that needed it got here with a successful conversion.
+    const outcome = conversions.get(attachment.blobId);
+    const converted =
+      outcome?.ok && isConvertibleType(mimeType) ? outcome : null;
     let metadata: string | null = null;
     if (row.metadata !== null && row.metadata !== undefined) {
       try {
@@ -478,6 +578,31 @@ export function planMedia(
       blobFieldsArchived.add(blob.id);
     }
     const createdMs = stamp?.ms ?? 0;
+    if (converted) {
+      if (!convertedBlobs.has(blob.id)) {
+        convertedBlobs.set(blob.id, converted);
+        // Name, type and metadata describe the original: keep the whole row.
+        archivedRows.push({
+          table: 'active_storage_blobs',
+          id: blob.id,
+          reason: 'converted_source',
+          row,
+        });
+      }
+      originalName = convertedName(originalName, converted.mimeType);
+      mimeType = converted.mimeType;
+      metadata = JSON.stringify({
+        ...(metadata === null
+          ? {}
+          : (JSON.parse(metadata) as Record<string, unknown>)),
+        duration: undefined,
+        display_aspect_ratio: undefined,
+        angle: undefined,
+        ...converted.metadata,
+      });
+    }
+    const fileSize = converted ? converted.byteSize : byteSize;
+    const checksum = converted ? converted.sha256 : blob.sha256;
     files.push({
       id: fileId,
       filename: fileId,
@@ -486,9 +611,9 @@ export function planMedia(
       storage_key: storageKey,
       url: '/v2/media/' + fileId,
       mime_type: mimeType,
-      size: byteSize,
-      byte_size: byteSize,
-      checksum: blob.sha256,
+      size: fileSize,
+      byte_size: fileSize,
+      checksum,
       community_id: attachment.communityId,
       uploaded_by: null,
       metadata,
@@ -510,9 +635,10 @@ export function planMedia(
     copies.push({
       blobId: attachment.blobId,
       sourceKey: blob.key,
-      sha256: blob.sha256,
-      byteSize,
+      sha256: checksum,
+      byteSize: fileSize,
       path: destination.path,
+      ...(converted ? { stagedPath: converted.path } : {}),
     });
   }
   files.sort((a, b) => (a.id as string).localeCompare(b.id as string));
@@ -628,6 +754,18 @@ export function planMedia(
     if (destinations.length > 0) {
       blobCounts.canonical += 1;
       finalStatus.active_storage_blobs.set(blob.id, 'imported');
+      const converted = convertedBlobs.get(blob.id);
+      const original = ARCHIVE_MEDIA_DIRECTORY + '/' + blob.key;
+      if (converted) {
+        // The untouched original goes to the protected archive.
+        archiveCopies.push({
+          blobId: blob.id,
+          sourceKey: blob.key,
+          sha256: blob.sha256!,
+          byteSize: Number(blob.byteSize),
+          path: original,
+        });
+      }
       ledger.push({
         blobId: blob.id,
         sourceKey: blob.key,
@@ -636,6 +774,19 @@ export function planMedia(
         disposition: 'canonical',
         destinations,
         attachments: ledgerAttachments(blob.id),
+        ...(converted
+          ? {
+              archiveObject: original,
+              conversion: {
+                sourceMimeType: normalizeMediaMimeType(row?.content_type ?? ''),
+                mimeType: converted.mimeType,
+                sha256: converted.sha256,
+                byteSize: String(converted.byteSize),
+                tool: converted.tool,
+                toolVersion: converted.toolVersion,
+              },
+            }
+          : {}),
       });
       continue;
     }
@@ -869,7 +1020,7 @@ export async function writeMediaObjects(
   });
   for (const job of plan.copies) {
     await copyVerified(
-      join(bundleDir, 'blobs', job.sourceKey),
+      job.stagedPath ?? join(bundleDir, 'blobs', job.sourceKey),
       join(outputRoot, job.path),
       job,
       options

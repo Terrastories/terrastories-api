@@ -864,12 +864,14 @@ export function planTransform(
   const refCheck = (
     map: Map<number, Entity>,
     refText: string | null,
-    community: number
+    community: number,
+    invalidIds?: ReadonlySet<string>
   ): RefKind => {
     if (refText === null) return 'null';
     const id = toId(refText);
     const entity = id === null ? undefined : map.get(id);
-    if (!entity) return 'missing';
+    // A row rejected as `invalid_id` exists in the source but not in the map.
+    if (!entity) return invalidIds?.has(refText) ? 'excluded' : 'missing';
     if (entity.community !== community) return 'cross';
     if (entity.status !== 'imported') return 'excluded';
     return 'ok';
@@ -892,9 +894,11 @@ export function planTransform(
 
   // ---- places ------------------------------------------------------------
   const placeMap = new Map<number, Entity>();
+  const invalidPlaceIds = new Set<string>();
   for (const row of rows('places')) {
     const id = toId(row.id);
     if (id === null) {
+      invalidPlaceIds.add(row.id ?? '');
       reject('places', row, 'manual', 'invalid_id');
       continue;
     }
@@ -955,9 +959,11 @@ export function planTransform(
 
   // ---- speakers ----------------------------------------------------------
   const speakerMap = new Map<number, Entity>();
+  const invalidSpeakerIds = new Set<string>();
   for (const row of rows('speakers')) {
     const id = toId(row.id);
     if (id === null) {
+      invalidSpeakerIds.add(row.id ?? '');
       reject('speakers', row, 'manual', 'invalid_id');
       continue;
     }
@@ -981,7 +987,12 @@ export function planTransform(
     let status: Rejected = 'manual';
     const cleared: string[] = [];
     if (code === null) {
-      const check = refCheck(placeMap, row.birthplace_id, result.id);
+      const check = refCheck(
+        placeMap,
+        row.birthplace_id,
+        result.id,
+        invalidPlaceIds
+      );
       if (check === 'missing') cleared.push('birthplace_id');
       else if (check === 'cross' || check === 'excluded') {
         [status, code] = refOutcome(check);
@@ -1057,11 +1068,11 @@ export function planTransform(
     }
     const cleared: string[] = [];
     if (code === null) {
-      for (const [map, column] of [
-        [placeMap, 'interview_location_id'],
-        [speakerMap, 'interviewer_id'],
+      for (const [map, column, invalidIds] of [
+        [placeMap, 'interview_location_id', invalidPlaceIds],
+        [speakerMap, 'interviewer_id', invalidSpeakerIds],
       ] as const) {
-        const check = refCheck(map, row[column] ?? null, result.id);
+        const check = refCheck(map, row[column] ?? null, result.id, invalidIds);
         if (check === 'missing') cleared.push(column);
         else if (check === 'cross' || check === 'excluded') {
           [status, code] = refOutcome(check);

@@ -795,4 +795,36 @@ describe('optional references to deleted rows', () => {
       expect(columns(plan, 'stories')).toEqual([]);
     }
   );
+
+  it('still rejects a reference to an existing row with an invalid id', () => {
+    const plan = run({
+      places: [place('0', '1')],
+      speakers: [speaker('-1', '1'), speaker('20', '1', '0')],
+      stories: [
+        { ...story('50', '1'), interview_location_id: '0' },
+        { ...story('51', '1'), interviewer_id: '-1' },
+        { ...story('52', '1'), interviewer_id: '-2' },
+      ],
+    });
+    expect(plan.manual).toEqual(
+      expect.arrayContaining([
+        { table: 'places', id: '0', code: 'invalid_id' },
+        { table: 'speakers', id: '-1', code: 'invalid_id' },
+        { table: 'speakers', id: '20', code: 'reference_excluded' },
+        { table: 'stories', id: '50', code: 'reference_excluded' },
+        { table: 'stories', id: '51', code: 'reference_excluded' },
+      ])
+    );
+    // No source row has id -2, so that reference is missing, not rejected.
+    expect(plan.canonical.stories).toMatchObject([
+      { id: 52, interviewer_id: null },
+    ]);
+    expect(cleared(plan)).toEqual([
+      {
+        code: 'optional_reference_missing:interviewer_id',
+        table: 'stories',
+        id: '52',
+      },
+    ]);
+  });
 });

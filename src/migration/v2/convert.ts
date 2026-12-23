@@ -8,9 +8,10 @@
  * with a reason and stays archive-only; it is never dropped.
  */
 import { spawn } from 'node:child_process';
-import { mkdir, open, readFile, stat } from 'node:fs/promises';
+import { mkdir, open, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fileTypeFromBuffer } from 'file-type/core';
 import sharp from 'sharp';
 import {
@@ -19,7 +20,8 @@ import {
   MAX_IMAGE_UPLOAD_BYTES,
   MEDIA_MIME_RULES,
 } from '../../shared/schemas/media-v2.js';
-import { checkSvg, SvgRejected, type SvgRejection } from './svg-policy.js';
+import { isIntactProgramStream } from './mpeg-structure.js';
+import type { SvgRejection } from './svg-policy.js';
 import { sha256OfFile } from './media.js';
 import {
   CONVERSION_TARGETS,
@@ -35,12 +37,17 @@ export type ConversionFailure =
   | 'dimensions_too_large'
   | 'conversion_timeout'
   | 'conversion_failed'
+  | 'source_damaged'
+  | 'source_decode_errors'
+  | 'output_truncated'
   | 'output_too_large'
   | 'output_invalid';
 
 export interface ConversionLimits {
   svgInputBytes: number;
   svgTimeoutMs: number;
+  /** Data-segment limit of the SVG process (prlimit, where present). */
+  svgMemoryBytes: number;
   videoInputBytes: number;
   videoOutputBytes: number;
   videoTimeoutMs: number;
@@ -49,6 +56,7 @@ export interface ConversionLimits {
 const DEFAULT_LIMITS: ConversionLimits = {
   svgInputBytes: MAX_IMAGE_UPLOAD_BYTES,
   svgTimeoutMs: 60_000,
+  svgMemoryBytes: 2 * 1024 * 1024 * 1024,
   videoInputBytes: MAX_DIRECT_VIDEO_UPLOAD_BYTES,
   videoOutputBytes: directUploadMaxBytes(MEDIA_MIME_RULES['video/webm']!),
   videoTimeoutMs: 2 * 60 * 60 * 1000,
@@ -58,7 +66,9 @@ const DEFAULT_LIMITS: ConversionLimits = {
 export const PNG_MIN_SIDE = 1024;
 export const PNG_MAX_SIDE = 4096;
 const SVG_MAX_INTRINSIC_SIDE = 30_000;
-const RASTER_MAX_PIXELS = PNG_MAX_SIDE * PNG_MAX_SIDE;
+/** Frames a decoder may drop at the start of an open-GOP stream. */
+const MAX_MISSING_FRAMES = 3;
+const MAX_MISSING_SECONDS = 0.5;
 const FFMPEG_THREADS = '2';
 
 export interface ConversionOptions {
@@ -89,26 +99,36 @@ function childEnvironment(): Record<string, string> {
   };
 }
 
-/** Run without a shell; SIGKILL at the deadline; stdout only, bounded. */
+interface Finished {
+  code: number | null;
+  stdout: string;
+  /** At most the first 64 KiB. */
+  stderr: string;
+}
+
+/** Run without a shell; SIGKILL at the deadline; output is bounded. */
 function run(
   command: string,
   args: string[],
-  timeoutMs: number,
-  input?: string
-): Promise<string> {
+  timeoutMs: number
+): Promise<Finished> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       env: childEnvironment(),
-      stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'ignore'],
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    let output = '';
+    let stdout = '';
+    let stderr = '';
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
     }, timeoutMs);
-    child.stdout!.on('data', (chunk: Buffer) => {
-      if (output.length < 1024 * 1024) output += chunk.toString('utf8');
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (stdout.length < 1024 * 1024) stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderr.length < 64 * 1024) stderr += chunk.toString('utf8');
     });
     child.on('error', () => {
       clearTimeout(timer);
@@ -117,62 +137,43 @@ function run(
     child.on('close', (code) => {
       clearTimeout(timer);
       if (timedOut) reject(new Failed('conversion_timeout'));
-      else if (code === 3) reject(new Failed('dimensions_too_large'));
-      else if (code !== 0) reject(new Failed('conversion_failed'));
-      else resolve(output);
+      else resolve({ code, stdout, stderr });
     });
-    if (input !== undefined) {
-      child.stdin!.on('error', () => undefined);
-      child.stdin!.end(input);
-    }
   });
 }
 
-// librsvg cannot be interrupted in-process, so it renders in a child that is
-// killed at the deadline. Reading from stdin gives the SVG no base directory.
-const RENDER_SCRIPT = `
-const sharp = require(process.argv[1]);
-const [out, min, max, intrinsic] = process.argv.slice(2);
-const chunks = [];
-process.stdin.on('data', (c) => chunks.push(c));
-process.stdin.on('end', async () => {
-  try {
-    sharp.cache(false);
-    sharp.concurrency(1);
-    const input = Buffer.concat(chunks);
-    const meta = await sharp(input, { limitInputPixels: false }).metadata();
-    const side = Math.max(meta.width, meta.height);
-    if (!(side > 0) || side > Number(intrinsic)) process.exit(3);
-    const scale = Math.min(Math.max(side, Number(min)), Number(max)) / side;
-    const density = Math.min(Math.max(72 * scale, 1), 100000);
-    await sharp(input, { density, limitInputPixels: Number(max) * Number(max) * 2 })
-      .resize({ width: Number(max), height: Number(max), fit: 'inside', withoutEnlargement: true })
-      .ensureAlpha()
-      .png({ compressionLevel: 9 })
-      .toFile(out);
-  } catch (error) {
-    process.exit(/pixel limit/i.test(String(error && error.message)) ? 3 : 1);
-  }
-});
-`;
+async function output(
+  command: string,
+  args: string[],
+  timeoutMs: number
+): Promise<string> {
+  const finished = await run(command, args, timeoutMs);
+  if (finished.code !== 0) throw new Failed('conversion_failed');
+  return finished.stdout;
+}
 
-async function checkRasters(payloads: string[]): Promise<void> {
-  let pixels = 0;
-  for (const payload of payloads) {
-    let info;
-    try {
-      info = await sharp(Buffer.from(payload, 'base64'), {
-        limitInputPixels: RASTER_MAX_PIXELS,
-      }).metadata();
-    } catch {
-      throw new Failed('dimensions_too_large');
-    }
-    if (!['png', 'jpeg', 'gif', 'webp'].includes(info.format ?? '')) {
-      throw new Failed('svg_external_reference');
-    }
-    pixels += (info.width ?? 0) * (info.height ?? 0);
-    if (pixels > RASTER_MAX_PIXELS) throw new Failed('dimensions_too_large');
+/** The child script, and the loader it needs when run from TypeScript. */
+function renderChild(): string[] {
+  const typescript = import.meta.url.endsWith('.ts');
+  const script = fileURLToPath(
+    new URL('./svg-render-child.' + (typescript ? 'ts' : 'js'), import.meta.url)
+  );
+  if (!typescript) return [script];
+  const loader = createRequire(import.meta.url).resolve('tsx');
+  return ['--import', pathToFileURL(loader).href, script];
+}
+
+/** Linux: cap the child's memory, sharp's native allocations included. */
+async function limitMemory(
+  bytes: number,
+  command: string[]
+): Promise<string[]> {
+  try {
+    await output('prlimit', ['--version'], 10_000);
+  } catch {
+    return command;
   }
+  return ['prlimit', '--data=' + bytes, '--', ...command];
 }
 
 interface Produced {
@@ -183,30 +184,27 @@ interface Produced {
 
 async function renderSvg(
   source: string,
-  output: string,
+  target: string,
   limits: ConversionLimits
 ): Promise<Produced> {
   if ((await stat(source)).size > limits.svgInputBytes) {
     throw new Failed('input_too_large');
   }
-  const svg = checkSvg(await readFile(source));
-  await checkRasters(svg.rasters);
-  const require = createRequire(import.meta.url);
-  await run(
+  const [command, ...args] = await limitMemory(limits.svgMemoryBytes, [
     process.execPath,
-    [
-      '-e',
-      RENDER_SCRIPT,
-      require.resolve('sharp'),
-      output,
-      String(PNG_MIN_SIDE),
-      String(PNG_MAX_SIDE),
-      String(SVG_MAX_INTRINSIC_SIDE),
-    ],
-    limits.svgTimeoutMs,
-    svg.text
-  );
-  const info = await sharp(output).metadata();
+    ...renderChild(),
+    source,
+    target,
+    String(PNG_MIN_SIDE),
+    String(PNG_MAX_SIDE),
+    String(SVG_MAX_INTRINSIC_SIDE),
+  ]);
+  const finished = await run(command!, args, limits.svgTimeoutMs);
+  if (finished.code === 3) {
+    throw new Failed(finished.stdout as ConversionFailure);
+  }
+  if (finished.code !== 0) throw new Failed('conversion_failed');
+  const info = await sharp(target).metadata();
   if (info.format !== 'png' || !info.width || !info.height) {
     throw new Failed('output_invalid');
   }
@@ -235,10 +233,14 @@ export async function detectFfmpeg(
   const ffprobe = options.ffprobePath ?? 'ffprobe';
   try {
     const version = /^ffmpeg version (\S+)/.exec(
-      await run(ffmpeg, ['-version'], 10_000)
+      await output(ffmpeg, ['-version'], 10_000)
     )?.[1];
-    const encoders = await run(ffmpeg, ['-hide_banner', '-encoders'], 10_000);
-    await run(ffprobe, ['-version'], 10_000);
+    const encoders = await output(
+      ffmpeg,
+      ['-hide_banner', '-encoders'],
+      10_000
+    );
+    await output(ffprobe, ['-version'], 10_000);
     if (!version || !/\blibvpx-vp9\b/.test(encoders)) return null;
     if (!/\blibopus\b/.test(encoders)) return null;
     return { ffmpeg, ffprobe, version };
@@ -283,6 +285,9 @@ export function ffmpegArguments(
     '-1',
     '-vf',
     'yadif=deint=interlaced',
+    // one output frame per decoded frame, so the two can be counted
+    '-fps_mode',
+    'passthrough',
     '-pix_fmt',
     'yuv420p',
     '-c:v',
@@ -320,25 +325,26 @@ export function ffmpegArguments(
   ];
 }
 
-async function encodeWebm(
-  source: string,
-  output: string,
-  limits: ConversionLimits,
-  tools: FfmpegTools
-): Promise<Produced> {
-  if ((await stat(source)).size > limits.videoInputBytes) {
-    throw new Failed('input_too_large');
-  }
-  await run(
-    tools.ffmpeg,
-    ffmpegArguments(source, output, limits.videoOutputBytes),
-    limits.videoTimeoutMs
-  );
-  if ((await stat(output)).size > limits.videoOutputBytes) {
-    throw new Failed('output_too_large');
-  }
-  const probe = JSON.parse(
-    await run(
+interface Probe {
+  streams?: Array<{
+    codec_type?: string;
+    codec_name?: string;
+    width?: number;
+    height?: number;
+    nb_read_packets?: string;
+  }>;
+  format?: { duration?: string };
+}
+
+/** Demuxes without decoding: packet count per stream and duration. */
+async function probePackets(
+  tools: FfmpegTools,
+  demuxer: 'mpeg' | 'matroska',
+  path: string,
+  timeoutMs: number
+): Promise<Probe> {
+  return JSON.parse(
+    await output(
       tools.ffprobe,
       [
         '-v',
@@ -346,26 +352,48 @@ async function encodeWebm(
         '-protocol_whitelist',
         'file',
         '-f',
-        'matroska',
+        demuxer,
+        '-count_packets',
         '-show_entries',
-        'stream=codec_type,codec_name,width,height:format=duration',
+        'stream=codec_type,codec_name,width,height,nb_read_packets:format=duration',
         '-of',
         'json',
-        'file:' + output,
+        'file:' + path,
       ],
-      60_000
+      timeoutMs
     )
-  ) as {
-    streams?: Array<{
-      codec_type?: string;
-      codec_name?: string;
-      width?: number;
-      height?: number;
-    }>;
-    format?: { duration?: string };
-  };
-  const video = probe.streams?.find((s) => s.codec_type === 'video');
-  const duration = Number(probe.format?.duration);
+  ) as Probe;
+}
+
+async function encodeWebm(
+  source: string,
+  target: string,
+  limits: ConversionLimits,
+  tools: FfmpegTools
+): Promise<Produced> {
+  if ((await stat(source)).size > limits.videoInputBytes) {
+    throw new Failed('input_too_large');
+  }
+  if (!(await isIntactProgramStream(source))) {
+    throw new Failed('source_damaged');
+  }
+  const encoded = await run(
+    tools.ffmpeg,
+    ffmpegArguments(source, target, limits.videoOutputBytes),
+    limits.videoTimeoutMs
+  );
+  // At -loglevel error every line is a decode, demux or encode failure, even
+  // when ffmpeg goes on and exits 0 with part of the video.
+  if (encoded.stderr.trim() !== '') throw new Failed('source_decode_errors');
+  if (encoded.code !== 0) throw new Failed('conversion_failed');
+  if ((await stat(target)).size > limits.videoOutputBytes) {
+    throw new Failed('output_too_large');
+  }
+  const before = await probePackets(tools, 'mpeg', source, 10 * 60_000);
+  const after = await probePackets(tools, 'matroska', target, 10 * 60_000);
+  const sourceVideo = before.streams?.find((s) => s.codec_type === 'video');
+  const video = after.streams?.find((s) => s.codec_type === 'video');
+  const duration = Number(after.format?.duration);
   if (
     video?.codec_name !== 'vp9' ||
     !video.width ||
@@ -373,6 +401,15 @@ async function encodeWebm(
     !(duration > 0)
   ) {
     throw new Failed('output_invalid');
+  }
+  const frames = Number(video.nb_read_packets);
+  const sourceFrames = Number(sourceVideo?.nb_read_packets);
+  const sourceDuration = Number(before.format?.duration);
+  if (
+    !(frames >= sourceFrames - MAX_MISSING_FRAMES) ||
+    duration < sourceDuration - MAX_MISSING_SECONDS
+  ) {
+    throw new Failed('output_truncated');
   }
   return {
     metadata: { width: video.width, height: video.height, duration },
@@ -439,9 +476,7 @@ export async function convertMedia(
       );
     } catch (error) {
       const reason: ConversionFailure =
-        error instanceof Failed || error instanceof SvgRejected
-          ? error.reason
-          : 'conversion_failed';
+        error instanceof Failed ? error.reason : 'conversion_failed';
       outcomes.set(source.blobId, { ok: false, reason });
     }
   }

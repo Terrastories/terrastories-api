@@ -741,7 +741,7 @@ describeWithPostgres('Rails -> V2 media stage (S3)', () => {
         'Attachments converted, by source type:\n  - image/svg+xml: 1\n  - video/mpeg: 1'
       );
       expect(summary).toContain(
-        'by reason:\n  - conversion_failed: 1\n  - svg_script: 1'
+        'by reason:\n  - source_damaged: 1\n  - svg_script: 1'
       );
     });
 
@@ -773,7 +773,7 @@ describeWithPostgres('Rails -> V2 media stage (S3)', () => {
           allowManual: true,
           requireMediaConversion: true,
         })
-      ).rejects.toThrow(/active_storage_blobs#128 conversion_failed/);
+      ).rejects.toThrow(/active_storage_blobs#128 source_damaged/);
       const leftovers = (await readdir(workDir)).filter((name) =>
         name.startsWith(out.split('/').pop()!)
       );

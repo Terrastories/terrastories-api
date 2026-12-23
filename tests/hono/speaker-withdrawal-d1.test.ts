@@ -32,7 +32,6 @@ it('withdraws a speaker and refuses to recreate one on real D1', async () => {
   try {
     const d1 = await mf.getD1Database('DB');
     await applyD1Migrations(d1);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const db = drizzle(d1 as any);
     const tables = tablesFor(db);
     const derivedKey = makeDerivedKey();

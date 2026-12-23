@@ -173,7 +173,7 @@ it('withdraws a speaker and refuses to recreate one on real D1', async () => {
       }))
     );
 
-    const importLateSpeaker = async () => {
+    const importLateSpeaker = async (beforeCommit?: () => Promise<unknown>) => {
       const form = new FormData();
       form.set('kind', 'speakers');
       form.set(
@@ -187,12 +187,13 @@ it('withdraws a speaker and refuses to recreate one on real D1', async () => {
       });
       expect(preview.status).toBe(201);
       const { data } = (await preview.json()) as { data: { id: number } };
+      await beforeCommit?.();
       return app.request(`${ORIGIN}/v2/imports/${data.id}/commit`, {
         method: 'POST',
         headers,
       });
     };
-    beforeGuardedBatch = () =>
+    const withdrawLateSpeaker = () =>
       db.insert(tables.speakers).values({
         name: 'Late Speaker',
         communityId: community!.id,
@@ -200,8 +201,36 @@ it('withdraws a speaker and refuses to recreate one on real D1', async () => {
         createdAt: NOW,
         updatedAt: NOW,
       });
+    const removeLateSpeaker = () =>
+      db
+        .delete(tables.speakers)
+        .where(eq(tables.speakers.name, 'Late Speaker'));
+
+    // Withdrawn before the commit judges the names: no batch is sent.
+    expect((await importLateSpeaker(withdrawLateSpeaker)).status).toBe(409);
+    expect(guardedBatches).toBe(0);
+    expect(await speakers()).toEqual([
+      { name: 'First Speaker', active: false },
+      { name: 'Late Speaker', active: false },
+    ]);
+    await removeLateSpeaker();
+
+    // A judged withdrawn speaker takes the imported name before the batch.
+    const rename = (name: string) =>
+      db
+        .update(tables.speakers)
+        .set({ name })
+        .where(eq(tables.speakers.id, speaker!.id));
+    beforeGuardedBatch = () => rename('Late Speaker');
     expect((await importLateSpeaker()).status).toBe(409);
     expect(guardedBatches).toBe(1);
+    expect(await speakers()).toEqual([{ name: 'Late Speaker', active: false }]);
+    await rename('First Speaker');
+
+    // A speaker is withdrawn between the judgement and the batch.
+    beforeGuardedBatch = withdrawLateSpeaker;
+    expect((await importLateSpeaker()).status).toBe(409);
+    expect(guardedBatches).toBe(2);
     expect(await speakers()).toEqual([
       { name: 'First Speaker', active: false },
       { name: 'Late Speaker', active: false },
@@ -209,11 +238,9 @@ it('withdraws a speaker and refuses to recreate one on real D1', async () => {
 
     // Without the race the same guard passes, although a speaker is withdrawn.
     beforeGuardedBatch = undefined;
-    await db
-      .delete(tables.speakers)
-      .where(eq(tables.speakers.name, 'Late Speaker'));
+    await removeLateSpeaker();
     expect((await importLateSpeaker()).status).toBe(200);
-    expect(guardedBatches).toBe(2);
+    expect(guardedBatches).toBe(3);
     expect(await speakers()).toEqual([
       { name: 'First Speaker', active: false },
       { name: 'late speaker', active: true },

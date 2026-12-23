@@ -118,6 +118,10 @@ const COMMIT_AUDIT_SQL_BYTES = 1_100;
 export const PLACE_INSERT_SQL_BYTES = 1_400;
 export const SPEAKER_INSERT_SQL_BYTES = 2_030;
 const WITHDRAWN_SPEAKER_GUARD_SQL_BYTES = 2_048;
+const WITHDRAWN_SPEAKER_GUARD_BOUND_PARAMS = 10;
+/** A guard statement without its names, as the plan counts it (16 bytes per parameter). */
+export const WITHDRAWN_SPEAKER_GUARD_OVERHEAD_BYTES =
+  WITHDRAWN_SPEAKER_GUARD_SQL_BYTES + WITHDRAWN_SPEAKER_GUARD_BOUND_PARAMS * 16;
 const STORY_INSERT_SQL_BYTES = 1_450;
 const STORY_EXISTING_JOIN_SQL_BYTES = 130;
 const STORY_CREATE_JOIN_SQL_BYTES = 200;
@@ -186,7 +190,8 @@ export interface WithdrawnSpeakerGuardRange {
  * ranges, one guard statement each, that together cover every id and keep each
  * statement within `D1_MAX_STATEMENT_BYTES`. One range holds about 90 KB of
  * names, so a community needs well over a thousand withdrawn speakers for a
- * second statement; the plan, computed without the database, counts one.
+ * second statement. A preview plan counts one; the commit plans again with the
+ * withdrawn speakers it read.
  */
 export function withdrawnSpeakerGuardRanges(
   withdrawn: ReadonlyArray<{ id: number; name: string }>
@@ -196,7 +201,7 @@ export function withdrawnSpeakerGuardRanges(
     Number.MAX_SAFE_INTEGER,
     Number.MAX_SAFE_INTEGER,
     1,
-    WITHDRAWN_SPEAKER_GUARD_SQL_BYTES,
+    WITHDRAWN_SPEAKER_GUARD_OVERHEAD_BYTES,
     ({ id, name }) => utf8ByteLength(JSON.stringify(`${id}:${name}`)) + 1
   );
   if (chunks.length === 0) chunks.push([]);
@@ -408,6 +413,8 @@ export function planImportCommit(input: {
   sourceFileName: string | null;
   manifestPayloadBytes: number;
   sourceFilePayloadBytes: number;
+  /** Known only to a commit: the community's withdrawn speakers, by id. */
+  withdrawnSpeakers?: ReadonlyArray<{ id: number; name: string }>;
 }): ImportCommitPlanResult {
   const previewStatements: PlannedStatementMetric[] = [];
   const commitStatements: PlannedStatementMetric[] = [];
@@ -496,12 +503,17 @@ export function planImportCommit(input: {
 
   if (importedSpeakersToCreate(normalizedData).length > 0) {
     // Writes nothing unless it aborts the batch (SPEC-V2 Appendix A.4).
-    commitStatements.push({
-      label: 'commit.withdrawn_speaker_guard',
-      boundParams: 10,
-      statementBytes: WITHDRAWN_SPEAKER_GUARD_SQL_BYTES,
-      estimatedRowsWritten: 0,
-    });
+    for (const range of withdrawnSpeakerGuardRanges(
+      input.withdrawnSpeakers ?? []
+    )) {
+      commitStatements.push({
+        label: 'commit.withdrawn_speaker_guard',
+        boundParams: WITHDRAWN_SPEAKER_GUARD_BOUND_PARAMS,
+        statementBytes:
+          WITHDRAWN_SPEAKER_GUARD_SQL_BYTES + utf8ByteLength(range.judged) - 2,
+        estimatedRowsWritten: 0,
+      });
+    }
   }
 
   if (normalizedData.relatedPlacesToCreate.length > 0) {

@@ -79,7 +79,9 @@ import {
   estimateRelatedRecordBytes,
   estimateSpeakerRowBytes,
   importedSpeakersToCreate,
+  planImportCommit,
   withdrawnSpeakerGuardRanges,
+  type ImportCommitPlanResult,
 } from '../shared/utils/import-commit-plan.js';
 import { normalizeSearchText } from '../shared/utils/search-normalize.js';
 import {
@@ -349,6 +351,7 @@ export type CommitManifestOutcome =
   | { status: 'forbidden' }
   | { status: 'conflict'; manifest: ImportManifestRowRecord }
   | { status: 'daily_limit' }
+  | { status: 'd1_budget_exceeded'; plan: ImportCommitPlanResult }
   | { status: 'failed_reference' }
   | { status: 'failed_rolled_back' }
   | { status: 'uncertain' };
@@ -2919,6 +2922,19 @@ export class ImportsRepository {
           : [];
       if (recreatesWithdrawnSpeaker(withdrawn)) {
         return { status: 'failed_reference' };
+      }
+      // The caller planned one guard statement for the withdrawn speakers; now
+      // that they are known, count the real ones before sending anything.
+      const plan = planImportCommit({
+        normalizedData,
+        stagedFileIds: manifest.stagedFileIds,
+        sourceFileName: manifest.sourceFileName,
+        manifestPayloadBytes: 0,
+        sourceFilePayloadBytes: 0,
+        withdrawnSpeakers: withdrawn,
+      });
+      if (!plan.summary.withinD1Budget) {
+        return { status: 'd1_budget_exceeded', plan };
       }
 
       const guardSql = input.dailyLimitWindow

@@ -689,4 +689,88 @@ describe('CSV imports and withdrawn speakers', () => {
       ).toBe('committed');
     }
   );
+
+  it('refuses a D1 commit whose guards push the batch over the statement limit', async () => {
+    const f = await setup();
+    const manifest = await preview(f, 'speakers', 'name\nNew Speaker\n');
+    // Two of these names fit one guard statement.
+    const withdraw = (count: number) =>
+      f.db.insert(f.tables.speakers).values(
+        Array.from({ length: count }, (_, index) => ({
+          name: `${index}${'x'.repeat(50_000)}`,
+          communityId: f.ids.own,
+          isActive: false,
+          createdAt: RESILIENCE_NOW,
+          updatedAt: RESILIENCE_NOW,
+        }))
+      );
+    const { db, batches } = d1Over(f, () => undefined);
+    const repository = new ImportsRepository(db as never);
+    const row = (await repository.getManifestById(f.ids.own, manifest.id))!;
+    // 497 speakers with a photo are 994 statements, 996 with the audit entry
+    // and the manifest. The plan also counts the three of a preview, which
+    // leaves room for one guard.
+    const [template] = row.normalizedRows.rows;
+    const oversized = {
+      ...row,
+      normalizedRows: {
+        ...row.normalizedRows,
+        rows: Array.from({ length: 497 }, (_, index) => ({
+          ...template!,
+          name: `New ${index}`,
+          normalizedName: `new ${index}`,
+          attachments: [
+            {
+              fileId: f.photo,
+              role: 'speaker_photo',
+              ordinal: 0,
+              stagedByManifest: false,
+            },
+          ],
+        })),
+      },
+    } as typeof row;
+    const [actor] = await f.db
+      .select()
+      .from(f.tables.users)
+      .where(eq(f.tables.users.id, f.ids.editor));
+    const run = () =>
+      repository.commitManifest({
+        communityId: f.ids.own,
+        actorId: f.ids.editor,
+        actor: actor as never,
+        manifest: oversized,
+        now: RESILIENCE_NOW,
+        dailyLimitWindow: null,
+      });
+
+    await withdraw(3);
+    const before = (await f.db.select().from(f.tables.speakers)).length;
+    const refused = await run();
+    expect(refused).toMatchObject({
+      status: 'd1_budget_exceeded',
+      plan: { summary: { statementCount: 1001, withinD1Budget: false } },
+    });
+    expect(batches).toEqual([]);
+    expect(await f.db.select().from(f.tables.speakers)).toHaveLength(before);
+
+    vi.spyOn(
+      ImportsRepository.prototype,
+      'commitManifest'
+    ).mockResolvedValueOnce(refused);
+    const response = await commit(f, manifest.id);
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ code: 'd1_budget_exceeded' });
+    expect(
+      (await repository.getManifestById(f.ids.own, manifest.id))!.status
+    ).toBe('previewed');
+    vi.restoreAllMocks();
+
+    // One withdrawn speaker fewer needs one guard: exactly the limit.
+    f.sqlite
+      .prepare('DELETE FROM speakers WHERE id = (SELECT MAX(id) FROM speakers)')
+      .run();
+    await run();
+    expect(batches[0]).toHaveLength(997);
+  });
 });

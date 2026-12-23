@@ -946,16 +946,27 @@ describe(
       120000
     );
 
-    it.skipIf(!decision.run)(
-      'makes an import commit wait for a speaker withdrawal in flight and refuses it',
-      async () => {
+    it.skipIf(!decision.run).each([
+      [
+        'a speaker withdrawal',
+        { name: 'Late Speaker', isActive: true },
+        { status: 'inactive' },
+      ],
+      [
+        'the rename of a withdrawn speaker',
+        { name: 'Former Name', isActive: false },
+        { name: 'Late Speaker' },
+      ],
+    ] as const)(
+      'makes an import commit wait for %s in flight and refuses it',
+      async (_label, stored, change) => {
         if (decision.target.status !== 'ready')
           throw new Error(
             `qa:personas:postgres requires a PostgreSQL target: ${decision.target.reason}`
           );
         const scene = await openNamedUploadScene('Speaker consent race');
         const { app, cookie, db, qa, tables } = scene;
-        // The scene's pool has two connections, which the withdrawal and the
+        // The scene's pool has two connections, which the change and the
         // commit need: hold the row and read the locks from outside it.
         const sideClient = createPostgresClient(decision.target.url, {
           max: 2,
@@ -993,13 +1004,12 @@ describe(
           const [speaker] = await db
             .insert(tables.speakers)
             .values({
-              name: 'Late Speaker',
+              ...stored,
               communityId: editor.communityId,
-              isActive: true,
             })
             .returning({ id: tables.speakers.id });
 
-          // Hold the speaker row, so the withdrawal stops after it has taken
+          // Hold the speaker row, so the change stops after it has taken
           // the consent lock and before it changes anything.
           const released = new Promise<void>((resolve) => {
             release = resolve;
@@ -1024,13 +1034,13 @@ describe(
             );
             return rows.length;
           };
-          const withdrawal = new CommunityWritesRepository(db).updateSpeaker(
+          const changing = new CommunityWritesRepository(db).updateSpeaker(
             editor.communityId,
             editor.id,
             speaker.id,
-            { status: 'inactive' }
+            change
           );
-          pending.push(withdrawal);
+          pending.push(changing);
           await vi.waitFor(
             async () => expect(await waiting(false)).toBeGreaterThan(0),
             { timeout: 20_000 }
@@ -1056,7 +1066,7 @@ describe(
           );
 
           release();
-          expect(await withdrawal).toBe(true);
+          expect(await changing).toBe(true);
           expect((await commit).status).toBe(409);
           expect(
             await db
@@ -1070,6 +1080,68 @@ describe(
           release();
           await Promise.allSettled(pending);
           await sideClient.end();
+          await qa.close();
+        }
+      },
+      120000
+    );
+
+    it.skipIf(!decision.run)(
+      'rolls a speaker status change back when its audit entry cannot be written',
+      async () => {
+        const { db, qa, tables } = await openNamedUploadScene('Consent audit');
+        try {
+          const [editor] = await db
+            .select({
+              id: tables.users.id,
+              communityId: tables.users.communityId,
+            })
+            .from(tables.users)
+            .where(eq(tables.users.email, 'pg-named-editor@example.test'));
+          const [speaker] = await db
+            .insert(tables.speakers)
+            .values({
+              name: 'Audited Speaker',
+              communityId: editor.communityId,
+              isActive: true,
+            })
+            .returning({ id: tables.speakers.id });
+          const withdraw = () =>
+            new CommunityWritesRepository(db).updateSpeaker(
+              editor.communityId,
+              editor.id,
+              speaker.id,
+              { status: 'inactive' }
+            );
+          const state = async () => ({
+            speakers: await db
+              .select({ isActive: tables.speakers.isActive })
+              .from(tables.speakers)
+              .where(eq(tables.speakers.id, speaker.id)),
+            audits: await db
+              .select({ action: tables.auditEntries.action })
+              .from(tables.auditEntries)
+              .where(eq(tables.auditEntries.resourceType, 'speaker')),
+          });
+          // The next test resets the schema, so the constraint cannot outlive
+          // a failure here.
+          await db.execute(
+            sql`alter table audit_entries add constraint refuse_withdrawal check (action <> 'speaker.status.inactive')`
+          );
+          await expect(withdraw()).rejects.toThrow();
+          expect(await state()).toEqual({
+            speakers: [{ isActive: true }],
+            audits: [],
+          });
+          await db.execute(
+            sql`alter table audit_entries drop constraint refuse_withdrawal`
+          );
+          expect(await withdraw()).toBe(true);
+          expect(await state()).toEqual({
+            speakers: [{ isActive: false }],
+            audits: [{ action: 'speaker.status.inactive' }],
+          });
+        } finally {
           await qa.close();
         }
       },

@@ -123,6 +123,7 @@ import {
   planImportCommit,
   utcDayWindowMs,
   type D1BudgetViolation,
+  type ImportCommitPlanResult,
 } from '../shared/utils/import-commit-plan.js';
 import type { WorkersPlan } from '../config/v2-runtime.js';
 import {
@@ -2376,20 +2377,25 @@ export class ImportsService {
       };
     }
 
+    const overBudget = (
+      exceeded: ImportCommitPlanResult
+    ): ImportServiceResult<
+      z.infer<typeof ImportManifestDetailResponseSchema>
+    > => ({
+      status: 422,
+      body: {
+        error: exceeded.violations[0]!.message,
+        code: 'd1_budget_exceeded',
+        details: {
+          commitPlan: exceeded.summary,
+          violations: exceeded.violations,
+          alternatives: D1_BUDGET_ALTERNATIVES_MESSAGE,
+        },
+      },
+    });
     const { plan } = computeManifestPlan(manifest, d1Enforced);
     if (d1Enforced && !plan.summary.withinD1Budget) {
-      return {
-        status: 422,
-        body: {
-          error: plan.violations[0]!.message,
-          code: 'd1_budget_exceeded',
-          details: {
-            commitPlan: plan.summary,
-            violations: plan.violations,
-            alternatives: D1_BUDGET_ALTERNATIVES_MESSAGE,
-          },
-        },
-      };
+      return overBudget(plan);
     }
 
     const requestNow = this.now();
@@ -2617,6 +2623,9 @@ export class ImportsService {
         status: 429,
         body: D1_DAILY_IMPORT_LIMIT_BODY,
       };
+    }
+    if (commitOutcome.status === 'd1_budget_exceeded') {
+      return overBudget(commitOutcome.plan);
     }
     if (commitOutcome.status === 'conflict') {
       return {

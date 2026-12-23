@@ -2,7 +2,7 @@
 
 ## Current milestone
 
-**Milestone 1: shadow V1 with the V2 API.** Run V2 beside the live Rails app on copies of its data and compare the answers read-only. V1 stays the only system communities use. This comes before the cutover in Phase 9 and does not replace any gate there. The definition, open work and exit criteria are in the tracking issue [#426](https://github.com/Terrastories/terrastories-api/issues/426). In that issue "V1" means the Rails app, not the Fastify V1 code in this repository.
+**Milestone 1: shadow V1 with the V2 API.** Replay the public requests that the live Rails app receives against V2 and a private Rails instance, both loaded from one copy of its data, and compare the answers. Signed-in reads and writes are compared in a sandbox. V1 stays the only system communities use. This comes before the cutover in Phase 9 and does not replace any gate there. The definition, open work and exit criteria are in the tracking issue [#426](https://github.com/Terrastories/terrastories-api/issues/426). In that issue "V1" means the Rails app, not the Fastify V1 code in this repository.
 
 ## Status
 

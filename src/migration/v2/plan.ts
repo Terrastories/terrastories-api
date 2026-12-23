@@ -268,7 +268,8 @@ function slugBase(name: string): string | null {
     .replace(/^-|-$/g, '');
   if (base === '') return null;
   // Same prefix as the runtime generator for short or reserved names.
-  if (base.length < 3 || base.startsWith('deprovisioned-')) {
+  // The bare word is included because a collision suffix would make it reserved.
+  if (base.length < 3 || /^deprovisioned(-|$)/.test(base)) {
     base = 'community-' + base;
   }
   base = base.slice(0, runtimeSlug.maxLength ?? undefined).replace(/-$/, '');

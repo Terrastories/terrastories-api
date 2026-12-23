@@ -699,6 +699,17 @@ describe('slugless private communities', () => {
     expect(slugs(plan)).toEqual({ '1': 'rio-verde', '2': 'rio-verde-1' });
   });
 
+  it('never generates a reserved slug through a collision suffix', () => {
+    const plan = run([
+      slugless('1', 'Deprovisioned'),
+      slugless('2', 'Deprovisioned'),
+    ]);
+    expect(slugs(plan)).toEqual({
+      '1': 'community-deprovisioned',
+      '2': 'community-deprovisioned-1',
+    });
+  });
+
   it('gives a scoped run the same slug as a full run', () => {
     const communities = [
       slugless('1', 'Rio Verde'),

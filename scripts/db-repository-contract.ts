@@ -567,6 +567,127 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
     );
   }
 
+  // SPEC-V2 A.4: withdrawal through the V2 repositories. Racing withdrawals
+  // record one change, and the withdrawn speaker's photo leaves the public
+  // reads even when the story itself also owns the file.
+  const { CommunityWritesRepository } =
+    await import('../src/repositories/community-writes.repository.js');
+  const { eq: consentEq } = await import('drizzle-orm');
+  const [consentSpeaker] = await (database as any)
+    .insert(orderTables.speakers)
+    .values({
+      name: 'Consent Speaker',
+      communityId: publicOrderCommunity.id,
+      isActive: true,
+    })
+    .returning();
+  const [consentStory] = await (database as any)
+    .insert(orderTables.stories)
+    .values({
+      title: 'Consent Story',
+      slug: 'consent-story',
+      communityId: publicOrderCommunity.id,
+      createdBy: storyAuthor.id,
+      interviewerId: consentSpeaker.id,
+      privacyLevel: 'public',
+      isRestricted: false,
+      language: 'en',
+    })
+    .returning();
+  const consentPhotoId = crypto.randomUUID();
+  await (database as any).insert(orderTables.files).values({
+    id: consentPhotoId,
+    filename: consentPhotoId,
+    originalName: 'consent.png',
+    path: `communities/${publicOrderCommunity.id}/media/${consentPhotoId}`,
+    url: `/v2/media/${consentPhotoId}`,
+    mimeType: 'image/png',
+    size: 3,
+    communityId: publicOrderCommunity.id,
+    uploadedBy: null,
+    isActive: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  for (const [ownerType, ownerId, role] of [
+    ['speaker', consentSpeaker.id, 'speaker_photo'],
+    ['story', consentStory.id, 'story_media'],
+  ] as const) {
+    await (database as any).insert(orderTables.attachments).values({
+      communityId: publicOrderCommunity.id,
+      fileId: consentPhotoId,
+      ownerType,
+      ownerId,
+      role,
+      ordinal: 0,
+      createdAt: new Date(),
+    });
+  }
+  const consentWrites = new CommunityWritesRepository(database as any);
+  const setConsent = (status: 'active' | 'inactive', communityId: number) =>
+    consentWrites.updateSpeaker(
+      communityId,
+      storyAuthor.id,
+      consentSpeaker.id,
+      { status }
+    );
+  const assertConsentReads = async (visible: boolean) => {
+    const story = await publicStories.getStoryById(
+      publicOrderSlug,
+      consentStory.id
+    );
+    assert.ok(story, 'the story stays readable whatever the speaker status');
+    assert.equal(
+      story.interviewer?.id,
+      visible ? consentSpeaker.id : undefined
+    );
+    assert.equal(story.attachments.length, visible ? 1 : 0);
+    const listed = await publicStories.listSpeakers(publicOrderSlug, {
+      limit: 20,
+      offset: 0,
+    });
+    assert.equal(listed?.total, visible ? 1 : 0);
+    const photo = await publicStories.getAuthorizedPublicMediaFile(
+      publicOrderSlug,
+      consentPhotoId
+    );
+    assert.equal(photo?.id, visible ? consentPhotoId : undefined);
+  };
+  await assertConsentReads(true);
+  assert.equal(
+    await setConsent('inactive', publicOrderCommunity.id + 100_000),
+    false,
+    'another community must not withdraw the speaker'
+  );
+  await assertConsentReads(true);
+  assert.deepEqual(
+    await Promise.all(
+      Array.from({ length: 4 }, () =>
+        setConsent('inactive', publicOrderCommunity.id)
+      )
+    ),
+    [true, true, true, true]
+  );
+  await assertConsentReads(false);
+  assert.equal(await setConsent('active', publicOrderCommunity.id), true);
+  await assertConsentReads(true);
+  const consentAudits = await (database as any)
+    .select()
+    .from(orderTables.auditEntries)
+    .where(
+      consentEq(orderTables.auditEntries.communityId, publicOrderCommunity.id)
+    );
+  assert.deepEqual(
+    consentAudits
+      .sort((a: any, b: any) => a.id - b.id)
+      .map((row: any) => [row.action, row.outcome, row.resourceIds]),
+    [
+      ['speaker.status.inactive', 'success', [consentSpeaker.id]],
+      ['speaker.status.active', 'success', [consentSpeaker.id]],
+    ],
+    'racing withdrawals must record exactly one change'
+  );
+
   const readStory = await stories.findByIdWithRelations(riverStory.id);
   if (!readStory) {
     throw new Error(

@@ -651,6 +651,20 @@ export class ImportsRepository {
     };
   }
 
+  /** Names of the community's withdrawn speakers (SPEC-V2 Appendix A.4). */
+  async withdrawnSpeakerNames(communityId: number): Promise<string[]> {
+    const rows: Array<{ name: string }> = await this.db
+      .select({ name: this.tables.speakers.name })
+      .from(this.tables.speakers)
+      .where(
+        and(
+          eq(this.tables.speakers.communityId, communityId),
+          eq(this.tables.speakers.isActive, false)
+        )
+      );
+    return rows.map((row) => row.name);
+  }
+
   /**
    * An active, unrestricted file of the community: what a CSV media cell may
    * name by UUID. `findCommunityFilesByIds` resolves a cell with it, and

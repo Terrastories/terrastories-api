@@ -713,12 +713,14 @@ export class CommunityWritesService {
 
       const updated = await this.repository.updateSpeaker(
         caller.communityId,
+        caller.actorId,
         speakerId,
         {
           name: parsed.data.name,
           birthDate: parsed.data.birthDate,
           birthplaceId: parsed.data.birthplaceId,
           affiliation: parsed.data.affiliation,
+          status: parsed.data.status,
         }
       );
 

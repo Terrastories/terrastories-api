@@ -2463,6 +2463,31 @@ export class ImportsService {
       };
     };
 
+    // A preview matches withdrawn speakers by name, so it never plans a second,
+    // active record for one. A speaker withdrawn (or renamed) after the preview
+    // could still be recreated as active: refuse, a new preview then matches it.
+    const speakersToCreate = [
+      ...manifest.normalizedRows.relatedSpeakersToCreate,
+      ...(manifest.normalizedRows.kind === 'speakers'
+        ? manifest.normalizedRows.rows
+        : []),
+    ];
+    if (speakersToCreate.length > 0) {
+      const withdrawn = new Set(
+        (await this.repository.withdrawnSpeakerNames(caller.communityId)).map(
+          (name) => normalizeSearchText(name)
+        )
+      );
+      if (speakersToCreate.some((sp) => withdrawn.has(sp.normalizedName))) {
+        const latest = await this.repository.getManifestById(
+          caller.communityId,
+          manifestId
+        );
+        if (latest?.status === 'committed') return serializeManifest(latest);
+        return failAndCleanup();
+      }
+    }
+
     // Re-verify existing referenced media files before commit.
     const existingFileIds = Array.from(
       new Set(

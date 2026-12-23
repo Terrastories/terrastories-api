@@ -31,12 +31,14 @@ State what each community is expected to expose with `--mapbox-exposed SLUG` or 
 
 Each difference is `allowed` (a rule in [`scripts/shadow/allowed.ts`](../scripts/shadow/allowed.ts), which also holds the golden test's list), `changed` or `unexplained`. `changed` excuses two things only: a value that differs inside a V1 row whose `updatedAt` is later than the capture, and list rows that only V1 has whose `createdAt` is later. It never excuses a missing or extra field, a type, a media URL, `createdAt`, an id, row order or a row only V2 has. Rails updates a community's `updatedAt` when its stories, places, speakers or theme change, so after any such edit a changed value on the community card is excused, including one the edit did not cause.
 
+Within a community each V1 blob must be exactly one V2 file over the whole run, and a V2 blob id must be the file in its URL. Some faults are reported from the V2 answer alone, even when V1 has the same value: a V1 ActiveStorage URL, and `image/svg+xml` or `video/mpeg` as a content type.
+
 A `leak` is reported from the V2 answer alone, even when V1 serves the same value: a secret `sk.*` token on any community, and any Mapbox token or `mapbox://` style of a community passed as `--mapbox-hidden` (SPEC-V2 6.6). A community not passed as hidden is not checked for public tokens.
 
 The run covers these only in part:
 
 - **Filters:** every filter option is compared in the community answer, but the story list is requested for only two values of each category, one at a time.
-- **Media:** status and content type only, never bytes, for `--media-samples` URLs (default 10) per community and field path, plus every SVG and MPEG file found. Only URL pairs that passed the media rule are sampled. The summary prints sampled and total.
+- **Media:** status and content type for `--media-samples` V1/V2 file pairs (default 10) per community and field path, plus every SVG and MPEG file found. Size and hash are also compared, in memory, for sampled files that V1 serves from a blob URL and that are not converted. Identity is **not proven** for unsampled files, converted files, and files V1 serves only as resized variants; the summary counts them. Only URL pairs that passed the media rule are sampled.
 - **Stories:** V1 lists only stories with a mapped place, and stories are found through the lists. The summary counts, as a coverage gap, the stories that `storiesCount` includes and the list does not; they are not compared and do not fail the run.
 - **Places:** only places that a story or community answer names are requested.
 - **Title order:** rows are compared page by page, so a title sort that moves stories between pages is unexplained.

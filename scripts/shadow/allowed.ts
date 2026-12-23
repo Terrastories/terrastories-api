@@ -145,7 +145,10 @@ const inTextOrder = (v1: Item[], v2: Item[]) => {
   ];
   const theirs = categories(v1);
   const ours = categories(v2);
+  // Each category is one block; a mixed list is not the documented order.
+  const blocks = v2.filter((o, i) => o.category !== v2[i - 1]?.category);
   return (
+    blocks.length === ours.length &&
     same(
       theirs.filter((c) => ours.includes(c)),
       ours.filter((c) => theirs.includes(c))
@@ -264,10 +267,13 @@ export const RULES: readonly Rule[] = [
     paths: mapConfig(['mapboxStyle']),
     when: (v1, v2, context, at) => {
       if (typeof v1 !== 'string' || v2 !== null) return false;
+      if (!v1.startsWith('mapbox://') && !isDefaultStyle(v1, context))
+        return false;
       // The style of a community with a public token follows its exposure.
-      if (isPublicToken(at.siblings.mapboxAccessToken))
-        return exposure(context, at) === false;
-      return v1.startsWith('mapbox://') || isDefaultStyle(v1, context);
+      return (
+        !isPublicToken(at.siblings.mapboxAccessToken) ||
+        exposure(context, at) === false
+      );
     },
   },
   {

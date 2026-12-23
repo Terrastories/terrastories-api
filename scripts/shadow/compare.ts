@@ -3,7 +3,8 @@
  * answer (#428). The crawl, the traffic replay and the sandbox share it.
  *
  *   compareAnswers(route, v1, v2, options) -> Difference[]
- *   leaks(route, v2, options) -> Difference[], also part of compareAnswers
+ *   checkV2(route, v2, options) -> Difference[], also part of compareAnswers
+ *   mediaMapping()(route, pair) -> Difference | undefined, over a whole run
  *
  * Steps run in order: status, content type, structure, values. A step with a
  * difference that is not allowed (or changed since the copy) ends the
@@ -14,7 +15,13 @@
  * missing or extra field, a type, a media URL, createdAt or an id.
  */
 import { createHash } from 'node:crypto';
-import { RULES, type AllowedReason, type At, type Context } from './allowed.js';
+import {
+  CONVERTED,
+  RULES,
+  type AllowedReason,
+  type At,
+  type Context,
+} from './allowed.js';
 
 export const ROUTES = {
   communities: '/api/communities',
@@ -44,7 +51,10 @@ export type Kind =
   | 'rows' // same length, different ids or slugs
   | 'order'
   | 'value'
-  | 'leak'; // V2 serves a credential it must not (SPEC-V2 6.6)
+  | 'leak' // V2 serves a credential it must not (SPEC-V2 6.6)
+  | 'unmigrated' // V2 serves a V1 media URL or an unconverted type
+  | 'mapping' // V1 blobs and V2 files do not pair one to one
+  | 'bytes'; // a sampled file differs
 export type Verdict = 'allowed' | 'changed' | 'unexplained';
 
 export interface Shape {
@@ -64,11 +74,15 @@ export interface Difference {
   reason?: AllowedReason;
   /** For list members: lost by V2, or only in V2. */
   direction?: 'missing' | 'extra';
+  /** The sort or filter category requested, never its value. */
+  query?: string;
 }
 
 export interface CompareOptions extends Context {
   /** When the copy was taken. */
   capturedAt?: Date;
+  /** Copied to every difference: "sort=title", "filter=topic". */
+  query?: string;
   /** Receives each allowed media URL pair, for sampling. */
   onMedia?: (media: MediaPair) => void;
 }
@@ -79,6 +93,8 @@ export interface MediaPair {
   path: string;
   /** contentType V1 states beside the URL, when it does. */
   contentType?: string;
+  /** Slug of the community that serves the file. */
+  community?: string;
 }
 
 /** One bug, one id: lengths and request ids are left out. Stable over runs. */
@@ -86,6 +102,7 @@ export function fingerprint(d: Difference): string {
   const parts = [d.route, d.step, d.kind, d.path];
   for (const side of [d.v1, d.v2]) parts.push(side.type, String(side.status));
   if (d.direction) parts.push(d.direction);
+  if (d.query) parts.push(d.query);
   return createHash('sha256')
     .update(JSON.stringify(parts))
     .digest('hex')
@@ -151,12 +168,62 @@ function keyed(list: Json[]): Map<string, Json> | null {
 const SECRET_TOKEN = /^sk\.|access_token=sk\.|\bsk\.eyJ/;
 const PUBLIC_TOKEN = /^pk\.|access_token=pk\.|\bpk\.eyJ/;
 
+const pathname = (url: string) => {
+  try {
+    return new URL(url).pathname;
+  } catch {
+    return url;
+  }
+};
+
+/** The file id of a V2 public media URL. */
+const v2File = (url: string) =>
+  /^\/v2\/public\/communities\/[^/]+\/media\/([^/]+)$/.exec(pathname(url))?.[1];
+
+/** A blob's signed id, shared by its own URL and its variants' URLs. */
+const v1Blob = (url: string) =>
+  /\/rails\/active_storage\/(?:blobs|representations)\/(?:(?:redirect|proxy)\/)?([^/]+)\//.exec(
+    pathname(url)
+  )?.[1] ?? pathname(url);
+
 /**
- * Credentials the V2 answer must not serve, whatever V1 serves: a secret
- * token anywhere, and any Mapbox token or mapbox:// style of a community
- * marked as not exposing them.
+ * Within one community, one V1 blob is one V2 file (a blob used by several
+ * communities becomes a file in each, docs/RAILS-MIGRATION.md). Feed it every
+ * pair of a run.
  */
-export function leaks(
+export function mediaMapping() {
+  const files = new Map<string, string>();
+  const blobs = new Map<string, string>();
+  return (route: Route, pair: MediaPair): Difference | undefined => {
+    const blob = v1Blob(pair.v1);
+    const file = v2File(pair.v2) ?? pathname(pair.v2);
+    const fromBlob = JSON.stringify([pair.community, blob]);
+    const fromFile = JSON.stringify([pair.community, file]);
+    const conflict =
+      (files.get(fromBlob) ?? file) !== file ||
+      (blobs.get(fromFile) ?? blob) !== blob;
+    if (!files.has(fromBlob)) files.set(fromBlob, file);
+    if (!blobs.has(fromFile)) blobs.set(fromFile, blob);
+    if (!conflict) return undefined;
+    return {
+      route,
+      step: 'value',
+      kind: 'mapping',
+      path: pair.path,
+      v1: { type: 'blob' },
+      v2: { type: 'file' },
+      verdict: 'unexplained',
+    };
+  };
+}
+
+/**
+ * What is wrong in a V2 answer whatever V1 serves: a secret token anywhere,
+ * any Mapbox token or mapbox:// style of a community marked as not exposing
+ * them, a V1 media URL, an unconverted media type, and a blob id that is not
+ * the file in its URL.
+ */
+export function checkV2(
   route: Route,
   v2: Answer,
   options: CompareOptions = {}
@@ -168,6 +235,16 @@ export function leaks(
   } catch {
     body = v2.body;
   }
+  const report = (kind: Kind, path: string, value: unknown) =>
+    found.push({
+      route,
+      step: 'value',
+      kind,
+      path,
+      v1: { type: 'not-compared' },
+      v2: shapeOf(value),
+      verdict: 'unexplained',
+    });
   const visit = (
     value: unknown,
     path: string,
@@ -182,11 +259,22 @@ export function leaks(
         route === 'communities' && typeof value.slug === 'string'
           ? value.slug
           : slug;
-      for (const [name, item] of Object.entries(value))
-        visit(item, path ? `${path}.${field(name)}` : field(name), name, own);
+      const file =
+        typeof value.url === 'string' ? v2File(value.url) : undefined;
+      for (const [name, item] of Object.entries(value)) {
+        const next = path ? `${path}.${field(name)}` : field(name);
+        if (file && (name === 'blob' || name === 'blobId') && item !== file)
+          report('mapping', next, item);
+        visit(item, next, name, own);
+      }
     } else if (typeof value === 'string' && value !== '') {
       const hidden =
         slug !== undefined && options.mapboxExposed?.[slug] === false;
+      if (
+        value.includes('/rails/active_storage/') ||
+        (key === 'contentType' && Object.hasOwn(CONVERTED, value))
+      )
+        report('unmigrated', path, value);
       if (
         SECRET_TOKEN.test(value) ||
         (hidden &&
@@ -194,15 +282,7 @@ export function leaks(
             value.startsWith('mapbox://') ||
             PUBLIC_TOKEN.test(value)))
       )
-        found.push({
-          route,
-          step: 'value',
-          kind: 'leak',
-          path,
-          v1: { type: 'not-compared' },
-          v2: shapeOf(value),
-          verdict: 'unexplained',
-        });
+        report('leak', path, value);
     }
   };
   visit(body, '', '', options.community);
@@ -216,10 +296,11 @@ export function compareAnswers(
   options: CompareOptions = {}
 ): Difference[] {
   // Kept apart from the steps: equality or an early stop must not hide one.
+  const { query } = options;
   return [
     ...compareSteps(route, v1, v2, options),
-    ...leaks(route, v2, options),
-  ];
+    ...checkV2(route, v2, options),
+  ].map((d) => (query ? { ...d, query } : d));
 }
 
 function compareSteps(
@@ -274,6 +355,7 @@ function compareSteps(
         v1: a as string,
         v2: b as string,
         path,
+        community: at.slug,
         ...(typeof type === 'string' ? { contentType: type } : {}),
       });
     }

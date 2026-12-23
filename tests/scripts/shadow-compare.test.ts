@@ -13,6 +13,7 @@ import { run } from '../../scripts/shadow/cli.js';
 import {
   compareAnswers,
   fingerprint,
+  mediaMapping,
   type Answer,
 } from '../../scripts/shadow/compare.js';
 import { checkUrl, crawl } from '../../scripts/shadow/crawl.js';
@@ -36,20 +37,29 @@ interface World {
   change: (side: Side, path: string, body: Json, query: URLSearchParams) => any;
   status: (side: Side, path: string) => number | undefined;
   mediaType: (side: Side, name: string) => string;
+  mediaBody: (side: Side, name: string) => string;
 }
 const same: World = {
   change: (_side, _path, body) => body,
   status: () => undefined,
   mediaType: (side) => (side === 'v1' ? 'image/svg+xml' : 'image/png'),
+  mediaBody: () => 'x',
 };
 let world = same;
 const seen: Array<{ method: string; cookie?: string; auth?: string }> = [];
 
 const origins = {} as Record<Side, string>;
+/** Each V1 blob has its own V2 file, as after a migration. */
+const fileId = (name: string) =>
+  UUID.slice(0, -12) +
+  [...name]
+    .map((c) => c.charCodeAt(0).toString(16))
+    .join('')
+    .padStart(12, '0');
 const media = (side: Side, name: string) =>
   side === 'v1'
     ? `${origins.v1}/rails/active_storage/blobs/${name}/${MARK}.svg`
-    : `${origins.v2}/v2/public/communities/c/media/${UUID}?n=${name}`;
+    : `${origins.v2}/v2/public/communities/c/media/${fileId(name)}?n=${name}`;
 
 const story = (id: number) => ({
   id,
@@ -113,7 +123,7 @@ beforeAll(async () => {
       if (/^\/(rails|v2\/public)\//.test(url.pathname)) {
         const name = url.searchParams.get('n') ?? url.pathname.split('/')[4]!;
         res.writeHead(200, { 'Content-Type': world.mediaType(side, name) });
-        return res.end('x');
+        return res.end(world.mediaBody(side, name));
       }
       const path = url.pathname.replace(/^\/(api|explore)/, '');
       const status = world.status(side, path);
@@ -792,5 +802,245 @@ describe('credential leaks (SPEC 6.6)', () => {
       },
     });
     expect(result.unexplained.map((r) => r.kind)).toContain('leak');
+  });
+});
+
+describe('second review findings', () => {
+  const V1 = 'http://v1.test';
+  const V2 = 'http://v2.test';
+  const OTHER = UUID.replace(/6$/, '7');
+  const served = (id = UUID) => `${V2}/v2/public/communities/c/media/${id}`;
+  const unexplained = (
+    route: Parameters<typeof compareAnswers>[0],
+    a: unknown,
+    b: unknown,
+    options: Parameters<typeof compareAnswers>[3] = {}
+  ) =>
+    compareAnswers(route, json(a), json(b), {
+      community: 'c',
+      v2Origin: V2,
+      ...options,
+    }).filter((d) => d.verdict === 'unexplained');
+
+  /** Story details with media; `file` names the V2 file of each V1 blob. */
+  const stories = (
+    byStory: Record<number, Array<[blob: string, file: string]>>,
+    contentType = 'audio/mpeg',
+    kind = 'blobs'
+  ): Partial<World> => ({
+    change: (side, path, body) => {
+      const list = byStory[Number(path.split('/stories/')[1])];
+      if (list)
+        body.data.media = list.map(([blob, file]) => ({
+          contentType,
+          url:
+            side === 'v1'
+              ? media(side, blob)
+                  .replace('/blobs/', `/${kind}/`)
+                  .replace(/svg$/, 'bin')
+              : media(side, file),
+        }));
+      return body;
+    },
+    mediaType: () => contentType,
+  });
+  const kinds = (result: Awaited<ReturnType<typeof cli>>) =>
+    result.unexplained.map((r) => r.kind);
+  const unproven =
+    /media identity: \d+ files byte-compared, [1-9]\d* not proven/;
+
+  it('wants each V2 blob to be the file in its URL', () => {
+    const story = (blob: unknown, url: string) => ({
+      data: { media: [{ blob, url }] },
+    });
+    const v1 = story(7, `${V1}/rails/active_storage/blobs/a/f`);
+    expect(unexplained('story', v1, story(UUID, served()))).toEqual([]);
+    expect(unexplained('story', v1, story(OTHER, served()))).toMatchObject([
+      { kind: 'mapping', path: 'data.media[].blob' },
+    ]);
+  });
+
+  it.each<[string, Partial<World>]>([
+    [
+      'two V1 blobs to one V2 file',
+      stories({ 1: [['a', 'a']], 2: [['b', 'a']] }),
+    ],
+    [
+      'one V1 blob to two V2 files',
+      stories({ 1: [['a', 'a']], 2: [['a', 'b']] }),
+    ],
+  ])('fails on %s', async (_name, changes) => {
+    expect(kinds(await cli(changes))).toContain('mapping');
+  });
+
+  it('maps blobs to files within one community', () => {
+    const map = mediaMapping();
+    const pair = (community: string, file: string) => ({
+      community,
+      path: 'data.media[].url',
+      v1: `${V1}/rails/active_storage/blobs/a/f`,
+      v2: served(file),
+    });
+    expect(map('story', pair('c', UUID))).toBeUndefined();
+    expect(map('story', pair('d', OTHER))).toBeUndefined();
+    expect(map('story', pair('c', OTHER))).toMatchObject({ kind: 'mapping' });
+  });
+
+  it('compares the bytes of sampled files, printing neither', async () => {
+    const two = stories({ 1: [['a', 'a']], 2: [['b', 'b']] });
+    const result = await cli({
+      ...two,
+      mediaBody: (side, name) =>
+        side === 'v2' && name === 'a' ? MARK + 'b' : MARK + name,
+    });
+    expect(result.unexplained).toMatchObject([
+      { kind: 'bytes', v1: { type: 'bytes' }, v2: { type: 'bytes' } },
+    ]);
+    expect(Object.keys(result.unexplained[0].v1)).toEqual(['type']);
+  });
+
+  it('counts the files whose identity it cannot prove', async () => {
+    const variant = stories(
+      { 1: [['a', 'a']] },
+      'image/png',
+      'representations'
+    );
+    const result = await cli({
+      ...variant,
+      mediaBody: (side) => side,
+    });
+    expect(result.unexplained).toEqual([]);
+    expect(result.lines.join('\n')).toMatch(unproven);
+  });
+
+  it('samples both V2 files of one V1 URL', async () => {
+    const result = await cli(stories({ 1: [['a', 'a']], 2: [['a', 'b']] }));
+    expect(result.lines).toContain(
+      'media /api/communities/:slug/stories/:id data.media[].url: sampled 2/2'
+    );
+  });
+
+  it('keeps a bug of one sort or filter apart from another', async () => {
+    const result = await cli({
+      change: (side, path, body, query) => {
+        const hit = query.get('sort_by') === 'title' || query.has('topic[]');
+        if (side === 'v2' && path === '/communities/c/stories' && hit)
+          body.meta.total += 0.5;
+        return body;
+      },
+    });
+    const found = result.unexplained.filter((r) => r.path === 'meta.total');
+    expect(new Set(found.map((r) => r.query))).toEqual(
+      new Set(['sort=title', 'filter=topic'])
+    );
+    expect(new Set(found.map((r) => r.fingerprint)).size).toBe(2);
+    expect(result.lines.join('\n')).toContain('filter=topic');
+  });
+
+  it('takes octet-stream for SVG only when the V1 payload says SVG', async () => {
+    const svg = (contentType: string): Partial<World> => ({
+      ...stories({ 1: [['a', 'a']] }, contentType),
+      change: (side, path, body) => {
+        if (path === '/communities/c/stories/1')
+          body.data.media = [
+            {
+              contentType:
+                side === 'v2' && contentType === 'image/svg+xml'
+                  ? 'image/png'
+                  : contentType,
+              url: media(side, 'a'),
+            },
+          ];
+        return body;
+      },
+      mediaType: (side, name) =>
+        name !== 'a'
+          ? same.mediaType(side, name)
+          : side === 'v1'
+            ? 'application/octet-stream'
+            : 'image/png',
+    });
+    expect((await cli(svg('image/svg+xml'))).unexplained).toEqual([]);
+    expect(kinds(await cli(svg('image/png')))).toContain('content-type');
+  });
+
+  it('wants 200 on both sides for every id it was given', async () => {
+    const result = await cli({
+      status: (_s, p) => (p === '/communities/c/stories/2' ? 404 : undefined),
+    });
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain(
+      'failed v1 unexpected-status /api/communities/:slug/stories/:id community#1 id=2'
+    );
+  });
+
+  it('refuses an exposure flag for a community it does not compare', async () => {
+    for (const flag of ['--mapbox-hidden', '--mapbox-exposed']) {
+      const lines: string[] = [];
+      const code = await run(
+        [
+          ...['--v1', origins.v1, '--v2', origins.v2, '--community', 'c'],
+          ...['--captured-at', CAPTURED.toISOString(), '--out', 'unused'],
+          ...[flag, MARK],
+        ],
+        (line) => lines.push(line)
+      );
+      expect(code).toBe(2);
+      expect(lines.join()).not.toContain(MARK);
+    }
+    expect(seen).toEqual([]);
+    expect((await cli()).lines).toContain(
+      'mapbox exposure not stated: 1 communities'
+    );
+  });
+
+  it('withholds only a mapbox:// or default style', () => {
+    const card = (style: string | null) => ({
+      data: [
+        {
+          slug: 'c',
+          mapConfig: { mapboxAccessToken: 'pk.a', mapboxStyle: style },
+        },
+      ],
+    });
+    const lost = (style: string) =>
+      unexplained('communities', card(style), card(null), {
+        mapboxExposed: { c: false },
+      }).filter((d) => d.path.endsWith('mapboxStyle')).length;
+    expect(lost('mapbox://styles/a/b')).toBe(0);
+    expect(lost('https://tiles.example/style.json')).toBe(1);
+  });
+
+  it('wants each filter category in one block', () => {
+    const filters = (...names: string[]) => ({
+      data: {
+        filters: names.map((name) => ({
+          category: name[0],
+          value: name,
+          label: name,
+        })),
+      },
+    });
+    expect(
+      unexplained('community', filters('a2', 'a1'), filters('a1', 'a2'))
+    ).toEqual([]);
+    expect(
+      unexplained(
+        'community',
+        filters('a1', 'a2', 'b1'),
+        filters('a1', 'b1', 'a2')
+      )
+    ).toHaveLength(1);
+  });
+
+  it.each([
+    ['url', `${V1}/rails/active_storage/blobs/a/f`],
+    ['contentType', 'image/svg+xml'],
+    ['contentType', 'video/mpeg'],
+  ])('reports an unmigrated %s that V1 serves too: %s', (key, value) => {
+    const body = { data: { media: [{ [key]: value }] } };
+    expect(unexplained('story', body, body)).toMatchObject([
+      { kind: 'unmigrated', path: `data.media[].${key}` },
+    ]);
   });
 });

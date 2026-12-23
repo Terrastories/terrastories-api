@@ -2,12 +2,14 @@
  * Read-only crawl of every public Explore route on two servers (#428). Sends
  * GET only, without cookies or credentials, one request at a time per server.
  */
+import { createHash } from 'node:crypto';
 import { CONVERTED, type Context } from './allowed.js';
 import {
+  checkV2,
   compareAnswers,
   essence,
   fingerprint,
-  leaks,
+  mediaMapping,
   type Answer,
   type Difference,
   type MediaPair,
@@ -89,6 +91,10 @@ export type Record_ = Difference & { fingerprint: string; request: Where };
 export interface Report {
   requests: number;
   mediaChecked: number;
+  /** Distinct V1/V2 file pairs seen, and how many had their bytes compared. */
+  identity: { compared: number; unproven: number };
+  /** Communities with no stated Mapbox exposure. */
+  unstated: number;
   /** Distinct media URLs per route and field path, and how many were read. */
   media: Array<{
     route: Route;
@@ -122,6 +128,10 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
   const report: Report = {
     requests: 0,
     mediaChecked: 0,
+    identity: { compared: 0, unproven: 0 },
+    unstated: options.communities.filter(
+      (slug) => options.mapboxExposed?.[slug] === undefined
+    ).length,
     media: [],
     unlisted: [],
     records: [],
@@ -129,7 +139,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     skipped: [],
   };
 
-  const request = async (url: URL, accept: string) => {
+  const request = async (url: URL, accept: string, timeout = timeoutMs) => {
     checkUrl(url.href);
     report.requests++;
     return fetch(url, {
@@ -137,7 +147,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       redirect: 'manual',
       credentials: 'omit',
       headers: { Accept: accept },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(timeout),
     });
   };
   const errorCode = (error: unknown) =>
@@ -168,7 +178,22 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     }
   };
 
-  /** Media seen, by field (community, route, path) and then by V1 URL. */
+  const record = (where: Where, differences: Difference[]) => {
+    for (const d of differences)
+      report.records.push({
+        ...d,
+        fingerprint: fingerprint(d),
+        request: where,
+      });
+  };
+
+  const mapping = mediaMapping();
+  const conflicts = new Set<string>();
+  /** V1 states a file's type beside some of its URLs only. */
+  const types = new Map<string, string>();
+  const keyOf = (pair: MediaPair) => JSON.stringify([pair.v1, pair.v2]);
+
+  /** Media seen, by field (community, route, path) and then by file pair. */
   const fields = new Map<
     string,
     { where: Where; path: string; urls: Map<string, MediaPair> }
@@ -180,15 +205,23 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       path: pair.path,
       urls: new Map<string, MediaPair>(),
     };
-    if (!seen.urls.has(pair.v1)) seen.urls.set(pair.v1, pair);
+    const files = keyOf(pair);
+    seen.urls.set(files, pair);
     fields.set(key, seen);
+    if (pair.contentType) types.set(files, pair.contentType);
+    const conflict = mapping(where.route, pair);
+    if (conflict && !conflicts.has(files)) {
+      conflicts.add(files);
+      record(where, [conflict]);
+    }
   };
 
   /** Request both sides and compare; returns the parsed 200 bodies. */
   const pair = async (
     where: Where,
     path: string,
-    community?: string
+    community?: string,
+    query?: string
   ): Promise<{ v1?: Body; v2?: Body } | null> => {
     await pause();
     const [v1, v2] = await Promise.all([
@@ -202,29 +235,25 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     const context = {
       capturedAt: options.capturedAt,
       community,
+      query,
       v2Origin: bases.v2.origin,
       mapboxExposed: options.mapboxExposed,
       v1DefaultStyle: options.v1DefaultStyle,
       onMedia: (media: MediaPair) => seeMedia(where, media),
     };
-    const record = (differences: Difference[]) => {
-      for (const d of differences)
-        report.records.push({
-          ...d,
-          fingerprint: fingerprint(d),
-          request: where,
-        });
-    };
     if ('code' in v1 || 'code' in v2) {
       // V2 is still checked for leaks when only V1 failed.
-      if ('answer' in v2) record(leaks(where.route, v2.answer, context));
+      if ('answer' in v2)
+        record(where, checkV2(where.route, v2.answer, context));
       return null;
     }
-    record(compareAnswers(where.route, v1.answer, v2.answer, context));
+    record(where, compareAnswers(where.route, v1.answer, v2.answer, context));
     const parse = ({ status, body }: Answer) =>
       status === 200 ? (JSON.parse(body) as Body) : undefined;
-    // Matching errors on a list route would compare nothing and still pass.
-    if (where.route === 'communities' || where.route === 'stories')
+    // Matching errors would compare nothing and still pass. Every story and
+    // place requested was named by a 200 answer. A community that does not
+    // answer is reported as skipped.
+    if (where.route !== 'community')
       for (const [side, { status }] of [
         ['v1', v1.answer],
         ['v2', v2.answer],
@@ -238,6 +267,16 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     Array.isArray(list)
       ? list.map((item) => item?.[key]).filter(Number.isSafeInteger)
       : [];
+
+  /** The sort name or filter category of a list query, never its value. */
+  const label = ([first]: Array<[string, string]>) => {
+    if (!first) return undefined;
+    const [name, value] = first;
+    const safe = (text: string) => (/^[a-z_]{1,30}$/.test(text) ? text : '?');
+    return name === 'sort_by'
+      ? 'sort=' + safe(value)
+      : 'filter=' + safe(name.replace(/\[\]$/, ''));
+  };
 
   // ---- community list and search ------------------------------------------
   const index = await pair({ route: 'communities' }, '/communities');
@@ -311,7 +350,12 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         const params = new URLSearchParams(query);
         params.set('limit', String(pageSize));
         params.set('offset', String(page * pageSize));
-        const bodies = await pair(where, root + '/stories?' + params, slug);
+        const bodies = await pair(
+          where,
+          root + '/stories?' + params,
+          slug,
+          label(query)
+        );
         if (!bodies?.v1 || !bodies.v2) {
           complete = false;
           break;
@@ -363,11 +407,23 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       );
   }
 
-  // ---- media sample: status and content type, not bytes --------------------
-  const head = async (
+  // ---- media sample ---------------------------------------------------------
+  type Read = { status: number; type: string; digest?: string };
+  /** Size and hash of the body, streamed; neither is written or printed. */
+  const digestOf = async (response: Response) => {
+    const hash = createHash('sha256');
+    let size = 0;
+    for await (const chunk of response.body ?? []) {
+      size += chunk.length;
+      hash.update(chunk);
+    }
+    return size + ':' + hash.digest('hex');
+  };
+  const read = async (
     side: Side,
-    value: string
-  ): Promise<{ status: number; type: string } | { code: Failure['code'] }> => {
+    value: string,
+    bytes: boolean
+  ): Promise<Read | { code: Failure['code'] }> => {
     try {
       let url = new URL(value, bases[side]);
       for (let hop = 0; hop < 4; hop++) {
@@ -376,14 +432,18 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
           !mediaOrigins.includes(url.origin)
         )
           return { code: 'media-origin' };
-        const response = await request(url, '*/*');
-        await response.body?.cancel();
+        // Whole files may be large, so media gets a longer time limit.
+        const response = await request(url, '*/*', timeoutMs * 20);
         const location = response.headers.get('location');
-        if (response.status < 300 || response.status >= 400 || !location)
-          return {
-            status: response.status,
-            type: essence(response.headers.get('content-type')),
-          };
+        const { status } = response;
+        if (status < 300 || status >= 400 || !location) {
+          const type = essence(response.headers.get('content-type'));
+          if (bytes && status === 200)
+            return { status, type, digest: await digestOf(response) };
+          await response.body?.cancel();
+          return { status, type };
+        }
+        await response.body?.cancel();
         url = new URL(location, url);
       }
       return { code: 'redirect' };
@@ -394,12 +454,13 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
   };
 
   // A quota per field, so that one page cannot use up the sample.
-  const sample = new Map<string, { to: string; where: Where }>();
+  const sample = new Map<string, { files: MediaPair; where: Where }>();
   for (const { where, urls } of fields.values()) {
     let taken = 0;
-    for (const pair of urls.values()) {
-      if (!isConverted(pair) && taken++ >= mediaSamples) continue;
-      if (!sample.has(pair.v1)) sample.set(pair.v1, { to: pair.v2, where });
+    for (const [key, pair] of urls) {
+      const files = { ...pair, contentType: types.get(key) };
+      if (!isConverted(files) && taken++ >= mediaSamples) continue;
+      if (!sample.has(key)) sample.set(key, { files, where });
     }
   }
   const coverage = new Map<string, Report['media'][number]>();
@@ -412,15 +473,21 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       total: 0,
     };
     row.total += urls.size;
-    row.sampled += [...urls.keys()].filter((url) => sample.has(url)).length;
+    row.sampled += [...urls.keys()].filter((key) => sample.has(key)).length;
     coverage.set(key, row);
   }
   report.media = [...coverage.values()];
 
-  for (const [from, { to, where }] of sample) {
+  for (const { files, where } of sample.values()) {
     await pause();
     report.mediaChecked++;
-    const [a, b] = await Promise.all([head('v1', from), head('v2', to)]);
+    // A variant or a converted file differs in bytes by design.
+    const bytes =
+      !isConverted(files) && files.v1.includes('/rails/active_storage/blobs/');
+    const [a, b] = await Promise.all([
+      read('v1', files.v1, bytes),
+      read('v2', files.v2, bytes),
+    ]);
     const request_: Where = { ...where, route: 'media' };
     if ('code' in a)
       report.failures.push({ ...request_, side: 'v1', code: a.code });
@@ -444,7 +511,16 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
           side,
           code: 'media-unavailable',
         });
-    else if (a.type !== b.type && CONVERTED[a.type] !== b.type)
+    else if (
+      a.type !== b.type &&
+      CONVERTED[a.type] !== b.type &&
+      // Rails serves SVG as an opaque download; trust only its own payload.
+      !(
+        a.type === 'application/octet-stream' &&
+        files.contentType === 'image/svg+xml' &&
+        b.type === 'image/png'
+      )
+    )
       difference = {
         ...base,
         step: 'content-type',
@@ -452,12 +528,20 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         v1: { type: a.type },
         v2: { type: b.type },
       };
-    if (difference)
-      report.records.push({
-        ...difference,
-        fingerprint: fingerprint(difference),
-        request: request_,
-      });
+    else if (a.digest && b.digest) {
+      report.identity.compared++;
+      if (a.digest !== b.digest)
+        difference = {
+          ...base,
+          step: 'value',
+          kind: 'bytes',
+          v1: { type: 'bytes' },
+          v2: { type: 'bytes' },
+        };
+    }
+    if (difference) record(request_, [difference]);
   }
+  const seen = new Set([...fields.values()].flatMap((f) => [...f.urls.keys()]));
+  report.identity.unproven = seen.size - report.identity.compared;
   return report;
 }

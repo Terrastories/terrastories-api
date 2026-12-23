@@ -42,12 +42,17 @@ export function summarize(report: Report): string[] {
     const d = group[0]!;
     lines.push(
       `${key} count=${group.length} ${d.step} ${d.kind} ${d.path || '-'} ` +
+        (d.query ? d.query + ' ' : '') +
         `(${d.v1.status ?? d.v1.type} / ${d.v2.status ?? d.v2.type}) ` +
         `first: ${where(d.request)}`
     );
   }
   for (const { route, path, sampled, total } of report.media)
     lines.push(`media ${ROUTES[route]} ${path}: sampled ${sampled}/${total}`);
+  lines.push(
+    `media identity: ${report.identity.compared} files byte-compared, ${report.identity.unproven} not proven`,
+    `mapbox exposure not stated: ${report.unstated} communities`
+  );
   for (const { community, count } of report.unlisted)
     lines.push(
       `coverage gap: ${count} stories not listed, community#${community}`
@@ -108,6 +113,10 @@ export async function run(
     const hidden = values['mapbox-hidden'] ?? [];
     if (exposed.some((slug) => hidden.includes(slug)))
       throw new RefusedError(USAGE);
+    if ([...exposed, ...hidden].some((s) => !values.community!.includes(s)))
+      throw new RefusedError(
+        'a --mapbox-exposed or --mapbox-hidden slug is not a --community'
+      );
     const report = await crawl({
       mapboxExposed: Object.fromEntries([
         ...exposed.map((slug) => [slug, true]),

@@ -52,7 +52,19 @@ describe('transform CLI args', () => {
       communities: ['a', '2'],
       includeSystemUsers: true,
       allowManual: true,
+      requireMediaConversion: false,
     });
+  });
+  it('parses --require-media-conversion', () => {
+    expect(
+      parseArgs([
+        '--bundle',
+        'b',
+        '--output',
+        'o',
+        '--require-media-conversion',
+      ])
+    ).toMatchObject({ requireMediaConversion: true, allowManual: false });
   });
   it('requires bundle and output, rejects unknown args', () => {
     expect(() => parseArgs(['--bundle', 'b'])).toThrow(/--output/);

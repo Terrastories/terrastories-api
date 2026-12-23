@@ -3,9 +3,9 @@
  * verified, reproducible output.
  */
 import { createHash } from 'node:crypto';
-import { chmod, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import sharp from 'sharp';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -173,7 +173,9 @@ describe('SVG to PNG', () => {
     ],
     [
       'a <switch> whose only child is a foreignObject',
-      svg('<switch><foreignObject><p>text</p></foreignObject></switch>'),
+      svg(
+        '<switch><foreignObject requiredExtensions="x"><p>text</p></foreignObject></switch>'
+      ),
       'svg_external_reference',
     ],
     [
@@ -285,15 +287,56 @@ describe('SVG to PNG', () => {
     ],
     [
       'a <switch> fallback that draws nothing',
-      svg('<switch><foreignObject/><title>t</title><g/></switch>'),
+      svg(
+        '<switch><foreignObject requiredExtensions="x"/><title>t</title><g/></switch>'
+      ),
       'svg_external_reference',
     ],
     [
       'a <switch> fallback behind a condition',
       svg(
-        '<switch><foreignObject/><g systemLanguage="fr"><rect width="5" height="5"/></g></switch>'
+        '<switch><foreignObject requiredExtensions="x"/><g systemLanguage="fr"><rect width="5" height="5"/></g></switch>'
       ),
       'svg_external_reference',
+    ],
+    [
+      'a draw.io label with a placeholder fallback',
+      svg(
+        '<g><switch><foreignObject pointer-events="none" width="100%" height="100%" requiredFeatures="http://www.w3.org/TR/SVG11/feature#Extensibility"><div xmlns="http://www.w3.org/1999/xhtml">Upper river communities</div></foreignObject><text x="5" y="5">[Not supported by viewer]</text></switch></g>'
+      ),
+      'svg_external_reference',
+    ],
+    [
+      'a foreignObject with an empty requiredExtensions',
+      svg(
+        '<switch><foreignObject requiredExtensions=" "/><rect width="5" height="5"/></switch>'
+      ),
+      'svg_external_reference',
+    ],
+    [
+      'calc() as a size',
+      svg('<rect width="calc(5px + 5px)" height="5"/>'),
+      'svg_unsupported_content',
+    ],
+    [
+      'calc() in CSS',
+      svg('<style>rect{width:calc(5px)}</style><rect/>'),
+      'svg_unsupported_content',
+    ],
+    [
+      'a path shape set by CSS',
+      svg('<path style="fill:red; d:path(\'M0 0H5V5z\')"/>'),
+      'svg_unsupported_content',
+    ],
+    [
+      'a background on the root element',
+      '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" style="background-color: #fff"><rect width="5" height="5"/></svg>',
+      'svg_unsupported_content',
+    ],
+    [
+      'a background on the root by style sheet',
+      svg('<style>svg{background:red}</style><rect width="5" height="5"/>'),
+      'svg_unsupported_content',
     ],
     [
       'a prefixed paint server',
@@ -580,6 +623,13 @@ describe('SVG to PNG', () => {
       ),
     ],
     [
+      'harmless background declarations',
+      wrap(
+        '<style>svg{enable-background:new 0 0 20 20;background:none}</style>' +
+          R
+      ),
+    ],
+    [
       'metadata larger than it draws',
       wrap('<metadata><anything/></metadata>' + R),
     ],
@@ -624,6 +674,26 @@ describe('SVG to PNG', () => {
       ).toMatchObject({ ok: true });
     }
   );
+
+  it('refuses drawn text when fonts cannot be checked', async () => {
+    const bin = join(work, 'no-fc-list');
+    await mkdir(bin, { recursive: true });
+    await writeFile(join(bin, 'fc-list'), '#!/bin/sh\nexit 127\n');
+    await chmod(join(bin, 'fc-list'), 0o700);
+    const path = process.env.PATH;
+    process.env.PATH = bin + delimiter + path;
+    try {
+      expect(
+        await convert(wrap(R + '<text>Hi</text>'), 'image/svg+xml')
+      ).toEqual({ ok: false, reason: 'svg_fonts_unchecked' });
+      // Without text there is nothing to check.
+      expect(await convert(wrap(R), 'image/svg+xml')).toMatchObject({
+        ok: true,
+      });
+    } finally {
+      process.env.PATH = path;
+    }
+  });
 
   it('enforces the input byte limit and the deadline', async () => {
     expect(
@@ -698,7 +768,18 @@ describeFfmpeg('MPEG to WebM', () => {
         '#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n',
         'video/mpeg'
       )
-    ).toEqual({ ok: false, reason: 'source_damaged' });
+    ).toEqual({ ok: false, reason: 'source_container_unsupported' });
+  });
+
+  it.each([
+    ['a transport stream', Buffer.from([0x47, 0x40, 0x00, 0x10])],
+    ['an AVI', Buffer.from('RIFF....AVI LIST')],
+    ['an ID3 tag', Buffer.from('ID3 tag before anything')],
+  ])('names the container of %s as unsupported', async (_name, body) => {
+    expect(await convert(body, 'video/mpeg')).toEqual({
+      ok: false,
+      reason: 'source_container_unsupported',
+    });
   });
 
   describe('damaged and unusual sources', () => {
@@ -749,11 +830,26 @@ describeFfmpeg('MPEG to WebM', () => {
       for (const [tail, intact] of [
         [Buffer.alloc(2324), true],
         [Buffer.alloc(2324, 0xff), true],
-        [Buffer.alloc(8192), false],
+        // 45 empty Video CD sectors
+        [Buffer.alloc(45 * 2324), true],
+        [Buffer.alloc(8192, 0xff), false],
+        [Buffer.concat([Buffer.alloc(8192), Buffer.from([1])]), false],
       ] as const) {
         await writeFile(path, Buffer.concat([clip, tail]));
         expect(await isIntactProgramStream(path)).toBe(intact);
       }
+      // The same run of zeros between two packets stays damage.
+      await writeFile(
+        path,
+        Buffer.concat([clip.subarray(0, -4), Buffer.alloc(8192), clip])
+      );
+      expect(await isIntactProgramStream(path)).toBe(false);
+      expect(
+        await convert(
+          Buffer.concat([clip, Buffer.alloc(45 * 2324)]),
+          'video/mpeg'
+        )
+      ).toMatchObject({ ok: true });
     });
 
     // Full conversions: frames spread over several packets must still count.

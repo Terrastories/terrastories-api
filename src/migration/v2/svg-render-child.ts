@@ -56,7 +56,7 @@ async function reencode(payloads: string[]): Promise<string[]> {
 
 /**
  * Text without a font for its characters renders as boxes or not at all. Asks
- * fontconfig; where `fc-list` is missing this cannot be checked.
+ * fontconfig; where `fc-list` cannot be run, drawn text refuses the file.
  */
 function checkFonts(characters: Set<number>): void {
   const wanted = [...characters]
@@ -76,7 +76,7 @@ function checkFonts(characters: Set<number>): void {
       stdio: ['ignore', 'pipe', 'ignore'],
     });
   } catch {
-    return;
+    throw new Refused('svg_fonts_unchecked');
   }
   const ranges = listed
     .split(/\s+/)

@@ -4,7 +4,7 @@
  * packet cut off at the end are invisible to ffmpeg's exit code, which
  * resynchronizes and carries on.
  */
-import { open } from 'node:fs/promises';
+import { open, type FileHandle } from 'node:fs/promises';
 
 /**
  * Longest run of padding accepted between two packets (and at the end):
@@ -22,6 +22,7 @@ export async function isIntactProgramStream(path: string): Promise<boolean> {
     let length = 0;
     let at = 0;
     let padding = 0;
+    let packetEnd = 0;
     let first = true;
     while (at < size) {
       if (at + 14 > start + length && start + length < size) {
@@ -57,6 +58,7 @@ export async function isIntactProgramStream(path: string): Promise<boolean> {
         if (at + step > size) return false;
         at += step;
         padding = 0;
+        packetEnd = at;
       } else if (
         !first &&
         // zero padding, or the 0xFF stuffing some MPEG-1 packs are filled with
@@ -65,11 +67,52 @@ export async function isIntactProgramStream(path: string): Promise<boolean> {
       ) {
         at += 1;
       } else {
-        return false;
+        // Longer zero padding is accepted only as the rest of the file.
+        return (
+          head[0] === 0 &&
+          padding > MAX_PADDING_BYTES &&
+          (await isZeroTail(handle, packetEnd, size))
+        );
       }
     }
     return !first;
   } finally {
     await handle.close();
   }
+}
+
+/** Whether the file starts with a pack header, as a program stream does. */
+export async function isProgramStream(path: string): Promise<boolean> {
+  const handle = await open(path, 'r');
+  try {
+    const head = Buffer.alloc(4);
+    const { bytesRead } = await handle.read(head, 0, 4, 0);
+    return bytesRead === 4 && head.readUInt32BE(0) === 0x000001ba;
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Only zeros from `from` on, after a packet that does not itself end in them:
+ * a region zeroed by a broken copy starts inside a packet far more often than
+ * exactly behind one.
+ */
+async function isZeroTail(
+  handle: FileHandle,
+  from: number,
+  size: number
+): Promise<boolean> {
+  const before = Buffer.alloc(16);
+  await handle.read(before, 0, 16, Math.max(from - 16, 0));
+  if (before.every((byte) => byte === 0)) return false;
+  const chunk = Buffer.alloc(64 * 1024);
+  for (let at = from; at < size;) {
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, at);
+    if (bytesRead === 0 || chunk.subarray(0, bytesRead).some((b) => b !== 0)) {
+      return false;
+    }
+    at += bytesRead;
+  }
+  return true;
 }

@@ -20,7 +20,7 @@ import {
   MAX_IMAGE_UPLOAD_BYTES,
   MEDIA_MIME_RULES,
 } from '../../shared/schemas/media-v2.js';
-import { isIntactProgramStream } from './mpeg-structure.js';
+import { isIntactProgramStream, isProgramStream } from './mpeg-structure.js';
 import type { SvgRejection } from './svg-policy.js';
 import { sha256OfFile } from './media.js';
 import {
@@ -34,12 +34,14 @@ export type ConversionFailure =
   | SvgRejection
   | 'svg_embedded_image'
   | 'svg_missing_font'
+  | 'svg_fonts_unchecked'
   | 'svg_blank'
   | 'ffmpeg_unavailable'
   | 'input_too_large'
   | 'dimensions_too_large'
   | 'conversion_timeout'
   | 'conversion_failed'
+  | 'source_container_unsupported'
   | 'source_damaged'
   | 'source_decode_errors'
   | 'output_truncated'
@@ -57,6 +59,7 @@ const CHILD_REASONS: ReadonlySet<string> = new Set<ConversionFailure>([
   'svg_unsupported_content',
   'svg_embedded_image',
   'svg_missing_font',
+  'svg_fonts_unchecked',
   'svg_blank',
   'dimensions_too_large',
 ]);
@@ -404,6 +407,9 @@ async function encodeWebm(
 ): Promise<Produced> {
   if ((await stat(source)).size > limits.videoInputBytes) {
     throw new Failed('input_too_large');
+  }
+  if (!(await isProgramStream(source))) {
+    throw new Failed('source_container_unsupported');
   }
   if (!(await isIntactProgramStream(source))) {
     throw new Failed('source_damaged');

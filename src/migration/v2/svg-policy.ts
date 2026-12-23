@@ -19,7 +19,6 @@ export type SvgRejection =
   | 'svg_external_reference'
   | 'svg_too_complex'
   | 'svg_unsupported_content';
-
 export class SvgRejected extends Error {
   constructor(readonly reason: SvgRejection) {
     super(reason);
@@ -164,7 +163,7 @@ function decode(raw: string, entities: Entities): string {
  * escapes, an unterminated comment or string, a newline or comment opener
  * inside a string, and any url() that is not a plain #fragment.
  */
-function checkCss(css: string): void {
+function checkCss(css: string): string {
   // Escapes could spell url( or @import in ways this check cannot see.
   if (css.includes('\\')) reject('svg_external_reference');
   // A url token has its own rules ("/*" is not a comment inside it), so only
@@ -223,10 +222,37 @@ function checkCss(css: string): void {
     reject('svg_external_reference');
   }
   // Ignored by the renderer, so what they style would be lost or misplaced.
+  // `d:` sets a path's shape from CSS.
   if (
-    /var\s*\(|@(?:media|supports|container|layer)|transform-origin/i.test(plain)
+    /var\s*\(|calc\s*\(|@(?:media|supports|container|layer)|transform-origin/i.test(
+      plain
+    ) ||
+    /(?:^|[{;])\s*d\s*:/i.test(plain)
   ) {
     reject('svg_unsupported_content');
+  }
+  return plain;
+}
+
+/** A background the renderer does not paint; browsers do on the root. */
+function paintsBackground(declarations: string): boolean {
+  return /(?:^|;)\s*background(?:-color|-image)?\s*:(?!\s*(?:none|transparent)\s*(?:!\s*important\s*)?(?:;|$))/i.test(
+    declarations
+  );
+}
+
+/** Refuses a style sheet rule that gives the root a background. */
+function checkRootRules(css: string): void {
+  // Split, not one regex over the sheet: stays linear.
+  for (const rule of css.split('}')) {
+    const brace = rule.lastIndexOf('{');
+    if (
+      brace >= 0 &&
+      /(?:^|[\s,>{])(?:svg|:root)(?![\w-])/i.test(rule.slice(0, brace)) &&
+      paintsBackground(rule.slice(brace + 1))
+    ) {
+      reject('svg_unsupported_content');
+    }
   }
 }
 
@@ -248,7 +274,8 @@ function rasterPayload(raw: string): string {
 function checkAttribute(
   element: string,
   name: string,
-  value: string
+  value: string,
+  root: boolean
 ): 'keep' | 'omit' | { raster: string } {
   const colon = name.indexOf(':');
   const prefix = colon < 0 ? '' : name.slice(0, colon);
@@ -268,9 +295,14 @@ function checkAttribute(
     if (!header) reject('svg_external_reference');
     return { raster: rasterPayload(target.slice(header[0].length)) };
   }
+  // A size the renderer does not compute.
+  if (/calc\s*\(/i.test(value)) reject('svg_unsupported_content');
   // Whatever the prefix: the renderer may match on the local name alone.
   if (CSS_ATTRIBUTES.has(local) || /url\s*\(/i.test(value)) {
-    checkCss(value);
+    const css = checkCss(value);
+    if (root && local === 'style' && paintsBackground(css)) {
+      reject('svg_unsupported_content');
+    }
   }
   return 'keep';
 }
@@ -445,7 +477,7 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
     }
     if (element.style) {
       const css = element.style.join('');
-      checkCss(css);
+      checkRootRules(checkCss(css));
       output.push(escapeXml(css, false));
     }
     output.push('</' + element.tag + '>');
@@ -527,6 +559,8 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
     // Never drawn, and large enough in Illustrator files to matter.
     let dropped =
       parent?.dropped === true || local === 'metadata' || tag === 'i:pgf';
+    const foreign = !dropped && local === 'foreignobject';
+    let extensions = false;
     if (!dropped) {
       if (local === 'script' || local === 'handler' || local === 'listener') {
         reject('svg_script');
@@ -535,9 +569,11 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
         reject('svg_external_reference');
       }
       if (UNSUPPORTED_ELEMENTS.has(local)) reject('svg_unsupported_content');
-      if (local === 'foreignobject') {
-        // The renderer does not draw it. Inside <switch> there is a drawn
-        // alternative (Illustrator); anywhere else content would vanish.
+      if (foreign) {
+        // The renderer does not draw it. Browsers skip it too only when it
+        // requires an extension (Illustrator): then the <switch> alternative
+        // is what everyone sees. draw.io's is the visible label itself, and
+        // its alternative a placeholder.
         if (parent?.local !== 'switch') reject('svg_external_reference');
         parent.lostForeign = true;
         dropped = true;
@@ -554,13 +590,17 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
       const name = attribute[1]!;
       if (names.has(name)) reject('svg_not_well_formed');
       names.add(name);
+      if (foreign && name === 'requiredExtensions') {
+        const required = decode(attribute[2] ?? attribute[3]!, entities);
+        extensions = required.trim() !== '';
+      }
       if (dropped) continue;
       // XML attribute-value normalization, then references.
       const value = decode(
         (attribute[2] ?? attribute[3]!).replace(/\r\n|[\t\n\r]/g, ' '),
         entities
       );
-      const written = checkAttribute(local, name, value);
+      const written = checkAttribute(local, name, value, !parent);
       if (written === 'omit') continue;
       output.push(' ' + name + '="');
       if (written === 'keep') {
@@ -572,6 +612,7 @@ export function checkSvg(bytes: Uint8Array): CheckedSvg {
       }
       output.push('"');
     }
+    if (foreign && !extensions) reject('svg_external_reference');
     const tagEnd = /\s*(\/?)>/y;
     tagEnd.lastIndex = next;
     const ending = tagEnd.exec(source);

@@ -9,7 +9,7 @@
  * run fails unless the operator passes allow-manual); nothing is dropped
  * silently (every source row has exactly one status); display text defaults
  * are recorded (TRANSFORM_DEFAULT) with a warning, identifiers are never
- * invented. One exception (owner decision 2026-12-23): a private community
+ * invented. One exception (owner decision 2026-12-24): a private community
  * without a slug gets one derived from its name.
  */
 import { createHash } from 'node:crypto';

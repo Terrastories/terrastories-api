@@ -54,7 +54,7 @@ Do not add `-d router`: it would hide Heroku's warnings about dropped lines. The
 Every 60 seconds a counter line appears:
 
 ```text
-record-requests: [running] seen=812 kept=40 alreadyStored=0 unparseable=0 logLossWarnings=0 ignored: notRouterLine=0 methodNotGet=31 otherApiPath=2 otherPath=739 redactedByHeroku=0 queryNotAllowed=0 | gap after restart: none (new file)
+record-requests: [running] seen=812 kept=40 alreadyStored=0 unparseable=0 logLossWarnings=0 ignored: notRouterLine=0 methodNotGet=31 otherApiPath=2 otherPath=739 redactedByHeroku=0 queryNotAllowed=0 badCommunityPath=0 | gap after restart: none (new file)
 ```
 
 - `seen` must grow. If it stays at 0, the `heroku` command printed an error above, or the site has no traffic.
@@ -62,8 +62,9 @@ record-requests: [running] seen=812 kept=40 alreadyStored=0 unparseable=0 logLos
 - `unparseable` should stay near 0. If it is close to `seen`, stop and report the counters (not the log).
 - `redactedByHeroku` above 0 means the app has the `http-router-no-log-query` feature on, so queries are hidden. Report it. Do not change the setting yourself.
 - `queryNotAllowed` counts requests to the five routes that were not stored because of a query key or value outside the list above. The key and value are not shown. Report it if it is large.
+- `badCommunityPath` counts requests that begin with `/api/communities/` but were not stored because the path has another shape, for example a dot in the community name, a trailing slash, or an encoded `/`. The path is not shown. Report it whenever it is above 0.
 - `logLossWarnings` counts Heroku's `L10` and `L11` warnings: some log lines were dropped.
-- `otherApiPath` counts `/api/` requests that are not one of the five routes. Report it if it is large.
+- `otherApiPath` counts other `/api/` requests, outside the five routes and `badCommunityPath`. Report it if it is large.
 
 ## Stop
 

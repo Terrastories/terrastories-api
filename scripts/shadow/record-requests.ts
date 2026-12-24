@@ -35,10 +35,27 @@ const USAGE = `Usage: heroku logs ... | record-requests --output FILE [--append]
   --append    continue a file this tool created (after a restart)
   --interval  seconds between counter reports (default 60)`;
 
-/** The five public routes of #428. Anything else, including "..", "%2F", a
- * trailing slash or ".json", does not match. */
+/** The five public routes of #428; the first group is the community slug. A
+ * trailing slash or ".json" does not match. */
 const PUBLIC_ROUTE =
-  /^\/api\/communities(?:\/[A-Za-z0-9_-]+(?:\/stories(?:\/[0-9]+)?|\/places\/[0-9]+)?)?$/;
+  /^\/api\/communities(?:\/([^/]+)(?:\/stories(?:\/[0-9]+)?|\/places\/[0-9]+)?)?$/;
+
+// V1 slugs are the community name with "_" for spaces, so they keep accents and
+// punctuation: unreserved and sub-delimiter characters, or percent-encodings.
+// No plain dot: Rails ends a route segment there (the format part starts), so
+// V1 cannot find a slug with a dot.
+const SLUG = /^(?:[A-Za-z0-9_~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})+$/;
+
+function slugAllowed(slug: string): boolean {
+  if (!SLUG.test(slug)) return false;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(slug);
+  } catch {
+    return false; // not UTF-8
+  }
+  return !/^\.\.?$|[/\\%\p{Cc}]/u.test(decoded);
+}
 
 // Query keys each route reads (docs/EXPLORE-ADAPTER.md), with the form of the
 // value where it is fixed. Other values are free text typed by a visitor.
@@ -103,7 +120,8 @@ export type IgnoreReason =
   | 'otherApiPath'
   | 'otherPath'
   | 'redactedByHeroku'
-  | 'queryNotAllowed';
+  | 'queryNotAllowed'
+  | 'badCommunityPath';
 
 export type LineResult =
   | { kind: 'kept'; time: string; path: string; status: number }
@@ -145,7 +163,11 @@ export function parseLine(raw: string): LineResult {
   if (target.endsWith('?REDACTED')) return ignored('redactedByHeroku');
 
   const route = target.split('?', 1)[0];
-  if (!PUBLIC_ROUTE.test(route)) {
+  const found = PUBLIC_ROUTE.exec(route);
+  if (!found || (found[1] !== undefined && !slugAllowed(found[1]))) {
+    if (route.startsWith('/api/communities/')) {
+      return ignored('badCommunityPath');
+    }
     return ignored(route.startsWith('/api/') ? 'otherApiPath' : 'otherPath');
   }
   if (!queryAllowed(route, target.slice(route.length + 1))) {
@@ -319,6 +341,7 @@ export async function record(options: RecordOptions): Promise<void> {
       otherPath: 0,
       redactedByHeroku: 0,
       queryNotAllowed: 0,
+      badCommunityPath: 0,
     } satisfies Record<IgnoreReason, number>,
   };
   let gap = append ? 'unknown (no new log line yet)' : 'none (new file)';

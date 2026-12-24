@@ -89,6 +89,45 @@ const REFUSED_QUERIES = [
   `${STORIES}?region=a&token=${WORD}`,
 ];
 
+// V1 slugs keep accents and punctuation; the client percent-encodes some.
+const KEPT_SLUGS = [
+  'a%C3%B1angu',
+  'a%c3%b1angu',
+  "o'neill,_(north)",
+  'a!$&*+;=~b',
+  'the_%22old%22_ones',
+  '%E6%9D%91',
+];
+
+const BAD_SHAPES = [
+  'a%2Fb',
+  'a%5Cb',
+  'a%5cb',
+  '100%25',
+  'a%00',
+  'a%0Ab',
+  'a%7F',
+  'a%C2%85',
+  'a%C3',
+  'a%ED%A0%80',
+  '%C0%AF',
+  'a%zz',
+  'a%2',
+  '%2E',
+  '.%2e',
+  '%2E%2E',
+  'st.mary',
+  'a:b',
+  'a[b]',
+  'añangu',
+]
+  .map((slug) => `/api/communities/${slug}/stories`)
+  .concat([
+    '/api/communities/st.mary',
+    '/api/communities/made-up/places/%31',
+    '/api/communities/',
+  ]);
+
 let directory: string;
 let file: string;
 let messages: string[];
@@ -130,6 +169,27 @@ describe('parseLine', () => {
 
   it.each(REFUSED)('refuses %s', (request) => {
     expect(parseLine(line(request)).kind).toBe('ignored');
+  });
+
+  it.each(
+    KEPT_SLUGS.flatMap((slug) => [
+      `/api/communities/${slug}`,
+      `/api/communities/${slug}/stories?limit=1`,
+      `/api/communities/${slug}/stories/4`,
+      `/api/communities/${slug}/places/4`,
+    ])
+  )('keeps the V1 slug in %s', (request) => {
+    expect(parseLine(line(request))).toMatchObject({
+      kind: 'kept',
+      path: request,
+    });
+  });
+
+  it.each(BAD_SHAPES)('counts %s as a bad community path', (request) => {
+    expect(parseLine(line(request))).toMatchObject({
+      kind: 'ignored',
+      reason: 'badCommunityPath',
+    });
   });
 
   it.each(REFUSED_QUERIES)('does not allow the query of %s', (request) => {
@@ -183,7 +243,7 @@ describe('record', () => {
       'seen=26 kept=8 alreadyStored=0 unparseable=1'
     );
     expect(messages.join('\n')).toContain(
-      'notRouterLine=1 methodNotGet=1 otherApiPath=11 otherPath=3 redactedByHeroku=1'
+      'notRouterLine=1 methodNotGet=1 otherApiPath=2 otherPath=3 redactedByHeroku=1 queryNotAllowed=0 badCommunityPath=9'
     );
   });
 

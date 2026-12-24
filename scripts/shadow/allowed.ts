@@ -50,7 +50,7 @@ export const DOCUMENTED = {
   speakerOrder:
     "a story's speakers come in speaker id order (docs/SPEC-V2.md 6.3, stable ID-based tie-breaker)",
   tieOrder:
-    'date sorts break ties by story id in the sort direction (docs/EXPLORE-ADAPTER.md, "Stories index")',
+    'date sorts break ties by id (docs/EXPLORE-ADAPTER.md, "Stories index" and "Communities index")',
   unlistedOption:
     'filter options come from the listed stories only, so an option V1 lists no story for is gone (docs/EXPLORE-ADAPTER.md, "Intentional divergences from Rails")',
 } as const;
@@ -258,6 +258,23 @@ export const RULES: readonly Rule[] = [
         const time = Date.parse(row[key]) - Date.parse(before[key]);
         return sign * (time || row.id - before.id) > 0;
       });
+    },
+  },
+  {
+    // Cards carry no id, so only the times can be checked.
+    reason: 'tieOrder',
+    kind: 'order',
+    paths: { communities: ['data[]'] },
+    when: (v1, v2) => {
+      const times = (list: unknown) =>
+        (list as Item[]).map((card) => Date.parse(card.updatedAt));
+      const ours = times(v2);
+      const theirs = times(v1);
+      return (
+        theirs.length === ours.length &&
+        same(theirs, ours) &&
+        ours.every((time, i) => i === 0 || ours[i - 1]! >= time)
+      );
     },
   },
   {

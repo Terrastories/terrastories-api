@@ -1348,3 +1348,32 @@ describe('first real differences (#433)', () => {
     expect(result.lines.join('\n')).toContain('unexpected-status');
   });
 });
+
+describe('community index order (#433)', () => {
+  const late = '2026-03-01T00:00:00.000Z';
+  const early = '2026-02-01T00:00:00.000Z';
+  const list = (...cards: Array<[string, string]>) => ({
+    data: cards.map(([slug, updatedAt]) => ({ slug, updatedAt })),
+  });
+  const v1 = list(['a', late], ['b', early], ['c', early]);
+  const order = (...cards: Array<[string, string]>) =>
+    compareAnswers('communities', json(v1), json(list(...cards)))
+      .filter((d) => d.kind === 'order')
+      .map((d) => d.reason ?? d.verdict);
+
+  it('takes communities updated at the same time in any order', () => {
+    expect(order(['a', late], ['c', early], ['b', early])).toEqual([
+      'tieOrder',
+    ]);
+  });
+
+  it('keeps any other order unexplained', () => {
+    expect(order(['b', early], ['a', late], ['c', early])).toEqual([
+      'unexplained',
+    ]);
+    // In order by V2's own times, which are not V1's.
+    expect(order(['b', late], ['a', late], ['c', early])).toEqual([
+      'unexplained',
+    ]);
+  });
+});

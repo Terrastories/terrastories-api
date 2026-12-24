@@ -247,8 +247,11 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       rowCreatedAt?: string;
       /** What only further requests can tell about these two bodies. */
       emptyOptions?: (v1: Body, v2: Body) => Promise<Set<string>>;
-      /** Compare the pages of a list without its rows, which are compared joined. */
-      rowsApart?: boolean;
+      /**
+       * Set for a page of a list: compare it with its rows only counted, and
+       * add the whole answers here for the caller to compare their rows.
+       */
+      pages?: Array<[Answer, Answer]>;
     } = {}
   ): Promise<{ v1?: Body; v2?: Body } | null> => {
     await pause();
@@ -276,15 +279,29 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         : undefined;
     let answers = [v1.answer, v2.answer] as const;
     const rows = [bodies.v1?.data?.stories, bodies.v2?.data?.stories];
-    if (extra.rowsApart && rows.every(Array.isArray)) {
+    if (
+      extra.pages &&
+      rows.every(Array.isArray) &&
+      answers.every(({ contentType }) => essence(contentType).includes('json'))
+    ) {
+      extra.pages.push([v1.answer, v2.answer]);
       // The rows are still checked for leaks here, page by page.
       record(
         where,
         checkV2(where.route, asAnswer({ data: { stories: rows[1] } }), context)
       );
-      const without = (body: Body) =>
-        asAnswer({ ...body, data: { ...body.data, stories: [] } });
-      answers = [without(bodies.v1!), without(bodies.v2!)];
+      // Nulls keep the page's row count while the rows move between pages.
+      const counted = (answer: Answer, body: Body): Answer => ({
+        ...answer,
+        body: JSON.stringify({
+          ...body,
+          data: { ...body.data, stories: body.data.stories.map(() => null) },
+        }),
+      });
+      answers = [
+        counted(v1.answer, bodies.v1!),
+        counted(v2.answer, bodies.v2!),
+      ];
     }
     const differences = compareAnswers(where.route, ...answers, {
       ...context,
@@ -455,6 +472,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       const joined = { v1: [] as unknown[], v2: [] as unknown[] };
       let meta: unknown;
       let listed = true;
+      const pages: Array<[Answer, Answer]> = [];
       let more = true;
       let complete = true;
       for (let page = 0; more; page++) {
@@ -471,7 +489,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
           root + '/stories?' + params,
           slug,
           label(query),
-          { rowsApart: true }
+          { pages }
         );
         if (!bodies?.v1 || !bodies.v2) {
           complete = false;
@@ -498,8 +516,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
           more ||= body.meta?.hasNextPage === true;
         }
       }
-      if (!complete) continue;
-      if (listed) {
+      if (complete && listed) {
         const whole = (rows: unknown[]) =>
           asAnswer({ data: { stories: rows }, meta } as Body);
         record(
@@ -511,7 +528,24 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
             contextFor(where, slug, label(query))
           ).filter((d) => d.v1.type !== 'not-compared') // checked per page
         );
+      } else {
+        // The lists cannot be joined, so each page's rows are compared.
+        for (const [v1, v2] of pages)
+          record(
+            where,
+            compareAnswers(
+              'stories',
+              v1,
+              v2,
+              contextFor(where, slug, label(query))
+            ).filter(
+              (d) =>
+                d.path.startsWith('data.stories[') &&
+                d.v1.type !== 'not-compared'
+            )
+          );
       }
+      if (!complete) continue;
       // Rails counts every public story but lists only those with a place.
       const counted = show.v1.data?.storiesCount;
       const total = walked.v1.total;

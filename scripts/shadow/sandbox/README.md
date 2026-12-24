@@ -36,6 +36,9 @@ installs the V2 packages: allow several minutes and several GB of free disk.
 - These routes answer 200 and hold the expected id on both sides (`/api` on V1,
   `/explore` on V2): community list, community `rio_verde`, its story list,
   story 30 and place 50.
+- Restricted rows stay hidden on each side. The community list, community
+  `muitas_vozes` and its 100 newest stories do not hold `RESTRICTED-MARKER`;
+  stories 1203 and 1204 and the private community `so_membros` answer 404.
 
 It also prints the rows that are not in V2. It does **not** compare V1 answers
 with V2 answers, sign in, write, or fetch media.
@@ -43,13 +46,13 @@ with V2 answers, sign in, write, or fetch media.
 ## Compare V1 and V2
 
 `compare` runs `npm run shadow:compare` (`docs/CONTRACTS.md`) on this machine
-against the two published ports, for both public fixture communities,
-`rio_verde` and `lago_azul`:
+against the two published ports, for every public community: `rio_verde`,
+`lago_azul`, `muitas_vozes` and `sem_nada`:
 
 - `--captured-at 9999-01-01T00:00:00Z`. The tool excuses a difference as
   `changed` when the V1 row is newer than the copy. Here both sides hold the same
   rows, so this time after every row excuses nothing.
-- `--mapbox-hidden` for both: neither has a public (`pk.*`) Mapbox token.
+- `--mapbox-hidden` for each: none has a public (`pk.*`) Mapbox token.
 - No `--v1-default-style`: this V1 has no default map style configured.
 
 The summary has one line per fingerprint: the fingerprint, the verdict, the
@@ -69,8 +72,9 @@ fingerprint `1300436c242f`. Run `compare` first. Nothing in `src/` changes.
 ## What runs
 
 - PostgreSQL 13, loaded from `tests/fixtures/rails` (schema version
-  `20240410210545`, with `data.sql`, `edge-data.sql` and `golden-data.sql`).
-  `sequences.sql` then moves each id sequence past the fixture ids.
+  `20240410210545`, with `data.sql`, `edge-data.sql` and `golden-data.sql`),
+  then `edge-cases.sql` from this folder. `sequences.sql` then moves each id
+  sequence past the loaded ids.
 - V1 from `Terrastories/terrastories`, branch `heroku-production`, at the commit
   pinned in `compose.yml`. That this commit matches the Heroku release is **not
   confirmed**.
@@ -82,6 +86,32 @@ fingerprint `1300436c242f`. Run `compare` first. Nothing in `src/` changes.
 V1, V2 and the database are on an internal Docker network. V1 stores media on its
 own disk and has no mail server configured. PostgreSQL has no password (`trust`):
 its port is not published and the data is synthetic.
+
+## Edge-case rows
+
+`edge-cases.sql` holds rows that only the sandbox loads, with ids from 1000. They
+are literals or functions of the row number, so each load is the same.
+
+- `muitas_vozes`: 120 public stories, three pages of the comparison's 50.
+  Titles repeat, 7 stories share each `created_at` and 9 each `updated_at`.
+- Titles and names with accents, both cases, digits, punctuation, leading
+  spaces, emoji and non-Latin letters. `NULL` and empty optional fields, long
+  text, HTML, quotes and line breaks.
+- Coordinates at the limits and with six decimals; a place without coordinates,
+  places without stories and shared by many stories.
+- Speakers with and without photo and birthdate; stories with several places,
+  speakers or media, in mixed order.
+- Several values for every filter, most of which need URL encoding.
+- Restricted stories and a private community, marked `RESTRICTED-MARKER`.
+- `sem_nada`: a public community with no rows and a theme of `NULL`s.
+
+Rails accepts these rows, with one exception. Stories 1200, 1201 and 1202 have no
+place, no speaker or only a place without coordinates. Rails refuses to create
+them, but deleting the last place or speaker, or clearing coordinates, leaves a
+story like this.
+
+The sandbox database is PostgreSQL on Alpine, whose text order differs from a
+glibc server. A title order difference here may not be the same in production.
 
 ## Rows that V2 does not hold
 
@@ -114,6 +144,7 @@ ids. Match them by content.
   `HONO_PUBLIC_ORIGIN` does for V2 media URLs. All are fixed at `up`.
 - No Node packages or asset build: HTML pages do not render. Signed-in reads and
   writes need the pages, so add the asset build first.
+- The media of `edge-cases.sql` reuse fixture images; no new files.
 - Every fixture blob labelled `image/png` is replaced by one 32 by 32 PNG, on both
   sides (`media.sh`, `media.sql`). The shared fixtures do not change.
 - V2 runs in `development` mode.

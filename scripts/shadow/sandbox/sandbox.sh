@@ -99,6 +99,31 @@ check_route() {
   fi
 }
 
+# Rows of edge-cases.sql that are not public. The comparison cannot see a leak
+# that both sides share, so each side is checked on its own.
+check_hidden() {
+  local url=$1 status
+  status="$(curl --silent --show-error --max-time 60 --output /dev/null --write-out '%{http_code}' "$url")" ||
+    fail "no answer from $url"
+  if [[ $status != 404 ]]; then
+    echo "not ok: $url answered $status, not 404" >&2
+    failed=1
+  else
+    echo "ok: $url is hidden"
+  fi
+}
+
+check_no_marker() {
+  local url=$1 answer
+  answer="$(curl --silent --show-error --fail --max-time 60 "$url")" || fail "no answer from $url"
+  if grep -qF RESTRICTED-MARKER <<<"$answer"; then
+    echo "not ok: $url holds a restricted row" >&2
+    failed=1
+  else
+    echo "ok: $url holds no restricted row"
+  fi
+}
+
 # The five public read routes on both sides, with ids from the fixtures:
 # community rio_verde, story 30 and place 50.
 check_routes() {
@@ -110,6 +135,14 @@ check_routes() {
     check_route "$base/communities/rio_verde/stories" '"id":30'
     check_route "$base/communities/rio_verde/stories/30" '"id":30'
     check_route "$base/communities/rio_verde/places/50" '"id":50'
+    check_no_marker "$base/communities"
+    check_no_marker "$base/communities/muitas_vozes"
+    check_no_marker "$base/communities/muitas_vozes/stories?limit=100&sort_by=created_at&sort_dir=desc"
+    check_hidden "$base/communities/muitas_vozes/stories/1203"
+    check_hidden "$base/communities/muitas_vozes/stories/1204"
+    check_hidden "$base/communities/so_membros"
+    check_hidden "$base/communities/so_membros/stories"
+    check_hidden "$base/communities/so_membros/stories/1205"
   done
   [[ $failed == 0 ]] || fail 'a public route failed'
 }
@@ -127,17 +160,19 @@ published_ports() {
   v2="$(published 3001)"
 }
 
-# Every public community of the fixtures, on both sides. $1 is the records file.
+# Every public community of the database, on both sides. $1 is the records file.
 run_compare() {
   [[ -x ../../../node_modules/.bin/tsx ]] || fail 'the comparison needs the Node packages: npm ci'
   # --captured-at: "changed" excuses rows that are newer than the copy. Both
   # sides hold the same rows, so a time after every row excuses nothing.
-  # --mapbox-hidden: neither community has a public (pk.*) token to expose.
+  # --mapbox-hidden: no community has a public (pk.*) token to expose.
   # No --v1-default-style: this V1 has none configured.
   (cd ../../.. && npm run --silent shadow:compare -- \
     --v1 "$v1" --v2 "$v2" \
     --community rio_verde --community lago_azul \
+    --community muitas_vozes --community sem_nada \
     --mapbox-hidden rio_verde --mapbox-hidden lago_azul \
+    --mapbox-hidden muitas_vozes --mapbox-hidden sem_nada \
     --captured-at 9999-01-01T00:00:00Z \
     --out "$1")
 }

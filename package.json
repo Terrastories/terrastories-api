@@ -146,6 +146,9 @@
   "overrides": {
     "js-yaml": "^4.3.2",
     "cross-spawn": "7.1.2",
+    "@esbuild-kit/core-utils": {
+      "esbuild": "~0.28.0"
+    },
     "@fastify/static": {
       "glob": "14.0.7"
     },

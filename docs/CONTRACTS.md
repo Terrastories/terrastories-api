@@ -47,7 +47,7 @@ The run covers these only in part:
 
 `--out` receives one JSON record per difference, without values; the summary counts them by fingerprint. The exit code is 1 for any unexplained difference, failed request or skipped community, and 2 if the run did not happen.
 
-The crawl (`scripts/shadow/crawl.ts`) uses `compareAnswers` from [`scripts/shadow/compare.ts`](../scripts/shadow/compare.ts). A later traffic replay must use the same function.
+The crawl (`scripts/shadow/crawl.ts`) uses `compareAnswers` from [`scripts/shadow/compare.ts`](../scripts/shadow/compare.ts). `npm run shadow:replay` uses the same function and the same requests code on recorded requests; see [its operator guide](../scripts/shadow/REPLAY-REQUESTS.md) (#434). In both, a JSON answer over 32 MiB is a failed request.
 
 ## Adding a canonical contract case
 

@@ -9,7 +9,7 @@
 import { writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { ROUTES } from './compare.js';
+import { ROUTES, type Difference } from './compare.js';
 import { crawl, RefusedError, type Report, type Where } from './crawl.js';
 
 const USAGE =
@@ -22,6 +22,40 @@ const where = (at: Where) =>
   ROUTES[at.route] +
   (at.community ? ` community#${at.community}` : '') +
   (at.id !== undefined ? ` id=${at.id}` : '');
+
+/** One difference in words: step, kind, field path, query label and shapes. */
+export const describe = (d: Difference) =>
+  `${d.step} ${d.kind} ${d.path || '-'} ` +
+  (d.query ? d.query + ' ' : '') +
+  `(${d.v1.status ?? d.v1.type} / ${d.v2.status ?? d.v2.type})`;
+
+/** A whole number option, or undefined when it is not given. */
+export function integer(
+  value: string | undefined,
+  min: number,
+  max: number,
+  usage: string
+): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max)
+    throw new RefusedError(usage);
+  return parsed;
+}
+
+/** What each community is stated to expose, by slug. */
+export function exposure(
+  exposed: string[] = [],
+  hidden: string[] = [],
+  usage: string
+): Record<string, boolean> {
+  if (exposed.some((slug) => hidden.includes(slug)))
+    throw new RefusedError(usage);
+  return Object.fromEntries([
+    ...exposed.map((slug) => [slug, true]),
+    ...hidden.map((slug) => [slug, false]),
+  ]);
+}
 
 export function summarize(report: Report): string[] {
   const count = (verdict: string) =>
@@ -43,10 +77,7 @@ export function summarize(report: Report): string[] {
   )) {
     const d = group[0]!;
     lines.push(
-      `${key} count=${group.length} ${d.step} ${d.kind} ${d.path || '-'} ` +
-        (d.query ? d.query + ' ' : '') +
-        `(${d.v1.status ?? d.v1.type} / ${d.v2.status ?? d.v2.type}) ` +
-        `first: ${where(d.request)}`
+      `${key} count=${group.length} ${describe(d)} first: ${where(d.request)}`
     );
   }
   for (const { route, path, sampled, total } of report.media)
@@ -97,13 +128,8 @@ export async function run(
       },
     });
     const capturedAt = new Date(values['captured-at'] ?? '');
-    const number = (value: string | undefined, min: number, max: number) => {
-      if (value === undefined) return undefined;
-      const parsed = Number(value);
-      if (!Number.isInteger(parsed) || parsed < min || parsed > max)
-        throw new RefusedError(USAGE);
-      return parsed;
-    };
+    const number = (value: string | undefined, min: number, max: number) =>
+      integer(value, min, max, USAGE);
     if (
       !values.v1 ||
       !values.v2 ||
@@ -112,19 +138,17 @@ export async function run(
       Number.isNaN(capturedAt.getTime())
     )
       throw new RefusedError(USAGE);
-    const exposed = values['mapbox-exposed'] ?? [];
-    const hidden = values['mapbox-hidden'] ?? [];
-    if (exposed.some((slug) => hidden.includes(slug)))
-      throw new RefusedError(USAGE);
-    if ([...exposed, ...hidden].some((s) => !values.community!.includes(s)))
+    const mapboxExposed = exposure(
+      values['mapbox-exposed'],
+      values['mapbox-hidden'],
+      USAGE
+    );
+    if (Object.keys(mapboxExposed).some((s) => !values.community!.includes(s)))
       throw new RefusedError(
         'a --mapbox-exposed or --mapbox-hidden slug is not a --community'
       );
     const report = await crawl({
-      mapboxExposed: Object.fromEntries([
-        ...exposed.map((slug) => [slug, true]),
-        ...hidden.map((slug) => [slug, false]),
-      ]),
+      mapboxExposed,
       v1DefaultStyle: values['v1-default-style'],
       mediaSamples: number(values['media-samples'], 0, 100_000),
       v1: values.v1,

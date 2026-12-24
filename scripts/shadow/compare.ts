@@ -152,9 +152,16 @@ function rowOf(value: Json, inherited: Row, inList: boolean): Row {
   return inList || 'id' in value || 'slug' in value ? undefined : inherited;
 }
 
-/** Rows keyed by id or slug, or null when the list is not such a list. */
+/** Marks the key of the second and later rows that share a key. */
+const REPEAT = String.fromCharCode(0);
+
+/**
+ * Rows keyed by id or slug, or null when the list is not such a list. A repeat
+ * gets its own key, so it shows as a missing or extra row beside the others.
+ */
 function keyed(list: Json[]): Map<string, Json> | null {
   const rows = new Map<string, Json>();
+  const times = new Map<string, number>();
   for (const item of list) {
     if (!isObject(item)) return null;
     // Filter options have neither id nor slug.
@@ -165,10 +172,15 @@ function keyed(list: Json[]): Map<string, Json> | null {
         ? JSON.stringify([item.category, item.value])
         : undefined);
     if (typeof key !== 'number' && typeof key !== 'string') return null;
-    rows.set(String(key), item);
+    const nth = times.get(String(key)) ?? 0;
+    times.set(String(key), nth + 1);
+    rows.set(nth ? String(key) + REPEAT + nth : String(key), item);
   }
-  return rows.size === list.length ? rows : null;
+  return rows;
 }
+
+const repeats = (list: Json[]) =>
+  [...(keyed(list)?.keys() ?? [])].some((key) => key.includes(REPEAT));
 
 const SECRET_TOKEN = /^sk\.|access_token=sk\.|\bsk\.eyJ/;
 const PUBLIC_TOKEN = /^pk\.|access_token=pk\.|\bpk\.eyJ/;
@@ -466,16 +478,19 @@ function compareSteps(
     const item = `${path}[]`;
     const pair = (x: Json, y: Json) => walk(x, y, item, enter(x, here, true));
     let counted = false;
+    // Rules see V1's repeats even after they are counted once below.
+    const whole = a;
     if (a.length > b.length) {
       const once = [...new Map(a.map((x) => [JSON.stringify(x), x])).values()];
-      if (once.length < a.length && once.length === b.length) {
+      if (once.length < a.length && once.length === b.length && !repeats(b)) {
         const d = add('structure', 'length', path, a, once, {
           at: here,
           direction: 'missing',
           shapes: [shapeOf(a), shapeOf(b)],
         });
-        if (d.verdict === 'allowed') a = once;
-        else counted = true;
+        counted = d.verdict !== 'allowed';
+        // Reported or allowed once; the rows themselves are still compared.
+        a = once;
       }
     }
     const left = keyed(a);
@@ -497,14 +512,16 @@ function compareSteps(
         ? (['structure', 'length', path] as const)
         : (['value', 'rows', item] as const);
     if (onlyV1.length > 0)
-      add(step, kind, at, a, b, {
+      add(step, kind, at, whole, b, {
         at: here,
         direction: 'missing',
         // Rows written after the copy was taken are not in it.
-        changed: onlyV1.every((key) => createdLater(left.get(key)!)),
+        changed: onlyV1.every(
+          (key) => !key.includes(REPEAT) && createdLater(left.get(key)!)
+        ),
       });
     if (onlyV2.length > 0)
-      add(step, kind, at, a, b, { at: here, direction: 'extra' });
+      add(step, kind, at, whole, b, { at: here, direction: 'extra' });
     const shared = [...left.keys()].filter((key) => right.has(key));
     const order = [...right.keys()].filter((key) => left.has(key));
     if (shared.some((key, i) => key !== order[i]))

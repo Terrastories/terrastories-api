@@ -1439,6 +1439,16 @@ describe('repeats, pages and ties (#442 review)', () => {
     expect(found('story', places(1, 1, 2), places(9, 9))).not.toEqual([]);
   });
 
+  it('takes a duplicated edge only for V1 rows that are the same', () => {
+    const places = (...names: string[]) => ({
+      data: { places: names.map((name) => ({ id: 1, name })) },
+    });
+    expect(found('story', places('A', 'A'), places('A'))).toEqual([]);
+    expect(found('story', places('A', 'B'), places('A'))).toEqual([
+      'length data.places missing',
+    ]);
+  });
+
   it('moves stories only among rows V1 dates alike', () => {
     const list = (...rows: Array<[number, string]>) => ({
       data: { stories: rows.map(([id, updatedAt]) => ({ id, updatedAt })) },

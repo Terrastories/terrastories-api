@@ -353,7 +353,7 @@ describe('the live V1 app', () => {
 describe('compareAnswers', () => {
   const v1 = (row: object) => json({ data: { stories: [row] } });
 
-  it('stops at the first step that differs', () => {
+  it('stops at a different status or content type, not at structure', () => {
     expect(
       compareAnswers('stories', json({ a: 1 }), json({ a: 2 }, 404))
     ).toMatchObject([{ step: 'status' }]);
@@ -365,7 +365,10 @@ describe('compareAnswers', () => {
     ).toMatchObject([{ step: 'content-type' }]);
     expect(
       compareAnswers('stories', json({ a: 1, b: 1 }), json({ a: 2 }))
-    ).toMatchObject([{ step: 'structure', path: 'b' }]);
+    ).toMatchObject([
+      { step: 'value', path: 'a' },
+      { step: 'structure', path: 'b' },
+    ]);
   });
 
   it('calls a row written after the copy changed, and no other', () => {
@@ -907,7 +910,7 @@ describe('second review findings', () => {
     );
     const result = await cli({
       ...variant,
-      mediaBody: (side) => side,
+      mediaBody: (side, name) => (name === 'a' ? side : 'x'),
     });
     expect(result.unexplained).toEqual([]);
     expect(result.lines.join('\n')).toMatch(unproven);
@@ -931,9 +934,9 @@ describe('second review findings', () => {
     });
     const found = result.unexplained.filter((r) => r.path === 'meta.total');
     expect(new Set(found.map((r) => r.query))).toEqual(
-      new Set(['sort=title', 'filter=topic'])
+      new Set(['sort=title asc', 'sort=title desc', 'filter=topic'])
     );
-    expect(new Set(found.map((r) => r.fingerprint)).size).toBe(2);
+    expect(new Set(found.map((r) => r.fingerprint)).size).toBe(3);
     expect(result.lines.join('\n')).toContain('filter=topic');
   });
 
@@ -1042,5 +1045,306 @@ describe('second review findings', () => {
     expect(unexplained('story', body, body)).toMatchObject([
       { kind: 'unmigrated', path: `data.media[].${key}` },
     ]);
+  });
+});
+
+describe('third review findings', () => {
+  const serving = (v1: string, v2: string): Partial<World> => ({
+    mediaType: (side) => (side === 'v1' ? v1 : v2),
+  });
+  const media50 = (result: Awaited<ReturnType<typeof cli>>) =>
+    result.unexplained.filter((r) => r.route === 'media');
+
+  // The point photo has no contentType in the payload and an .svg name.
+  it.each(['image/svg+xml', 'video/mpeg'])(
+    'reports %s served by V2, though V1 serves it too',
+    async (type) => {
+      const found = media50(await cli(serving(type, type)));
+      expect(found).toContainEqual(
+        expect.objectContaining({
+          kind: 'unmigrated',
+          path: 'data.points[].properties.photo',
+          v2: { type },
+        })
+      );
+    }
+  );
+
+  it('wants the converted type of a file known by name', async () => {
+    const octet = 'application/octet-stream';
+    expect(media50(await cli(serving(octet, octet)))).toContainEqual(
+      expect.objectContaining({ kind: 'content-type' })
+    );
+    expect(media50(await cli(serving(octet, 'image/png')))).toEqual([]);
+  });
+
+  it('hashes an audio file whatever its name says', async () => {
+    const result = await cli({
+      change: (side, path, body) => {
+        if (path === '/communities/c/stories/1')
+          body.data.media = [
+            {
+              contentType: 'audio/mpeg',
+              url:
+                side === 'v1'
+                  ? media(side, 'a').replace(/svg$/, 'mpeg')
+                  : media(side, 'a'),
+            },
+          ];
+        return body;
+      },
+      mediaType: (side, name) =>
+        name === 'a' ? 'audio/mpeg' : same.mediaType(side, name),
+      mediaBody: (side, name) => (name === 'a' ? side : 'x'),
+    });
+    expect(media50(result)).toMatchObject([{ kind: 'bytes' }]);
+  });
+
+  it('does not compare the bytes of a file only its served type shows converted', async () => {
+    // The point photo: a V1 blob URL, no contentType, SVG on V1, PNG on V2.
+    const result = await cli({ mediaBody: (side) => side });
+    expect(result.lines[0]).toMatch(/media checked: [1-9]/);
+    expect(media50(result)).toEqual([]);
+  });
+
+  it('counts the communities V1 lists that were not passed', async () => {
+    const result = await cli({
+      change: (_side, path, body) => {
+        if (path === '/communities' && body.data.length === 1)
+          body.data.push({ ...body.data[0], slug: MARK });
+        return body;
+      },
+    });
+    expect(result.lines).toContain(
+      'listed by V1 but not compared: 1 communities'
+    );
+  });
+});
+
+describe('a story V2 does not have', () => {
+  /** V1 lists and serves story 2; the copy behind V2 lacks it. */
+  const lacking = (
+    createdAt: string | undefined,
+    v2Status = 404
+  ): Partial<World> => ({
+    change: (side, path, body, query) => {
+      if (path !== '/communities/c/stories') return body;
+      if (side === 'v1') {
+        for (const row of body.data.stories)
+          if (row.id === 2) row.createdAt = createdAt;
+        return body;
+      }
+      const limit = Number(query.get('limit'));
+      const offset = Number(query.get('offset'));
+      const rows = [1, 3].map(story);
+      body.data.stories = rows.slice(offset, offset + limit);
+      body.meta = { total: 2, hasNextPage: offset + limit < 2 };
+      return body;
+    },
+    status: (side, path) =>
+      side === 'v2' && path === '/communities/c/stories/2'
+        ? v2Status
+        : undefined,
+  });
+  const detail = (result: Awaited<ReturnType<typeof cli>>) =>
+    result.records.filter((r) => r.route === 'story' && r.request.id === 2);
+  const failed = (result: Awaited<ReturnType<typeof cli>>) =>
+    result.lines.filter((l) => l.startsWith('failed') && l.endsWith('id=2'));
+
+  it('is changed when V1 lists it as created after the copy', async () => {
+    const result = await cli(lacking('2026-07-01T00:00:00.000Z'));
+    expect(detail(result)).toMatchObject([
+      { kind: 'status', verdict: 'changed' },
+    ]);
+    expect(failed(result)).toEqual([]);
+  });
+
+  it.each([
+    ['created before the copy', '2026-01-01T00:00:00.000Z'],
+    ['with no creation time', undefined],
+    ['with an unreadable creation time', 'soon'],
+  ])('fails when %s', async (_name, createdAt) => {
+    const result = await cli(lacking(createdAt));
+    expect(detail(result)).toMatchObject([
+      { kind: 'status', verdict: 'unexplained' },
+    ]);
+    expect(failed(result).join()).toContain('unexpected-status');
+  });
+
+  it('still fails when V2 errors on a new story', async () => {
+    const result = await cli(lacking('2026-07-01T00:00:00.000Z', 500));
+    expect(failed(result).join()).toContain('failed v2 server-error');
+    expect(result.code).toBe(1);
+  });
+});
+
+describe('first real differences (#433)', () => {
+  const EARLY = '2026-01-01T00:00:00.000Z';
+  const unexplained = (
+    route: Parameters<typeof compareAnswers>[0],
+    a: unknown,
+    b: unknown,
+    options: Parameters<typeof compareAnswers>[3] = {}
+  ) =>
+    compareAnswers(route, json(a), json(b), options).filter(
+      (d) => d.verdict === 'unexplained'
+    );
+
+  it('takes a NULL language as empty, and nothing else', () => {
+    const list = (row: object) => ({ data: { stories: [{ id: 1, ...row }] } });
+    const detail = (row: object) => ({ data: { id: 1, ...row } });
+    for (const [route, wrap] of [
+      ['stories', list],
+      ['story', detail],
+    ] as const) {
+      const count = (a: object, b: object) =>
+        unexplained(route, wrap(a), wrap(b)).length;
+      expect(count({ language: null }, { language: '' })).toBe(0);
+      expect(count({ language: '' }, { language: null })).toBe(1);
+      expect(count({ language: null }, { language: 'x' })).toBe(1);
+      expect(count({ title: null }, { title: '' })).toBe(1);
+    }
+  });
+
+  it('takes speakers in id order', () => {
+    const story = (...ids: number[]) => ({
+      data: { speakers: ids.map((id) => ({ id })) },
+    });
+    expect(unexplained('story', story(3, 1, 2), story(1, 2, 3))).toEqual([]);
+    expect(unexplained('story', story(3, 1, 2), story(2, 1, 3))).toHaveLength(
+      1
+    );
+    expect(unexplained('story', story(1, 2), story(1, 3))).not.toEqual([]);
+  });
+
+  it('moves only tied rows in a date sort', () => {
+    const list = (sort_dir: string, ...rows: Array<[number, string]>) => ({
+      data: { stories: rows.map(([id, createdAt]) => ({ id, createdAt })) },
+      meta: { nextPageMeta: { sort_by: 'created_at', sort_dir } },
+    });
+    const later = '2026-02-01T00:00:00.000Z';
+    const v1 = list('desc', [9, later], [1, EARLY], [2, EARLY]);
+    const count = (...rows: Array<[number, string]>) =>
+      unexplained('stories', v1, list('desc', ...rows)).length;
+    expect(count([9, later], [2, EARLY], [1, EARLY])).toBe(0);
+    expect(count([2, EARLY], [9, later], [1, EARLY])).toBe(1);
+  });
+
+  const option = (value: string) => ({
+    category: 'topic',
+    value,
+    label: value,
+  });
+  const show = (...values: string[]) => ({
+    data: { filters: values.map(option) },
+  });
+  const gone = (value: string) => JSON.stringify(['topic', value]);
+
+  it('drops a filter option only when V1 lists nothing for it', () => {
+    const count = (a: string[], b: string[], empty?: string[]) =>
+      unexplained('community', show(...a), show(...b), {
+        emptyOptions: empty && new Set(empty.map(gone)),
+      }).length;
+    expect(count(['a', 'b'], ['a'], ['b'])).toBe(0);
+    expect(count(['a', 'b'], ['a'])).toBe(1);
+    expect(count(['a', 'b', 'c'], ['a'], ['b'])).toBe(1);
+    expect(count(['a'], ['a', 'b'], ['b'])).toBe(1);
+    // Same length: the lost option is excused, the new one is not.
+    expect(count(['a', 'b'], ['a', 'c'], ['b'])).toBe(1);
+  });
+
+  const GONE = 'gone' + MARK;
+  /** V1 offers one more topic than V2. */
+  const oneMore = (v1ListIsEmpty: boolean): Partial<World> => ({
+    change: (side, path, body, query) => {
+      if (path === '/communities/c' && side === 'v1')
+        body.data.filters.push({ category: 'topic', value: GONE, label: GONE });
+      if (v1ListIsEmpty && query.getAll('topic[]').includes(GONE)) {
+        body.data = { points: [], stories: [] };
+        body.meta = { total: 0, hasNextPage: false };
+      }
+      return body;
+    },
+  });
+  const onFilters = (result: Awaited<ReturnType<typeof cli>>) =>
+    result.records.filter((r) => r.path.startsWith('data.filters'));
+
+  it('asks V1 for the list of a missing option', async () => {
+    const empty = await cli(oneMore(true), ['c'], ['--media-samples', '0']);
+    expect(onFilters(empty)).toMatchObject([{ verdict: 'allowed' }]);
+    expect(empty.unexplained).toEqual([]);
+    const listed = await cli(oneMore(false));
+    expect(onFilters(listed)).toMatchObject([{ verdict: 'unexplained' }]);
+  });
+
+  /** Three tied stories: V1 in any order, V2 by id unless told otherwise. */
+  const ordered = (v2?: number[], v1 = [1, 3, 2]): Partial<World> => ({
+    change: (side, path, body, query) => {
+      if (path !== '/communities/c/stories') return body;
+      const limit = Number(query.get('limit'));
+      const offset = Number(query.get('offset'));
+      const asc = query.get('sort_dir') === 'asc';
+      const byId = asc ? [1, 2, 3] : [3, 2, 1];
+      // Titles differ by id, so a title sort has no ties.
+      const title = query.get('sort_by') === 'title';
+      const ids = side === 'v1' ? (title ? byId : v1) : (v2 ?? byId);
+      body.data.stories = ids.slice(offset, offset + limit).map(story);
+      body.meta = {
+        total: 3,
+        hasNextPage: offset + limit < ids.length,
+        nextPageMeta: {
+          sort_by: query.get('sort_by') ?? 'created_at',
+          sort_dir: query.get('sort_dir') ?? 'desc',
+        },
+      };
+      return body;
+    },
+  });
+
+  it('joins the pages before comparing a list', async () => {
+    const result = await cli(ordered());
+    expect(result.unexplained).toEqual([]);
+    expect(result.code).toBe(0);
+    expect(result.records.map((r) => r.reason)).toContain('tieOrder');
+  });
+
+  it.each([
+    ['lost', [3, 1]],
+    ['extra', [4, 3, 2, 1]],
+    ['doubled', [3, 2, 2, 1]],
+    ['replaced by a second copy', [3, 2, 2]],
+    ['out of its documented order', [1, 2, 3]],
+  ])('still fails when a row is %s', async (_name, ids) => {
+    const result = await cli(ordered(ids, [3, 2, 1]));
+    expect(result.code).toBe(1);
+    expect(
+      result.unexplained.length +
+        result.lines.filter((l) => l.startsWith('failed v2 paging')).length
+    ).toBeGreaterThan(0);
+  });
+
+  it('reports a value beside a structure difference', () => {
+    expect(
+      unexplained('story', { data: { a: 1, b: 1 } }, { data: { a: 2 } }).map(
+        (d) => d.path
+      )
+    ).toEqual(['data.a', 'data.b']);
+  });
+
+  it('keeps the 404 of a new story that a V2 list returned', async () => {
+    const result = await cli({
+      change: (side, path, body) => {
+        if (side === 'v1' && path === '/communities/c/stories')
+          for (const row of body.data.stories)
+            if (row.id === 2) row.createdAt = '2026-07-01T00:00:00.000Z';
+        return body;
+      },
+      status: (side, path) =>
+        side === 'v2' && path === '/communities/c/stories/2' ? 404 : undefined,
+    });
+    expect(
+      result.records.filter((r) => r.route === 'story' && r.kind === 'status')
+    ).toMatchObject([{ verdict: 'unexplained' }]);
+    expect(result.lines.join('\n')).toContain('unexpected-status');
   });
 });

@@ -1506,3 +1506,108 @@ it('answers 404 for non-GET methods on the adapter namespace', async () => {
     expect(response.status, method).toBe(404);
   }
 });
+
+// Seeds its own community, so the fixtures above keep their counts.
+it('treats a place without coordinates as readable but unmapped', async () => {
+  const insert = async (table: unknown, values: Record<string, unknown>) => {
+    const [row] = await db
+      .insert(table as never)
+      .values({ createdAt: T0, updatedAt: T0, ...values } as never)
+      .returning();
+    return (row as { id: number }).id;
+  };
+  const communityId = await insert(tables.communities, {
+    name: 'Unmapped Epsilon',
+    slug: 'unmapped-epsilon',
+    publicStories: true,
+    isActive: true,
+  });
+  const [user] = await db.select().from(tables.users).limit(1);
+  const place = (name: string, values: Record<string, unknown> = {}) =>
+    insert(tables.places, { name, communityId, ...values });
+  const mappedPlace = await place('Mapped', { latitude: 1, longitude: 2 });
+  const unmappedPlace = await place('Unmapped', { region: 'Nowhere' });
+  const interviewOnly = await place('Half Mapped', { latitude: 5 });
+  const restricted = await place('Restricted', { isRestricted: true });
+  const unassociated = await place('Unassociated');
+  const speakerId = await insert(tables.speakers, {
+    name: 'Speaker',
+    communityId,
+    isActive: true,
+  });
+  const story = async (
+    title: string,
+    placeIds: number[],
+    values: Record<string, unknown> = {}
+  ) => {
+    const storyId = await insert(tables.stories, {
+      title,
+      slug: `slug-${crypto.randomUUID()}`,
+      communityId,
+      createdBy: user.id,
+      privacyLevel: 'public',
+      isRestricted: false,
+      language: 'en',
+      ...values,
+    });
+    for (const placeId of placeIds)
+      await insert(tables.storyPlaces, {
+        communityId,
+        storyId,
+        placeId,
+        sortOrder: 0,
+      });
+    await insert(tables.storySpeakers, {
+      communityId,
+      storyId,
+      speakerId,
+      sortOrder: 0,
+    });
+    return storyId;
+  };
+  const mapped = await story('Mapped story', [mappedPlace, restricted], {
+    interviewLocationId: unmappedPlace,
+  });
+  const unmapped = await story('Unmapped story', [unmappedPlace], {
+    language: 'pt',
+    interviewLocationId: interviewOnly,
+  });
+
+  const base = '/explore/communities/unmapped-epsilon';
+  for (const sort of ['created_at', 'title']) {
+    const list = await body(`${base}/stories?sort_by=${sort}`);
+    expect(list.json.meta.total).toBe(1);
+    expect(list.json.data.stories.map((s: { id: number }) => s.id)).toEqual([
+      mapped,
+    ]);
+  }
+  const byPlace = await body(`${base}/stories?places[]=${unmappedPlace}`);
+  expect(byPlace.json.meta.total).toBe(0);
+  expect(byPlace.json.data).toEqual({ points: [], stories: [] });
+  const community = await body(base);
+  // The count has no place join (Rails parity); the filters do.
+  expect(community.json.data.storiesCount).toBe(2);
+  expect(community.json.data.filters).toEqual([
+    { label: 'Mapped', value: mappedPlace, category: 'places' },
+    { label: 'en', value: 'en', category: 'language' },
+    { value: speakerId, label: 'Speaker', category: 'speakers' },
+  ]);
+
+  // Rails api/stories#show has no place join: the story is still served.
+  const detail = await body(`${base}/stories/${unmapped}`);
+  expect(detail.status).toBe(200);
+  expect(detail.json.data.places).toEqual([]);
+  expect(detail.json.data.points).toEqual([]);
+  expect(detail.json.data.interviewLocation).toEqual({ name: 'Half Mapped' });
+  expect(
+    (await body(`${base}/stories/${mapped}`)).json.data.interviewLocation
+  ).toEqual({ name: 'Unmapped' });
+
+  for (const placeId of [unmappedPlace, interviewOnly]) {
+    const shown = await body(`${base}/places/${placeId}`);
+    expect(shown.status).toBe(200);
+    expect(shown.json.data.points).toEqual([]);
+  }
+  for (const placeId of [restricted, unassociated])
+    expect((await body(`${base}/places/${placeId}`)).status).toBe(404);
+});

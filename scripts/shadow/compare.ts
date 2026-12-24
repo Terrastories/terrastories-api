@@ -1,17 +1,20 @@
 /**
  * Pure comparison of one V1 (Rails) answer with the matching V2 /explore
- * answer (#428). The crawl, the traffic replay and the sandbox share it.
+ * answer (#428). crawl.ts uses it; a later traffic replay must use the same
+ * function.
  *
  *   compareAnswers(route, v1, v2, options) -> Difference[]
  *   checkV2(route, v2, options) -> Difference[], also part of compareAnswers
  *   mediaMapping()(route, pair) -> Difference | undefined, over a whole run
  *
- * Steps run in order: status, content type, structure, values. A step with a
- * difference that is not allowed (or changed since the copy) ends the
- * comparison. A Difference never holds a value from either answer.
+ * Steps run in order: status, content type, structure, values. A different
+ * status or content type ends the comparison; structure and values are both
+ * reported, so one never hides another. A Difference never holds a value from
+ * either answer.
  *
  * "changed" covers only a value that differs inside a row whose updatedAt is
- * after the capture, and rows only V1 has whose createdAt is after it. Never a
+ * after the capture, rows only V1 has whose createdAt is after it, and a story
+ * detail V2 answers 404 when V1 says the story was created after it. Never a
  * missing or extra field, a type, a media URL, createdAt or an id.
  */
 import { createHash } from 'node:crypto';
@@ -74,14 +77,16 @@ export interface Difference {
   reason?: AllowedReason;
   /** For list members: lost by V2, or only in V2. */
   direction?: 'missing' | 'extra';
-  /** The sort or filter category requested, never its value. */
+  /** The sort and direction, or filter category, never a filter value. */
   query?: string;
 }
 
 export interface CompareOptions extends Context {
   /** When the copy was taken. */
   capturedAt?: Date;
-  /** Copied to every difference: "sort=title", "filter=topic". */
+  /** createdAt V1 states, elsewhere, for the story being requested. */
+  rowCreatedAt?: string;
+  /** Copied to every difference: "sort=title desc", "filter=topic". */
   query?: string;
   /** Receives each allowed media URL pair, for sampling. */
   onMedia?: (media: MediaPair) => void;
@@ -329,7 +334,12 @@ function compareSteps(
       at?: Omit<At, 'root'>;
     } = {}
   ): Difference => {
-    const at: At = { siblings: {}, ...extra.at, root: answered.root };
+    const at: At = {
+      siblings: {},
+      ...extra.at,
+      root: answered.root,
+      ...(extra.direction ? { direction: extra.direction } : {}),
+    };
     const rule = RULES.find(
       (r) =>
         r.kind === kind &&
@@ -364,6 +374,12 @@ function compareSteps(
 
   if (v1.status !== v2.status) {
     add('status', 'status', '', v1.status, v2.status, {
+      // The copy cannot hold a story written after it was taken.
+      changed:
+        route === 'story' &&
+        v1.status === 200 &&
+        v2.status === 404 &&
+        newer(new Date(options.rowCreatedAt ?? '')),
       shapes: [
         { type: 'status', status: v1.status },
         { type: 'status', status: v2.status },
@@ -498,10 +514,5 @@ function compareSteps(
 
   const top = { row: undefined, slug: options.community, siblings: {} };
   walk(a, b, '', enter(a, top, false));
-  const stopped = found.some(
-    (d) => d.step === 'structure' && d.verdict === 'unexplained'
-  );
-  return stopped
-    ? found.filter((d) => d.step === 'structure' || d.verdict === 'allowed')
-    : found;
+  return found;
 }

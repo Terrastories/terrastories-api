@@ -34,7 +34,9 @@ export function summarize(report: Report): string[] {
   const groups = new Map<string, Report['records']>();
   for (const record of report.records) {
     const key = record.fingerprint + ' ' + record.verdict;
-    groups.set(key, [...(groups.get(key) ?? []), record]);
+    const group = groups.get(key);
+    if (group) group.push(record);
+    else groups.set(key, [record]);
   }
   for (const [key, group] of [...groups].sort(([a], [b]) =>
     a.localeCompare(b)
@@ -51,7 +53,8 @@ export function summarize(report: Report): string[] {
     lines.push(`media ${ROUTES[route]} ${path}: sampled ${sampled}/${total}`);
   lines.push(
     `media identity: ${report.identity.compared} files byte-compared, ${report.identity.unproven} not proven`,
-    `mapbox exposure not stated: ${report.unstated} communities`
+    `mapbox exposure not stated: ${report.unstated} communities`,
+    `listed by V1 but not compared: ${report.notPassed} communities`
   );
   for (const { community, count } of report.unlisted)
     lines.push(

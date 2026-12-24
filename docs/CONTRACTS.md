@@ -18,7 +18,7 @@ Both classes fail closed on status mismatches, body-check failures, or uncovered
 
 ## Comparing a running V1 with V2
 
-`npm run shadow:compare` sends the same `GET` requests for every public Explore route to two servers, normally the private Rails copy and the V2 shadow, and compares status, content type, structure and then values (#428, #426).
+`npm run shadow:compare` sends the same `GET` requests for every public Explore route to two servers, normally the private Rails copy and the V2 shadow, and compares status, content type, structure and then values (#428, #426). A different status or content type ends the comparison of that answer; structure and value differences are reported together.
 
 ```bash
 npm run shadow:compare -- --v1 http://private-v1:3000 --v2 http://shadow:3000 \
@@ -29,7 +29,7 @@ npm run shadow:compare -- --v1 http://private-v1:3000 --v2 http://shadow:3000 \
 
 State what each community is expected to expose with `--mapbox-exposed SLUG` or `--mapbox-hidden SLUG`; for an unlisted community a lost `pk.*` token or its style is unexplained. Pass `--v1-default-style` when the private V1's default map style is a tile server URL. V2 media URLs must use the origin given to `--v2`.
 
-Each difference is `allowed` (a rule in [`scripts/shadow/allowed.ts`](../scripts/shadow/allowed.ts), which also holds the golden test's list), `changed` or `unexplained`. `changed` excuses two things only: a value that differs inside a V1 row whose `updatedAt` is later than the capture, and list rows that only V1 has whose `createdAt` is later. It never excuses a missing or extra field, a type, a media URL, `createdAt`, an id, row order or a row only V2 has. Rails updates a community's `updatedAt` when its stories, places, speakers or theme change, so after any such edit a changed value on the community card is excused, including one the edit did not cause.
+Each difference is `allowed` (a rule in [`scripts/shadow/allowed.ts`](../scripts/shadow/allowed.ts), which also holds the golden test's list), `changed` or `unexplained`. `changed` excuses three things only: a value that differs inside a V1 row whose `updatedAt` is later than the capture, list rows that only V1 has whose `createdAt` is later, and a story detail that V1 answers 200 and V2 answers 404 when V1's story list says the story was created after the capture and no V2 list in that community returned it. It never excuses a missing or extra field, a type, a media URL, `createdAt`, an id, row order or a row only V2 has. Rails updates a community's `updatedAt` when its stories, places, speakers or theme change, so after any such edit a changed value on the community card is excused, including one the edit did not cause.
 
 Within a community each V1 blob must be exactly one V2 file over the whole run, and a V2 blob id must be the file in its URL. Some faults are reported from the V2 answer alone, even when V1 has the same value: a V1 ActiveStorage URL, and `image/svg+xml` or `video/mpeg` as a content type.
 
@@ -37,15 +37,17 @@ A `leak` is reported from the V2 answer alone, even when V1 serves the same valu
 
 The run covers these only in part:
 
-- **Filters:** every filter option is compared in the community answer, but the story list is requested for only two values of each category, one at a time.
-- **Media:** status and content type for `--media-samples` V1/V2 file pairs (default 10) per community and field path, plus every SVG and MPEG file found. Size and hash are also compared, in memory, for sampled files that V1 serves from a blob URL and that are not converted. Identity is **not proven** for unsampled files, converted files, and files V1 serves only as resized variants; the summary counts them. Only URL pairs that passed the media rule are sampled.
+- **Communities:** only those passed with `--community`. The summary counts the others that V1 lists.
+- **Filters:** every filter option is compared in the community answer, but the story list is compared for only two values of each category, one at a time. For each option V2 does not offer, the crawl also asks V1 for that list, and allows the loss only when it is empty.
+- **Media:** status and content type for `--media-samples` V1/V2 file pairs (default 10) per community and field path, plus every file that V1 declares, or names, as SVG or MPEG. A sampled file that V2 serves as SVG or MPEG is reported whatever V1 serves. A file that V1 declares or serves as SVG or MPEG, or serves as `application/octet-stream` with no declared type under such a name, must come from V2 converted. Size and hash are also compared, in memory, for sampled files that V1 serves from a blob URL and that are not converted. A file is checked only when it is sampled, so an SVG or MPEG with no declared type and another name can be missed. Identity is **not proven** for unsampled files, converted files, and files V1 serves only as resized variants; the summary counts them. Only URL pairs that passed the media rule are sampled.
 - **Stories:** V1 lists only stories with a mapped place, and stories are found through the lists. The summary counts, as a coverage gap, the stories that `storiesCount` includes and the list does not; they are not compared and do not fail the run.
-- **Places:** only places that a story or community answer names are requested.
-- **Title order:** rows are compared page by page, so a title sort that moves stories between pages is unexplained.
+- **Places:** only places that a story or community answer names are requested. The public V1 answers give no creation time for a place, so a place added after the capture is unexplained and fails.
+- **New content:** a story added after the capture still changes values V1 does not date, such as the list `total` and the community's `storiesCount`. Those stay unexplained, so take a new copy rather than expecting a clean run.
+- **List order:** the stories of each query are compared joined over all pages, so a tie or the title order can move a row between pages. V2's joined list must be in its documented order (title order, or date then id in the sort direction); points and `meta` are compared page by page.
 
 `--out` receives one JSON record per difference, without values; the summary counts them by fingerprint. The exit code is 1 for any unexplained difference, failed request or skipped community, and 2 if the run did not happen.
 
-The replay and the sandbox import `compareAnswers` from [`scripts/shadow/compare.ts`](../scripts/shadow/compare.ts).
+The crawl (`scripts/shadow/crawl.ts`) uses `compareAnswers` from [`scripts/shadow/compare.ts`](../scripts/shadow/compare.ts). A later traffic replay must use the same function.
 
 ## Adding a canonical contract case
 

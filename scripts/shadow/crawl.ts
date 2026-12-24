@@ -3,7 +3,7 @@
  * GET only, without cookies or credentials, one request at a time per server.
  */
 import { createHash } from 'node:crypto';
-import { CONVERTED, type Context } from './allowed.js';
+import { CONVERTED, type Context, optionKey } from './allowed.js';
 import {
   checkV2,
   compareAnswers,
@@ -21,10 +21,28 @@ const REFUSED_HOSTS = ['our.terrastories.app', 'terrastories.herokuapp.com'];
 
 const MAX_PAGES = 500;
 
-/** A V1 file that V2 should have converted; always sampled. */
-const isConverted = ({ v1, contentType = '' }: MediaPair) =>
-  Object.hasOwn(CONVERTED, contentType) ||
-  /\.(svgz?|mpe?g|mpe|m2v)$/i.test(v1.split('?')[0]!);
+/** The type a V1 file name suggests, among those V2 converts. */
+const typeByName = (url: string) => {
+  const path = url.split('?')[0]!;
+  if (/\.svgz?$/i.test(path)) return 'image/svg+xml';
+  return /\.(mpe?g|mpe|m2v)$/i.test(path) ? 'video/mpeg' : undefined;
+};
+
+/** Always sampled: V1 calls it, or names it like, a type V2 converts. */
+const mayBeConverted = ({ v1, contentType = '' }: MediaPair) =>
+  Object.hasOwn(CONVERTED, contentType) || typeByName(v1) !== undefined;
+
+/**
+ * The type V2 must serve instead of V1's, when the file is SVG or MPEG by
+ * V1's payload or its served type. The name counts only when V1 states
+ * neither: an opaque download and no contentType.
+ */
+const convertedTo = ({ v1, contentType }: MediaPair, served: string) =>
+  CONVERTED[contentType ?? ''] ??
+  CONVERTED[served] ??
+  (!contentType && served === 'application/octet-stream'
+    ? CONVERTED[typeByName(v1) ?? '']
+    : undefined);
 
 /** Messages are fixed text: they are safe to print. */
 export class RefusedError extends Error {}
@@ -95,6 +113,8 @@ export interface Report {
   identity: { compared: number; unproven: number };
   /** Communities with no stated Mapbox exposure. */
   unstated: number;
+  /** Communities V1 lists that the caller did not pass. */
+  notPassed: number;
   /** Distinct media URLs per route and field path, and how many were read. */
   media: Array<{
     route: Route;
@@ -132,6 +152,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     unstated: options.communities.filter(
       (slug) => options.mapboxExposed?.[slug] === undefined
     ).length,
+    notPassed: 0,
     media: [],
     unlisted: [],
     records: [],
@@ -221,7 +242,14 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     where: Where,
     path: string,
     community?: string,
-    query?: string
+    query?: string,
+    extra: {
+      rowCreatedAt?: string;
+      /** What only further requests can tell about these two bodies. */
+      emptyOptions?: (v1: Body, v2: Body) => Promise<Set<string>>;
+      /** Compare the pages of a list without its rows, which are compared joined. */
+      rowsApart?: boolean;
+    } = {}
   ): Promise<{ v1?: Body; v2?: Body } | null> => {
     await pause();
     const [v1, v2] = await Promise.all([
@@ -232,36 +260,75 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       report.failures.push({ ...where, side: 'v1', code: v1.code });
     if ('code' in v2)
       report.failures.push({ ...where, side: 'v2', code: v2.code });
-    const context = {
-      capturedAt: options.capturedAt,
-      community,
-      query,
-      v2Origin: bases.v2.origin,
-      mapboxExposed: options.mapboxExposed,
-      v1DefaultStyle: options.v1DefaultStyle,
-      onMedia: (media: MediaPair) => seeMedia(where, media),
-    };
+    const context = contextFor(where, community, query, extra.rowCreatedAt);
     if ('code' in v1 || 'code' in v2) {
       // V2 is still checked for leaks when only V1 failed.
       if ('answer' in v2)
         record(where, checkV2(where.route, v2.answer, context));
       return null;
     }
-    record(where, compareAnswers(where.route, v1.answer, v2.answer, context));
     const parse = ({ status, body }: Answer) =>
       status === 200 ? (JSON.parse(body) as Body) : undefined;
+    const bodies = { v1: parse(v1.answer), v2: parse(v2.answer) };
+    const emptyOptions =
+      bodies.v1 && bodies.v2
+        ? await extra.emptyOptions?.(bodies.v1, bodies.v2)
+        : undefined;
+    let answers = [v1.answer, v2.answer] as const;
+    const rows = [bodies.v1?.data?.stories, bodies.v2?.data?.stories];
+    if (extra.rowsApart && rows.every(Array.isArray)) {
+      // The rows are still checked for leaks here, page by page.
+      record(
+        where,
+        checkV2(where.route, asAnswer({ data: { stories: rows[1] } }), context)
+      );
+      const without = (body: Body) =>
+        asAnswer({ ...body, data: { ...body.data, stories: [] } });
+      answers = [without(bodies.v1!), without(bodies.v2!)];
+    }
+    const differences = compareAnswers(where.route, ...answers, {
+      ...context,
+      emptyOptions,
+    });
+    record(where, differences);
+    // A row written after the copy was taken is expected not to be found.
+    const notCopied = differences.some(
+      (d) => d.kind === 'status' && d.verdict === 'changed'
+    );
     // Matching errors would compare nothing and still pass. Every story and
     // place requested was named by a 200 answer. A community that does not
     // answer is reported as skipped.
-    if (where.route !== 'community')
+    if (where.route !== 'community' && !notCopied)
       for (const [side, { status }] of [
         ['v1', v1.answer],
         ['v2', v2.answer],
       ] as const)
         if (status !== 200)
           report.failures.push({ ...where, side, code: 'unexpected-status' });
-    return { v1: parse(v1.answer), v2: parse(v2.answer) };
+    return bodies;
   };
+
+  const contextFor = (
+    where: Where,
+    community?: string,
+    query?: string,
+    rowCreatedAt?: string
+  ) => ({
+    capturedAt: options.capturedAt,
+    community,
+    query,
+    rowCreatedAt,
+    v2Origin: bases.v2.origin,
+    mapboxExposed: options.mapboxExposed,
+    v1DefaultStyle: options.v1DefaultStyle,
+    onMedia: (media: MediaPair) => seeMedia(where, media),
+  });
+
+  const asAnswer = (body: Body): Answer => ({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify(body),
+  });
 
   const ids = (list: unknown, key = 'id'): number[] =>
     Array.isArray(list)
@@ -269,17 +336,21 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       : [];
 
   /** The sort name or filter category of a list query, never its value. */
-  const label = ([first]: Array<[string, string]>) => {
+  const label = ([first, second]: Array<[string, string]>) => {
     if (!first) return undefined;
     const [name, value] = first;
     const safe = (text: string) => (/^[a-z_]{1,30}$/.test(text) ? text : '?');
+    // A sort and its direction are the tool's own words, not data.
     return name === 'sort_by'
-      ? 'sort=' + safe(value)
+      ? 'sort=' + safe(value) + ' ' + safe(second?.[1] ?? '')
       : 'filter=' + safe(name.replace(/\[\]$/, ''));
   };
 
   // ---- community list and search ------------------------------------------
   const index = await pair({ route: 'communities' }, '/communities');
+  report.notPassed = ((index?.v1?.data ?? []) as Body[]).filter(
+    (item) => !options.communities.includes(item?.slug)
+  ).length;
 
   for (const [position, slug] of options.communities.entries()) {
     const community = position + 1;
@@ -294,13 +365,54 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         slug
       );
 
-    const show = await pair({ route: 'community', community }, root, slug);
+    /** Asks V1 for the list of each filter option that V2 does not offer. */
+    const emptyOptions = async (v1: Body, v2: Body) => {
+      const offered = (body: Body) =>
+        (Array.isArray(body.data?.filters) ? body.data.filters : []) as Body[];
+      const kept = new Set(offered(v2).map(optionKey));
+      const empty = new Set<string>();
+      for (const option of offered(v1)) {
+        const key = optionKey(option);
+        if (kept.has(key)) continue;
+        await pause();
+        const params = new URLSearchParams({
+          [String(option?.category) + '[]']: String(option?.value),
+          limit: String(pageSize),
+        });
+        const list = await get('v1', '/api' + root + '/stories?' + params);
+        if ('code' in list) {
+          report.failures.push({
+            route: 'stories',
+            community,
+            side: 'v1',
+            code: list.code,
+          });
+          continue;
+        }
+        if (list.answer.status !== 200) continue;
+        const body = JSON.parse(list.answer.body) as Body;
+        if (body.meta?.total === 0 && body.data?.stories?.length === 0)
+          empty.add(key);
+      }
+      return empty;
+    };
+
+    const show = await pair(
+      { route: 'community', community },
+      root,
+      slug,
+      undefined,
+      { emptyOptions }
+    );
     if (!show?.v1 || !show.v2) {
       report.skipped.push(community);
       continue;
     }
 
     const stories = new Set<number>();
+    const listedByV2 = new Set<number>();
+    // What V1's story lists say about when each story was created.
+    const createdAt = new Map<number, string>();
     const places = new Set<number>();
     for (const body of [show.v1, show.v2]) {
       for (const id of ids(body.data?.points)) places.add(id);
@@ -339,6 +451,10 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         v1: { seen: new Set<number>(), total: undefined as unknown },
         v2: { seen: new Set<number>(), total: undefined as unknown },
       };
+      // Ties and title order move rows between pages, so whole lists compare.
+      const joined = { v1: [] as unknown[], v2: [] as unknown[] };
+      let meta: unknown;
+      let listed = true;
       let more = true;
       let complete = true;
       for (let page = 0; more; page++) {
@@ -354,35 +470,58 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
           where,
           root + '/stories?' + params,
           slug,
-          label(query)
+          label(query),
+          { rowsApart: true }
         );
         if (!bodies?.v1 || !bodies.v2) {
           complete = false;
           break;
         }
         more = false;
+        meta ??= bodies.v1.meta;
         for (const side of ['v1', 'v2'] as const) {
           const body = bodies[side]!;
+          if (Array.isArray(body.data?.stories))
+            joined[side].push(...body.data.stories);
+          else listed = false;
           for (const id of ids(body.data?.stories)) {
             walked[side].seen.add(id);
             stories.add(id);
+            if (side === 'v2') listedByV2.add(id);
           }
+          if (side === 'v1')
+            for (const row of (body.data?.stories ?? []) as Body[])
+              if (typeof row?.createdAt === 'string')
+                createdAt.set(row.id, row.createdAt);
           for (const id of ids(body.data?.points)) places.add(id);
           walked[side].total = body.meta?.total;
           more ||= body.meta?.hasNextPage === true;
         }
       }
       if (!complete) continue;
+      if (listed) {
+        const whole = (rows: unknown[]) =>
+          asAnswer({ data: { stories: rows }, meta } as Body);
+        record(
+          where,
+          compareAnswers(
+            'stories',
+            whole(joined.v1),
+            whole(joined.v2),
+            contextFor(where, slug, label(query))
+          ).filter((d) => d.v1.type !== 'not-compared') // checked per page
+        );
+      }
       // Rails counts every public story but lists only those with a place.
       const counted = show.v1.data?.storiesCount;
-      const listed = walked.v1.total;
+      const total = walked.v1.total;
       if (
         query.length === 0 &&
         typeof counted === 'number' &&
-        typeof listed === 'number' &&
-        counted > listed
+        typeof total === 'number' &&
+        counted > total
       )
-        report.unlisted.push({ community, count: counted - listed });
+        report.unlisted.push({ community, count: counted - total });
       // Following the pages must reach every row the total announces.
       for (const side of ['v1', 'v2'] as const)
         if (walked[side].seen.size !== walked[side].total)
@@ -394,7 +533,12 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       const bodies = await pair(
         { route: 'story', community, id },
         `${root}/stories/${id}`,
-        slug
+        slug,
+        undefined,
+        // A story a V2 list returned was copied, however new V1 says it is.
+        {
+          rowCreatedAt: listedByV2.has(id) ? undefined : createdAt.get(id),
+        }
       );
       for (const body of [bodies?.v1, bodies?.v2])
         for (const place of ids(body?.data?.places)) places.add(place);
@@ -459,7 +603,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     let taken = 0;
     for (const [key, pair] of urls) {
       const files = { ...pair, contentType: types.get(key) };
-      if (!isConverted(files) && taken++ >= mediaSamples) continue;
+      if (!mayBeConverted(files) && taken++ >= mediaSamples) continue;
       if (!sample.has(key)) sample.set(key, { files, where });
     }
   }
@@ -481,9 +625,11 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
   for (const { files, where } of sample.values()) {
     await pause();
     report.mediaChecked++;
-    // A variant or a converted file differs in bytes by design.
+    // A variant differs in bytes by design. So does a converted file, which
+    // only the served types can tell: its hashes are taken and not compared.
     const bytes =
-      !isConverted(files) && files.v1.includes('/rails/active_storage/blobs/');
+      !Object.hasOwn(CONVERTED, files.contentType ?? '') &&
+      files.v1.includes('/rails/active_storage/blobs/');
     const [a, b] = await Promise.all([
       read('v1', files.v1, bytes),
       read('v2', files.v2, bytes),
@@ -493,7 +639,22 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       report.failures.push({ ...request_, side: 'v1', code: a.code });
     if ('code' in b)
       report.failures.push({ ...request_, side: 'v2', code: b.code });
+    // V2 must not serve these types, whatever V1 does.
+    const unmigrated = 'type' in b && Object.hasOwn(CONVERTED, b.type);
+    if (unmigrated)
+      record(request_, [
+        {
+          route: 'media',
+          step: 'content-type',
+          kind: 'unmigrated',
+          path: files.path,
+          v1: { type: 'not-compared' },
+          v2: { type: b.type },
+          verdict: 'unexplained',
+        },
+      ]);
     if ('code' in a || 'code' in b) continue;
+    const converted = convertedTo(files, a.type);
     let difference: Difference | undefined;
     const base = { route: 'media', path: '', verdict: 'unexplained' } as const;
     if (a.status !== b.status)
@@ -511,16 +672,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
           side,
           code: 'media-unavailable',
         });
-    else if (
-      a.type !== b.type &&
-      CONVERTED[a.type] !== b.type &&
-      // Rails serves SVG as an opaque download; trust only its own payload.
-      !(
-        a.type === 'application/octet-stream' &&
-        files.contentType === 'image/svg+xml' &&
-        b.type === 'image/png'
-      )
-    )
+    else if (!unmigrated && b.type !== (converted ?? a.type))
       difference = {
         ...base,
         step: 'content-type',
@@ -528,7 +680,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         v1: { type: a.type },
         v2: { type: b.type },
       };
-    else if (a.digest && b.digest) {
+    else if (!unmigrated && !converted && a.digest && b.digest) {
       report.identity.compared++;
       if (a.digest !== b.digest)
         difference = {

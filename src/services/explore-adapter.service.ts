@@ -38,6 +38,7 @@ import {
   publicMediaUrl,
   sanitizePublicStyleUrl,
 } from './public-communities.service.js';
+import { isValidCoordinates } from '../repositories/public-visibility.js';
 
 /** Rails `Community::FILTERABLE_ATTRIBUTES`, served verbatim. */
 export const EXPLORE_FILTERABLE_ATTRIBUTES = [
@@ -595,7 +596,7 @@ export class ExploreAdapterService {
       ? await this.repository.interviewer(community.id, story.interviewerId)
       : null;
     const interviewLocation = story.interviewLocationId
-      ? await this.repository.interviewLocation(
+      ? await this.repository.readablePlace(
           community.id,
           story.interviewLocationId
         )
@@ -688,7 +689,10 @@ export class ExploreAdapterService {
           region: place.region,
           placenameAudio: mediaOf(place.id).audioUrl,
           typeOfPlace: place.typeOfPlace,
-          points: [pointFeature(place, mediaOf(place.id))],
+          // A place without coordinates is still served, just not mapped.
+          points: isValidCoordinates(place.latitude, place.longitude)
+            ? [pointFeature(place as ExplorePlaceRow, mediaOf(place.id))]
+            : [],
         },
       },
     };

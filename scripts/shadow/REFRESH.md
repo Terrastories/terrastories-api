@@ -101,7 +101,7 @@ mkdir -p "$WEEK"
    pg_restore --no-owner --no-privileges --schema=public --exit-on-error --dbname="$V1_DB" "$WEEK/v1.dump"
    ```
 
-3. **Capture from the restored database**, never from live V1, so that both sides hold the same rows. The media come from the V1 bucket. **REQUIRES HUMAN APPROVAL** (reads production files). Owner only, with read-only credentials in the environment, soon after step 1: a file that V1 deletes in between stops the capture, and then you start again at step 1.
+3. **Capture from the restored database**, never from live V1, so that both sides hold the same rows. The media come from the V1 bucket. **REQUIRES HUMAN APPROVAL** (reads production files). Owner only, with read-only credentials in the environment, soon after step 1: a file that V1 deletes in between stops the capture, and then you start again at step 1, with a new `$WEEK` directory and a new `V1_DB` name. Never restore a second backup into the same database.
 
    ```sh
    npm run migrate:rails:capture -- --source "postgresql:///$V1_DB?host=/var/run/postgresql" \
@@ -155,7 +155,7 @@ mkdir -p "$WEEK"
 
 ## If something goes wrong
 
-- **`load` stops.** V2 still serves the copy before. The command prints the stage, and the reason is in `error.txt` of the `.unverified-` directory. Correct the cause and run `load` again with the same capture. If it stops at `switch`, the new copy is already verified and has its final name, with `error.txt` in it, which harms nothing: run `status`, and `use` if the new copy is not `current`. After a full disk (`ENOSPC` or `SQLITE_FULL`), a person first makes room: the failed attempt also takes space.
+- **`load` stops.** V2 still serves the copy before. The command prints the stage, and the reason is in `error.txt` of the `.unverified-` directory. Correct the cause and run `load` again with the same capture. If it stops at `switch`, the new copy is already verified and has its final name, with `error.txt` in it, which harms nothing: run `status`, and `use` if the new copy is not `current`. Do the same if `load` was killed and a second `load` says that the copy exists already. After a full disk (`ENOSPC` or `SQLITE_FULL`), a person first makes room: the failed attempt also takes space.
 - **The new copy is not good.** Go back to the copy before, on both sides, then restart both:
 
   ```sh

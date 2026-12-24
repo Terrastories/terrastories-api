@@ -211,7 +211,9 @@ export async function loadCopy(options: LoadCopyOptions) {
   const copies = path.join(root, 'copies');
   const target = path.join(copies, copy);
   if (await exists(target))
-    throw new RefusedError('a copy with this capture time exists already');
+    throw new RefusedError(
+      'a copy with this capture time exists already; run status, and use can switch to it'
+    );
   await mkdir(copies, { recursive: true, mode: 0o700 });
   await checkSpace(options.bundleDir, root);
   // Always new and empty. After a failure it stays, for a person to look at.

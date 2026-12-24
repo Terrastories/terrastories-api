@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { hash } from 'bcrypt';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { ALLOWED } from '../../scripts/shadow/allowed.js';
 import { captureRailsToBundle } from '../../src/migration/rails/capture.js';
 import { transformRailsBundle } from '../../src/migration/v2/transform.js';
 import {
@@ -41,27 +42,6 @@ const required = process.env.QA_REQUIRE_LEGACY_GOLDEN === 'true';
 const describeGolden = sourceUrl || required ? describe : describe.skip;
 
 // ---- deliberate differences from Rails --------------------------------------
-
-/** The one allowlist: every difference from the Jbuilder output, with why. */
-const ALLOWED = {
-  mediaUrl:
-    'media is served by the V2 public media route, which re-authorizes each read; no ActiveStorage URLs or derived variants (thumbnail is the photo)',
-  fileId: 'ActiveStorage blob ids became V2 File ids',
-  decimal:
-    'Rails encodes decimal columns as JSON strings; V2 serves JSON numbers',
-  birthDate: 'the birth timestamp migrates to a calendar date',
-  withheldStyle:
-    'mapbox:// styles without an exposable pk.* token, and the Rails server default style, are not served (SPEC 6.6)',
-  protomaps:
-    'V2 adds the Protomaps key, basemap style and the pmBasemapStyle name the client reads',
-  nullProperties:
-    'story place center is a feature with properties null (docs/EXPLORE-ADAPTER.md)',
-  duplicateEdge:
-    'a duplicated places_stories row lists its place once (Rails listed it twice)',
-  typedEcho: 'id filters are echoed in nextPageMeta as the parsed integers',
-  unreadPlace:
-    'a place with no publicly readable story answers 404; Rails served any place of a public community (docs/EXPLORE-ADAPTER.md)',
-} as const;
 
 const ABSENT = Symbol('absent');
 const used = new Set<keyof typeof ALLOWED>();

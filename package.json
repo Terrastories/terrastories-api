@@ -37,6 +37,8 @@
     "prepare": "npx husky",
     "validate": "npm run validate:ci",
     "validate:ci": "npm run format:check && npm run type-check && npm run lint && npm run test:ci && npm run build",
+    "shadow:record": "node --import tsx scripts/shadow/record-requests.ts",
+    "shadow:replay": "tsx scripts/shadow/replay.ts",
     "compare:api": "node scripts/api-comparison.js",
     "test:compatibility": "vitest run tests/comparison --reporter=dot --silent=true --maxWorkers=4",
     "compatibility:report": "node scripts/api-comparison.js report --output api-comparison-report.html",
@@ -56,7 +58,8 @@
     "test:migration": "vitest run tests/migration --reporter=dot --maxWorkers=1",
     "perf:load:sqlite": "tsx scripts/perf/load.ts",
     "perf:load:postgres": "tsx scripts/perf/load.ts --backend postgres",
-    "scope": "node scripts/scope/scope-guard.mjs"
+    "scope": "node scripts/scope/scope-guard.mjs",
+    "shadow:compare": "tsx scripts/shadow/cli.ts"
   },
   "dependencies": {
     "@fastify/cookie": "^11.1.6",

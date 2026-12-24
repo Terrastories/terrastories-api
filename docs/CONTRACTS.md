@@ -16,6 +16,39 @@ Both classes fail closed on status mismatches, body-check failures, or uncovered
 
 [`tests/migration/explore-golden.integration.test.ts`](../tests/migration/explore-golden.integration.test.ts) is the evidence that data migrated from Rails serves the legacy Explore client and that migrated users can work afterwards, on SQLite, PostgreSQL and Workers/D1. Its expected payloads are written by hand from the Rails Jbuilder views, and every deliberate difference is in its allowlist. It runs in [`rails-migration-contract.yml`](../.github/workflows/rails-migration-contract.yml). `api-comparison.yml` compares the retired Fastify V1 with a mock and is not legacy evidence.
 
+## Comparing a running V1 with V2
+
+`npm run shadow:compare` sends the same `GET` requests for every public Explore route to two servers, normally the private Rails copy and the V2 shadow, and compares status, content type, structure and then values (#428, #426). A different status or content type ends the comparison of that answer; structure and value differences are reported together.
+
+```bash
+npm run shadow:compare -- --v1 http://private-v1:3000 --v2 http://shadow:3000 \
+  --community SLUG --captured-at 2026-12-01T00:00:00Z --out records.jsonl
+```
+
+`--captured-at` is when the copy was taken. Repeat `--community` for each community. Add `--media-origin` when V1 redirects media to a separate file store; other origins are not read. The tool refuses the live V1 hosts, but it cannot recognise another DNS name for them, so check the address first.
+
+State what each community is expected to expose with `--mapbox-exposed SLUG` or `--mapbox-hidden SLUG`; for an unlisted community a lost `pk.*` token or its style is unexplained. Pass `--v1-default-style` when the private V1's default map style is a tile server URL. V2 media URLs must use the origin given to `--v2`.
+
+Each difference is `allowed` (a rule in [`scripts/shadow/allowed.ts`](../scripts/shadow/allowed.ts), which also holds the golden test's list), `changed` or `unexplained`. `changed` excuses three things only: a value that differs inside a V1 row whose `updatedAt` is later than the capture, list rows that only V1 has whose `createdAt` is later, and a story detail that V1 answers 200 and V2 answers 404 when V1's story list says the story was created after the capture and no V2 list in that community returned it. It never excuses a missing or extra field, a type, a media URL, `createdAt`, an id, row order or a row only V2 has. Rails updates a community's `updatedAt` when its stories, places, speakers or theme change, so after any such edit a changed value on the community card is excused, including one the edit did not cause.
+
+Within a community each V1 blob must be exactly one V2 file over the whole run, and a V2 blob id must be the file in its URL. Some faults are reported from the V2 answer alone, even when V1 has the same value: a V1 ActiveStorage URL, and `image/svg+xml` or `video/mpeg` as a content type.
+
+A `leak` is reported from the V2 answer alone, even when V1 serves the same value: a secret `sk.*` token on any community, and any Mapbox token or `mapbox://` style of a community passed as `--mapbox-hidden` (SPEC-V2 6.6). A community not passed as hidden is not checked for public tokens.
+
+The run covers these only in part:
+
+- **Communities:** only those passed with `--community`. The summary counts the others that V1 lists.
+- **Filters:** every filter option is compared in the community answer, but the story list is compared for only two values of each category, one at a time. For each option V2 does not offer, the crawl also asks V1 for that list, and allows the loss only when it is empty. It allows nothing when either side repeats an option; the repeat is reported as a missing or extra row.
+- **Media:** status and content type for `--media-samples` V1/V2 file pairs (default 10) per community and field path, plus every file that V1 declares, or names, as SVG or MPEG. A sampled file that V2 serves as SVG or MPEG is reported whatever V1 serves. A file that V1 declares or serves as SVG or MPEG, or serves as `application/octet-stream` with no declared type under such a name, must come from V2 converted. Size and hash are also compared, in memory, for sampled files that V1 serves from a blob URL and that are not converted. A file is checked only when it is sampled, so an SVG or MPEG with no declared type and another name can be missed. Identity is **not proven** for unsampled files, converted files, and files V1 serves only as resized variants; the summary counts them. Only URL pairs that passed the media rule are sampled.
+- **Stories:** V1 lists only stories with a mapped place, and stories are found through the lists. The summary counts, as a coverage gap, the stories that `storiesCount` includes and the list does not; they are not compared and do not fail the run.
+- **Places:** only places that a story or community answer names are requested. The public V1 answers give no creation time for a place, so a place added after the capture is unexplained and fails.
+- **New content:** a story added after the capture still changes values V1 does not date, such as the list `total` and the community's `storiesCount`. Those stay unexplained, so take a new copy rather than expecting a clean run.
+- **List order:** the stories of each query are compared joined over all pages, so a tie or the title order can move a row between pages. Each page's row count, `points`, `meta`, status and content type are still compared page by page. V2's joined list must be in its documented order (title order, or date then id in the sort direction), and under a date sort only rows that V1 dates alike may change places. When the pages cannot be joined, because one failed or has no story list, rows are compared page by page.
+
+`--out` receives one JSON record per difference, without values; the summary counts them by fingerprint. The exit code is 1 for any unexplained difference, failed request or skipped community, and 2 if the run did not happen.
+
+The crawl (`scripts/shadow/crawl.ts`) uses `compareAnswers` from [`scripts/shadow/compare.ts`](../scripts/shadow/compare.ts). `npm run shadow:replay` uses the same function and the same requests code on recorded requests; see [its operator guide](../scripts/shadow/REPLAY-REQUESTS.md) (#434). In both, a JSON answer over 32 MiB is a failed request.
+
 ## Adding a canonical contract case
 
 1. **Seed and assert in [`scripts/qa/hono-fixture.ts`](../scripts/qa/hono-fixture.ts).** Add any isolated fixture data (one fixture per gate) and a `Step` with its `expected` status and exact `check` predicate to the relevant persona journey.

@@ -106,6 +106,12 @@ export interface ExplorePlaceRow {
   longitude: number;
 }
 
+/** A place read by itself or named by a story: coordinates are optional. */
+export type ExploreReadablePlaceRow = Omit<
+  ExplorePlaceRow,
+  'latitude' | 'longitude'
+> & { latitude: number | null; longitude: number | null };
+
 export interface ExploreSpeakerRow {
   id: number;
   name: string;
@@ -403,13 +409,14 @@ export class ExploreAdapterRepository {
    * Joined place/speaker rows must themselves be visible to an anonymous
    * caller (§6.4a) and belong to the same community: unrestricted same-
    * community places and active same-community speakers. Applied to every
-   * joined relation so filter probes cannot confirm hidden rows.
+   * joined relation so filter probes cannot confirm hidden rows. The place
+   * must also have valid coordinates (Rails `Story#places` is scoped
+   * `with_valid_coordinates`), so an unmapped place lists no story.
    */
   private visibleJoinConditions(communityId: number) {
-    const { places, speakers } = this.tables;
+    const { speakers } = this.tables;
     return and(
-      eq(places.communityId, communityId),
-      eq(places.isRestricted, false),
+      this.visiblePlaceConditions(communityId),
       eq(speakers.communityId, communityId),
       eq(speakers.isActive, true)
     );
@@ -417,7 +424,7 @@ export class ExploreAdapterRepository {
 
   /**
    * Where-clause of the Rails-shaped story relation: publicly readable
-   * stories with at least one visible place edge and one visible speaker
+   * stories with at least one visible, mapped place edge and one visible speaker
    * edge, plus the caller's bounded filters.
    */
   storyRelationConditions(communityId: number, query?: ExploreStoryQuery) {
@@ -626,11 +633,20 @@ export class ExploreAdapterRepository {
     };
   }
 
-  visiblePlaceConditions(communityId: number) {
+  /** An unrestricted same-community place, mapped or not. */
+  private readablePlaceConditions(communityId: number) {
     const { places } = this.tables;
     return and(
       eq(places.communityId, communityId),
-      eq(places.isRestricted, false),
+      eq(places.isRestricted, false)
+    );
+  }
+
+  /** A readable place that can be published as a map point. */
+  visiblePlaceConditions(communityId: number) {
+    const { places } = this.tables;
+    return and(
+      this.readablePlaceConditions(communityId),
       gte(places.latitude, -90),
       lte(places.latitude, 90),
       gte(places.longitude, -180),
@@ -783,17 +799,20 @@ export class ExploreAdapterRepository {
     return rows[0] ?? null;
   }
 
-  /** An unrestricted same-community interview location, or null. */
-  async interviewLocation(
+  /**
+   * An unrestricted same-community place by id, with or without coordinates,
+   * or null. Callers establish the story association.
+   */
+  async readablePlace(
     communityId: number,
     placeId: number
-  ): Promise<ExplorePlaceRow | null> {
+  ): Promise<ExploreReadablePlaceRow | null> {
     const { places } = this.tables;
-    const rows: ExplorePlaceRow[] = await this.database
+    const rows: ExploreReadablePlaceRow[] = await this.database
       .select(this.visiblePlaceColumns())
       .from(places)
       .where(
-        and(eq(places.id, placeId), this.visiblePlaceConditions(communityId))
+        and(eq(places.id, placeId), this.readablePlaceConditions(communityId))
       )
       .limit(1);
     return rows[0] ?? null;
@@ -801,16 +820,16 @@ export class ExploreAdapterRepository {
 
   /**
    * A place readable by an anonymous caller per SPEC §6.4a: unrestricted,
-   * valid coordinates, in a public community, and associated with at least
-   * one publicly readable story through a story_places edge or as that
-   * story's interview location. Null otherwise (withheld = missing).
+   * in a public community, and associated with at least one publicly readable
+   * story through a story_places edge or as that story's interview location.
+   * Coordinates are not required. Null otherwise (withheld = missing).
    */
   async publicPlaceById(
     communityId: number,
     placeId: number
-  ): Promise<ExplorePlaceRow | null> {
+  ): Promise<ExploreReadablePlaceRow | null> {
     const { places, stories, storyPlaces } = this.tables;
-    const rows: ExplorePlaceRow[] = await this.database
+    const rows: ExploreReadablePlaceRow[] = await this.database
       .selectDistinct(this.visiblePlaceColumns())
       .from(places)
       .innerJoin(storyPlaces, eq(storyPlaces.placeId, places.id))
@@ -818,7 +837,7 @@ export class ExploreAdapterRepository {
       .where(
         and(
           eq(places.id, placeId),
-          this.visiblePlaceConditions(communityId),
+          this.readablePlaceConditions(communityId),
           this.publicStoryGate(communityId)
         )
       )
@@ -837,7 +856,7 @@ export class ExploreAdapterRepository {
       )
       .limit(1);
     if (!interview.length) return null;
-    return this.interviewLocation(communityId, placeId);
+    return this.readablePlace(communityId, placeId);
   }
 
   /**
@@ -858,12 +877,7 @@ export class ExploreAdapterRepository {
       .innerJoin(stories, eq(stories.id, storyPlaces.storyId))
       .innerJoin(storySpeakers, eq(storySpeakers.storyId, stories.id))
       .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
-      .where(
-        and(
-          this.visiblePlaceConditions(communityId),
-          this.storyRelationConditions(communityId)
-        )
-      );
+      .where(this.storyRelationConditions(communityId));
     return sortByText(
       rows,
       (row) => row.name,
@@ -886,11 +900,7 @@ export class ExploreAdapterRepository {
       .innerJoin(storySpeakers, eq(storySpeakers.storyId, stories.id))
       .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
       .where(
-        and(
-          this.visiblePlaceConditions(communityId),
-          this.storyRelationConditions(communityId),
-          ne(places.region, '')
-        )
+        and(this.storyRelationConditions(communityId), ne(places.region, ''))
       );
     return sortByText(
       rows
@@ -987,7 +997,6 @@ export class ExploreAdapterRepository {
       .innerJoin(speakers, eq(speakers.id, storySpeakers.speakerId))
       .where(
         and(
-          this.visiblePlaceConditions(communityId),
           this.storyRelationConditions(communityId),
           ne(places.typeOfPlace, '')
         )

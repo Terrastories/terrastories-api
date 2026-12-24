@@ -88,6 +88,11 @@ export function parseArgs(argv: string[]): ParsedTransformArgs {
         outputDir = value;
         break;
       case '--assign-users':
+        if (assignUsersFile !== undefined) {
+          throw new Error(
+            '--assign-users can be given only once; put every user in one list'
+          );
+        }
         assignUsersFile = value;
         break;
       case '--community':

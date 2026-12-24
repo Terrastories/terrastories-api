@@ -128,6 +128,12 @@ describe('assignment list format', () => {
     ).toEqual(expected);
   });
 
+  it('accepts ids up to the PostgreSQL integer maximum', () => {
+    expect(
+      parseUserAssignments('user_id,community_id\n2147483647,2147483647\n')
+    ).toEqual([{ userId: '2147483647', communityId: '2147483647' }]);
+  });
+
   it.each([
     ['', 'assignment_header_invalid'],
     ['20,1\n', 'assignment_header_invalid'],
@@ -145,6 +151,8 @@ describe('assignment list format', () => {
       '-20,1',
       '20.0,1',
       '9999999999999999,1',
+      '2147483648,1',
+      '20,2147483648',
       'secret-name,1',
       '# secret-name',
       '',
@@ -342,6 +350,59 @@ describe('assigned users', () => {
     expect(
       plan.archivedRows.filter((r) => r.id === '30').map((r) => r.reason)
     ).toEqual([code]);
+  });
+
+  // person 11 already belongs to community 2 and is imported without the list
+  it.each<[string, Partial<SourceRow>, Partial<SourceRow>, string | null]>([
+    ['email', { email: 'PERSON11@example.test' }, {}, 'email_collision'],
+    ['username', { username: 'Person11' }, {}, 'username_collision'],
+    [
+      'email that is the existing username',
+      { email: 'shared@example.test' },
+      { username: 'shared@example.test' },
+      'identifier_cross_kind_collision',
+    ],
+    // only the user whose username is an email is held back
+    [
+      'username that is the existing email',
+      { username: 'person11@example.test' },
+      {},
+      null,
+    ],
+  ])(
+    'collision by %s: status of the existing user',
+    (_n, mine, other, code) => {
+      const source = bundle({
+        users: [
+          user('30', null, mine),
+          user('40', '2', { email: 'person40@example.test', ...other }),
+        ],
+      });
+      // a case that changes user 40 collides with 40; the others with 11
+      const existing = Object.keys(other).length > 0 ? 40 : 11;
+      expect(userRow(planTransform(source), existing)).toBeDefined();
+      const plan = planTransform(source, assign(['30', '2']));
+      const item = plan.manual.find((m) => m.id === String(existing));
+      if (code === null) {
+        expect(item).toBeUndefined();
+        expect(userRow(plan, existing)).toBeDefined();
+      } else {
+        expect(item).toEqual({ table: 'users', id: String(existing), code });
+        expect(userRow(plan, existing)).toBeUndefined();
+      }
+    }
+  );
+
+  it('refuses a user of a deleted community, who stays community_missing', () => {
+    const source = bundle({ users: [user('30', '77')] });
+    expect(planTransform(source).manual).toContainEqual({
+      table: 'users',
+      id: '30',
+      code: 'community_missing',
+    });
+    expect(() => planTransform(source, assign(['30', '2']))).toThrow(
+      /users#30 assignment_user_has_community/
+    );
   });
 
   it('allows the same email in a different community', () => {

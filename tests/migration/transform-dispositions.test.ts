@@ -72,6 +72,9 @@ describe('transform CLI args', () => {
       assignUsersFile: 'list.csv',
     });
     expect(() => parseArgs(args)).toThrow(/Missing value/);
+    expect(() =>
+      parseArgs([...args, 'list.csv', '--assign-users', 'other.csv'])
+    ).toThrow(/--assign-users can be given only once/);
     expect(parseArgs(args.slice(0, 4))).not.toHaveProperty('assignUsersFile');
   });
   it('requires bundle and output, rejects unknown args', () => {

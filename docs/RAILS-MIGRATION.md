@@ -215,6 +215,8 @@ By default any MANUAL item fails the run and the error lists `table#id code` lin
 
 In V1 some users have no community: they signed up and never got one, or their community was deleted. By default they are not imported. A full run reports them as MANUAL `null_community_user`; with `--include-system-users` the code is `role_requires_community`; a scoped run marks them `not_selected`. Their account data stays in the restricted archive or in the Stage-1 bundle.
 
+Only a user with an empty `community_id` can be on the list. When V1 deletes a community, Rails empties the `community_id` of its users (`dependent: :nullify`), but the database has no foreign key, so a user can still point to a community that no longer exists. Such a user cannot be on the list and stays MANUAL `community_missing` in a full run (`not_selected` in a scoped run).
+
 The owner can put such a user in a community with a private list:
 
 ```text
@@ -223,33 +225,33 @@ user_id,community_id
 124,11
 ```
 
-(These ids are examples.) The first line must be exactly `user_id,community_id`. Each other line is one V1 user id, a comma and one V1 community id. Do not add names, emails, spaces, quotes, comments or blank lines. Save it as plain text or plain CSV, without a byte-order mark.
+(These ids are examples.) The first line must be exactly `user_id,community_id`. Each other line is one V1 user id, a comma and one V1 community id. Ids go from 1 to 2147483647. Do not add names, emails, spaces, quotes, comments or blank lines. Save it as plain text or plain CSV, without a byte-order mark.
 
 **The list is private. Never commit it, and keep it outside the repository, next to the bundle.** The V1 role is kept (viewer, member, editor or admin), so check the role of each user before you add them: a V1 admin becomes an admin of the assigned community.
 
 The whole run fails, and writes nothing, if any entry is wrong. The error shows only line numbers, ids and these codes:
 
-| Code                                                   | Meaning                                      |
-| ------------------------------------------------------ | -------------------------------------------- |
-| `assignment_file_unreadable`                           | the file cannot be read                      |
-| `assignment_header_invalid`, `assignment_line_invalid` | the file does not follow the format          |
-| `assignment_list_empty`                                | the file has no entries                      |
-| `assignment_duplicate_user`                            | the same user is listed twice                |
-| `assignment_unknown_user`                              | no source user has this id                   |
-| `assignment_user_has_community`                        | the source user already has a `community_id` |
-| `assignment_super_admin`                               | the user has role 100 or `super_admin` true  |
-| `assignment_unknown_community`                         | no source community has this id              |
+| Code                                                   | Meaning                                                                       |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| `assignment_file_unreadable`                           | the file cannot be read                                                       |
+| `assignment_header_invalid`, `assignment_line_invalid` | the file does not follow the format                                           |
+| `assignment_list_empty`                                | the file has no entries                                                       |
+| `assignment_duplicate_user`                            | the same user is listed twice                                                 |
+| `assignment_unknown_user`                              | no source user has this id                                                    |
+| `assignment_user_has_community`                        | the source user already has a `community_id`, even one of a deleted community |
+| `assignment_super_admin`                               | the user has role 100 or `super_admin` true                                   |
+| `assignment_unknown_community`                         | no source community has this id                                               |
 
-`--allow-manual` does not skip these errors. After that, an assigned user is handled like any other user of that community:
+Give `--assign-users` only once; a second one is an error. `--allow-manual` does not skip these errors. After that, an assigned user is handled like any other user of that community:
 
-- Role, password, timestamp and email or username collision checks still apply, now together with the users of the assigned community. A user who fails one is MANUAL with the usual code.
+- Role, password, timestamp and email or username collision checks still apply, now together with the users of the assigned community. A user who fails one is MANUAL with the usual code. A collision can also make an existing user MANUAL: both users when they share a username, an email in the same community, or an email with a super_admin imported by `--include-system-users`; and the existing user alone when their username is the email of the assigned user. So one entry on the list can hold back an account that would otherwise be imported; check `manual-review.json` after you change the list.
 - If the community is not in the `--community` selection, the user is `not_selected`, with the warning `assigned_community_not_selected`. One list can therefore serve several scoped runs.
 - If the community is selected but cannot be imported, the user is `excluded_dependency` (`community_excluded`). This stops the run unless `--allow-manual` is given.
-- The profile photo is stored under the assigned community. A scoped Stage-1 capture does not contain the photo of a user without a community, because the capture does not know the list; the photo is then MANUAL `media_bytes_not_captured`. Use a full capture when you assign users.
+- The profile photo is stored under the assigned community. A scoped Stage-1 capture does not know the list, so it contains the photo of a user without a community only if the same blob is also reached from a selected community (for example, through another attachment). Otherwise the photo is MANUAL `media_bytes_not_captured`. Use a full capture when you assign users.
 
 The source is never changed. For each imported user on the list, the raw row, with its empty `community_id`, is kept in `archived_rows` with the reason `community_assigned_by_owner`. `manifest.json` gets a `userAssignments` entry with the SHA-256 of the list, the count, and the user id, community id and final status of each entry. The same bundle, list and options give the same output. Without the option there is no such entry. Users who are not on the list are handled as before.
 
-**If an archived person wants their account back**, they must send an email to the instance admins. The admins check who the person is. Before the final migration, the admins add the user to the list. After it, they create a new account in the normal way. The API does not send any email for this.
+**If an archived person wants their account back**, they must send an email to the instance admins. The instance admins check who the person is. Before the final migration, they add the user to the list. After it, an admin of that community creates a new account in the normal way; instance admins cannot create community users. The API does not send any email for this.
 
 ### Scoped runs (`--community`)
 

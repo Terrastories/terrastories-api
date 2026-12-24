@@ -31,7 +31,9 @@ export class UserAssignmentError extends Error {
 }
 
 const HEADER = 'user_id,community_id';
-const ENTRY = /^([1-9][0-9]{0,15}),([1-9][0-9]{0,15})$/;
+const ENTRY = /^([1-9][0-9]{0,9}),([1-9][0-9]{0,9})$/;
+/** The V2 id columns are PostgreSQL `integer`. */
+const MAX_ID = 2_147_483_647;
 
 /**
  * Parse the list: the exact header line, then one `<user id>,<community id>`
@@ -46,11 +48,7 @@ export function parseUserAssignments(text: string): UserAssignment[] {
   for (const [index, line] of lines.entries()) {
     if (index === 0) continue;
     const match = ENTRY.exec(line);
-    if (
-      !match ||
-      !Number.isSafeInteger(Number(match[1])) ||
-      !Number.isSafeInteger(Number(match[2]))
-    ) {
+    if (!match || Number(match[1]) > MAX_ID || Number(match[2]) > MAX_ID) {
       problems.push('line ' + (index + 1) + ' assignment_line_invalid');
       continue;
     }

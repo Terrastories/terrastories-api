@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hash } from 'bcrypt';
 import Database from 'better-sqlite3';
@@ -112,12 +112,26 @@ describeWithPostgres('transform --assign-users', () => {
       await run('repeat-2', listFile),
       await run('no-list'),
     ];
-    for (const name of [
-      'manifest.json',
-      'manual-review.json',
-      'validation-summary.txt',
-      'legacy-archive.sqlite',
-    ]) {
+    // every output file: both databases, the reports and all media objects
+    const listFiles = async (dir: string): Promise<string[]> =>
+      (await readdir(dir, { recursive: true, withFileTypes: true }))
+        .filter((entry) => entry.isFile())
+        .map((entry) => relative(dir, join(entry.parentPath, entry.name)))
+        .sort();
+    const names = await listFiles(one);
+    expect(await listFiles(two)).toEqual(names);
+    expect(names).toEqual(
+      expect.arrayContaining([
+        'legacy-archive.sqlite',
+        'manifest.json',
+        'manual-review.json',
+        'v2.sqlite',
+        'validation-summary.txt',
+        expect.stringMatching(/^v2-media\/communities\/11\/media\//),
+        expect.stringMatching(/^archive-media\//),
+      ])
+    );
+    for (const name of names) {
       expect(
         (await readFile(join(one, name))).equals(
           await readFile(join(two, name))

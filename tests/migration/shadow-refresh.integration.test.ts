@@ -13,7 +13,9 @@ import {
   readFile,
   readdir,
   readlink,
+  realpath,
   rm,
+  truncate,
   writeFile,
 } from 'node:fs/promises';
 import { createServer, type AddressInfo } from 'node:net';
@@ -171,6 +173,8 @@ describeWithPostgres('shadow refresh', () => {
     const { port } = probe.address() as AddressInfo;
     await new Promise((resolve) => probe.close(resolve));
     base = `http://127.0.0.1:${port}`;
+    // As the guide says: one look at the link for both settings.
+    const copy = await realpath(join(root, 'current'));
     server = spawn(
       process.execPath,
       ['node_modules/tsx/dist/cli.mjs', 'src/hono-server.ts'],
@@ -182,8 +186,8 @@ describeWithPostgres('shadow refresh', () => {
           HONO_PORT: String(port),
           HONO_PUBLIC_ORIGIN: base,
           AUTH_SERVER_SECRET: 'e'.repeat(48),
-          DATABASE_URL: join(root, 'current', 'v2.sqlite'),
-          HONO_STORAGE_ROOT: join(root, 'current', 'media'),
+          DATABASE_URL: join(copy, 'v2.sqlite'),
+          HONO_STORAGE_ROOT: join(copy, 'media'),
         },
         stdio: 'ignore',
       }
@@ -466,9 +470,10 @@ describeWithPostgres('shadow refresh', () => {
     }
   }, 240_000);
 
+  const use = (copy: string, print: (line: string) => void = () => undefined) =>
+    run(['use', '--root', root, '--copy', copy], print);
+
   it('goes back to copy A', async () => {
-    const use = (copy: string) =>
-      run(['use', '--root', root, '--copy', copy], () => undefined);
     expect(await use('20200101T000000Z')).toBe(1);
     expect(await current()).toBe(`copies/${B}`);
     expect(await use(A)).toBe(0);
@@ -481,4 +486,108 @@ describeWithPostgres('shadow refresh', () => {
       expect.arrayContaining([A, B])
     );
   }, 120_000);
+
+  const firstFile = (copy: string) =>
+    join(
+      copy,
+      'media',
+      query<string>(B, 'SELECT storage_key FROM files LIMIT 1')[0]!
+    );
+
+  it.each<[string, (copy: string) => unknown, RegExp]>([
+    [
+      'the database is damaged',
+      async (copy) => {
+        const name = join(copy, 'v2.sqlite');
+        const db = new Database(name);
+        const [root, size] = [
+          db
+            .prepare(
+              "SELECT rootpage FROM sqlite_master WHERE name = 'files_mime_type_idx'"
+            )
+            .pluck()
+            .get() as number,
+          db.pragma('page_size', { simple: true }) as number,
+        ];
+        db.close();
+        const bytes = await readFile(name);
+        bytes.fill(0xff, (root - 1) * size, root * size);
+        await writeFile(name, bytes);
+      },
+      /database of this copy is damaged/,
+    ],
+    [
+      'the media directory is missing',
+      (copy) => rm(join(copy, 'media'), { recursive: true }),
+      /no media directory/,
+    ],
+    [
+      'a media file is missing',
+      (copy) => rm(firstFile(copy)),
+      /^refresh: 1 media files .* missing/,
+    ],
+    [
+      'a media file is short',
+      (copy) => truncate(firstFile(copy), 3),
+      /^refresh: 1 media files .* wrong size/,
+    ],
+  ])('use refuses a copy when %s', async (_name, damage, reason) => {
+    const damaged = '20261209T000000Z';
+    const directory = join(root, 'copies', damaged);
+    await cp(join(root, 'copies', B), directory, { recursive: true });
+    try {
+      await damage(directory);
+      const lines: string[] = [];
+      expect(await use(damaged, (line) => lines.push(line))).toBe(1);
+      expect(lines.join('\n')).toMatch(reason);
+      expect(await current()).toBe(`copies/${A}`);
+    } finally {
+      await rm(directory, { recursive: true });
+    }
+  });
+
+  it('survives a stop between the final name and the switch', async () => {
+    const copy = '20261210T000000Z';
+    const options = { root, copy, bundleDir: bundle(B), allowManual: true };
+    await expect(
+      loadCopy({
+        ...options,
+        beforeStage: async (stage) => {
+          if (stage === 'switch') throw new Error('stopped');
+        },
+      })
+    ).rejects.toThrow('stopped at switch');
+    expect(await current()).toBe(`copies/${A}`);
+    expect(await use(copy)).toBe(0);
+    expect(await current()).toBe(`copies/${copy}`);
+    expect(await use(A)).toBe(0);
+  }, 120_000);
+
+  it('gives the name to one of two loads with the same capture time', async () => {
+    const copy = '20261211T000000Z';
+    const options = { root, copy, bundleDir: bundle(B), allowManual: true };
+    // Both pass the first check of the name before either takes it.
+    let waiting = 0;
+    let release!: () => void;
+    const both = new Promise<void>((resolve) => (release = resolve));
+    const beforeStage = async (stage: string) => {
+      if (stage !== 'transform') return;
+      waiting += 1;
+      if (waiting === 2) release();
+      await both;
+    };
+    const results = await Promise.allSettled([
+      loadCopy({ ...options, beforeStage }),
+      loadCopy({ ...options, beforeStage }),
+    ]);
+    const failed = results.filter((r) => r.status === 'rejected');
+    expect(failed.map((r) => String(r.reason))).toEqual([
+      expect.stringMatching(/stopped at verify \((ENOTEMPTY|EEXIST)\)/),
+    ]);
+    expect(await current()).toBe(`copies/${copy}`);
+    expect(await sha256(join(root, 'current', 'v2.sqlite'))).toBe(
+      await sha256(join(root, 'current', 'transform', 'v2.sqlite'))
+    );
+    expect(await use(A)).toBe(0);
+  }, 240_000);
 });

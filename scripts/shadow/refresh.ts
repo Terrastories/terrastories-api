@@ -60,7 +60,7 @@ export interface LoadCopyOptions extends Omit<
   root: string;
   /** Name of the copy: when V1 was captured. */
   copy: string;
-  /** Test seam: runs before each stage with the unverified copy. */
+  /** Test seam: runs before each stage. At switch the copy has its final name. */
   beforeStage?: (stage: Stage, directory: string) => Promise<void>;
 }
 
@@ -230,9 +230,10 @@ export async function loadCopy(options: LoadCopyOptions) {
     });
     await begin('verify');
     const counts = await verifyCopy(directory);
-    await begin('switch');
+    // Fails if another load took the name meanwhile: that copy is not empty.
     await rename(directory, target);
     await fsyncPath(copies);
+    await begin('switch');
     await switchTo(root, copy);
     return counts;
   } catch (error) {
@@ -244,6 +245,35 @@ export async function loadCopy(options: LoadCopyOptions) {
     ).catch(() => undefined);
     throw new StageError(stage, error);
   }
+}
+
+/** A deletion that was interrupted, or a lost file. No hashing: it is quick. */
+async function checkFiles(directory: string): Promise<void> {
+  const database = new Database(path.join(directory, V2_DATABASE_FILENAME), {
+    readonly: true,
+    fileMustExist: true,
+  });
+  let files: Array<{ key: string; size: number }>;
+  try {
+    files = database
+      .prepare(
+        'SELECT coalesce(storage_key, path) AS key, coalesce(byte_size, size) AS size FROM files WHERE is_active = 1'
+      )
+      .all() as typeof files;
+  } finally {
+    database.close();
+  }
+  let bad = 0;
+  for (const { key, size } of files) {
+    const found = await stat(path.join(directory, 'media', key)).catch(
+      () => undefined
+    );
+    if (!found?.isFile() || found.size !== size) bad += 1;
+  }
+  if (bad > 0)
+    throw new RefusedError(
+      `${bad} media files of this copy are missing or have the wrong size`
+    );
 }
 
 /** Switch to a copy that was loaded and verified before. */
@@ -258,6 +288,7 @@ export async function useCopy(root: string, copy: string): Promise<void> {
       'the database of this copy is damaged or of another release'
     );
   });
+  await checkFiles(directory);
   await switchTo(root, copy);
 }
 
@@ -268,7 +299,7 @@ export async function listCopies(root: string) {
   return names.map((name) => ({
     name,
     state: !COPY_NAME.test(name)
-      ? 'not verified, never served'
+      ? 'not usable'
       : name === current
         ? 'current'
         : 'not in use',

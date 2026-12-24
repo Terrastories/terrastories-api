@@ -2,11 +2,11 @@
 
 Once a week, V2 and the private V1 get a new copy of V1, both from the same database backup ([issue #429](https://github.com/Terrastories/terrastories-api/issues/429); terms and safety rules: [issue #426](https://github.com/Terrastories/terrastories-api/issues/426)). This guide is for V2 on Node with SQLite, on the dedicated machine. The migration steps themselves are described in [RAILS-MIGRATION.md](../../docs/RAILS-MIGRATION.md).
 
-**Everything written on the shadow is lost at each refresh**: sessions, new passwords, edits, uploads. The same is true of the private V1. Tell every tester before each refresh. Testers sign in again afterwards.
+**Everything written on the shadow is lost at each refresh**: sessions, new passwords, edits, uploads. The same is true of the private V1. Tell every tester before each refresh. Testers sign in again afterwards, on V2 because sessions are in its database, and on the private V1 because it gets a new key (step 6).
 
 ## How it works
 
-Each copy is a new directory with its own database and media. V2 always opens `ROOT/current`, a symbolic link to one copy:
+Each copy is a new directory with its own database and media. V2 starts on the copy that `ROOT/current`, a symbolic link, points to:
 
 ```
 ROOT/current -> copies/20261201T030211Z
@@ -25,12 +25,15 @@ The command never deletes a copy. It lists the copies that are not in use, and a
 
 - Approval for each step marked **REQUIRES HUMAN APPROVAL**. The owner runs those with their own login. No credential goes to an agent.
 - PostgreSQL server and client tools of the same major version as the V1 database (17), or newer, on the dedicated machine. ffmpeg and fonts for the conversion ([RAILS-MIGRATION.md](../../docs/RAILS-MIGRATION.md#legacy-type-conversion-svg-mpeg)).
-- Set up V2 to start with these settings. They never change between copies:
+- Make V2 start with these commands. They read the link once, at each start, so that a start during a switch cannot take the database of one copy and the media of another:
 
   ```sh
-  DATABASE_URL=$ROOT/current/v2.sqlite
-  HONO_STORAGE_ROOT=$ROOT/current/media
+  COPY=$(readlink -e "$ROOT/current") || exit 1
+  export DATABASE_URL="$COPY/v2.sqlite" HONO_STORAGE_ROOT="$COPY/media"
+  exec npm run start:hono
   ```
+
+  The commands stay the same for every copy; the two values do not. Do not write the values into a settings file.
 
   Leave `ERASURE_RECORDS_ROOT` unset. Its records outlive a copy, so a community erased in a test would be erased again from every later copy.
 
@@ -55,17 +58,28 @@ WEEK=/srv/captures/2026-12-01     # new and empty
 mkdir -p "$WEEK"
 ```
 
-1. **Back up V1. REQUIRES HUMAN APPROVAL** (reads production data). Owner only:
+1. **Back up V1. REQUIRES HUMAN APPROVAL** (reads production data, and **can delete the oldest manual backup in Heroku**). Owner only.
+
+   Heroku keeps a limited number of manual backups: 5 on Essential plans, 25 on Standard. At the limit, `capture` first deletes the oldest one ([Heroku documentation](https://devcenter.heroku.com/articles/heroku-postgres-backups#manual-backup-retention-limits)). So list them first, and download each one that must be kept:
+
+   ```sh
+   heroku pg:backups --app APP
+   heroku pg:backups:download OLD_ID --app APP --output /srv/captures/OLD_ID.dump   # each one to keep
+   ```
+
+   Then take the new one. `capture` prints its ID, such as `b251`. Use that ID, not "the latest", in the other two commands:
 
    ```sh
    heroku pg:backups:capture --app APP
-   heroku pg:backups:info --app APP
-   heroku pg:backups:download --app APP --output "$WEEK/v1.dump"
+   BACKUP=b251
+   heroku pg:backups:info "$BACKUP" --app APP
+   heroku pg:backups:download "$BACKUP" --app APP --output "$WEEK/v1.dump"
    ```
 
-   Note **Finished at**, in UTC, to the second. This is the capture time for every later step:
+   Go on only if `info` shows `Status: Completed`. Its **Finished at** is the capture time for every later step. Rewrite it with a `T` and a `Z`; `+0000` means UTC:
 
    ```sh
+   # Finished at:      2026-12-01 03:02:11 +0000
    CAPTURED_AT=2026-12-01T03:02:11Z
    ```
 
@@ -113,7 +127,15 @@ mkdir -p "$WEEK"
 
    The output holds counts and capture times, and may be shown to an agent. Everything inside `$WEEK` and `ROOT` is private, also `error.txt` and `transform/`.
 
-6. **Restart both servers.** Stop the private V1, point it at `$V1_DB` and `$WEEK/v1-media` (its `/media`, with `ACTIVE_STORAGE_SRC=local`), and start it. Restart V2 without changing its settings. Until its restart V2 serves the old copy, rows and files. Then check that V2 answers 200 on `/ready`, and that `status` shows the new copy as `current`:
+6. **Restart both servers.** Stop the private V1, point it at `$V1_DB` and `$WEEK/v1-media` (its `/media`, with `ACTIVE_STORAGE_SRC=local`), give it a new key, and start it:
+
+   ```sh
+   export SECRET_KEY_BASE=$(openssl rand -hex 64)   # new each time, also when you go back
+   ```
+
+   V1 keeps a session in an encrypted cookie, not in the database, so without a new key a session from before the refresh stays valid until 30 minutes after its last use. Never use the key of the live V1: a live session would then open the private copy, and the reverse. The signed Active Storage (media) links also depend on the key: links from before stop working, and pages and API answers contain new ones.
+
+   Stop V2 and start it with the commands [above](#before-the-first-refresh). Until its restart V2 serves the old copy, rows and files. Then check that V2 answers 200 on `/ready`, and that `status` shows the new copy as `current`:
 
    ```sh
    npm run --silent shadow:refresh -- status --root "$ROOT"
@@ -121,7 +143,7 @@ mkdir -p "$WEEK"
 
 7. **Compare** with `--captured-at "$CAPTURED_AT"` in [`shadow:compare`](../../docs/CONTRACTS.md#comparing-a-running-v1-with-v2) and [`shadow:replay`](REPLAY-REQUESTS.md). Both sides come from one backup, so the number of `changed` differences must be 0. If it is not, the two sides are not from the same backup, the time is wrong, or somebody wrote on one of them: do not use the result.
 
-8. **Delete what is old. REQUIRES HUMAN APPROVAL.** Only after step 7, and only what `status` does not call `current`. For an old copy these belong together: `ROOT/copies/<time>`, its `$WEEK` directory and its V1 database. Directories with `.unverified-` in their name can go at any time when no `load` is running.
+8. **Delete what is old. REQUIRES HUMAN APPROVAL.** Only after step 7, and only what `status` does not call `current`. Rename a copy before you delete it, so that `use` can never take a half-deleted one: `mv "$ROOT/copies/OLD" "$ROOT/copies/OLD.deleting"`. For an old copy these belong together: `ROOT/copies/<time>`, its `$WEEK` directory and its V1 database. Directories with `.unverified-` in their name can go at any time when no `load` is running.
 
 ## If something goes wrong
 
@@ -132,9 +154,9 @@ mkdir -p "$WEEK"
   npm run --silent shadow:refresh -- use --root "$ROOT" --copy 20261124T030211Z
   ```
 
-  Point the private V1 at the database and the media directory of that same week, and use the `--captured-at` of that copy: its name is that time. What testers wrote on that copy before the refresh is still in it.
+  `use` refuses a copy with a damaged database, or with a media file that is missing or has the wrong size. Point the private V1 at the database and the media directory of that same week, with a new `SECRET_KEY_BASE`, and use the `--captured-at` of that copy: its name is that time. What testers wrote on that copy before the refresh is still in it.
 
-- **V2 does not start after `use`.** The command refuses a copy whose database this release cannot serve. Check the settings above.
+- **V2 does not start after `use`.** The command refuses a copy whose database this release cannot serve. Check that it starts with the commands above.
 
 ## Not covered
 

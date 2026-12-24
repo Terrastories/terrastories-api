@@ -21,10 +21,28 @@ const REFUSED_HOSTS = ['our.terrastories.app', 'terrastories.herokuapp.com'];
 
 const MAX_PAGES = 500;
 
-/** A V1 file that V2 should have converted; always sampled. */
-const isConverted = ({ v1, contentType = '' }: MediaPair) =>
-  Object.hasOwn(CONVERTED, contentType) ||
-  /\.(svgz?|mpe?g|mpe|m2v)$/i.test(v1.split('?')[0]!);
+/** The type a V1 file name suggests, among those V2 converts. */
+const typeByName = (url: string) => {
+  const path = url.split('?')[0]!;
+  if (/\.svgz?$/i.test(path)) return 'image/svg+xml';
+  return /\.(mpe?g|mpe|m2v)$/i.test(path) ? 'video/mpeg' : undefined;
+};
+
+/** Always sampled: V1 calls it, or names it like, a type V2 converts. */
+const mayBeConverted = ({ v1, contentType = '' }: MediaPair) =>
+  Object.hasOwn(CONVERTED, contentType) || typeByName(v1) !== undefined;
+
+/**
+ * The type V2 must serve instead of V1's, when the file is SVG or MPEG by
+ * V1's payload or its served type. The name counts only when V1 states
+ * neither: an opaque download and no contentType.
+ */
+const convertedTo = ({ v1, contentType }: MediaPair, served: string) =>
+  CONVERTED[contentType ?? ''] ??
+  CONVERTED[served] ??
+  (!contentType && served === 'application/octet-stream'
+    ? CONVERTED[typeByName(v1) ?? '']
+    : undefined);
 
 /** Messages are fixed text: they are safe to print. */
 export class RefusedError extends Error {}
@@ -95,6 +113,8 @@ export interface Report {
   identity: { compared: number; unproven: number };
   /** Communities with no stated Mapbox exposure. */
   unstated: number;
+  /** Communities V1 lists that the caller did not pass. */
+  notPassed: number;
   /** Distinct media URLs per route and field path, and how many were read. */
   media: Array<{
     route: Route;
@@ -132,6 +152,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     unstated: options.communities.filter(
       (slug) => options.mapboxExposed?.[slug] === undefined
     ).length,
+    notPassed: 0,
     media: [],
     unlisted: [],
     records: [],
@@ -269,17 +290,21 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       : [];
 
   /** The sort name or filter category of a list query, never its value. */
-  const label = ([first]: Array<[string, string]>) => {
+  const label = ([first, second]: Array<[string, string]>) => {
     if (!first) return undefined;
     const [name, value] = first;
     const safe = (text: string) => (/^[a-z_]{1,30}$/.test(text) ? text : '?');
+    // A sort and its direction are the tool's own words, not data.
     return name === 'sort_by'
-      ? 'sort=' + safe(value)
+      ? 'sort=' + safe(value) + ' ' + safe(second?.[1] ?? '')
       : 'filter=' + safe(name.replace(/\[\]$/, ''));
   };
 
   // ---- community list and search ------------------------------------------
   const index = await pair({ route: 'communities' }, '/communities');
+  report.notPassed = ((index?.v1?.data ?? []) as Body[]).filter(
+    (item) => !options.communities.includes(item?.slug)
+  ).length;
 
   for (const [position, slug] of options.communities.entries()) {
     const community = position + 1;
@@ -459,7 +484,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     let taken = 0;
     for (const [key, pair] of urls) {
       const files = { ...pair, contentType: types.get(key) };
-      if (!isConverted(files) && taken++ >= mediaSamples) continue;
+      if (!mayBeConverted(files) && taken++ >= mediaSamples) continue;
       if (!sample.has(key)) sample.set(key, { files, where });
     }
   }
@@ -481,9 +506,11 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
   for (const { files, where } of sample.values()) {
     await pause();
     report.mediaChecked++;
-    // A variant or a converted file differs in bytes by design.
+    // A variant differs in bytes by design. So does a converted file, which
+    // only the served types can tell: its hashes are taken and not compared.
     const bytes =
-      !isConverted(files) && files.v1.includes('/rails/active_storage/blobs/');
+      !Object.hasOwn(CONVERTED, files.contentType ?? '') &&
+      files.v1.includes('/rails/active_storage/blobs/');
     const [a, b] = await Promise.all([
       read('v1', files.v1, bytes),
       read('v2', files.v2, bytes),
@@ -493,7 +520,22 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       report.failures.push({ ...request_, side: 'v1', code: a.code });
     if ('code' in b)
       report.failures.push({ ...request_, side: 'v2', code: b.code });
+    // V2 must not serve these types, whatever V1 does.
+    const unmigrated = 'type' in b && Object.hasOwn(CONVERTED, b.type);
+    if (unmigrated)
+      record(request_, [
+        {
+          route: 'media',
+          step: 'content-type',
+          kind: 'unmigrated',
+          path: files.path,
+          v1: { type: 'not-compared' },
+          v2: { type: b.type },
+          verdict: 'unexplained',
+        },
+      ]);
     if ('code' in a || 'code' in b) continue;
+    const converted = convertedTo(files, a.type);
     let difference: Difference | undefined;
     const base = { route: 'media', path: '', verdict: 'unexplained' } as const;
     if (a.status !== b.status)
@@ -511,16 +553,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
           side,
           code: 'media-unavailable',
         });
-    else if (
-      a.type !== b.type &&
-      CONVERTED[a.type] !== b.type &&
-      // Rails serves SVG as an opaque download; trust only its own payload.
-      !(
-        a.type === 'application/octet-stream' &&
-        files.contentType === 'image/svg+xml' &&
-        b.type === 'image/png'
-      )
-    )
+    else if (!unmigrated && b.type !== (converted ?? a.type))
       difference = {
         ...base,
         step: 'content-type',
@@ -528,7 +561,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         v1: { type: a.type },
         v2: { type: b.type },
       };
-    else if (a.digest && b.digest) {
+    else if (!unmigrated && !converted && a.digest && b.digest) {
       report.identity.compared++;
       if (a.digest !== b.digest)
         difference = {

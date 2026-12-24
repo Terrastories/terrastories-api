@@ -907,7 +907,7 @@ describe('second review findings', () => {
     );
     const result = await cli({
       ...variant,
-      mediaBody: (side) => side,
+      mediaBody: (side, name) => (name === 'a' ? side : 'x'),
     });
     expect(result.unexplained).toEqual([]);
     expect(result.lines.join('\n')).toMatch(unproven);
@@ -931,9 +931,9 @@ describe('second review findings', () => {
     });
     const found = result.unexplained.filter((r) => r.path === 'meta.total');
     expect(new Set(found.map((r) => r.query))).toEqual(
-      new Set(['sort=title', 'filter=topic'])
+      new Set(['sort=title asc', 'sort=title desc', 'filter=topic'])
     );
-    expect(new Set(found.map((r) => r.fingerprint)).size).toBe(2);
+    expect(new Set(found.map((r) => r.fingerprint)).size).toBe(3);
     expect(result.lines.join('\n')).toContain('filter=topic');
   });
 
@@ -1042,5 +1042,71 @@ describe('second review findings', () => {
     expect(unexplained('story', body, body)).toMatchObject([
       { kind: 'unmigrated', path: `data.media[].${key}` },
     ]);
+  });
+});
+
+describe('third review findings', () => {
+  const serving = (v1: string, v2: string): Partial<World> => ({
+    mediaType: (side) => (side === 'v1' ? v1 : v2),
+  });
+  const media50 = (result: Awaited<ReturnType<typeof cli>>) =>
+    result.unexplained.filter((r) => r.route === 'media');
+
+  // The point photo has no contentType in the payload and an .svg name.
+  it.each(['image/svg+xml', 'video/mpeg'])(
+    'reports %s served by V2, though V1 serves it too',
+    async (type) => {
+      const found = media50(await cli(serving(type, type)));
+      expect(found).toContainEqual(
+        expect.objectContaining({
+          kind: 'unmigrated',
+          path: 'data.points[].properties.photo',
+          v2: { type },
+        })
+      );
+    }
+  );
+
+  it('wants the converted type of a file known by name', async () => {
+    const octet = 'application/octet-stream';
+    expect(media50(await cli(serving(octet, octet)))).toContainEqual(
+      expect.objectContaining({ kind: 'content-type' })
+    );
+    expect(media50(await cli(serving(octet, 'image/png')))).toEqual([]);
+  });
+
+  it('hashes an audio file whatever its name says', async () => {
+    const result = await cli({
+      change: (side, path, body) => {
+        if (path === '/communities/c/stories/1')
+          body.data.media = [
+            {
+              contentType: 'audio/mpeg',
+              url:
+                side === 'v1'
+                  ? media(side, 'a').replace(/svg$/, 'mpeg')
+                  : media(side, 'a'),
+            },
+          ];
+        return body;
+      },
+      mediaType: (side, name) =>
+        name === 'a' ? 'audio/mpeg' : same.mediaType(side, name),
+      mediaBody: (side, name) => (name === 'a' ? side : 'x'),
+    });
+    expect(media50(result)).toMatchObject([{ kind: 'bytes' }]);
+  });
+
+  it('counts the communities V1 lists that were not passed', async () => {
+    const result = await cli({
+      change: (_side, path, body) => {
+        if (path === '/communities' && body.data.length === 1)
+          body.data.push({ ...body.data[0], slug: MARK });
+        return body;
+      },
+    });
+    expect(result.lines).toContain(
+      'listed by V1 but not compared: 1 communities'
+    );
   });
 });

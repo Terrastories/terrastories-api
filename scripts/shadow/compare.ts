@@ -74,14 +74,14 @@ export interface Difference {
   reason?: AllowedReason;
   /** For list members: lost by V2, or only in V2. */
   direction?: 'missing' | 'extra';
-  /** The sort or filter category requested, never its value. */
+  /** The sort and direction, or filter category, never a filter value. */
   query?: string;
 }
 
 export interface CompareOptions extends Context {
   /** When the copy was taken. */
   capturedAt?: Date;
-  /** Copied to every difference: "sort=title", "filter=topic". */
+  /** Copied to every difference: "sort=title desc", "filter=topic". */
   query?: string;
   /** Receives each allowed media URL pair, for sampling. */
   onMedia?: (media: MediaPair) => void;

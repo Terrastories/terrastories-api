@@ -37,8 +37,9 @@ A `leak` is reported from the V2 answer alone, even when V1 serves the same valu
 
 The run covers these only in part:
 
+- **Communities:** only those passed with `--community`. The summary counts the others that V1 lists.
 - **Filters:** every filter option is compared in the community answer, but the story list is requested for only two values of each category, one at a time.
-- **Media:** status and content type for `--media-samples` V1/V2 file pairs (default 10) per community and field path, plus every SVG and MPEG file found. Size and hash are also compared, in memory, for sampled files that V1 serves from a blob URL and that are not converted. Identity is **not proven** for unsampled files, converted files, and files V1 serves only as resized variants; the summary counts them. Only URL pairs that passed the media rule are sampled.
+- **Media:** status and content type for `--media-samples` V1/V2 file pairs (default 10) per community and field path, plus every file that V1 declares, or names, as SVG or MPEG. A sampled file that V2 serves as SVG or MPEG is reported whatever V1 serves. A file that V1 declares or serves as SVG or MPEG, or serves as `application/octet-stream` with no declared type under such a name, must come from V2 converted. Size and hash are also compared, in memory, for sampled files that V1 serves from a blob URL and that are not converted. A file is checked only when it is sampled, so an SVG or MPEG with no declared type and another name can be missed. Identity is **not proven** for unsampled files, converted files, and files V1 serves only as resized variants; the summary counts them. Only URL pairs that passed the media rule are sampled.
 - **Stories:** V1 lists only stories with a mapped place, and stories are found through the lists. The summary counts, as a coverage gap, the stories that `storiesCount` includes and the list does not; they are not compared and do not fail the run.
 - **Places:** only places that a story or community answer names are requested.
 - **Title order:** rows are compared page by page, so a title sort that moves stories between pages is unexplained.

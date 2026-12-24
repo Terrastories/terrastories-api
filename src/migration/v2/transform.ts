@@ -50,6 +50,7 @@ import {
   type CanonicalTable,
   type TransformPlan,
 } from './plan.js';
+import { readUserAssignments } from './user-assignments.js';
 
 export const TRANSFORM_FORMAT_VERSION = 1;
 export const V2_DATABASE_FILENAME = 'v2.sqlite';
@@ -61,6 +62,8 @@ export interface TransformRailsOptions {
   communities?: string[];
   includeSystemUsers?: boolean;
   allowManual?: boolean;
+  /** Private list that places users without a community (ids only). */
+  assignUsersFile?: string;
   /** Fail instead of archiving a convertible attachment that cannot convert. */
   requireMediaConversion?: boolean;
   /** Converter executables and limits (defaults: PATH and built-in limits). */
@@ -85,6 +88,12 @@ export interface TransformManifest {
     includeSystemUsers: boolean;
     allowManual: boolean;
     requireMediaConversion: boolean;
+  };
+  /** Present only when an assignment list was given. Ids only. */
+  userAssignments?: {
+    fileSha256: string;
+    count: number;
+    users: NonNullable<TransformPlan['userAssignments']>;
   };
   selection: TransformPlan['selection'];
   sourceCounts: Record<string, number>;
@@ -353,6 +362,17 @@ export function buildTransformSummary(manifest: TransformManifest): string {
       ' communities)',
     'MANUAL items: ' + manifest.manual.length,
     'Warnings: ' + manifest.warnings.length,
+    ...(manifest.userAssignments
+      ? [
+          'Users assigned to a community by the owner: ' +
+            manifest.userAssignments.count +
+            ' listed, ' +
+            manifest.userAssignments.users.filter(
+              (user) => user.status === 'imported'
+            ).length +
+            ' imported',
+        ]
+      : []),
     ...unsupportedMediaLines(manifest.fieldEvents),
     ...conversionLines(manifest.fieldEvents),
     '',
@@ -436,6 +456,10 @@ export async function transformRailsBundle(
   if (await pathExists(outputDir)) {
     throw new Error('Refusing to overwrite existing output path');
   }
+  const assignmentList =
+    options.assignUsersFile === undefined
+      ? undefined
+      : await readUserAssignments(options.assignUsersFile);
   const bundle = await openVerifiedBundle(options.bundleDir);
   let temporaryDir: string | null = null;
   let destinationClaimed = false;
@@ -444,6 +468,9 @@ export async function transformRailsBundle(
     const plan = planTransform(bundle, {
       ...(options.communities ? { communities: options.communities } : {}),
       includeSystemUsers: options.includeSystemUsers === true,
+      ...(assignmentList
+        ? { userAssignments: assignmentList.assignments }
+        : {}),
     });
     if (plan.manual.length > 0 && options.allowManual !== true) {
       throw new ManualReviewRequiredError(plan.manual);
@@ -550,6 +577,15 @@ export async function transformRailsBundle(
         allowManual: options.allowManual === true,
         requireMediaConversion: options.requireMediaConversion === true,
       },
+      ...(assignmentList && plan.userAssignments
+        ? {
+            userAssignments: {
+              fileSha256: assignmentList.sha256,
+              count: plan.userAssignments.length,
+              users: plan.userAssignments,
+            },
+          }
+        : {}),
       selection: plan.selection,
       sourceCounts: plan.sourceCounts,
       dispositions,

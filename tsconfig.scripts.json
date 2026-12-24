@@ -11,6 +11,8 @@
   "include": [
     "src/**/*",
     "scripts/openapi/**/*",
+    "scripts/shadow/**/*",
+    "tests/scripts/shadow-compare.test.ts",
     "scripts/perf/**/*",
     "tests/openapi/**/*",
     "scripts/release/**/*",

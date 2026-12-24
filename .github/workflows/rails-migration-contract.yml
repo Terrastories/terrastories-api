@@ -24,6 +24,7 @@ on:
       - 'scripts/fixtures/gen-rails-fixture.ts'
       # the golden contract's allowlist
       - 'scripts/shadow/allowed.ts'
+      - 'scripts/shadow/refresh.ts'
       - 'tests/migration/**'
       # the legacy golden contract serves and edits migrated data through these
       - 'src/hono-app.ts'
@@ -63,6 +64,7 @@ on:
       - 'scripts/fixtures/gen-rails-fixture.ts'
       # the golden contract's allowlist
       - 'scripts/shadow/allowed.ts'
+      - 'scripts/shadow/refresh.ts'
       - 'tests/migration/**'
       # the legacy golden contract serves and edits migrated data through these
       - 'src/hono-app.ts'

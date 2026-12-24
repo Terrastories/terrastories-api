@@ -39,6 +39,7 @@
     "validate:ci": "npm run format:check && npm run type-check && npm run lint && npm run test:ci && npm run build",
     "shadow:record": "node --import tsx scripts/shadow/record-requests.ts",
     "shadow:replay": "tsx scripts/shadow/replay.ts",
+    "shadow:refresh": "tsx scripts/shadow/refresh.ts",
     "compare:api": "node scripts/api-comparison.js",
     "test:compatibility": "vitest run tests/comparison --reporter=dot --silent=true --maxWorkers=4",
     "compatibility:report": "node scripts/api-comparison.js report --output api-comparison-report.html",

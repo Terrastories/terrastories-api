@@ -177,7 +177,10 @@ export function client(
 
   const get = async (side: Side, path: string): Promise<Fetched> => {
     const base = bases[side];
-    const url = new URL(base.pathname.replace(/\/$/, '') + path, base);
+    // Joined as text: resolved against the base, "//api" would name a host.
+    const url = new URL(base.origin + base.pathname.replace(/\/+$/, '') + path);
+    if (url.origin !== base.origin)
+      throw new RefusedError('refusing to send to a server that was not given');
     try {
       const response = await request(url, 'application/json');
       const { status } = response;

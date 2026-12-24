@@ -1097,6 +1097,13 @@ describe('third review findings', () => {
     expect(media50(result)).toMatchObject([{ kind: 'bytes' }]);
   });
 
+  it('does not compare the bytes of a file only its served type shows converted', async () => {
+    // The point photo: a V1 blob URL, no contentType, SVG on V1, PNG on V2.
+    const result = await cli({ mediaBody: (side) => side });
+    expect(result.lines[0]).toMatch(/media checked: [1-9]/);
+    expect(media50(result)).toEqual([]);
+  });
+
   it('counts the communities V1 lists that were not passed', async () => {
     const result = await cli({
       change: (_side, path, body) => {

@@ -175,7 +175,7 @@ npm run migrate:rails:transform -- \
   --bundle /trusted/path/terrastories-rails-bundle \
   --output /trusted/path/terrastories-v2-out \
   [--community <id|slug> ...] [--include-system-users] [--allow-manual] \
-  [--require-media-conversion]
+  [--assign-users <file>] [--require-media-conversion]
 ```
 
 **Prerequisites.** Only when the selection holds a `video/mpeg` attachment that will be converted (see Legacy type conversion): `ffmpeg` and `ffprobe` on `PATH`, version 4.4 or newer (Ubuntu 22.04; older releases are not supported), built with the `libvpx-vp9` and `libopus` encoders (Debian/Ubuntu: `apt-get install ffmpeg`). They are looked up before anything is written. SVG conversion needs the installed npm dependencies (`sharp`) and, for drawings with text, fontconfig (`fc-list`) and fonts (Debian/Ubuntu: `apt-get install fontconfig fonts-dejavu`; the production Alpine image has neither); text in an SVG is drawn with the fonts installed on the migration host (install the fonts your drawings use; a different font changes the look without any warning). Text with a character that no installed font has is refused (`svg_missing_font`); where `fc-list` cannot be run, any drawing with text is refused (`svg_fonts_unchecked`).
@@ -193,7 +193,7 @@ The bundle is verified first (manifest, archive size/SHA-256, row and table dige
 
 Every source row gets exactly one status per table: `imported`, `not_selected`, `manual`, `excluded_dependency`, `archived` or `pending_media_slice`. Every pinned Rails column has an entry in `src/migration/v2/dispositions.ts` (a test fails if one is missing). Key rules:
 
-- Roles `0/1/2/3/100` map to member/editor/admin/viewer/super_admin. Contradictory `(role, super_admin)` pairs, an unknown role, a super_admin with a community, or a community role without one are MANUAL.
+- Roles `0/1/2/3/100` map to member/editor/admin/viewer/super_admin. Contradictory `(role, super_admin)` pairs, an unknown role, a super_admin with a community, or a community role without one are MANUAL. The owner can place a user without a community with `--assign-users` (see [Users without a community](#users-without-a-community---assign-users)).
 - Blank `username` becomes NULL (never synthesized); `email` may be NULL (migration `users.email` nullable). Same-community normalized email collisions, username collisions, and a username equal to another user's email are MANUAL.
 - Story `permission_level` 0/1/2 maps to public/members_only/editors; NULL or unknown is MANUAL (never defaults to public). A public story in a private community stays physically `public`; the community's private flag gates it.
 - Defaults recorded as `TRANSFORM_DEFAULT` events plus warnings: community locale NULL to `en`; story title/language and place/speaker name NULL to an empty string.
@@ -210,6 +210,46 @@ A valid Rails hash (`$2a$`/`$2b$`/`$2y$`, cost 4-14) becomes `password_algorithm
 ### MANUAL handling
 
 By default any MANUAL item fails the run and the error lists `table#id code` lines (no values). Resolve the source data, or pass `--allow-manual` to exclude those rows (and rows depending on them, status `excluded_dependency`) and list them in `manual-review.json`. Excluded rows are archived. MANUAL never guesses a value.
+
+### Users without a community (`--assign-users`)
+
+In V1 some users have no community: they signed up and never got one, or their community was deleted. By default they are not imported. A full run reports them as MANUAL `null_community_user`; with `--include-system-users` the code is `role_requires_community`; a scoped run marks them `not_selected`. Their account data stays in the restricted archive or in the Stage-1 bundle.
+
+The owner can put such a user in a community with a private list:
+
+```text
+user_id,community_id
+123,10
+124,11
+```
+
+(These ids are examples.) The first line must be exactly `user_id,community_id`. Each other line is one V1 user id, a comma and one V1 community id. Do not add names, emails, spaces, quotes, comments or blank lines. Save it as plain text or plain CSV, without a byte-order mark.
+
+**The list is private. Never commit it, and keep it outside the repository, next to the bundle.** The V1 role is kept (viewer, member, editor or admin), so check the role of each user before you add them: a V1 admin becomes an admin of the assigned community.
+
+The whole run fails, and writes nothing, if any entry is wrong. The error shows only line numbers, ids and these codes:
+
+| Code                                                   | Meaning                                      |
+| ------------------------------------------------------ | -------------------------------------------- |
+| `assignment_file_unreadable`                           | the file cannot be read                      |
+| `assignment_header_invalid`, `assignment_line_invalid` | the file does not follow the format          |
+| `assignment_list_empty`                                | the file has no entries                      |
+| `assignment_duplicate_user`                            | the same user is listed twice                |
+| `assignment_unknown_user`                              | no source user has this id                   |
+| `assignment_user_has_community`                        | the source user already has a `community_id` |
+| `assignment_super_admin`                               | the user has role 100 or `super_admin` true  |
+| `assignment_unknown_community`                         | no source community has this id              |
+
+`--allow-manual` does not skip these errors. After that, an assigned user is handled like any other user of that community:
+
+- Role, password, timestamp and email or username collision checks still apply, now together with the users of the assigned community. A user who fails one is MANUAL with the usual code.
+- If the community is not in the `--community` selection, the user is `not_selected`, with the warning `assigned_community_not_selected`. One list can therefore serve several scoped runs.
+- If the community is selected but cannot be imported, the user is `excluded_dependency` (`community_excluded`). This stops the run unless `--allow-manual` is given.
+- The profile photo is stored under the assigned community. A scoped Stage-1 capture does not contain the photo of a user without a community, because the capture does not know the list; the photo is then MANUAL `media_bytes_not_captured`. Use a full capture when you assign users.
+
+The source is never changed. For each imported user on the list, the raw row, with its empty `community_id`, is kept in `archived_rows` with the reason `community_assigned_by_owner`. `manifest.json` gets a `userAssignments` entry with the SHA-256 of the list, the count, and the user id, community id and final status of each entry. The same bundle, list and options give the same output. Without the option there is no such entry. Users who are not on the list are handled as before.
+
+**If an archived person wants their account back**, they must send an email to the instance admins. The admins check who the person is. Before the final migration, the admins add the user to the list. After it, they create a new account in the normal way. The API does not send any email for this.
 
 ### Scoped runs (`--community`)
 

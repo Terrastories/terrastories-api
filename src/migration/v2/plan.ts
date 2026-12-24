@@ -41,6 +41,10 @@ import { isSafeExternalMediaUrl } from '../../shared/schemas/public-content.js';
 import { createCommunitySchema } from '../../shared/schemas/communities.js';
 import type { SourceRow, VerifiedBundle } from './bundle-reader.js';
 import {
+  UserAssignmentError,
+  type UserAssignment,
+} from './user-assignments.js';
+import {
   COLUMN_DISPOSITIONS,
   KNOWN_FLIPPER_KEYS,
   classifyAttachment,
@@ -112,6 +116,8 @@ export interface ArchivedField {
 export interface TransformOptions {
   communities?: readonly string[];
   includeSystemUsers?: boolean;
+  /** Owner decisions for users whose source community_id is NULL. */
+  userAssignments?: readonly UserAssignment[];
 }
 
 export interface PendingAttachment {
@@ -164,6 +170,8 @@ export interface TransformPlan {
    * canonical set), so new rows never reuse a legacy id.
    */
   sequenceFloors: Record<string, number>;
+  /** Owner assignments and the resulting user status; only when given. */
+  userAssignments?: Array<UserAssignment & { status: RowStatus }>;
 }
 
 const ROLE_MAP: Record<string, string> = {
@@ -687,6 +695,33 @@ export function planTransform(
 
   // ---- users -----------------------------------------------------------
   const userRows = rows('users');
+  // Owner assignments: any entry that does not fit the source fails the run.
+  const assignedCommunity = new Map<string, string>();
+  if (options.userAssignments) {
+    const sourceUsers = new Map(userRows.map((row) => [row.id ?? '', row]));
+    const problems: string[] = [];
+    for (const { userId, communityId } of options.userAssignments) {
+      const row = sourceUsers.get(userId);
+      const problem = (code: string): void => {
+        problems.push('users#' + userId + ' ' + code);
+      };
+      if (assignedCommunity.has(userId)) problem('assignment_duplicate_user');
+      if (!row) problem('assignment_unknown_user');
+      else {
+        if (row.community_id !== null) problem('assignment_user_has_community');
+        if (row.role === '100' || parseBool(row.super_admin) === true) {
+          problem('assignment_super_admin');
+        }
+      }
+      if (!communityInfo.has(toId(communityId) ?? -1)) {
+        problem('assignment_unknown_community communities#' + communityId);
+      }
+      assignedCommunity.set(userId, communityId);
+    }
+    if (problems.length > 0) throw new UserAssignmentError(problems);
+  }
+  // The community every later step uses for a user: the source value, or the
+  // owner's assignment. Nothing below may read users.community_id directly.
   const userCommunity = new Map<string, string | null>();
   {
     interface UserCandidate {
@@ -699,14 +734,16 @@ export function planTransform(
     const candidates: UserCandidate[] = [];
     for (const row of userRows) {
       const idText = row.id ?? '';
-      userCommunity.set(idText, row.community_id);
+      const assigned = assignedCommunity.get(idText);
+      const communityText = assigned ?? row.community_id;
+      userCommunity.set(idText, communityText);
       const id = toId(row.id);
       if (id === null) {
         reject('users', row, 'manual', 'invalid_id');
         continue;
       }
       let communityId: number | null = null;
-      if (row.community_id === null) {
+      if (communityText === null) {
         if (!includeSystemUsers) {
           if (!allMode) {
             setStatus('users', idText, 'not_selected');
@@ -730,9 +767,14 @@ export function planTransform(
           continue;
         }
       } else {
-        const result = scope(row.community_id);
+        const result = scope(communityText);
         if (result.kind === 'skip') {
-          skipRow('users', row, result);
+          if (assigned !== undefined && result.status === 'not_selected') {
+            setStatus('users', idText, 'not_selected');
+            warn('assigned_community_not_selected', 'users', idText);
+          } else {
+            skipRow('users', row, result);
+          }
           continue;
         }
         communityId = result.id;
@@ -910,6 +952,15 @@ export function planTransform(
       }
       setStatus('users', idText, 'imported');
       canonical.users.push(candidate.out);
+      if (assignedCommunity.has(idText)) {
+        // Keep the raw row: the archive must show the source had no community.
+        archivedRows.push({
+          table: 'users',
+          id: idText,
+          reason: 'community_assigned_by_owner',
+          row: candidate.row,
+        });
+      }
       for (const [column, disposition] of [
         ['encrypted_password', 'ARCHIVE_RESTRICTED'],
         ['reset_password_token', 'ARCHIVE_RESTRICTED'],
@@ -2008,5 +2059,16 @@ export function planTransform(
     curriculumUseDetected,
     idRemaps: Object.fromEntries(CANONICAL_TABLES.map((t) => [t, []])),
     sequenceFloors,
+    ...(options.userAssignments
+      ? {
+          userAssignments: options.userAssignments
+            .map(({ userId, communityId }) => ({
+              userId,
+              communityId,
+              status: rowStatus.get('users')?.get(userId) as RowStatus,
+            }))
+            .sort((a, b) => numericCompare(a.userId, b.userId)),
+        }
+      : {}),
   };
 }

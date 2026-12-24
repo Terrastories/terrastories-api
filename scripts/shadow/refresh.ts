@@ -25,8 +25,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import Database from 'better-sqlite3';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { allMigrationsApplied } from '../../src/db/migration-status.js';
+import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { getMigrationPlan } from '../../src/db/migrate.js';
 import { fsyncPath } from '../../src/migration/rails/fsync.js';
 import {
@@ -85,10 +84,10 @@ export function copyName(capturedAt: string): string {
 }
 
 /** The database is sound and this release can serve it. */
-async function checkDatabase(
+function checkDatabase(
   directory: string,
   counts: Record<string, number> = {}
-): Promise<void> {
+): void {
   const file = path.join(directory, V2_DATABASE_FILENAME);
   const database = new Database(file, { readonly: true, fileMustExist: true });
   try {
@@ -96,9 +95,14 @@ async function checkDatabase(
       throw new Error('The database is damaged');
     if ((database.pragma('foreign_key_check') as unknown[]).length > 0)
       throw new Error('The database has rows that point to missing rows');
-    if (
-      !(await allMigrationsApplied(drizzle(database), getMigrationPlan(file)))
-    )
+    // Exactly this release's migrations, as the loader requires: a newer
+    // release adds some, and this one must not serve its schema.
+    const applied = database
+      .prepare('SELECT hash FROM __drizzle_migrations ORDER BY created_at')
+      .pluck()
+      .all();
+    const expected = readMigrationFiles(getMigrationPlan(file));
+    if (applied.join() !== expected.map(({ hash }) => hash).join())
       throw new Error('The database does not have the schema of this release');
     for (const [table, expected] of Object.entries(counts)) {
       const rows = database
@@ -118,7 +122,7 @@ async function verifyCopy(directory: string) {
   const { manifest, objects } = await verifyTransformOutput(
     path.join(directory, 'transform')
   );
-  await checkDatabase(directory, manifest.canonicalCounts);
+  checkDatabase(directory, manifest.canonicalCounts);
   const [loaded, converted] = await Promise.all(
     [directory, path.join(directory, 'transform')].map((from) =>
       sha256OfFile(path.join(from, V2_DATABASE_FILENAME))
@@ -211,7 +215,7 @@ export async function loadCopy(options: LoadCopyOptions) {
   await mkdir(copies, { recursive: true, mode: 0o700 });
   await checkSpace(options.bundleDir, root);
   // Always new and empty. After a failure it stays, for a person to look at.
-  const directory = await mkdtemp(`${target}.unverified-`);
+  let directory = await mkdtemp(`${target}.unverified-`);
   let stage: Stage = 'transform';
   const begin = async (next: Stage) => {
     stage = next;
@@ -232,8 +236,9 @@ export async function loadCopy(options: LoadCopyOptions) {
     const counts = await verifyCopy(directory);
     // Fails if another load took the name meanwhile: that copy is not empty.
     await rename(directory, target);
-    await fsyncPath(copies);
+    directory = target;
     await begin('switch');
+    await fsyncPath(copies);
     await switchTo(root, copy);
     return counts;
   } catch (error) {
@@ -283,11 +288,13 @@ export async function useCopy(root: string, copy: string): Promise<void> {
     throw new RefusedError('--copy is not a verified copy; see status');
   if (!(await exists(path.join(directory, 'media'))))
     throw new RefusedError('this copy has no media directory');
-  await checkDatabase(directory).catch(() => {
+  try {
+    checkDatabase(directory);
+  } catch {
     throw new RefusedError(
       'the database of this copy is damaged or of another release'
     );
-  });
+  }
   await checkFiles(directory);
   await switchTo(root, copy);
 }
@@ -366,7 +373,7 @@ export async function run(
     if (error instanceof StageError)
       print(
         error.stage === 'switch'
-          ? 'Run status: a copy that is listed as "not in use" is verified, and use can switch to it.'
+          ? 'The new copy is verified and has its final name. Run status to see which copy is current; use can switch to the new one. The reason is in error.txt of the new copy; it can name community data.'
           : 'The copy in use was not changed. The reason is in error.txt of the unverified copy; it can name community data.'
       );
     return 1;

@@ -25,6 +25,14 @@ The command never deletes a copy. It lists the copies that are not in use, and a
 
 - Approval for each step marked **REQUIRES HUMAN APPROVAL**. The owner runs those with their own login. No credential goes to an agent.
 - PostgreSQL server and client tools of the same major version as the V1 database (17), or newer, on the dedicated machine. ffmpeg and fonts for the conversion ([RAILS-MIGRATION.md](../../docs/RAILS-MIGRATION.md#legacy-type-conversion-svg-mpeg)).
+- After each checkout or release update, install and build before you run `load` or start V2:
+
+  ```sh
+  npm ci && npm run build
+  ```
+
+  V2 starts from the built code in `dist/`, but `shadow:refresh` runs the source. Without a new build, V2 runs old code on a copy made by the new source.
+
 - Make V2 start with these commands. They read the link once, at each start, so that a start during a switch cannot take the database of one copy and the media of another:
 
   ```sh
@@ -147,7 +155,7 @@ mkdir -p "$WEEK"
 
 ## If something goes wrong
 
-- **`load` stops.** V2 still serves the copy before. The command prints the stage, and the reason is in `error.txt` of the `.unverified-` directory. Correct the cause and run `load` again with the same capture. After a full disk (`ENOSPC` or `SQLITE_FULL`), a person first makes room: the failed attempt also takes space.
+- **`load` stops.** V2 still serves the copy before. The command prints the stage, and the reason is in `error.txt` of the `.unverified-` directory. Correct the cause and run `load` again with the same capture. If it stops at `switch`, the new copy is already verified and has its final name, with `error.txt` in it, which harms nothing: run `status`, and `use` if the new copy is not `current`. After a full disk (`ENOSPC` or `SQLITE_FULL`), a person first makes room: the failed attempt also takes space.
 - **The new copy is not good.** Go back to the copy before, on both sides, then restart both:
 
   ```sh

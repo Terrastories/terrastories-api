@@ -7,6 +7,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import {
+  chmod,
   cp,
   mkdir,
   mkdtemp,
@@ -15,6 +16,7 @@ import {
   readlink,
   realpath,
   rm,
+  rmdir,
   truncate,
   writeFile,
 } from 'node:fs/promises';
@@ -517,6 +519,15 @@ describeWithPostgres('shadow refresh', () => {
       /database of this copy is damaged/,
     ],
     [
+      'the database is of a newer release',
+      (copy) =>
+        alter(
+          copy,
+          "INSERT INTO __drizzle_migrations(hash, created_at) VALUES ('newer', 9999999999999)"
+        ),
+      /of another release/,
+    ],
+    [
       'the media directory is missing',
       (copy) => rm(join(copy, 'media'), { recursive: true }),
       /no media directory/,
@@ -562,6 +573,50 @@ describeWithPostgres('shadow refresh', () => {
     expect(await current()).toBe(`copies/${copy}`);
     expect(await use(A)).toBe(0);
   }, 120_000);
+
+  it.each<[string, (root: string) => Promise<unknown>, string]>([
+    [
+      'the directory cannot be synced',
+      // Writable but not readable, so fsync cannot open it.
+      async (other) => {
+        await mkdir(other);
+        await mkdir(join(other, 'copies'), { mode: 0o300 });
+      },
+      'copies',
+    ],
+    [
+      'the link cannot change',
+      (other) => mkdir(join(other, 'current'), { recursive: true }),
+      'current',
+    ],
+  ])(
+    'keeps the reason with the named copy when %s',
+    async (_name, obstruct, obstacle) => {
+      const other = join(work, `blocked-${obstacle}`);
+      await obstruct(other);
+      const lines: string[] = [];
+      const code = await run(
+        [
+          ...['load', '--root', other, '--bundle', bundle(B)],
+          ...['--captured-at', TIME_B, '--allow-manual'],
+        ],
+        (line) => lines.push(line)
+      );
+      // Take the obstacle away first, so that a failure leaves nothing locked.
+      if (obstacle === 'copies') await chmod(join(other, 'copies'), 0o700);
+      else await rmdir(join(other, 'current'));
+      expect(code).toBe(1);
+      expect(lines[0]).toMatch(/^refresh: stopped at switch \([A-Z]+\)$/);
+      expect(lines[1]).toContain('error.txt of the new copy');
+      expect(
+        await readFile(join(other, 'copies', B, 'error.txt'), 'utf8')
+      ).toMatch(/^switch: E/);
+      // That copy is usable, error.txt and all.
+      const used = ['use', '--root', other, '--copy', B];
+      expect(await run(used, () => undefined)).toBe(0);
+    },
+    120_000
+  );
 
   it('gives the name to one of two loads with the same capture time', async () => {
     const copy = '20261211T000000Z';

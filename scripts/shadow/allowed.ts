@@ -420,6 +420,8 @@ export const RULES: readonly Rule[] = [
       const theirs = new Set(v1.map(key));
       const ours = new Set(v2.map(key));
       return (
+        // Rows that share an id and differ are not one repeated edge.
+        new Set(v1.map((item) => JSON.stringify(item))).size === theirs.size &&
         ours.size === v2.length &&
         ours.size === theirs.size &&
         [...ours].every((k) => theirs.has(k))

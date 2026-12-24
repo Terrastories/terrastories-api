@@ -21,6 +21,9 @@ const REFUSED_HOSTS = ['our.terrastories.app', 'terrastories.herokuapp.com'];
 
 const MAX_PAGES = 500;
 
+/** A larger JSON answer is a failure; it is not read to its end. */
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
+
 /** The type a V1 file name suggests, among those V2 converts. */
 const typeByName = (url: string) => {
   const path = url.split('?')[0]!;
@@ -99,6 +102,7 @@ export type Failure = Where & {
     | 'rate-limited'
     | 'server-error'
     | 'bad-json'
+    | 'too-large'
     | 'unexpected-status' // a list route did not answer 200
     | 'paging'
     | 'media-origin'
@@ -130,8 +134,77 @@ export interface Report {
   skipped: number[];
 }
 
-type Fetched = { answer: Answer } | { code: Failure['code'] };
+/** A failure keeps the status, when there was one. */
+type Fetched = { answer: Answer } | { code: Failure['code']; status?: number };
 type Body = Record<string, any>;
+
+const errorCode = (error: unknown) =>
+  (error as Error).name === 'TimeoutError' ? 'timeout' : 'network';
+
+/** The body as text, or undefined when it is over the limit. */
+async function boundedText(response: Response): Promise<string | undefined> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.length;
+    // Leaving the loop cancels the rest of the body.
+    if (size > MAX_BODY_BYTES) return undefined;
+    chunks.push(chunk);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
+
+/**
+ * Read-only requests to the two servers, for the crawl and the replay: GET
+ * only, no credentials, no redirect followed, never to the live V1.
+ */
+export function client(
+  bases: Record<Side, URL>,
+  timeoutMs = 15_000,
+  onRequest: () => void = () => {}
+) {
+  const request = async (url: URL, accept: string, timeout = timeoutMs) => {
+    checkUrl(url.href);
+    onRequest();
+    return fetch(url, {
+      method: 'GET',
+      redirect: 'manual',
+      credentials: 'omit',
+      headers: { Accept: accept },
+      signal: AbortSignal.timeout(timeout),
+    });
+  };
+
+  const get = async (side: Side, path: string): Promise<Fetched> => {
+    const base = bases[side];
+    // Joined as text: resolved against the base, "//api" would name a host.
+    const url = new URL(base.origin + base.pathname.replace(/\/+$/, '') + path);
+    if (url.origin !== base.origin)
+      throw new RefusedError('refusing to send to a server that was not given');
+    try {
+      const response = await request(url, 'application/json');
+      const { status } = response;
+      const body = await boundedText(response);
+      if (status >= 300 && status < 400) return { code: 'redirect', status };
+      if (status === 429) return { code: 'rate-limited', status };
+      if (status >= 500) return { code: 'server-error', status };
+      if (body === undefined) return { code: 'too-large', status };
+      const contentType = response.headers.get('content-type');
+      if (status === 200) {
+        try {
+          JSON.parse(body);
+        } catch {
+          return { code: 'bad-json', status };
+        }
+      }
+      return { answer: { status, contentType, body } };
+    } catch (error) {
+      return { code: errorCode(error) };
+    }
+  };
+
+  return { request, get };
+}
 
 export async function crawl(options: CrawlOptions): Promise<Report> {
   const bases = { v1: checkUrl(options.v1), v2: checkUrl(options.v2) };
@@ -160,44 +233,8 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     skipped: [],
   };
 
-  const request = async (url: URL, accept: string, timeout = timeoutMs) => {
-    checkUrl(url.href);
-    report.requests++;
-    return fetch(url, {
-      method: 'GET',
-      redirect: 'manual',
-      credentials: 'omit',
-      headers: { Accept: accept },
-      signal: AbortSignal.timeout(timeout),
-    });
-  };
-  const errorCode = (error: unknown) =>
-    (error as Error).name === 'TimeoutError' ? 'timeout' : 'network';
+  const { request, get } = client(bases, timeoutMs, () => report.requests++);
   const pause = () => new Promise((done) => setTimeout(done, delayMs));
-
-  const get = async (side: Side, path: string): Promise<Fetched> => {
-    const base = bases[side];
-    const url = new URL(base.pathname.replace(/\/$/, '') + path, base);
-    try {
-      const response = await request(url, 'application/json');
-      const { status } = response;
-      const body = await response.text();
-      if (status >= 300 && status < 400) return { code: 'redirect' };
-      if (status === 429) return { code: 'rate-limited' };
-      if (status >= 500) return { code: 'server-error' };
-      const contentType = response.headers.get('content-type');
-      if (status === 200) {
-        try {
-          JSON.parse(body);
-        } catch {
-          return { code: 'bad-json' };
-        }
-      }
-      return { answer: { status, contentType, body } };
-    } catch (error) {
-      return { code: errorCode(error) };
-    }
-  };
 
   const record = (where: Where, differences: Difference[]) => {
     for (const d of differences)

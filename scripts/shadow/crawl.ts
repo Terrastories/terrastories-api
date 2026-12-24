@@ -242,7 +242,8 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     where: Where,
     path: string,
     community?: string,
-    query?: string
+    query?: string,
+    rowCreatedAt?: string
   ): Promise<{ v1?: Body; v2?: Body } | null> => {
     await pause();
     const [v1, v2] = await Promise.all([
@@ -257,6 +258,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       capturedAt: options.capturedAt,
       community,
       query,
+      rowCreatedAt,
       v2Origin: bases.v2.origin,
       mapboxExposed: options.mapboxExposed,
       v1DefaultStyle: options.v1DefaultStyle,
@@ -268,13 +270,23 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         record(where, checkV2(where.route, v2.answer, context));
       return null;
     }
-    record(where, compareAnswers(where.route, v1.answer, v2.answer, context));
+    const differences = compareAnswers(
+      where.route,
+      v1.answer,
+      v2.answer,
+      context
+    );
+    record(where, differences);
+    // A row written after the copy was taken is expected not to be found.
+    const notCopied = differences.some(
+      (d) => d.kind === 'status' && d.verdict === 'changed'
+    );
     const parse = ({ status, body }: Answer) =>
       status === 200 ? (JSON.parse(body) as Body) : undefined;
     // Matching errors would compare nothing and still pass. Every story and
     // place requested was named by a 200 answer. A community that does not
     // answer is reported as skipped.
-    if (where.route !== 'community')
+    if (where.route !== 'community' && !notCopied)
       for (const [side, { status }] of [
         ['v1', v1.answer],
         ['v2', v2.answer],
@@ -326,6 +338,8 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     }
 
     const stories = new Set<number>();
+    // What V1's story lists say about when each story was created.
+    const createdAt = new Map<number, string>();
     const places = new Set<number>();
     for (const body of [show.v1, show.v2]) {
       for (const id of ids(body.data?.points)) places.add(id);
@@ -392,6 +406,10 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
             walked[side].seen.add(id);
             stories.add(id);
           }
+          if (side === 'v1')
+            for (const row of (body.data?.stories ?? []) as Body[])
+              if (typeof row?.createdAt === 'string')
+                createdAt.set(row.id, row.createdAt);
           for (const id of ids(body.data?.points)) places.add(id);
           walked[side].total = body.meta?.total;
           more ||= body.meta?.hasNextPage === true;
@@ -419,7 +437,9 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       const bodies = await pair(
         { route: 'story', community, id },
         `${root}/stories/${id}`,
-        slug
+        slug,
+        undefined,
+        createdAt.get(id)
       );
       for (const body of [bodies?.v1, bodies?.v2])
         for (const place of ids(body?.data?.places)) places.add(place);

@@ -1117,3 +1117,60 @@ describe('third review findings', () => {
     );
   });
 });
+
+describe('a story V2 does not have', () => {
+  /** V1 lists and serves story 2; the copy behind V2 lacks it. */
+  const lacking = (
+    createdAt: string | undefined,
+    v2Status = 404
+  ): Partial<World> => ({
+    change: (side, path, body, query) => {
+      if (path !== '/communities/c/stories') return body;
+      if (side === 'v1') {
+        for (const row of body.data.stories)
+          if (row.id === 2) row.createdAt = createdAt;
+        return body;
+      }
+      const limit = Number(query.get('limit'));
+      const offset = Number(query.get('offset'));
+      const rows = [1, 3].map(story);
+      body.data.stories = rows.slice(offset, offset + limit);
+      body.meta = { total: 2, hasNextPage: offset + limit < 2 };
+      return body;
+    },
+    status: (side, path) =>
+      side === 'v2' && path === '/communities/c/stories/2'
+        ? v2Status
+        : undefined,
+  });
+  const detail = (result: Awaited<ReturnType<typeof cli>>) =>
+    result.records.filter((r) => r.route === 'story' && r.request.id === 2);
+  const failed = (result: Awaited<ReturnType<typeof cli>>) =>
+    result.lines.filter((l) => l.startsWith('failed') && l.endsWith('id=2'));
+
+  it('is changed when V1 lists it as created after the copy', async () => {
+    const result = await cli(lacking('2026-07-01T00:00:00.000Z'));
+    expect(detail(result)).toMatchObject([
+      { kind: 'status', verdict: 'changed' },
+    ]);
+    expect(failed(result)).toEqual([]);
+  });
+
+  it.each([
+    ['created before the copy', '2026-01-01T00:00:00.000Z'],
+    ['with no creation time', undefined],
+    ['with an unreadable creation time', 'soon'],
+  ])('fails when %s', async (_name, createdAt) => {
+    const result = await cli(lacking(createdAt));
+    expect(detail(result)).toMatchObject([
+      { kind: 'status', verdict: 'unexplained' },
+    ]);
+    expect(failed(result).join()).toContain('unexpected-status');
+  });
+
+  it('still fails when V2 errors on a new story', async () => {
+    const result = await cli(lacking('2026-07-01T00:00:00.000Z', 500));
+    expect(failed(result).join()).toContain('failed v2 server-error');
+    expect(result.code).toBe(1);
+  });
+});

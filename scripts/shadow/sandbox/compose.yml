@@ -1,0 +1,163 @@
+# V1 (Rails) and V2 (Hono) side by side on the same synthetic data (#433).
+# Run through ./sandbox.sh. Synthetic data only: never point this at real data.
+services:
+  db:
+    image: postgres:13-alpine
+    environment:
+      # No password: the network is internal, no port of the database is
+      # published and the data is synthetic.
+      POSTGRES_HOST_AUTH_METHOD: trust
+      POSTGRES_DB: terrastories
+    volumes:
+      # Loaded once, in name order, when the database is first created.
+      - ../../../tests/fixtures/rails/schema.sql:/docker-entrypoint-initdb.d/1-schema.sql:ro
+      - ../../../tests/fixtures/rails/data.sql:/docker-entrypoint-initdb.d/2-data.sql:ro
+      - ../../../tests/fixtures/rails/edge-data.sql:/docker-entrypoint-initdb.d/3-edge-data.sql:ro
+      - ../../../tests/fixtures/rails/golden-data.sql:/docker-entrypoint-initdb.d/4-golden-data.sql:ro
+      - ./media.sql:/docker-entrypoint-initdb.d/5-media.sql:ro
+      - ./sequences.sql:/docker-entrypoint-initdb.d/6-sequences.sql:ro
+    healthcheck:
+      # TCP only: the temporary server that runs the init files has no TCP.
+      test:
+        [
+          'CMD',
+          'pg_isready',
+          '-h',
+          '127.0.0.1',
+          '-U',
+          'postgres',
+          '-d',
+          'terrastories',
+        ]
+      # Failures do not count before the deadline of sandbox.sh.
+      start_period: ${SANDBOX_WAIT_SECONDS:-600}s
+      interval: 3s
+      retries: 3
+    networks: [sandbox]
+
+  v1:
+    build:
+      # Terrastories/terrastories, branch heroku-production, pinned.
+      context: https://github.com/Terrastories/terrastories.git#3b57a0aa1e789fa9304f2602d4ea55e66eea19ca:rails
+      # API only: no Node packages and no asset build, so HTML pages do not render.
+      dockerfile_inline: |
+        FROM ruby:3.2.4-alpine3.19
+        RUN apk add --no-cache build-base postgresql-dev libffi-dev libxml2-dev libxslt-dev \
+            libc6-compat tzdata nodejs vips imagemagick ffmpeg poppler-utils \
+          && gem install bundler --no-document -v 2.4.22
+        WORKDIR /api
+        COPY Gemfile Gemfile.lock ./
+        RUN bundle config set --local without 'development test' \
+          && bundle config build.nokogiri --use-system-libraries \
+          && bundle install
+        COPY . .
+    command:
+      - sh
+      - -ec
+      - sh /sandbox/media.sh /media && exec bundle exec rails server -b 0.0.0.0 -p 3000
+    environment:
+      RAILS_ENV: production
+      RAILS_LOG_TO_STDOUT: '1'
+      DATABASE_URL: postgresql://postgres@db:5432/terrastories
+      ACTIVE_STORAGE_SRC: local
+      # Fixed dummy value for a throwaway container; not a secret.
+      SECRET_KEY_BASE: '0000000000000000000000000000000000000000000000000000000000000000'
+    volumes:
+      - ../../../tests/fixtures/rails/blobs:/fixtures:ro
+      - ./v1-sandbox.rb:/api/config/initializers/zz_sandbox.rb:ro
+      - ./media.sh:/sandbox/media.sh:ro
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'wget',
+          '-q',
+          '-O',
+          '/dev/null',
+          'http://127.0.0.1:3000/api/communities',
+        ]
+      start_period: ${SANDBOX_WAIT_SECONDS:-600}s
+      interval: 3s
+      retries: 3
+    networks: [sandbox]
+
+  v2:
+    build:
+      context: ../../..
+      target: development
+    # Same database as V1, through the three migration stages, into SQLite.
+    command:
+      - sh
+      - -ec
+      - |
+        tsx=node_modules/.bin/tsx
+        if [ ! -f /tmp/data/v2.sqlite ]; then
+          rm -rf /tmp/bundle /tmp/out
+          sh /sandbox/media.sh /tmp/blobs
+          $$tsx scripts/migrate-rails.ts --source postgresql://postgres@db:5432/terrastories \
+            --output /tmp/bundle --blob-root /tmp/blobs
+          # The fixtures hold rows that need a manual decision; they are left
+          # out. sandbox.sh prints them.
+          $$tsx scripts/migrate-rails-transform.ts --bundle /tmp/bundle --output /tmp/out \
+            --allow-manual --include-system-users
+          $$tsx scripts/migrate-rails-load.ts --transform-output /tmp/out --target node-sqlite \
+            --data-dir /tmp/data --storage-root /tmp/data/uploads
+        fi
+        DATABASE_URL=/tmp/data/v2.sqlite HONO_STORAGE_ROOT=/tmp/data/uploads exec $$tsx src/hono-server.ts
+    environment:
+      NODE_ENV: development
+      HONO_HOST: 0.0.0.0
+      HONO_PORT: '3001'
+      HONO_PUBLIC_ORIGIN: http://127.0.0.1:${SANDBOX_V2_PORT:-3301}
+      # The client address is the last X-Forwarded-For entry, set by the proxy.
+      TRUSTED_PROXY: 'true'
+    volumes:
+      - ../../../tests/fixtures/rails/blobs:/fixtures:ro
+      - ./media.sh:/sandbox/media.sh:ro
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      test:
+        ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:3001/ready']
+      start_period: ${SANDBOX_WAIT_SECONDS:-600}s
+      interval: 3s
+      retries: 3
+    networks: [sandbox]
+
+  # An internal network cannot publish ports, so this is the only way in.
+  proxy:
+    image: nginx:1.30-alpine
+    ports:
+      - '127.0.0.1:${SANDBOX_V1_PORT:-3300}:3000'
+      - '127.0.0.1:${SANDBOX_V2_PORT:-3301}:3001'
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      v1: { condition: service_healthy }
+      v2: { condition: service_healthy }
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'wget',
+          '-q',
+          '-O',
+          '/dev/null',
+          'http://127.0.0.1:3000/api/communities',
+        ]
+      start_period: ${SANDBOX_WAIT_SECONDS:-600}s
+      interval: 3s
+      retries: 3
+    networks: [sandbox, edge]
+
+networks:
+  sandbox:
+    # No route to the outside for V1, V2 or the database.
+    internal: true
+    driver_opts:
+      # An internal network still gives the host an address on the bridge, so
+      # containers can reach host services. "isolated" gives it none.
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  edge: {}

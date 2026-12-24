@@ -128,10 +128,10 @@ describe('assignment list format', () => {
     ).toEqual(expected);
   });
 
-  it('accepts ids up to the PostgreSQL integer maximum', () => {
+  it('accepts ids that leave room for the next PostgreSQL integer id', () => {
     expect(
-      parseUserAssignments('user_id,community_id\n2147483647,2147483647\n')
-    ).toEqual([{ userId: '2147483647', communityId: '2147483647' }]);
+      parseUserAssignments('user_id,community_id\n2147483646,2147483646\n')
+    ).toEqual([{ userId: '2147483646', communityId: '2147483646' }]);
   });
 
   it.each([
@@ -151,8 +151,8 @@ describe('assignment list format', () => {
       '-20,1',
       '20.0,1',
       '9999999999999999,1',
-      '2147483648,1',
-      '20,2147483648',
+      '2147483647,1',
+      '20,2147483647',
       'secret-name,1',
       '# secret-name',
       '',

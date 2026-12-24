@@ -1,24 +1,17 @@
 /**
  * --assign-users end to end: capture, transform with the owner's list, load
- * into PostgreSQL, then sign in through the real app with the old password.
+ * into each deployment profile (Node + SQLite, Node + PostgreSQL, local
+ * Workers + D1 + R2), then sign in through the real app with the old password.
  */
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { hash } from 'bcrypt';
 import Database from 'better-sqlite3';
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { createPostgresClient } from '../../src/db/index.js';
-import { createHonoApp } from '../../src/hono-app.js';
 import { captureRailsToBundle } from '../../src/migration/rails/capture.js';
-import { loadTransformOutput } from '../../src/migration/v2/load.js';
 import { transformRailsBundle } from '../../src/migration/v2/transform.js';
-import { createLocalStorage } from '../../src/node-storage.js';
-import { HonoFoundationRepository } from '../../src/repositories/hono-foundation.repository.js';
 import {
   ARGON2ID_ALGORITHM,
   ARGON2ID_PARAMS,
@@ -30,12 +23,10 @@ import {
   loadFixtureSql,
   withIsolatedRailsDatabase,
 } from './pg-test-helper.js';
+import { d1Target, postgresTarget, sqliteTarget } from './serving-targets.js';
 
 const sourceUrl = process.env.RAILS_MIGRATION_TEST_DATABASE_URL;
 const describeWithPostgres = sourceUrl ? describe : describe.skip;
-const migrationsFolder = fileURLToPath(
-  new URL('../../src/db/migrations/postgres', import.meta.url)
-);
 
 const OLD_PASSWORD = 'fixture-pass-orphan-2026';
 const LIST = 'user_id,community_id\n300,11\n';
@@ -175,68 +166,54 @@ describeWithPostgres('transform --assign-users', () => {
     expect(plain).not.toContain('userAssignments');
   }, 60_000);
 
-  it('loads into PostgreSQL, and the user signs in with the old password', async () => {
-    const outputDir = join(workDir, 'out-load');
-    await transformRailsBundle({
-      bundleDir,
-      outputDir,
-      allowManual: true,
-      assignUsersFile: listFile,
-    });
-    await withIsolatedRailsDatabase(sourceUrl!, async (url, pool) => {
-      const sql = createPostgresClient(url, {
-        max: 2,
-        onnotice: () => undefined,
+  it.each([
+    ['Node + SQLite', sqliteTarget],
+    ['Node + PostgreSQL', postgresTarget],
+    ['Workers + D1 + R2 (workerd)', d1Target],
+  ])(
+    'loads into %s, and the user signs in with the old password',
+    async (name, load) => {
+      const work = await mkdtemp(join(workDir, 'load-'));
+      const outputDir = join(work, 'out');
+      await transformRailsBundle({
+        bundleDir,
+        outputDir,
+        allowManual: true,
+        assignUsersFile: listFile,
       });
+      const target = await load(outputDir, work);
       try {
-        const db = drizzle(sql);
-        await migrate(db, { migrationsFolder });
-        const storageRoot = join(workDir, 'storage');
-        await loadTransformOutput({
-          transformDir: outputDir,
-          target: 'postgres',
-          storageRoot,
-          env: { DATABASE_URL: url, DATABASE_SSL: 'disable' },
-        });
-
-        const users = await pool.query(
-          'SELECT id, community_id, role FROM users WHERE id IN (300, 301)'
+        expect(
+          await target.query(
+            'SELECT id, community_id, role FROM users WHERE id IN (300, 301)'
+          ),
+          name
+        ).toEqual([{ id: 300, community_id: 11, role: 'editor' }]);
+        // the same bytes are one file per community
+        const photos = await target.query(
+          `SELECT a.owner_id, a.role, a.community_id, f.community_id AS file_community, f.id, f.storage_key
+           FROM attachments a JOIN files f ON f.id = a.file_id
+          WHERE a.owner_type = 'user' AND a.owner_id IN (22, 300) ORDER BY a.owner_id`
         );
-        expect(users.rows).toEqual([
-          { id: 300, community_id: 11, role: 'editor' },
-        ]);
-        const photo = await pool.query<{
-          community_id: number;
-          file_community: number;
-          id: string;
-          storage_key: string;
-        }>(
-          `SELECT a.community_id, f.community_id AS file_community, f.id, f.storage_key
-             FROM attachments a JOIN files f ON f.id = a.file_id
-            WHERE a.owner_type = 'user' AND a.owner_id = 300`
+        const [other, own] = photos.map((row) => String(row.id));
+        expect(photos).toEqual(
+          [
+            { owner: 22, community: 10, id: other },
+            { owner: 300, community: 11, id: own },
+          ].map(({ owner, community, id }) => ({
+            owner_id: owner,
+            role: 'user_photo',
+            community_id: community,
+            file_community: community,
+            id,
+            storage_key: 'communities/' + community + '/media/' + id,
+          }))
         );
-        expect(photo.rows).toHaveLength(1);
-        expect(photo.rows[0]).toMatchObject({
-          community_id: 11,
-          file_community: 11,
-          storage_key: 'communities/11/media/' + photo.rows[0]!.id,
-        });
-        await stat(join(storageRoot, photo.rows[0]!.storage_key));
 
-        const app = createHonoApp({
-          repository: new HonoFoundationRepository(db as never),
-          secureCookies: false,
-          serverSecret: makeDerivedKey(),
-          trustProxy: true,
-          storage: await createLocalStorage(storageRoot),
-        });
         const post = (path: string, body: unknown) =>
-          app.request('http://test/v2/auth/' + path, {
+          target.request('/v2/auth/' + path, {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-forwarded-for': '10.0.0.1',
-            },
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
           });
         const prelogin = await post('prelogin', { identifier: 'orphan300' });
@@ -254,6 +231,7 @@ describeWithPostgres('transform --assign-users', () => {
           derivedKey: await derive('not-the-password'),
         });
         expect(wrong.status).toBe(401);
+        expect(wrong.headers.get('set-cookie')).toBeNull();
         const login = await post('login', {
           identifier: 'orphan300',
           derivedKey: await derive(OLD_PASSWORD),
@@ -265,18 +243,29 @@ describeWithPostgres('transform --assign-users', () => {
           },
         });
         expect(login.status).toBe(200);
-        const me = await app.request('http://test/v2/auth/me', {
-          headers: {
-            cookie: login.headers.get('set-cookie')!.split(';')[0]!,
-          },
-        });
+        const headers = {
+          cookie: login.headers.get('set-cookie')!.split(';')[0]!,
+        };
+        const me = await target.request('/v2/auth/me', { headers });
         expect(me.status).toBe(200);
         expect(await me.json()).toMatchObject({
           user: { id: 300, role: 'editor', communityId: 11 },
         });
+
+        const photo = await target.request('/v2/media/' + own, { headers });
+        expect(photo.status).toBe(200);
+        expect(
+          Buffer.from(await photo.arrayBuffer()).equals(
+            await readFile(join(bundleDir, 'blobs', 'userphoto01'))
+          )
+        ).toBe(true);
+        // the copy that belongs to community 10 stays closed
+        const foreign = await target.request('/v2/media/' + other, { headers });
+        expect(foreign.status).toBe(404);
       } finally {
-        await sql.end();
+        await target.close();
       }
-    });
-  }, 180_000);
+    },
+    180_000
+  );
 });

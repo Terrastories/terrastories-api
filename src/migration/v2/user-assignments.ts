@@ -32,8 +32,11 @@ export class UserAssignmentError extends Error {
 
 const HEADER = 'user_id,community_id';
 const ENTRY = /^([1-9][0-9]{0,9}),([1-9][0-9]{0,9})$/;
-/** The V2 id columns are PostgreSQL `integer`. */
-const MAX_ID = 2_147_483_647;
+/**
+ * V2 ids are PostgreSQL `integer` (at most 2147483647). The load restarts each
+ * id sequence at the highest id + 1, which must fit too.
+ */
+const MAX_ID = 2_147_483_646;
 
 /**
  * Parse the list: the exact header line, then one `<user id>,<community id>`

@@ -225,7 +225,7 @@ user_id,community_id
 124,11
 ```
 
-(These ids are examples.) The first line must be exactly `user_id,community_id`. Each other line is one V1 user id, a comma and one V1 community id. Ids go from 1 to 2147483647. Do not add names, emails, spaces, quotes, comments or blank lines. Save it as plain text or plain CSV, without a byte-order mark.
+(These ids are examples.) The first line must be exactly `user_id,community_id`. Each other line is one V1 user id, a comma and one V1 community id. Ids go from 1 to 2147483646. Do not add names, emails, spaces, quotes, comments or blank lines. Save it as plain text or plain CSV, without a byte-order mark.
 
 **The list is private. Never commit it, and keep it outside the repository, next to the bundle.** The V1 role is kept (viewer, member, editor or admin), so check the role of each user before you add them: a V1 admin becomes an admin of the assigned community.
 

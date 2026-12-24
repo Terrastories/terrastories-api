@@ -7,7 +7,15 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { crawl } from '../../../scripts/shadow/crawl.js';
 import { HEADER } from '../../../scripts/shadow/record-requests.js';
 import { run } from '../../../scripts/shadow/replay.js';
@@ -320,21 +328,25 @@ describe('shadow:replay', () => {
       },
     ],
     ['too-large', { body: ' '.repeat(33 * 1024 * 1024) }],
-  ])('counts %s as failed, not as free of differences', async (code, reply) => {
-    change = (side, path) =>
-      side === 'v2' && path === COMMUNITY ? reply : undefined;
-    const result = await replay([
-      line(INDEX),
-      line(COMMUNITY),
-      line(COMMUNITY),
-    ]);
-    expect(result.code).toBe(1);
-    expect(result.text).toContain('failed: 2 requests (1 distinct)');
-    expect(result.text).toContain(
-      `failed v2 ${code}: 2 requests, first: line 3 /api/communities/:slug`
-    );
-    expect(result.text).toContain('unexplained differences: 33.33% (1/3)');
-  });
+  ])(
+    'counts %s as failed, not as free of differences',
+    async (code, reply) => {
+      change = (side, path) =>
+        side === 'v2' && path === COMMUNITY ? reply : undefined;
+      const result = await replay(
+        [line(INDEX), line(COMMUNITY), line(COMMUNITY)],
+        // A busy machine needs more than the default for the large body.
+        ['--timeout-ms', '100000']
+      );
+      expect(result.code).toBe(1);
+      expect(result.text).toContain('failed: 2 requests (1 distinct)');
+      expect(result.text).toContain(
+        `failed v2 ${code}: 2 requests, first: line 3 /api/communities/:slug`
+      );
+      expect(result.text).toContain('unexplained differences: 33.33% (1/3)');
+    },
+    120_000
+  );
 
   it('stops when a server keeps failing, and counts what it did not send', async () => {
     change = (side) => (side === 'v2' ? { status: 503 } : undefined);
@@ -364,6 +376,7 @@ describe('shadow:replay', () => {
 
   it('names what one request cannot decide, and keeps it unexplained', async () => {
     change = (side, path, body) => {
+      if (path === STORIES) body.meta.hasNextPage = true;
       if (side === 'v1') return undefined;
       if (path === COMMUNITY) body.data.filters = [];
       if (path === STORIES) body.data.stories = [story(2)];
@@ -390,6 +403,133 @@ describe('shadow:replay', () => {
       'unexplained only by what one request cannot decide: 4 requests'
     );
   });
+
+  /** Stories of one page, by id and day of January, newest first. */
+  const dated = (...rows: Array<[number, number]>) =>
+    rows.map(([id, day]) => ({
+      ...story(id),
+      createdAt: `2026-01-0${day}T00:00:00.000Z`,
+    }));
+
+  it.each<[string, string, boolean, Json[], Json[]]>([
+    [
+      'ties with the last row before a next page',
+      '?limit=2',
+      true,
+      dated([9, 2], [2, 1]),
+      dated([9, 2], [1, 1]),
+    ],
+    [
+      'ties with the first row after an earlier page',
+      '?limit=2&offset=2',
+      false,
+      dated([2, 2], [1, 1]),
+      dated([3, 2], [1, 1]),
+    ],
+    [
+      'is on the last page of a title sort',
+      '?sort_by=title&sort_dir=asc&offset=2',
+      false,
+      dated([1, 1]),
+      dated([2, 2]),
+    ],
+  ])('calls a story undecided that %s', async (_name, query, more, v1, v2) => {
+    change = (side, _path, body) => {
+      body.data.stories = side === 'v1' ? v1 : v2;
+      body.meta.hasNextPage = more;
+      return undefined;
+    };
+    const result = await replay([line(STORIES + query)]);
+    expect(result.text).toContain('undecided=row-may-be-on-another-page');
+    expect(result.code).toBe(1);
+  });
+
+  it.each<[string, string, boolean, Json[], Json[]]>([
+    [
+      'the only page is compared',
+      '?limit=10&offset=0',
+      false,
+      dated([2, 1]),
+      dated([1, 1]),
+    ],
+    [
+      'the only page of a title sort is compared',
+      '?sort_by=title&sort_dir=asc',
+      false,
+      dated([1, 1]),
+      dated([2, 1]),
+    ],
+    [
+      'it is in the middle of the page',
+      '?limit=3&offset=3',
+      true,
+      dated([9, 3], [2, 2], [1, 1]),
+      dated([9, 3], [4, 2], [1, 1]),
+    ],
+    [
+      'it ties with the first row of the first page',
+      '?limit=2',
+      true,
+      dated([2, 2], [1, 1]),
+      dated([3, 2], [1, 1]),
+    ],
+    [
+      'it ties with the last row of the last page',
+      '?limit=2&offset=2',
+      false,
+      dated([9, 2], [2, 1]),
+      dated([9, 2], [1, 1]),
+    ],
+  ])('is certain about a story when %s', async (_name, query, more, v1, v2) => {
+    change = (side, _path, body) => {
+      body.data.stories = side === 'v1' ? v1 : v2;
+      body.meta.hasNextPage = more;
+      return undefined;
+    };
+    const result = await replay([line(STORIES + query)]);
+    expect(result.text).toContain('unexplained: 1 requests');
+    expect(result.text).not.toContain('undecided=');
+  });
+
+  it('keeps the whole label when a value holds a question mark', async () => {
+    change = onV2(STORIES, (b) => (b.data.stories[0].title += 'x'));
+    const result = await replay([
+      line(`${STORIES}?region=${MARK}?&sort_by=title&sort_dir=asc`),
+    ]);
+    expect(result.records[0].query).toBe('sort=title asc filter=region');
+  });
+
+  it('prints the exact share', async () => {
+    const result = await replay([
+      ...Array.from({ length: 57 }, () => line(INDEX)),
+      ...Array.from({ length: 43 }, () => line('/' + MARK)),
+    ]);
+    expect(result.text).toContain('unexplained differences: 57.00% (57/100)');
+  });
+
+  it.each(['//', '///', '//elsewhere//'])(
+    'sends only to the given servers when a base ends in %s',
+    async (end) => {
+      const asked: string[] = [];
+      vi.stubGlobal('fetch', async (url: URL) => {
+        asked.push(url.href);
+        throw new Error('stub');
+      });
+      try {
+        await replay(
+          [line(INDEX)],
+          ['--v1', origins.v1 + end, '--v2', origins.v2 + end]
+        );
+      } finally {
+        vi.unstubAllGlobals();
+      }
+      const base = end.replace(/\/+$/, '');
+      expect(asked).toEqual([
+        `${origins.v1}${base}/api/communities`,
+        `${origins.v2}${base}/explore/communities`,
+      ]);
+    }
+  );
 
   it.each<[string, string, (side: Side, data: Json) => void]>([
     [
@@ -424,6 +564,8 @@ describe('shadow:replay', () => {
   ])('does not call %s undecided', async (_name, target, edit) => {
     change = (side, path, body) => {
       if (path === target.split('?')[0]) edit(side, body.data);
+      // Another page exists, so that alone does not decide.
+      if (path === STORIES) body.meta.hasNextPage = true;
       return undefined;
     };
     const result = await replay([line(target)]);

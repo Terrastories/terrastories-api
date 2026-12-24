@@ -23,7 +23,10 @@ npm run --silent shadow:replay -- --requests ~/shadow-requests.jsonl \
 
 The recording holds what visitors typed. The summary and the `--out` file never hold a path, community name, search word or value: they name a request by its line in the recording and its route. They hold counts, statuses, field names, types and lengths, and may be shown to an agent. The recording may not.
 
-`--out` receives the record format of `shadow:compare`, with `request` as `{route, line}`, `recorded`, the number of times the request was recorded, and `undecided` where [one request cannot decide](#what-it-cannot-prove). A bug has the same fingerprint in both tools, except that a request with several filters, or a filter and a sort order, has a label that the crawl never uses.
+`--out` receives the record format of `shadow:compare`, with `request` as `{route, line}`, `recorded`, the number of times the request was recorded, and `undecided` where [one request cannot decide](#what-it-cannot-prove). The same difference in the same field has the same fingerprint in both tools, with two exceptions:
+
+- A request with several filters, or a filter and a sort order, has a label that the crawl never uses.
+- In a story list with several pages, a lost, extra or reordered story can have other fingerprints here than in the crawl. The crawl compares the stories of all pages joined, the replay compares one page. Match these by hand.
 
 In the summary, "requests" are recorded requests: a path recorded 40 times counts 40 times.
 
@@ -41,7 +44,7 @@ The exit code is 0 when every line was replayed, none is `unexplained` or `faile
 Some rules of `shadow:compare` need several requests. The replay does not guess: such a difference stays `unexplained`, and its line and record say what is not known, with the number of requests it applies to. A difference that no further request could excuse is not marked. Use the crawl to decide.
 
 - `undecided=option-may-have-no-story-in-v1`: V2 does not offer a filter option. That is allowed only when V1's list for it is empty.
-- `undecided=row-may-be-on-another-page`: the two pages hold different stories. Stories that V1 dates alike, or the title order, can move a story to another page. A page is marked only when V2's page is in its documented order, no story is repeated and, under a date sort, both pages show the same dates in the same places.
+- `undecided=row-may-be-on-another-page`: the two pages hold different stories. Stories that V1 dates alike, or the title order, can move a story to another page. A page is marked only when the list has another page, V2's page is in its documented order and no story is repeated. Under a date sort, both pages must also show the same dates in the same places, and each story that differs must have the date of the first story when there is an earlier page, or of the last story when there is a next page.
 - `undecided=story-may-be-newer-than-copy` and `undecided=place-may-have-no-public-story`: V1 answers 200 and V2 answers 404.
 
 It does not request media files, only compares their URLs, and it cannot replay signed-in pages or writes. It covers only what was recorded: see [what the counters cannot show](RECORD-REQUESTS.md#what-the-counters-cannot-show).

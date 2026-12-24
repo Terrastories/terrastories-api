@@ -135,14 +135,18 @@ export function readRecording(text: string): Recording {
   };
 }
 
+/** Everything after the first "?": a value may hold another one. */
+const queryOf = (target: string) =>
+  new URLSearchParams(target.split('?').slice(1).join('?'));
+
 /**
- * The label the crawl gives a list query, so that one bug has one fingerprint
- * in both tools. The crawl does not label the default order; it never combines
+ * The label the crawl gives a list query, so that both tools can give one bug
+ * one fingerprint. The crawl does not label the default order; it never combines
  * filters, so a combined query has a label of its own.
  */
 function label({ route, path: target }: Request): string | undefined {
   if (route !== 'stories') return undefined;
-  const query = new URLSearchParams(target.split('?')[1]);
+  const query = queryOf(target);
   // pathProblem has limited both values to the known words.
   const by = query.getAll('sort_by').at(-1) || 'created_at';
   const dir = query.getAll('sort_dir').at(-1) || 'desc';
@@ -161,10 +165,13 @@ type Undecided =
   | 'story-may-be-newer-than-copy';
 
 /** Whether ties or the title order can have moved stories between pages. */
-function rowsMayMove(v1: Answer, v2: Answer): boolean {
+function rowsMayMove(target: string, v1: Answer, v2: Answer): boolean {
   const root = JSON.parse(v1.body);
+  const other = JSON.parse(v2.body);
   const theirs: Array<Record<string, unknown>> = root.data.stories;
-  const ours: typeof theirs = JSON.parse(v2.body).data.stories;
+  const ours: typeof theirs = other.data.stories;
+  const before = Number(queryOf(target).getAll('offset').at(-1)) > 0;
+  const after = [root, other].some((body) => body.meta?.hasNextPage === true);
   const once = (rows: typeof theirs) =>
     new Set(rows.map((row) => row.id)).size === rows.length;
   // The order rules, asked only whether V2's page is in its documented order.
@@ -176,12 +183,22 @@ function rowsMayMove(v1: Answer, v2: Answer): boolean {
   );
   const by = root.meta?.nextPageMeta?.sort_by;
   const key = by === 'updated_at' ? 'updatedAt' : 'createdAt';
+  if (!(before || after) || !once(theirs) || !once(ours) || !inOrder)
+    return false;
+  if (by === 'title') return true;
+  // Tied stories swap places, so the dates down the page stay the same, and
+  // one that left the page ties with the edge it crossed.
+  const edges = [
+    ...(before ? [theirs[0]?.[key]] : []),
+    ...(after ? [theirs.at(-1)?.[key]] : []),
+  ];
+  const only = (rows: typeof theirs, others: typeof theirs) =>
+    rows.filter((row) => !others.some(({ id }) => id === row.id));
   return (
-    once(theirs) &&
-    once(ours) &&
-    inOrder &&
-    // Tied stories swap places, so the dates down the page stay the same.
-    (by === 'title' || theirs.every((row, i) => row[key] === ours[i]?.[key]))
+    theirs.every((row, i) => row[key] === ours[i]?.[key]) &&
+    [...only(theirs, ours), ...only(ours, theirs)].every((row) =>
+      edges.includes(row[key])
+    )
   );
 }
 
@@ -191,7 +208,7 @@ function rowsMayMove(v1: Answer, v2: Answer): boolean {
  * one. The difference itself stays unexplained.
  */
 function undecided(
-  route: Route,
+  { route, path: target }: Request,
   v1: Answer,
   v2: Answer,
   options: CompareOptions,
@@ -216,7 +233,7 @@ function undecided(
     if (d.route === 'stories')
       return d.path === 'data.stories[]' &&
         d.kind === 'rows' &&
-        rowsMayMove(v1, v2)
+        rowsMayMove(target, v1, v2)
         ? 'row-may-be-on-another-page'
         : undefined;
     if (best[i]!.verdict === 'unexplained') return undefined;
@@ -300,7 +317,7 @@ export async function replay(
           : [];
     const open =
       'answer' in a && 'answer' in b
-        ? undecided(route, a.answer, b.answer, options, differences)
+        ? undecided(request, a.answer, b.answer, options, differences)
         : [];
     differences.push(...conflicts.values());
 
@@ -404,7 +421,7 @@ export function summarize(recording: Recording, results: Result[]): string[] {
   );
   const free = total([...by('equal'), ...by('allowed'), ...by('changed')]);
   // Rounded down, so that 100.00% means all.
-  const share = recorded ? Math.floor((free / recorded) * 10_000) / 100 : 0;
+  const share = recorded ? Math.floor((free * 10_000) / recorded) / 100 : 0;
   lines.push(
     `recorded requests free of unexplained differences: ${share.toFixed(2)}% (${free}/${recorded})`,
     `both servers answered 200: ${total(results.filter((r) => r.both200))} requests`

@@ -42,8 +42,8 @@ const PUBLIC_ROUTE =
 
 // V1 slugs are the community name with "_" for spaces, so they keep accents and
 // punctuation: unreserved and sub-delimiter characters, or percent-encodings.
-// No plain dot: Rails ends a route segment there (the format part starts), so
-// V1 cannot find a slug with a dot.
+// No unencoded dot: Rails ends a route segment there (the format part starts).
+// An encoded dot ("%2E") inside a slug is kept.
 const SLUG = /^(?:[A-Za-z0-9_~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})+$/;
 
 function slugAllowed(slug: string): boolean {
@@ -54,7 +54,7 @@ function slugAllowed(slug: string): boolean {
   } catch {
     return false; // not UTF-8
   }
-  return !/^\.\.?$|[/\\%\p{Cc}]/u.test(decoded);
+  return !/^\.\.?$|[/\\%?#\p{Cc}]/u.test(decoded);
 }
 
 // Query keys each route reads (docs/EXPLORE-ADAPTER.md), with the form of the

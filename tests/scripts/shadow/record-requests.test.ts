@@ -97,12 +97,16 @@ const KEPT_SLUGS = [
   'a!$&*+;=~b',
   'the_%22old%22_ones',
   '%E6%9D%91',
+  'a%2Eb',
 ];
 
 const BAD_SHAPES = [
   'a%2Fb',
   'a%5Cb',
   'a%5cb',
+  'foo%3Ftoken=SECRET',
+  'foo%3ftoken=SECRET',
+  'a%23b',
   '100%25',
   'a%00',
   'a%0Ab',

@@ -7,9 +7,10 @@
  *   checkV2(route, v2, options) -> Difference[], also part of compareAnswers
  *   mediaMapping()(route, pair) -> Difference | undefined, over a whole run
  *
- * Steps run in order: status, content type, structure, values. A step with a
- * difference that is not allowed (or changed since the copy) ends the
- * comparison. A Difference never holds a value from either answer.
+ * Steps run in order: status, content type, structure, values. A different
+ * status or content type ends the comparison; structure and values are both
+ * reported, so one never hides another. A Difference never holds a value from
+ * either answer.
  *
  * "changed" covers only a value that differs inside a row whose updatedAt is
  * after the capture, rows only V1 has whose createdAt is after it, and a story
@@ -333,7 +334,12 @@ function compareSteps(
       at?: Omit<At, 'root'>;
     } = {}
   ): Difference => {
-    const at: At = { siblings: {}, ...extra.at, root: answered.root };
+    const at: At = {
+      siblings: {},
+      ...extra.at,
+      root: answered.root,
+      ...(extra.direction ? { direction: extra.direction } : {}),
+    };
     const rule = RULES.find(
       (r) =>
         r.kind === kind &&
@@ -508,10 +514,5 @@ function compareSteps(
 
   const top = { row: undefined, slug: options.community, siblings: {} };
   walk(a, b, '', enter(a, top, false));
-  const stopped = found.some(
-    (d) => d.step === 'structure' && d.verdict === 'unexplained'
-  );
-  return stopped
-    ? found.filter((d) => d.step === 'structure' || d.verdict === 'allowed')
-    : found;
+  return found;
 }

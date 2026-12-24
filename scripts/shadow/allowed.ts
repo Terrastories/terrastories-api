@@ -45,6 +45,14 @@ export const DOCUMENTED = {
     'points come in place id order (docs/EXPLORE-ADAPTER.md, "Stories index": deterministic lowest place ids)',
   titleOrder:
     'title sort and filter lists use the application text order (docs/EXPLORE-ADAPTER.md, "Text order")',
+  defaultedLanguage:
+    'a NULL story language migrates as an empty string (docs/RAILS-MIGRATION.md, "Dispositions")',
+  speakerOrder:
+    "a story's speakers come in speaker id order (docs/SPEC-V2.md 6.3, stable ID-based tie-breaker)",
+  tieOrder:
+    'date sorts break ties by story id in the sort direction (docs/EXPLORE-ADAPTER.md, "Stories index")',
+  unlistedOption:
+    'filter options come from the listed stories only, so an option V1 lists no story for is gone (docs/EXPLORE-ADAPTER.md, "Intentional divergences from Rails")',
 } as const;
 
 export type AllowedReason = keyof typeof ALLOWED | keyof typeof DOCUMENTED;
@@ -72,7 +80,15 @@ export interface Context {
    * requested place. Unknown (undefined) never allows a 404.
    */
   placeHasPublicStory?: boolean;
+  /**
+   * Filter options (see optionKey) whose V1 story list the caller requested
+   * and found empty. Unknown never allows a missing option.
+   */
+  emptyOptions?: ReadonlySet<string>;
 }
+
+export const optionKey = (option: { category?: unknown; value?: unknown }) =>
+  JSON.stringify([option.category, option.value]);
 
 export interface Rule {
   reason: AllowedReason;
@@ -90,6 +106,8 @@ export interface At {
   siblings: Record<string, unknown>;
   /** The whole V1 answer. */
   root: unknown;
+  /** For rows of a list: whether V2 lost them or added them. */
+  direction?: 'missing' | 'extra';
 }
 
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
@@ -195,7 +213,67 @@ const mapConfig = (fields: string[]) => ({
   community: under('data.mapConfig.', fields),
 });
 
+/** Every option only V1 has is one whose V1 story list is empty. */
+const onlyUnlisted = (v1: Item[], v2: Item[], context: Context, at: At) => {
+  const kept = new Set(v2.map(optionKey));
+  return (
+    at.direction === 'missing' &&
+    v1
+      .map(optionKey)
+      .every((key) => kept.has(key) || context.emptyOptions?.has(key))
+  );
+};
+
 export const RULES: readonly Rule[] = [
+  {
+    reason: 'defaultedLanguage',
+    kind: 'type',
+    paths: {
+      stories: ['data.stories[].language'],
+      story: ['data.language'],
+    },
+    when: (v1, v2) => v1 === null && v2 === '',
+  },
+  {
+    reason: 'speakerOrder',
+    kind: 'order',
+    paths: { story: ['data.speakers[]'] },
+    when: (_v1, v2) =>
+      (v2 as Item[]).every((s, i, all) => i === 0 || all[i - 1]!.id < s.id),
+  },
+  {
+    reason: 'tieOrder',
+    kind: 'order',
+    paths: { stories: ['data.stories[]'] },
+    when: (_v1, v2, _context, at) => {
+      const sort = (at.root as Item).meta?.nextPageMeta;
+      const key = { created_at: 'createdAt', updated_at: 'updatedAt' }[
+        String(sort?.sort_by)
+      ];
+      if (!key) return false;
+      const sign = sort.sort_dir === 'asc' ? 1 : -1;
+      return (v2 as Item[]).every((row, i, all) => {
+        const before = all[i - 1];
+        if (!before) return true;
+        const time = Date.parse(row[key]) - Date.parse(before[key]);
+        return sign * (time || row.id - before.id) > 0;
+      });
+    },
+  },
+  {
+    reason: 'unlistedOption',
+    kind: 'length',
+    paths: { community: ['data.filters'] },
+    when: (v1, v2, context, at) =>
+      onlyUnlisted(v1 as Item[], v2 as Item[], context, at),
+  },
+  {
+    reason: 'unlistedOption',
+    kind: 'rows',
+    paths: { community: ['data.filters[]'] },
+    when: (v1, v2, context, at) =>
+      onlyUnlisted(v1 as Item[], v2 as Item[], context, at),
+  },
   {
     reason: 'mediaUrl',
     kind: 'value',

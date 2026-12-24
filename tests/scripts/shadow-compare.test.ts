@@ -38,12 +38,14 @@ interface World {
   status: (side: Side, path: string) => number | undefined;
   mediaType: (side: Side, name: string) => string;
   mediaBody: (side: Side, name: string) => string;
+  contentType: (side: Side, path: string) => string | undefined;
 }
 const same: World = {
   change: (_side, _path, body) => body,
   status: () => undefined,
   mediaType: (side) => (side === 'v1' ? 'image/svg+xml' : 'image/png'),
   mediaBody: () => 'x',
+  contentType: () => undefined,
 };
 let world = same;
 const seen: Array<{ method: string; cookie?: string; auth?: string }> = [];
@@ -129,7 +131,7 @@ beforeAll(async () => {
       const status = world.status(side, path);
       const body = answer(side, path, url.searchParams);
       res.writeHead(status ?? (body ? 200 : 404), {
-        'Content-Type': 'application/json',
+        'Content-Type': world.contentType(side, path) ?? 'application/json',
         ...(status === 302
           ? { Location: 'https://our.terrastories.app/api/communities' }
           : {}),
@@ -1346,5 +1348,163 @@ describe('first real differences (#433)', () => {
       result.records.filter((r) => r.route === 'story' && r.kind === 'status')
     ).toMatchObject([{ verdict: 'unexplained' }]);
     expect(result.lines.join('\n')).toContain('unexpected-status');
+  });
+});
+
+describe('community index order (#433)', () => {
+  const late = '2026-03-01T00:00:00.000Z';
+  const early = '2026-02-01T00:00:00.000Z';
+  const list = (...cards: Array<[string, string]>) => ({
+    data: cards.map(([slug, updatedAt]) => ({ slug, updatedAt })),
+  });
+  const v1 = list(['a', late], ['b', early], ['c', early]);
+  const order = (...cards: Array<[string, string]>) =>
+    compareAnswers('communities', json(v1), json(list(...cards)))
+      .filter((d) => d.kind === 'order')
+      .map((d) => d.reason ?? d.verdict);
+
+  it('takes communities updated at the same time in any order', () => {
+    expect(order(['a', late], ['c', early], ['b', early])).toEqual([
+      'tieOrder',
+    ]);
+  });
+
+  it('keeps any other order unexplained', () => {
+    expect(order(['b', early], ['a', late], ['c', early])).toEqual([
+      'unexplained',
+    ]);
+    // In order by V2's own times, which are not V1's.
+    expect(order(['b', late], ['a', late], ['c', early])).toEqual([
+      'unexplained',
+    ]);
+  });
+});
+
+describe('repeats, pages and ties (#442 review)', () => {
+  const option = (value: string, label = value) => ({
+    category: 'topic',
+    value,
+    label,
+  });
+  const filters = (...list: object[]) => ({ data: { filters: list } });
+  const empty = (...values: string[]) => ({
+    emptyOptions: new Set(values.map((v) => JSON.stringify(['topic', v]))),
+  });
+  const found = (
+    route: Parameters<typeof compareAnswers>[0],
+    a: unknown,
+    b: unknown,
+    options: Parameters<typeof compareAnswers>[3] = {}
+  ) =>
+    compareAnswers(route, json(a), json(b), options)
+      .filter((d) => d.verdict === 'unexplained')
+      .map((d) => [d.kind, d.path, d.direction].filter(Boolean).join(' '));
+
+  it('compares options and reports the repeat beside them', () => {
+    const [a, b, c, z] = ['a', 'b', 'c', 'z'].map((v) => option(v));
+    expect(
+      found('community', filters(a, b, c), filters(a, a), empty('b', 'c'))
+    ).toEqual(['length data.filters missing', 'length data.filters extra']);
+    expect(
+      found(
+        'community',
+        filters(a, b, c),
+        filters(option('a', 'x'), z, z),
+        empty('b', 'c')
+      )
+    ).toEqual([
+      'rows data.filters[] missing',
+      'rows data.filters[] extra',
+      'value data.filters[].label',
+    ]);
+    expect(found('community', filters(a, a, b), filters(a, b))).toEqual([
+      'length data.filters missing',
+    ]);
+    // The same key twice under two labels is a repeat too.
+    expect(
+      found('community', filters(a, option('a', 'x')), filters(a))
+    ).toEqual(['length data.filters missing']);
+    expect(found('community', filters(a, a), filters(a, a))).toEqual([]);
+    // Counting the repeat once must not let the rule excuse another loss.
+    expect(
+      found('community', filters(a, a, b), filters(a, z), empty('b'))
+    ).toContain('rows data.filters[] missing');
+  });
+
+  it('does not take a repeated V2 place for a duplicated edge', () => {
+    const places = (...ids: number[]) => ({
+      data: { places: ids.map((id) => ({ id })) },
+    });
+    expect(found('story', places(1, 1, 2), places(1, 2))).toEqual([]);
+    expect(found('story', places(1, 1, 2), places(9, 9))).not.toEqual([]);
+  });
+
+  it('moves stories only among rows V1 dates alike', () => {
+    const list = (...rows: Array<[number, string]>) => ({
+      data: { stories: rows.map(([id, updatedAt]) => ({ id, updatedAt })) },
+      meta: { nextPageMeta: { sort_by: 'updated_at', sort_dir: 'desc' } },
+    });
+    const [jan, feb] = ['2026-01-01T00:00:00Z', '2026-02-01T00:00:00Z'];
+    // V1 itself is out of date order.
+    expect(
+      found('stories', list([1, jan], [2, feb]), list([2, feb], [1, jan]))
+    ).toEqual(['order data.stories[]']);
+  });
+
+  /** V2 serves these pages where V1 serves [1, 2] and [3]. */
+  const pages = (...v2: number[][]): Partial<World> =>
+    onV2('/communities/c/stories', (body, query) => {
+      const page = Number(query.get('offset')) / 2;
+      body.data.stories = v2[page]!.map(story);
+    });
+  const onStories = (result: Awaited<ReturnType<typeof cli>>) =>
+    result.unexplained.filter((r) => r.path.startsWith('data.stories'));
+
+  it('compares the number of rows on each page', async () => {
+    const result = await cli(pages([1], [2, 3]));
+    expect(onStories(result)).toContainEqual(
+      expect.objectContaining({ kind: 'length', path: 'data.stories' })
+    );
+    expect(result.code).toBe(1);
+  });
+
+  it('keeps the content type of a story list', async () => {
+    const result = await cli({
+      contentType: (side, path) =>
+        side === 'v2' && path === '/communities/c/stories'
+          ? 'text/html'
+          : undefined,
+    });
+    expect(result.unexplained).toContainEqual(
+      expect.objectContaining({ route: 'stories', kind: 'content-type' })
+    );
+    expect(result.code).toBe(1);
+  });
+
+  it('compares rows page by page when pages cannot be joined', async () => {
+    const result = await cli(
+      onV2('/communities/c/stories', (body, query) => {
+        if (query.get('offset') !== '0') body.data.stories = null;
+        else for (const row of body.data.stories) row.title = 'other';
+      })
+    );
+    expect(onStories(result)).toContainEqual(
+      expect.objectContaining({ path: 'data.stories[].title' })
+    );
+  });
+
+  it('compares the rows of earlier pages when a later one fails', async () => {
+    const result = await cli({
+      change: (side, path, body, query) => {
+        if (side === 'v2' && path === '/communities/c/stories') {
+          if (query.get('offset') !== '0') return 'not an object';
+          for (const row of body.data.stories) row.title = 'other';
+        }
+        return body;
+      },
+    });
+    expect(onStories(result)).toContainEqual(
+      expect.objectContaining({ path: 'data.stories[].title' })
+    );
   });
 });

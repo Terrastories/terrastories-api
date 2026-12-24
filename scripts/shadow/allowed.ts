@@ -50,7 +50,7 @@ export const DOCUMENTED = {
   speakerOrder:
     "a story's speakers come in speaker id order (docs/SPEC-V2.md 6.3, stable ID-based tie-breaker)",
   tieOrder:
-    'date sorts break ties by story id in the sort direction (docs/EXPLORE-ADAPTER.md, "Stories index")',
+    'date sorts break ties by id (docs/EXPLORE-ADAPTER.md, "Stories index" and "Communities index")',
   unlistedOption:
     'filter options come from the listed stories only, so an option V1 lists no story for is gone (docs/EXPLORE-ADAPTER.md, "Intentional divergences from Rails")',
 } as const;
@@ -215,12 +215,16 @@ const mapConfig = (fields: string[]) => ({
 
 /** Every option only V1 has is one whose V1 story list is empty. */
 const onlyUnlisted = (v1: Item[], v2: Item[], context: Context, at: At) => {
-  const kept = new Set(v2.map(optionKey));
+  const theirs = v1.map(optionKey);
+  const ours = v2.map(optionKey);
+  const kept = new Set(ours);
+  const gone = theirs.filter((key) => !kept.has(key));
   return (
     at.direction === 'missing' &&
-    v1
-      .map(optionKey)
-      .every((key) => kept.has(key) || context.emptyOptions?.has(key))
+    kept.size === ours.length &&
+    new Set(theirs).size === theirs.length &&
+    gone.length > 0 &&
+    gone.every((key) => context.emptyOptions?.has(key))
   );
 };
 
@@ -245,19 +249,46 @@ export const RULES: readonly Rule[] = [
     reason: 'tieOrder',
     kind: 'order',
     paths: { stories: ['data.stories[]'] },
-    when: (_v1, v2, _context, at) => {
+    when: (v1, v2, _context, at) => {
       const sort = (at.root as Item).meta?.nextPageMeta;
       const key = { created_at: 'createdAt', updated_at: 'updatedAt' }[
         String(sort?.sort_by)
       ];
       if (!key) return false;
       const sign = sort.sort_dir === 'asc' ? 1 : -1;
+      // Among the shared rows, a place changes hands only within one V1 time.
+      const dated = new Map((v1 as Item[]).map((row) => [row.id, row[key]]));
+      const kept = new Set((v2 as Item[]).map((row) => row.id));
+      const theirs = (v1 as Item[])
+        .filter((row) => kept.has(row.id))
+        .map((row) => row[key]);
+      const moved = (v2 as Item[])
+        .filter((row) => dated.has(row.id))
+        .map((row) => dated.get(row.id));
+      if (theirs.length !== moved.length || !same(theirs, moved)) return false;
       return (v2 as Item[]).every((row, i, all) => {
         const before = all[i - 1];
         if (!before) return true;
         const time = Date.parse(row[key]) - Date.parse(before[key]);
         return sign * (time || row.id - before.id) > 0;
       });
+    },
+  },
+  {
+    // Cards carry no id, so only the times can be checked.
+    reason: 'tieOrder',
+    kind: 'order',
+    paths: { communities: ['data[]'] },
+    when: (v1, v2) => {
+      const times = (list: unknown) =>
+        (list as Item[]).map((card) => Date.parse(card.updatedAt));
+      const ours = times(v2);
+      const theirs = times(v1);
+      return (
+        theirs.length === ours.length &&
+        same(theirs, ours) &&
+        ours.every((time, i) => i === 0 || ours[i - 1]! >= time)
+      );
     },
   },
   {
@@ -382,10 +413,18 @@ export const RULES: readonly Rule[] = [
     reason: 'duplicateEdge',
     kind: 'length',
     paths: { story: ['data.places', 'data.points'] },
-    when: (v1, v2) =>
-      Array.isArray(v1) &&
-      Array.isArray(v2) &&
-      new Set(v1.map((item) => JSON.stringify(item))).size === v2.length,
+    when: (v1, v2) => {
+      if (!Array.isArray(v1) || !Array.isArray(v2)) return false;
+      // V2 must list each of V1's rows, and no other, exactly once.
+      const key = (item: Item) => item?.id ?? JSON.stringify(item);
+      const theirs = new Set(v1.map(key));
+      const ours = new Set(v2.map(key));
+      return (
+        ours.size === v2.length &&
+        ours.size === theirs.size &&
+        [...ours].every((k) => theirs.has(k))
+      );
+    },
   },
   {
     reason: 'typedEcho',

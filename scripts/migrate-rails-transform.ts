@@ -17,6 +17,7 @@ Usage:
     --output <new-output-directory> \
     [--community <id|slug> ...] \
     [--include-system-users] \
+    [--assign-users <file>] \
     [--allow-manual] \
     [--require-media-conversion]
 
@@ -35,6 +36,10 @@ Options:
   --community <id|slug>   Repeatable. Import only selected communities; all
                           other rows get disposition not_selected.
   --include-system-users  Also import null-community super_admin users.
+  --assign-users <file>   Private list that puts users without a community in
+                          one. First line "user_id,community_id", then one
+                          "<user id>,<community id>" line per user. Any wrong
+                          entry fails the run. Never commit this file.
   --allow-manual          Exclude MANUAL items and list them instead of failing.
   --require-media-conversion
                           Fail if an SVG or MPEG attachment cannot be converted
@@ -50,6 +55,7 @@ are archived. Load the result with migrate:rails:load.
 export function parseArgs(argv: string[]): ParsedTransformArgs {
   let bundleDir: string | undefined;
   let outputDir: string | undefined;
+  let assignUsersFile: string | undefined;
   let includeSystemUsers = false;
   let allowManual = false;
   let requireMediaConversion = false;
@@ -81,6 +87,14 @@ export function parseArgs(argv: string[]): ParsedTransformArgs {
       case '--output':
         outputDir = value;
         break;
+      case '--assign-users':
+        if (assignUsersFile !== undefined) {
+          throw new Error(
+            '--assign-users can be given only once; put every user in one list'
+          );
+        }
+        assignUsersFile = value;
+        break;
       case '--community':
         communities.push(value);
         break;
@@ -99,6 +113,7 @@ export function parseArgs(argv: string[]): ParsedTransformArgs {
     includeSystemUsers,
     allowManual,
     requireMediaConversion,
+    ...(assignUsersFile !== undefined ? { assignUsersFile } : {}),
     ...(communities.length > 0 ? { communities } : {}),
   };
 }

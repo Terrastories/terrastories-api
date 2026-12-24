@@ -3,8 +3,8 @@
  * serves the built files. The client source is never edited.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { readFile, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, join, normalize, sep } from 'node:path';
@@ -14,22 +14,39 @@ export interface ClientPin {
   commit: string;
 }
 
-/** A shell VITE_* value (a real map token, say) must not reach the build. */
-function cleanEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([name]) => !name.startsWith('VITE_'))
-  );
-  return { ...env, ...extra };
+/**
+ * Only these reach git, npm and the build: no token or VITE_* value of the
+ * shell can end up in the client bundle or in a client script.
+ */
+function cleanEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  return { PATH: process.env.PATH, HOME: process.env.HOME, ...extra };
 }
 
+/** Vite would read these into the build. */
+const ENV_FILES = [
+  '.env',
+  '.env.local',
+  '.env.production',
+  '.env.production.local',
+];
+
+/**
+ * Builds in EXPLORE_E2E_CLIENT_DIR when set, to reuse a checkout. Otherwise in
+ * a new directory with a random name, which nobody can prepare in advance, and
+ * `remove` deletes it.
+ */
 export function buildClient(
   pin: ClientPin,
-  apiBase: string
-): { directory: string; dist: string } {
-  const directory =
-    process.env.EXPLORE_E2E_CLIENT_DIR ??
-    join(tmpdir(), `explore-e2e-client-${pin.commit.slice(0, 12)}`);
-  const run = (command: string, args: string[], env = cleanEnv({})) =>
+  apiBase: string,
+  defer: (remove: () => Promise<void>) => void
+): string {
+  let directory = process.env.EXPLORE_E2E_CLIENT_DIR;
+  if (!directory) {
+    const created = mkdtempSync(join(tmpdir(), 'explore-e2e-client-'));
+    defer(() => rm(created, { recursive: true, force: true }));
+    directory = created;
+  }
+  const run = (command: string, args: string[], env = cleanEnv()) =>
     execFileSync(command, args, {
       cwd: directory,
       env,
@@ -37,7 +54,10 @@ export function buildClient(
     }).toString();
 
   if (!existsSync(join(directory, '.git'))) {
-    execFileSync('git', ['init', '--quiet', directory], { stdio: 'inherit' });
+    execFileSync('git', ['init', '--quiet', directory], {
+      env: cleanEnv(),
+      stdio: 'inherit',
+    });
     run('git', ['remote', 'add', 'origin', pin.repository]);
     run('git', ['fetch', '--quiet', '--depth', '1', 'origin', pin.commit]);
     run('git', ['checkout', '--quiet', '--detach', 'FETCH_HEAD']);
@@ -47,6 +67,10 @@ export function buildClient(
     throw new Error(`${directory} is at ${head}, expected ${pin.commit}`);
   if (run('git', ['status', '--porcelain', '--untracked-files=no']).trim())
     throw new Error(`${directory} has local changes; the client is not edited`);
+
+  const envFile = ENV_FILES.find((name) => existsSync(join(directory, name)));
+  if (envFile)
+    throw new Error(`${directory}/${envFile} would change the build; move it`);
 
   // .package-lock.json is written only when an install finished.
   if (!existsSync(join(directory, 'node_modules', '.package-lock.json')))
@@ -65,7 +89,7 @@ export function buildClient(
     const output = (error as { stdout?: Buffer }).stdout?.toString() ?? '';
     throw new Error(`client build failed:\n${output.slice(-4000)}`);
   }
-  return { directory, dist: join(directory, 'dist') };
+  return join(directory, 'dist');
 }
 
 const TYPES: Record<string, string> = {

@@ -4,7 +4,13 @@
  *   npm run e2e:explore
  *
  * Synthetic data only. The browser can reach the two local servers and nothing
- * else: map requests are answered by stubs, and any other host fails the run.
+ * else. It runs the client twice:
+ *
+ * 1. without request interception, so the browser's own CORS preflight reaches
+ *    V2. Outside hosts do not resolve, so the map stays empty.
+ * 2. with interception, for everything else: map and player CDN requests are
+ *    answered by stubs, and any other host fails the run. Playwright answers
+ *    preflights itself here, so this pass says nothing about CORS.
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
@@ -13,7 +19,12 @@ import { mkdir, mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium, type Locator, type Page } from 'playwright-core';
+import {
+  chromium,
+  type BrowserContext,
+  type Locator,
+  type Page,
+} from 'playwright-core';
 import { buildClient, serveDirectory, type ClientPin } from './build.js';
 import {
   COMMUNITY,
@@ -35,11 +46,47 @@ const CLIENT_PORT = Number(process.env.EXPLORE_E2E_CLIENT_PORT ?? 4601);
 const API = `http://127.0.0.1:${API_PORT}`;
 const CLIENT = `http://localhost:${CLIENT_PORT}`;
 
+/* ----------------------------------------------------------------- cleanup */
+
+const closers: (() => Promise<void>)[] = [];
+let closing: Promise<void> | undefined;
+
+/** Registers how to undo a start. After shutdown began, undoes it at once. */
+function defer(close: () => Promise<void>): void {
+  if (closing) void close();
+  else closers.push(close);
+}
+
+/** Closes whatever was started, newest first. Safe to call twice. */
+function closeAll(): Promise<void> {
+  closing ??= (async () => {
+    for (const close of closers.reverse())
+      await close().catch((error) => console.error(describe(error)));
+  })();
+  return closing;
+}
+
+for (const [signal, code] of [
+  ['SIGINT', 130],
+  ['SIGTERM', 143],
+] as const)
+  process.on(signal, () => {
+    void closeAll().then(() => process.exit(code));
+  });
+
+/** Stops a child and waits until it has exited. */
+async function stop(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  child.kill('SIGTERM');
+  const force = setTimeout(() => child.kill('SIGKILL'), 15_000);
+  await exited;
+  clearTimeout(force);
+}
+
 /* ------------------------------------------------------------------ server */
 
-async function startApi(
-  work: string
-): Promise<{ server: ChildProcess; seeded: Seeded }> {
+async function startApi(work: string): Promise<Seeded> {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
     HOME: process.env.HOME,
@@ -50,8 +97,15 @@ async function startApi(
     // The Node server reads HONO_CORS_ORIGINS; Workers read CORS_ORIGINS.
     HONO_CORS_ORIGINS: CLIENT,
   };
-  execFileSync('node', ['--import', 'tsx', 'src/db/migrate.ts'], {
-    cwd: repositoryRoot,
+  // Run in the work directory: the config loader reads .env files from the
+  // current directory, and a developer's must not reach this server.
+  const node = (script: string) => [
+    '--import',
+    import.meta.resolve('tsx'),
+    join(repositoryRoot, script),
+  ];
+  execFileSync('node', node('src/db/migrate.ts'), {
+    cwd: work,
     env,
     stdio: ['ignore', 'ignore', 'inherit'],
   });
@@ -59,20 +113,20 @@ async function startApi(
   // Another process on the port would answer the health check in our place.
   if (await responds(`${API}/health`))
     throw new Error(`port ${API_PORT} is already in use`);
-  const server = spawn('node', ['--import', 'tsx', 'src/hono-server.ts'], {
-    cwd: repositoryRoot,
+  const server = spawn('node', node('src/hono-server.ts'), {
+    cwd: work,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+  defer(() => stop(server));
   const log = createWriteStream(join(work, 'api.log'));
   server.stdout!.pipe(log);
   server.stderr!.pipe(log);
   for (let attempt = 0; attempt < 120; attempt++) {
     if (server.exitCode !== null) break;
-    if (await responds(`${API}/health`)) return { server, seeded };
+    if (await responds(`${API}/health`)) return seeded;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  server.kill();
   throw new Error(`the V2 API did not start; see ${join(work, 'api.log')}`);
 }
 
@@ -91,6 +145,7 @@ let currentPage: Page;
 let screenshots = '';
 
 async function check(name: string, body: () => Promise<void>): Promise<void> {
+  if (closing) return;
   try {
     await body();
     results.passed++;
@@ -238,9 +293,104 @@ async function openPopup(page: Page, name: string): Promise<number> {
   return found;
 }
 
+/* ----------------------------------------------------------- observations */
+
+/** Console errors and failed requests, or only those about one origin. */
+function watchProblems(context: BrowserContext, origin = ''): string[] {
+  const problems: string[] = [];
+  const add = (text: string) => {
+    if (text.includes(origin)) problems.push(text);
+  };
+  context.on('console', (message) => {
+    if (message.type() === 'error')
+      add(`console: ${message.text()} ${message.location().url}`);
+  });
+  context.on('weberror', (error) =>
+    add(`page error: ${error.error().message}`)
+  );
+  context.on('requestfailed', (request) => {
+    const reason = request.failure()?.errorText ?? '';
+    // A media element or a page change cancels its own requests.
+    if (reason !== 'net::ERR_ABORTED')
+      add(`request failed: ${request.url()} ${reason}`);
+  });
+  context.on('response', (response) => {
+    if (response.status() >= 400)
+      add(`HTTP ${response.status()}: ${response.url()}`);
+  });
+  return problems;
+}
+
+interface Answer {
+  url: string;
+  body?: string;
+  unreadable?: string;
+}
+
+/** Keeps every /explore answer. One that cannot be read is not a clean one. */
+function recordAnswers(context: BrowserContext, answers: Promise<Answer>[]) {
+  context.on('response', (response) => {
+    const url = response.url();
+    if (!url.startsWith(`${API}/explore/`)) return;
+    answers.push(
+      response.text().then(
+        (body) => ({ url, body }),
+        (error: unknown) => ({ url, unreadable: describe(error) })
+      )
+    );
+  });
+}
+
+const preflights = async (work: string) =>
+  (await readFile(join(work, 'api.log'), 'utf8'))
+    .split('\n')
+    .filter((line) => line.includes('"method":"OPTIONS"')).length;
+
+const cards = (page: Page) =>
+  page.locator('a.communityItem h3').allTextContents();
+const visible = [COMMUNITY.river.name, COMMUNITY.mountain.name];
+
+/**
+ * The client with nothing between it and V2: no route handler, so the browser
+ * sends its own preflights and enforces CORS and CORP on the answers.
+ */
+async function realNetworkPass(
+  context: BrowserContext,
+  work: string,
+  answers: Promise<Answer>[]
+): Promise<void> {
+  context.setDefaultTimeout(15_000);
+  // Errors about outside hosts are expected here: they do not resolve.
+  const problems = watchProblems(context, API);
+  recordAnswers(context, answers);
+  const page = await context.newPage();
+  currentPage = page;
+
+  await check('real CORS preflight: list, stories and media', async () => {
+    const before = await preflights(work);
+    await page.goto(CLIENT);
+    await eventually(async () => assert.deepEqual(await cards(page), visible));
+    await openCommunity(page);
+    await allStoryTitles(page, titlesOf(newestFirst(STORIES)));
+    await page
+      .locator('[data-story-id]', { hasText: RICH_STORY.title })
+      .click();
+    await page.getByText(RICH_STORY.description).waitFor();
+    await loadedImages(page.locator('img[alt="media"]'), 1);
+    await plays(page.locator('.plyr--audio').first(), 'audio');
+    await eventually(async () =>
+      assert.ok(
+        (await preflights(work)) > before,
+        'V2 logged no preflight, so this pass proves nothing about CORS'
+      )
+    );
+    assert.deepEqual(problems, []);
+  });
+}
+
 /* -------------------------------------------------------------------- main */
 
-async function main(): Promise<void> {
+async function run(): Promise<void> {
   const work = await mkdtemp(join(tmpdir(), 'explore-e2e-'));
   screenshots = join(work, 'screenshots');
   await mkdir(screenshots);
@@ -250,16 +400,25 @@ async function main(): Promise<void> {
     await readFile(join(here, 'client.json'), 'utf8')
   ) as ClientPin;
   console.log(`building explore-terrastories at ${pin.commit}`);
-  const client = buildClient(pin, `${API}/explore`);
-  const web = await serveDirectory(client.dist, CLIENT_PORT);
-  const { server, seeded } = await startApi(work);
+  const dist = buildClient(pin, `${API}/explore`, defer);
+  const web = await serveDirectory(dist, CLIENT_PORT);
+  defer(async () => {
+    web.closeAllConnections();
+    await new Promise((resolve) => web.close(resolve));
+  });
+  const seeded = await startApi(work);
 
   const browser = await chromium.launch({
     ...(process.env.EXPLORE_E2E_BROWSER
       ? { executablePath: process.env.EXPLORE_E2E_BROWSER }
       : { channel: 'chrome' }),
+    // This script closes the browser itself, with everything else.
+    handleSIGINT: false,
+    handleSIGTERM: false,
     args: [
-      // Belt and braces with the route guard below: no name resolves at all.
+      // A system proxy would resolve names despite the rule below.
+      '--no-proxy-server',
+      // No outside name resolves, with or without request interception.
       '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
       // A software GPU, so the map draws on a machine without one.
       '--use-angle=swiftshader',
@@ -267,329 +426,323 @@ async function main(): Promise<void> {
     ],
   });
 
-  try {
-    const context = await browser.newContext({
-      locale: 'en-US',
-      viewport: { width: 1280, height: 900 },
-      serviceWorkers: 'block',
-    });
-    context.setDefaultTimeout(15_000);
+  defer(() => browser.close());
 
-    const outside: string[] = [];
-    const stubbed = new Set<string>();
-    const problems: string[] = [];
-    const apiBodies: Promise<string>[] = [];
-    await context.route('**/*', async (route) => {
-      const url = new URL(route.request().url());
-      if (url.origin === API || url.origin === CLIENT) return route.continue();
-      const headers = { 'Access-Control-Allow-Origin': '*' };
-      if (url.hostname === 'api.protomaps.com') {
-        stubbed.add(url.hostname);
-        if (url.pathname.endsWith('.json'))
-          return route.fulfill({
+  const options = {
+    locale: 'en-US',
+    viewport: { width: 1280, height: 900 },
+    serviceWorkers: 'block',
+  } as const;
+  const answers: Promise<Answer>[] = [];
+  const direct = await browser.newContext(options);
+  await realNetworkPass(direct, work, answers);
+  await direct.close();
+
+  const context = await browser.newContext(options);
+  context.setDefaultTimeout(15_000);
+
+  const outside: string[] = [];
+  const stubbed = new Set<string>();
+  await context.route('**/*', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin === API || url.origin === CLIENT) return route.continue();
+    const headers = { 'Access-Control-Allow-Origin': '*' };
+    if (url.hostname === 'api.protomaps.com') {
+      stubbed.add(url.hostname);
+      if (url.pathname.endsWith('.json'))
+        return route.fulfill({
+          headers,
+          json: {
+            tilejson: '3.0.0',
+            tiles: ['https://api.protomaps.com/stub/{z}/{x}/{y}.mvt'],
+            minzoom: 0,
+            maxzoom: 15,
+          },
+        });
+      return route.fulfill({ headers, body: '' });
+    }
+    // The client's media player loads its icons and a blank clip from its
+    // own CDN. That is the client's doing, whichever server it talks to.
+    if (url.hostname === 'cdn.plyr.io') {
+      stubbed.add(url.hostname);
+      return url.pathname.endsWith('.svg')
+        ? route.fulfill({
             headers,
-            json: {
-              tilejson: '3.0.0',
-              tiles: ['https://api.protomaps.com/stub/{z}/{x}/{y}.mvt'],
-              minzoom: 0,
-              maxzoom: 15,
-            },
+            contentType: 'image/svg+xml',
+            body: '<svg xmlns="http://www.w3.org/2000/svg"/>',
+          })
+        : route.fulfill({
+            headers,
+            contentType: 'video/webm',
+            path: join(here, 'media/video.webm'),
           });
-        return route.fulfill({ headers, body: '' });
-      }
-      // The client's media player loads its icons and a blank clip from its
-      // own CDN. That is the client's doing, whichever server it talks to.
-      if (url.hostname === 'cdn.plyr.io') {
-        stubbed.add(url.hostname);
-        return url.pathname.endsWith('.svg')
-          ? route.fulfill({
-              headers,
-              contentType: 'image/svg+xml',
-              body: '<svg xmlns="http://www.w3.org/2000/svg"/>',
-            })
-          : route.fulfill({
-              headers,
-              contentType: 'video/webm',
-              path: join(here, 'media/video.webm'),
-            });
-      }
-      if (url.hostname === 'protomaps.github.io') {
-        stubbed.add(url.hostname);
-        return route.fulfill({ headers, body: '' });
-      }
-      outside.push(url.href);
-      return route.abort();
-    });
-    context.on('console', (message) => {
-      if (message.type() === 'error')
-        problems.push(`console: ${message.text()} ${message.location().url}`);
-    });
-    context.on('weberror', (error) =>
-      problems.push(`page error: ${error.error().message}`)
-    );
-    context.on('requestfailed', (request) => {
-      const reason = request.failure()?.errorText ?? '';
-      // A media element or a page change cancels its own requests.
-      if (reason !== 'net::ERR_ABORTED')
-        problems.push(`request failed: ${request.url()} ${reason}`);
-    });
-    context.on('response', (response) => {
-      if (response.status() >= 400)
-        problems.push(`HTTP ${response.status()}: ${response.url()}`);
-      if (response.url().startsWith(`${API}/explore/`))
-        apiBodies.push(response.text().catch(() => ''));
-    });
-
-    const page = await context.newPage();
-    currentPage = page;
-    const cards = () => page.locator('a.communityItem h3').allTextContents();
-    const visible = [COMMUNITY.river.name, COMMUNITY.mountain.name];
-    const search = () => page.getByPlaceholder('Search for a community');
-
-    await check('community list shows only public communities', async () => {
-      await page.goto(CLIENT);
-      await eventually(async () => assert.deepEqual(await cards(), visible));
-      await loadedImages(page.locator('a.communityItem img.staticMapBox'), 1);
-      await page.locator('a.communityItem canvas').first().waitFor();
-    });
-    await check(
-      'community search finds a name in any letter case',
-      async () => {
-        await search().fill('mOUNTain');
-        await eventually(async () =>
-          assert.deepEqual(await cards(), [COMMUNITY.mountain.name])
-        );
-      }
-    );
-    await check('community search never finds hidden ones', async () => {
-      for (const name of [COMMUNITY.secret.name, COMMUNITY.closed.name]) {
-        await search().fill(name);
-        await page.getByText('There are no Communities').waitFor();
-        assert.deepEqual(await cards(), []);
-        await search().fill('');
-        await eventually(async () => assert.deepEqual(await cards(), visible));
-      }
-    });
-
-    await check('community page: intro, branding and map', async () => {
-      await page.goto(CLIENT);
-      await page
-        .locator('a.communityItem', { hasText: COMMUNITY.river.name })
-        .click();
-      await page.getByText(COMMUNITY.river.description).waitFor();
-      await loadedImages(page.locator('img[alt="sponsor"]'), 1);
-      await loadedImages(page.locator(`img[alt="${COMMUNITY.river.name}"]`), 1);
-      await page.locator('.maplibregl-canvas').first().waitFor();
-      await markers(page, 3);
-    });
-
-    await check('story list: newest first, all pages', async () => {
-      await page.getByRole('button', { name: 'Start Exploring' }).click();
-      await allStoryTitles(page, titlesOf(newestFirst(STORIES)));
-      // Only the story with media has a preview picture.
-      await loadedImages(page.locator('img.previewImage'), 1);
-    });
-
-    for (const [label, expected] of SORTS) {
-      await check(`sort: ${label}`, async () => {
-        await openCommunity(page);
-        const sort = page.locator('.controlsGroup > div').first();
-        // Leave the default first, so that choosing it is a real change.
-        if (label === 'Most Recent') {
-          await choose(sort, 'A-Z');
-          await allStoryTitles(page, titlesOf(STORIES));
-        }
-        await choose(sort, label);
-        await allStoryTitles(page, expected);
-      });
     }
-
-    const filters: [string, string, (story: Story) => boolean][] = [
-      ['Places', PLACES.bear.name, (s) => s.place === 'bear'],
-      ['Region', PLACES.cedar.region, (s) => s.place === 'cedar'],
-      ['Type of place', PLACES.eagle.typeOfPlace, (s) => s.place === 'eagle'],
-      ['Speakers', SPEAKERS.bento.name, (s) => s.speaker === 'bento'],
-      ['Topic', 'Weaving', (s) => s.topic === 'Weaving'],
-      ['Language', 'es', (s) => s.language === 'es'],
-      // Eleven stories: the filtered list has a second page.
-      ['Language', 'en', (s) => s.language === 'en'],
-      [
-        'Speaker Community',
-        SPEAKERS.ana.affiliation,
-        (s) => s.speaker === 'ana',
-      ],
-    ];
-    const selects = () => page.locator('.filterSelect');
-    for (const [category, option, matches] of filters) {
-      await check(`filter: ${category} = ${option}`, async () => {
-        await openCommunity(page);
-        await choose(selects().nth(0), category);
-        await choose(selects().nth(1), option);
-        const expected = newestFirst(STORIES).filter(matches);
-        await allStoryTitles(page, titlesOf(expected));
-        await markers(page, new Set(expected.map((s) => s.place)).size);
-      });
+    if (url.hostname === 'protomaps.github.io') {
+      stubbed.add(url.hostname);
+      return route.fulfill({ headers, body: '' });
     }
-    await check('filter: two values, then clear', async () => {
-      await openCommunity(page);
-      await choose(selects().nth(0), 'Topic');
-      await choose(selects().nth(1), 'Weaving');
-      await choose(selects().nth(1), 'Songs');
-      await allStoryTitles(
-        page,
-        titlesOf(
-          newestFirst(STORIES).filter((s) =>
-            ['Weaving', 'Songs'].includes(s.topic)
-          )
-        )
-      );
-      // The first select's clear button is its first indicator.
-      await selects()
-        .nth(0)
-        .locator('[aria-hidden="true"]')
-        .first()
-        .dispatchEvent('mousedown', { button: 0 });
-      await allStoryTitles(page, titlesOf(newestFirst(STORIES)));
-    });
-    await check('filter and sort together', async () => {
-      await openCommunity(page);
-      await choose(selects().nth(0), 'Speakers');
-      await choose(selects().nth(1), SPEAKERS.ana.name);
-      await choose(page.locator('.controlsGroup > div').first(), 'Z-A');
-      await allStoryTitles(
-        page,
-        titlesOf(STORIES.filter((s) => s.speaker === 'ana')).reverse()
-      );
-    });
+    outside.push(url.href);
+    return route.abort();
+  });
+  const problems = watchProblems(context);
+  recordAnswers(context, answers);
 
-    await check(
-      'map point: popup with photo and place-name audio',
-      async () => {
-        await openCommunity(page);
-        await markers(page, 3);
-        await page.waitForTimeout(2500); // the popup ignores a moving map
-        await openPopup(page, PLACES.cedar.name);
-        const popup = page.locator('.tsPopup');
-        await popup.getByText(PLACES.cedar.region).waitFor();
-        await loadedImages(popup.locator(`img[alt="${PLACES.cedar.name}"]`), 1);
-        await plays(popup.locator('.plyr--audio'), 'audio');
-        await popup.locator(`img[alt="${PLACES.cedar.name}"]`).click();
-        const lightbox = page.locator(`img[alt="${PLACES.cedar.name}"]`).last();
-        await page.getByText(`About ${PLACES.cedar.name}.`).waitFor();
-        await loadedImages(lightbox, 1);
-      }
+  const page = await context.newPage();
+  currentPage = page;
+  const search = () => page.getByPlaceholder('Search for a community');
+
+  await check('community list shows only public communities', async () => {
+    await page.goto(CLIENT);
+    await eventually(async () => assert.deepEqual(await cards(page), visible));
+    await loadedImages(page.locator('a.communityItem img.staticMapBox'), 1);
+    await page.locator('a.communityItem canvas').first().waitFor();
+  });
+  await check('community search finds a name in any letter case', async () => {
+    await search().fill('mOUNTain');
+    await eventually(async () =>
+      assert.deepEqual(await cards(page), [COMMUNITY.mountain.name])
     );
-
-    await check('place page: details and its stories', async () => {
-      await openCommunity(page);
-      await markers(page, 3);
-      await page.waitForTimeout(2500);
-      const index = await openPopup(page, PLACES.bear.name);
-      await page.locator('.tsMarker').nth(index).dispatchEvent('click');
-      await page.getByText(`About ${PLACES.bear.name}.`).first().waitFor();
-      await allStoryTitles(
-        page,
-        titlesOf(newestFirst(STORIES).filter((s) => s.place === 'bear'))
+  });
+  await check('community search never finds hidden ones', async () => {
+    for (const name of [COMMUNITY.secret.name, COMMUNITY.closed.name]) {
+      await search().fill(name);
+      await page.getByText('There are no Communities').waitFor();
+      assert.deepEqual(await cards(page), []);
+      await search().fill('');
+      await eventually(async () =>
+        assert.deepEqual(await cards(page), visible)
       );
-      await page.getByRole('link', { name: 'Stories' }).click();
-      await allStoryTitles(page, titlesOf(newestFirst(STORIES)));
-    });
-
-    await check('story: text, place, speaker and image', async () => {
-      await openCommunity(page);
-      await page
-        .locator('[data-story-id]', { hasText: RICH_STORY.title })
-        .click();
-      await page.getByText(RICH_STORY.description).waitFor();
-      const story = STORIES.find((s) => s.title === RICH_STORY.title)!;
-      await page.getByText(PLACES[story.place].name).first().waitFor();
-      // The speaker list shows portraits until it is opened.
-      await page.locator('#speakerList').click();
-      const speakers = page.locator('#speakerList');
-      await speakers.getByText(SPEAKERS[story.speaker].name).waitFor();
-      await speakers.getByText(SPEAKERS[story.speaker].affiliation).waitFor();
-      // Only Ana has a birth date and birthplace in the seed.
-      assert.equal(story.speaker, 'ana');
-      await speakers.getByText(/1950/).waitFor();
-      await speakers.getByText(PLACES.bear.name).waitFor();
-      await page.getByText(story.topic, { exact: true }).first().waitFor();
-      await loadedImages(page.locator('img[alt="media"]'), 1);
-      await loadedImages(page.locator('#speakerList img'), 1);
-      await markers(page, 1);
-    });
-    await check('story: audio plays', async () => {
-      await plays(page.locator('.plyr--audio').first(), 'audio');
-    });
-    await check('story: video plays', async () => {
-      await plays(page.locator('.plyr--video').first(), 'video');
-    });
-
-    await check('no hidden text in any API answer or page', async () => {
-      const seen = [...(await Promise.all(apiBodies)), await page.content()];
-      assert.ok(seen.length > 20, 'too few API answers were recorded');
-      for (const text of HIDDEN_TEXT)
-        assert.ok(
-          !seen.some((body) => body.includes(text)),
-          `hidden text was served: ${text}`
-        );
-      assert.ok(
-        !seen.some((body) => body.includes('synthetic-never-real')),
-        'an unexposed map token was served'
-      );
-    });
-
-    await check('no unexpected console errors or failed requests', async () => {
-      assert.deepEqual(problems, []);
-    });
-
-    // From here the 404 answers are the point, so they are expected.
-    for (const hidden of [COMMUNITY.secret, COMMUNITY.closed]) {
-      await check(`direct address of ${hidden.slug}: not found`, async () => {
-        problems.length = 0;
-        const answer = page.waitForResponse(
-          `${API}/explore/communities/${hidden.slug}`
-        );
-        await page.goto(`${CLIENT}/community/${hidden.slug}`);
-        assert.equal((await answer).status(), 404);
-        await page.getByText('Oops, wrong turn!').waitFor();
-        const content = await page.content();
-        assert.ok(!content.includes(hidden.name), 'its name is on the page');
-        const unexpected = problems.filter((p) => !p.includes('404'));
-        assert.deepEqual(unexpected, []);
-      });
     }
-    await check('direct API addresses of hidden rows: 404', async () => {
-      const secret = `/explore/communities/${COMMUNITY.secret.slug}`;
-      const open = `/explore/communities/${COMMUNITY.river.slug}`;
-      for (const path of [
-        secret,
-        `${secret}/stories`,
-        `${secret}/stories/${seeded.secretStoryId}`,
-        `${secret}/places/${seeded.secretPlaceId}`,
-        `${open}/stories/${seeded.secretStoryId}`,
-        `${open}/stories/${seeded.restrictedStoryId}`,
-        `/v2/public/communities/${COMMUNITY.secret.slug}/media/${seeded.secretFileId}`,
-        `/v2/public/communities/${COMMUNITY.river.slug}/media/${seeded.secretFileId}`,
-      ]) {
-        const response = await fetch(`${API}${path}`);
-        assert.equal(response.status, 404, path);
-      }
-    });
+  });
 
-    await check('nothing left the machine', async () => {
-      assert.deepEqual(outside, []);
-      assert.ok(stubbed.has('api.protomaps.com'), 'the map asked for no tiles');
+  await check('community page: intro, branding and map', async () => {
+    await page.goto(CLIENT);
+    await page
+      .locator('a.communityItem', { hasText: COMMUNITY.river.name })
+      .click();
+    await page.getByText(COMMUNITY.river.description).waitFor();
+    await loadedImages(page.locator('img[alt="sponsor"]'), 1);
+    await loadedImages(page.locator(`img[alt="${COMMUNITY.river.name}"]`), 1);
+    await page.locator('.maplibregl-canvas').first().waitFor();
+    await markers(page, 3);
+  });
+
+  await check('story list: newest first, all pages', async () => {
+    await page.getByRole('button', { name: 'Start Exploring' }).click();
+    await allStoryTitles(page, titlesOf(newestFirst(STORIES)));
+    // Only the story with media has a preview picture.
+    await loadedImages(page.locator('img.previewImage'), 1);
+  });
+
+  for (const [label, expected] of SORTS) {
+    await check(`sort: ${label}`, async () => {
+      await openCommunity(page);
+      const sort = page.locator('.controlsGroup > div').first();
+      // Leave the default first, so that choosing it is a real change.
+      if (label === 'Most Recent') {
+        await choose(sort, 'A-Z');
+        await allStoryTitles(page, titlesOf(STORIES));
+      }
+      await choose(sort, label);
+      await allStoryTitles(page, expected);
     });
-  } finally {
-    await browser.close();
-    server.kill();
-    web.close();
   }
 
+  const filters: [string, string, (story: Story) => boolean][] = [
+    ['Places', PLACES.bear.name, (s) => s.place === 'bear'],
+    ['Region', PLACES.cedar.region, (s) => s.place === 'cedar'],
+    ['Type of place', PLACES.eagle.typeOfPlace, (s) => s.place === 'eagle'],
+    ['Speakers', SPEAKERS.bento.name, (s) => s.speaker === 'bento'],
+    ['Topic', 'Weaving', (s) => s.topic === 'Weaving'],
+    ['Language', 'es', (s) => s.language === 'es'],
+    // Eleven stories: the filtered list has a second page.
+    ['Language', 'en', (s) => s.language === 'en'],
+    ['Speaker Community', SPEAKERS.ana.affiliation, (s) => s.speaker === 'ana'],
+  ];
+  const selects = () => page.locator('.filterSelect');
+  for (const [category, option, matches] of filters) {
+    await check(`filter: ${category} = ${option}`, async () => {
+      await openCommunity(page);
+      await choose(selects().nth(0), category);
+      await choose(selects().nth(1), option);
+      const expected = newestFirst(STORIES).filter(matches);
+      await allStoryTitles(page, titlesOf(expected));
+      await markers(page, new Set(expected.map((s) => s.place)).size);
+    });
+  }
+  await check('filter: two values, then clear', async () => {
+    await openCommunity(page);
+    await choose(selects().nth(0), 'Topic');
+    await choose(selects().nth(1), 'Weaving');
+    await choose(selects().nth(1), 'Songs');
+    await allStoryTitles(
+      page,
+      titlesOf(
+        newestFirst(STORIES).filter((s) =>
+          ['Weaving', 'Songs'].includes(s.topic)
+        )
+      )
+    );
+    // The first select's clear button is its first indicator.
+    await selects()
+      .nth(0)
+      .locator('[aria-hidden="true"]')
+      .first()
+      .dispatchEvent('mousedown', { button: 0 });
+    await allStoryTitles(page, titlesOf(newestFirst(STORIES)));
+  });
+  await check('filter and sort together', async () => {
+    await openCommunity(page);
+    await choose(selects().nth(0), 'Speakers');
+    await choose(selects().nth(1), SPEAKERS.ana.name);
+    await choose(page.locator('.controlsGroup > div').first(), 'Z-A');
+    await allStoryTitles(
+      page,
+      titlesOf(STORIES.filter((s) => s.speaker === 'ana')).reverse()
+    );
+  });
+
+  await check('map point: popup with photo and place-name audio', async () => {
+    await openCommunity(page);
+    await markers(page, 3);
+    await page.waitForTimeout(2500); // the popup ignores a moving map
+    await openPopup(page, PLACES.cedar.name);
+    const popup = page.locator('.tsPopup');
+    await popup.getByText(PLACES.cedar.region).waitFor();
+    await loadedImages(popup.locator(`img[alt="${PLACES.cedar.name}"]`), 1);
+    await plays(popup.locator('.plyr--audio'), 'audio');
+    await popup.locator(`img[alt="${PLACES.cedar.name}"]`).click();
+    const lightbox = page.locator(`img[alt="${PLACES.cedar.name}"]`).last();
+    await page.getByText(`About ${PLACES.cedar.name}.`).waitFor();
+    await loadedImages(lightbox, 1);
+  });
+
+  await check('place page: details and its stories', async () => {
+    await openCommunity(page);
+    await markers(page, 3);
+    await page.waitForTimeout(2500);
+    const index = await openPopup(page, PLACES.bear.name);
+    await page.locator('.tsMarker').nth(index).dispatchEvent('click');
+    await page.getByText(`About ${PLACES.bear.name}.`).first().waitFor();
+    await allStoryTitles(
+      page,
+      titlesOf(newestFirst(STORIES).filter((s) => s.place === 'bear'))
+    );
+    await page.getByRole('link', { name: 'Stories' }).click();
+    await allStoryTitles(page, titlesOf(newestFirst(STORIES)));
+  });
+
+  await check('story: text, place, speaker and image', async () => {
+    await openCommunity(page);
+    await page
+      .locator('[data-story-id]', { hasText: RICH_STORY.title })
+      .click();
+    await page.getByText(RICH_STORY.description).waitFor();
+    const story = STORIES.find((s) => s.title === RICH_STORY.title)!;
+    await page.getByText(PLACES[story.place].name).first().waitFor();
+    // The speaker list shows portraits until it is opened.
+    await page.locator('#speakerList').click();
+    const speakers = page.locator('#speakerList');
+    await speakers.getByText(SPEAKERS[story.speaker].name).waitFor();
+    await speakers.getByText(SPEAKERS[story.speaker].affiliation).waitFor();
+    // Only Ana has a birth date and birthplace in the seed.
+    assert.equal(story.speaker, 'ana');
+    await speakers.getByText(/1950/).waitFor();
+    await speakers.getByText(PLACES.bear.name).waitFor();
+    await page.getByText(story.topic, { exact: true }).first().waitFor();
+    await loadedImages(page.locator('img[alt="media"]'), 1);
+    await loadedImages(page.locator('#speakerList img'), 1);
+    await markers(page, 1);
+  });
+  await check('story: audio plays', async () => {
+    await plays(page.locator('.plyr--audio').first(), 'audio');
+  });
+  await check('story: video plays', async () => {
+    await plays(page.locator('.plyr--video').first(), 'video');
+  });
+
+  await check('no hidden text in any API answer or page', async () => {
+    const recorded = await Promise.all(answers);
+    assert.ok(recorded.length > 20, 'too few API answers were recorded');
+    assert.deepEqual(
+      recorded.filter((answer) => answer.body === undefined),
+      [],
+      'an answer could not be read'
+    );
+    const seen = [
+      ...recorded.map((answer) => answer.body!),
+      await page.content(),
+    ];
+    for (const text of HIDDEN_TEXT)
+      assert.ok(
+        !seen.some((body) => body.includes(text)),
+        `hidden text was served: ${text}`
+      );
+    assert.ok(
+      !seen.some((body) => body.includes('synthetic-never-real')),
+      'an unexposed map token was served'
+    );
+  });
+
+  await check('no unexpected console errors or failed requests', async () => {
+    assert.deepEqual(problems, []);
+  });
+
+  // From here the 404 answers are the point: exactly these two reports of
+  // the one address are expected, and nothing else.
+  for (const hidden of [COMMUNITY.secret, COMMUNITY.closed]) {
+    await check(`direct address of ${hidden.slug}: not found`, async () => {
+      const address = `${API}/explore/communities/${hidden.slug}`;
+      await page.goto('about:blank');
+      problems.length = 0;
+      const answer = page.waitForResponse(address);
+      await page.goto(`${CLIENT}/community/${hidden.slug}`);
+      assert.equal((await answer).status(), 404);
+      await page.getByText('Oops, wrong turn!').waitFor();
+      const content = await page.content();
+      assert.ok(!content.includes(hidden.name), 'its name is on the page');
+      const expected = [
+        `HTTP 404: ${address}`,
+        `console: Failed to load resource: the server responded with a status of 404 (Not Found) ${address}`,
+      ];
+      await eventually(async () =>
+        assert.deepEqual([...problems].sort(), expected)
+      );
+    });
+  }
+  await check('direct API addresses of hidden rows: 404', async () => {
+    const secret = `/explore/communities/${COMMUNITY.secret.slug}`;
+    const open = `/explore/communities/${COMMUNITY.river.slug}`;
+    for (const path of [
+      secret,
+      `${secret}/stories`,
+      `${secret}/stories/${seeded.secretStoryId}`,
+      `${secret}/places/${seeded.secretPlaceId}`,
+      `${open}/stories/${seeded.secretStoryId}`,
+      `${open}/stories/${seeded.restrictedStoryId}`,
+      `${open}/places/${seeded.restrictedPlaceId}`,
+      `/v2/public/communities/${COMMUNITY.secret.slug}/media/${seeded.secretFileId}`,
+      `/v2/public/communities/${COMMUNITY.river.slug}/media/${seeded.secretFileId}`,
+    ]) {
+      const response = await fetch(`${API}${path}`);
+      assert.equal(response.status, 404, path);
+    }
+  });
+
+  await check('nothing left the machine', async () => {
+    assert.deepEqual(outside, []);
+    assert.ok(stubbed.has('api.protomaps.com'), 'the map asked for no tiles');
+  });
   console.log(
     `\n${results.passed} passed, ${results.failed} failed. API log: ${join(work, 'api.log')}`
   );
   process.exitCode = results.failed ? 1 : 0;
 }
 
-await main();
+try {
+  // Everything that starts registers its cleanup first, so a failure at any
+  // step closes what is already running.
+  await run();
+} finally {
+  await closeAll();
+}

@@ -103,6 +103,9 @@ export const STORIES = TITLES.map(([title, created, updated], index) => ({
   language: index === 0 || index === 5 ? 'es' : 'en',
 }));
 
+// Stored but not exposed, so V2 must never serve it. Not a real style.
+const STORED_STYLE_URL = 'mapbox://styles/synthetic/never-real';
+
 /** Text that no page and no response may ever contain. */
 export const HIDDEN_TEXT = [
   COMMUNITY.secret.name,
@@ -111,6 +114,7 @@ export const HIDDEN_TEXT = [
   'Restricted teaching',
   'Members gathering',
   'Sacred Spring',
+  STORED_STYLE_URL,
 ];
 
 const mediaDir = join(dirname(fileURLToPath(import.meta.url)), 'media');
@@ -121,6 +125,7 @@ export interface Seeded {
   secretPlaceId: number;
   secretFileId: string;
   restrictedStoryId: number;
+  restrictedPlaceId: number;
 }
 
 export async function seed(
@@ -231,7 +236,7 @@ export async function seed(
       zoom: 8,
       // A stored but unexposed token: V2 must answer null. It is not a real one.
       mapboxAccessToken: ['pk', 'synthetic-never-real'].join('.'),
-      mapboxStyleUrl: 'mapbox://styles/synthetic/never-real',
+      mapboxStyleUrl: STORED_STYLE_URL,
       exposeMapboxCredentials: false,
       ...stamps,
       ...extra,
@@ -362,7 +367,13 @@ export async function seed(
     placeIds.bear,
     speakerIds.ana
   );
-  await story(river, { title: 'Restricted place only' }, restrictedPlace);
+  // It has an active speaker, so the restricted place alone keeps it unlisted.
+  await story(
+    river,
+    { title: 'Restricted place only' },
+    restrictedPlace,
+    speakerIds.ana
+  );
 
   const mountainPlace = await place(mountain, {
     name: 'Snow Peak',
@@ -396,5 +407,11 @@ export async function seed(
   await attach(secret, 'story', secretStoryId, 'story_media', secretFileId);
 
   sqlite.close();
-  return { secretStoryId, secretPlaceId, secretFileId, restrictedStoryId };
+  return {
+    secretStoryId,
+    secretPlaceId,
+    secretFileId,
+    restrictedStoryId,
+    restrictedPlaceId: restrictedPlace,
+  };
 }

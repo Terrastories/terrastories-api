@@ -1,9 +1,0 @@
-{
-  "name": "explore-e2e",
-  "private": true,
-  "type": "module",
-  "description": "Browser driver for the Explore client test. Kept apart from the root package.json so the API keeps no browser dependency.",
-  "devDependencies": {
-    "playwright-core": "1.56.1"
-  }
-}

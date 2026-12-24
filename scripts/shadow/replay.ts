@@ -17,6 +17,7 @@ import { open, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { optionKey, RULES } from './allowed.js';
 import { describe, exposure, integer } from './cli.js';
 import {
   checkV2,
@@ -24,6 +25,7 @@ import {
   fingerprint,
   mediaMapping,
   ROUTES,
+  type Answer,
   type CompareOptions,
   type Difference,
   type Route,
@@ -152,25 +154,77 @@ function label({ route, path: target }: Request): string | undefined {
   return parts.join(' ') || undefined;
 }
 
+type Undecided =
+  | 'option-may-have-no-story-in-v1'
+  | 'place-may-have-no-public-story'
+  | 'row-may-be-on-another-page'
+  | 'story-may-be-newer-than-copy';
+
+/** Whether ties or the title order can have moved stories between pages. */
+function rowsMayMove(v1: Answer, v2: Answer): boolean {
+  const root = JSON.parse(v1.body);
+  const theirs: Array<Record<string, unknown>> = root.data.stories;
+  const ours: typeof theirs = JSON.parse(v2.body).data.stories;
+  const once = (rows: typeof theirs) =>
+    new Set(rows.map((row) => row.id)).size === rows.length;
+  // The order rules, asked only whether V2's page is in its documented order.
+  const inOrder = RULES.some(
+    (rule) =>
+      rule.kind === 'order' &&
+      rule.paths.stories?.includes('data.stories[]') &&
+      rule.when(ours, ours, {}, { siblings: {}, root })
+  );
+  const by = root.meta?.nextPageMeta?.sort_by;
+  const key = by === 'updated_at' ? 'updatedAt' : 'createdAt';
+  return (
+    once(theirs) &&
+    once(ours) &&
+    inOrder &&
+    // Tied stories swap places, so the dates down the page stay the same.
+    (by === 'title' || theirs.every((row, i) => row[key] === ours[i]?.[key]))
+  );
+}
+
 /**
- * Differences that a rule of allowed.ts or compare.ts might explain with
- * further requests. They stay unexplained; the name says what is not known.
+ * For each difference, what further requests might tell that would excuse it.
+ * The rules decide: they are asked again as if every such answer were the best
+ * one. The difference itself stays unexplained.
  */
-function undecided(d: Difference): string | undefined {
-  if (d.verdict !== 'unexplained') return undefined;
-  if (d.kind === 'status' && d.v1.status === 200 && d.v2.status === 404) {
+function undecided(
+  route: Route,
+  v1: Answer,
+  v2: Answer,
+  options: CompareOptions,
+  differences: Difference[]
+): Array<Undecided | undefined> {
+  if (!differences.some((d) => d.verdict === 'unexplained')) return [];
+  const filters =
+    route === 'community' && v1.status === 200
+      ? JSON.parse(v1.body)?.data?.filters
+      : undefined;
+  const best = compareAnswers(route, v1, v2, {
+    ...options,
+    onMedia: undefined,
+    emptyOptions: new Set(
+      Array.isArray(filters) ? filters.map((o) => optionKey(o ?? {})) : []
+    ),
+    placeHasPublicStory: false,
+    rowCreatedAt: '9999-01-01T00:00:00Z',
+  });
+  return differences.map((d, i) => {
+    if (d.verdict !== 'unexplained') return undefined;
+    if (d.route === 'stories')
+      return d.path === 'data.stories[]' &&
+        d.kind === 'rows' &&
+        rowsMayMove(v1, v2)
+        ? 'row-may-be-on-another-page'
+        : undefined;
+    if (best[i]!.verdict === 'unexplained') return undefined;
     if (d.route === 'story') return 'story-may-be-newer-than-copy';
-    if (d.route === 'place') return 'place-may-have-no-public-story';
-  }
-  if (
-    d.route === 'community' &&
-    /^data\.filters(\[\])?$/.test(d.path) &&
-    d.direction === 'missing'
-  )
-    return 'option-may-have-no-story-in-v1';
-  if (d.route === 'stories' && d.path === 'data.stories[]' && d.kind === 'rows')
-    return 'row-may-be-on-another-page';
-  return undefined;
+    return d.route === 'place'
+      ? 'place-may-have-no-public-story'
+      : 'option-may-have-no-story-in-v1';
+  });
 }
 
 export type Outcome =
@@ -180,6 +234,8 @@ export type Replayed = Difference & {
   request: At;
   /** How often the request was recorded. */
   recorded: number;
+  /** What one request alone cannot tell about an unexplained difference. */
+  undecided?: Undecided;
 };
 
 interface Result {
@@ -242,6 +298,10 @@ export async function replay(
           'answer' in b
           ? checkV2(route, b.answer, options)
           : [];
+    const open =
+      'answer' in a && 'answer' in b
+        ? undecided(route, a.answer, b.answer, options, differences)
+        : [];
     differences.push(...conflicts.values());
 
     const failures: Result['failures'] = [];
@@ -271,11 +331,12 @@ export async function replay(
         'answer' in b &&
         a.answer.status === 200 &&
         b.answer.status === 200,
-      records: differences.map((d) => ({
+      records: differences.map((d, i) => ({
         ...d,
         fingerprint: fingerprint(d),
         request: at,
         recorded,
+        ...(open[i] ? { undecided: open[i] } : {}),
       })),
       failures,
       mismatches: [...live]
@@ -337,7 +398,7 @@ export function summarize(recording: Recording, results: Result[]): string[] {
   lines.push(
     `unexplained only by what one request cannot decide: ${total(
       by('unexplained').filter((r) =>
-        r.records.every((d) => d.verdict !== 'unexplained' || undecided(d))
+        r.records.every((d) => d.verdict !== 'unexplained' || d.undecided)
       )
     )} requests`
   );
@@ -370,10 +431,14 @@ export function summarize(recording: Recording, results: Result[]): string[] {
       ...new Map(group.map((r) => [r.request.line, r])).values(),
     ];
     const d = group[0]!;
-    const open = undecided(d);
+    // The same difference can be open in one request and certain in another.
+    const open = affected.filter((r) => r.undecided);
+    const note = open[0]
+      ? `undecided=${open[0].undecided} (${total(open)} requests) `
+      : '';
     lines.push(
       `${key} requests=${total(affected)} distinct=${affected.length} ` +
-        `${describe(d)} ${open ? `undecided=${open} ` : ''}${first(d.request)}`
+        `${describe(d)} ${note}${first(d.request)}`
     );
   }
   for (const [key, group] of grouped(

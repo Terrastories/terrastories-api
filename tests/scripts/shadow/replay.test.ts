@@ -59,7 +59,11 @@ function answer(path: string, query: URLSearchParams): Json {
       meta: {
         total: 1,
         hasNextPage: false,
-        nextPageMeta: { topic: query.getAll('topic[]') },
+        nextPageMeta: {
+          topic: query.getAll('topic[]'),
+          sort_by: query.get('sort_by') ?? 'created_at',
+          sort_dir: query.get('sort_dir') ?? 'desc',
+        },
       },
     };
   if (path === STORIES + '/1') return { data: story(1) };
@@ -385,6 +389,47 @@ describe('shadow:replay', () => {
     expect(result.text).toContain(
       'unexplained only by what one request cannot decide: 4 requests'
     );
+  });
+
+  it.each<[string, string, (side: Side, data: Json) => void]>([
+    [
+      'an option that V1 repeats',
+      COMMUNITY,
+      (side, data) => {
+        if (side === 'v1') data.filters.push(data.filters[0]);
+      },
+    ],
+    [
+      'a story of another date',
+      STORIES,
+      (side, data) => {
+        if (side === 'v2')
+          data.stories = [{ ...story(2), createdAt: CAPTURED }];
+      },
+    ],
+    [
+      'a story that V2 repeats',
+      STORIES,
+      (side, data) => {
+        data.stories = (side === 'v1' ? [2, 1] : [2, 2]).map(story);
+      },
+    ],
+    [
+      'stories out of V2 title order',
+      STORIES + '?sort_by=title&sort_dir=asc',
+      (side, data) => {
+        data.stories = (side === 'v1' ? [1, 2] : [3, 2]).map(story);
+      },
+    ],
+  ])('does not call %s undecided', async (_name, target, edit) => {
+    change = (side, path, body) => {
+      if (path === target.split('?')[0]) edit(side, body.data);
+      return undefined;
+    };
+    const result = await replay([line(target)]);
+    expect(result.text).toContain('unexplained: 1 requests');
+    expect(result.text).not.toContain('undecided=');
+    expect(result.text).toContain('one request cannot decide: 0 requests');
   });
 
   it('checks the media mapping over the whole run', async () => {

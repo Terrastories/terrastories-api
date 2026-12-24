@@ -114,6 +114,7 @@ export const HIDDEN_TEXT = [
   'Restricted teaching',
   'Members gathering',
   'Sacred Spring',
+  'Quiet House',
   STORED_STYLE_URL,
 ];
 
@@ -126,6 +127,8 @@ export interface Seeded {
   secretFileId: string;
   restrictedStoryId: number;
   restrictedPlaceId: number;
+  membersStoryId: number;
+  membersPlaceId: number;
 }
 
 export async function seed(
@@ -361,10 +364,16 @@ export async function seed(
     placeIds.bear,
     speakerIds.ana
   );
-  await story(
+  // Reachable only through a story that is not public.
+  const membersPlace = await place(river, {
+    name: 'Quiet House',
+    latitude: 9.8,
+    longitude: -59.8,
+  });
+  const membersStoryId = await story(
     river,
     { title: 'Members gathering', privacyLevel: 'members_only' },
-    placeIds.bear,
+    membersPlace,
     speakerIds.ana
   );
   // It has an active speaker, so the restricted place alone keeps it unlisted.
@@ -413,5 +422,7 @@ export async function seed(
     secretFileId,
     restrictedStoryId,
     restrictedPlaceId: restrictedPlace,
+    membersStoryId,
+    membersPlaceId: membersPlace,
   };
 }

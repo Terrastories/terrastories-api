@@ -24,6 +24,7 @@ import {
   type BrowserContext,
   type Locator,
   type Page,
+  type Response,
 } from 'playwright-core';
 import { buildClient, serveDirectory, type ClientPin } from './build.js';
 import {
@@ -239,15 +240,65 @@ async function plays(player: Locator, kind: 'audio' | 'video'): Promise<void> {
 const storyTitles = (page: Page) =>
   page.locator('[data-story-id] h2').allTextContents();
 
-/** The list loads ten stories at a time, as it is scrolled into view. */
+interface StoryRequests {
+  pending: number;
+  changedAt: number;
+  last?: Response;
+}
+const storyRequests = new WeakMap<Page, StoryRequests>();
+
+/** Follows the story list requests of a page, from its first one. */
+function followStoryRequests(page: Page): void {
+  const state: StoryRequests = { pending: 0, changedAt: Date.now() };
+  storyRequests.set(page, state);
+  const isList = (url: string) => new URL(url).pathname.endsWith('/stories');
+  const change = (url: string, by: number) => {
+    if (!isList(url)) return;
+    state.pending += by;
+    state.changedAt = Date.now();
+  };
+  page.on('request', (request) => change(request.url(), 1));
+  page.on('requestfinished', (request) => change(request.url(), -1));
+  page.on('requestfailed', (request) => change(request.url(), -1));
+  page.on('response', (response) => {
+    // A preflight has no body.
+    if (isList(response.url()) && response.request().method() === 'GET')
+      state.last = response;
+  });
+}
+
+const scrollToListEnd = (page: Page) =>
+  page
+    .locator('#paginationObserver')
+    .scrollIntoViewIfNeeded({ timeout: 1000 })
+    .catch(() => {});
+
+/**
+ * The list loads ten stories at a time, as it is scrolled into view. It must
+ * hold the expected titles, stop asking for more, and still hold them then.
+ */
 async function allStoryTitles(page: Page, expected: string[]): Promise<void> {
   await eventually(async () => {
-    await page
-      .locator('#paginationObserver')
-      .scrollIntoViewIfNeeded({ timeout: 1000 })
-      .catch(() => {});
+    await scrollToListEnd(page);
     assert.deepEqual(await storyTitles(page), expected);
   });
+  const state = storyRequests.get(page)!;
+  await eventually(async () => {
+    await scrollToListEnd(page);
+    assert.ok(
+      state.pending === 0 && Date.now() - state.changedAt > 700,
+      'the story list never stops loading'
+    );
+  }, 8_000);
+  assert.deepEqual(await storyTitles(page), expected);
+  const { meta } = (await state.last!.json()) as {
+    meta: { total: number; hasNextPage: boolean };
+  };
+  assert.deepEqual(
+    { total: meta.total, hasNextPage: meta.hasNextPage },
+    { total: expected.length, hasNextPage: false },
+    'meta of the last page'
+  );
 }
 
 /** Waits for the map to draw one marker per place (no clusters in the seed). */
@@ -365,6 +416,7 @@ async function realNetworkPass(
   recordAnswers(context, answers);
   const page = await context.newPage();
   currentPage = page;
+  followStoryRequests(page);
 
   await check('real CORS preflight: list, stories and media', async () => {
     const before = await preflights(work);
@@ -489,6 +541,7 @@ async function run(): Promise<void> {
 
   const page = await context.newPage();
   currentPage = page;
+  followStoryRequests(page);
   const search = () => page.getByPlaceholder('Search for a community');
 
   await check('community list shows only public communities', async () => {
@@ -617,6 +670,31 @@ async function run(): Promise<void> {
     await loadedImages(lightbox, 1);
   });
 
+  await check('map points: each place where it lies', async () => {
+    await openCommunity(page);
+    await markers(page, 3);
+    await page.waitForTimeout(2500);
+    const at: Record<string, { x: number; y: number }> = {};
+    for (const [key, place] of Object.entries(PLACES)) {
+      const index = await openPopup(page, place.name);
+      const box = await page.locator('.tsMarker').nth(index).boundingBox();
+      at[key] = { x: box!.x, y: box!.y };
+    }
+    const keys = Object.keys(PLACES) as (keyof typeof PLACES)[];
+    const sorted = (by: (key: keyof typeof PLACES) => number) =>
+      [...keys].sort((a, b) => by(a) - by(b));
+    assert.deepEqual(
+      sorted((key) => at[key]!.x),
+      sorted((key) => PLACES[key].longitude),
+      'west to east'
+    );
+    assert.deepEqual(
+      sorted((key) => at[key]!.y),
+      sorted((key) => -PLACES[key].latitude),
+      'north to south'
+    );
+  });
+
   await check('place page: details and its stories', async () => {
     await openCommunity(page);
     await markers(page, 3);
@@ -651,7 +729,16 @@ async function run(): Promise<void> {
     await speakers.getByText(PLACES.bear.name).waitFor();
     await page.getByText(story.topic, { exact: true }).first().waitFor();
     await loadedImages(page.locator('img[alt="media"]'), 1);
-    await loadedImages(page.locator('#speakerList img'), 1);
+    // Without a photo the client shows its own drawing, which also loads.
+    const portrait = page.locator('#speakerList img');
+    const source = await portrait.getAttribute('src');
+    assert.ok(
+      source?.startsWith(
+        `${API}/v2/public/communities/${COMMUNITY.river.slug}/media/`
+      ),
+      `the speaker portrait is not V2 media: ${source?.slice(0, 80)}`
+    );
+    await loadedImages(portrait, 1);
     await markers(page, 1);
   });
   await check('story: audio plays', async () => {
@@ -713,6 +800,7 @@ async function run(): Promise<void> {
   await check('direct API addresses of hidden rows: 404', async () => {
     const secret = `/explore/communities/${COMMUNITY.secret.slug}`;
     const open = `/explore/communities/${COMMUNITY.river.slug}`;
+    const served: string[] = [];
     for (const path of [
       secret,
       `${secret}/stories`,
@@ -721,12 +809,15 @@ async function run(): Promise<void> {
       `${open}/stories/${seeded.secretStoryId}`,
       `${open}/stories/${seeded.restrictedStoryId}`,
       `${open}/places/${seeded.restrictedPlaceId}`,
+      `${open}/stories/${seeded.membersStoryId}`,
+      `${open}/places/${seeded.membersPlaceId}`,
       `/v2/public/communities/${COMMUNITY.secret.slug}/media/${seeded.secretFileId}`,
       `/v2/public/communities/${COMMUNITY.river.slug}/media/${seeded.secretFileId}`,
     ]) {
-      const response = await fetch(`${API}${path}`);
-      assert.equal(response.status, 404, path);
+      const { status } = await fetch(`${API}${path}`);
+      if (status !== 404) served.push(`${status} ${path}`);
     }
+    assert.deepEqual(served, []);
   });
 
   await check('nothing left the machine', async () => {

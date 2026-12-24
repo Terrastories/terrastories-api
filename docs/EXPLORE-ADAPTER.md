@@ -61,8 +61,8 @@ file of the checkout.
 It checks:
 
 - the community list and search;
-- the community page: branding, map and map points, the point popup with photo
-  and audio;
+- the community page: branding, map and map points (each on the right side of
+  the others), the point popup with photo and audio;
 - the story list, all four sort orders and all seven filter categories;
 - a story with image, audio and video that play, and its speaker details;
 - the place page;

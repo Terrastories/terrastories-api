@@ -132,7 +132,6 @@ const LOG_LINE =
   /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)) ([\w-]+\[[^\]\s]*\]): (.*)$/;
 
 export function parseLine(raw: string): LineResult {
-  // eslint-disable-next-line no-control-regex
   const line = raw.replace(/\x1b\[[0-9;]*m/g, '').trimEnd();
   const match = LOG_LINE.exec(line);
   if (!match || Number.isNaN(Date.parse(match[1]))) {
@@ -154,7 +153,6 @@ export function parseLine(raw: string): LineResult {
   if (!method || !target || !/^[1-5]\d\d$/.test(status ?? '')) {
     return { kind: 'unparseable' };
   }
-  // eslint-disable-next-line no-control-regex
   if (/[\x00-\x20\x7f\\#\u{fffd}]/u.test(target)) {
     return { kind: 'unparseable' };
   }

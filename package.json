@@ -38,6 +38,7 @@
     "validate": "npm run validate:ci",
     "validate:ci": "npm run format:check && npm run type-check && npm run lint && npm run test:ci && npm run build",
     "shadow:record": "node --import tsx scripts/shadow/record-requests.ts",
+    "e2e:explore": "npm ci --prefix scripts/explore-e2e --ignore-scripts --no-audit --no-fund && tsc -p scripts/explore-e2e/tsconfig.json && tsx scripts/explore-e2e/run.ts",
     "shadow:replay": "tsx scripts/shadow/replay.ts",
     "compare:api": "node scripts/api-comparison.js",
     "test:compatibility": "vitest run tests/comparison --reporter=dot --silent=true --maxWorkers=4",

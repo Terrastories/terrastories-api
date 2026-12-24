@@ -16,6 +16,60 @@ API**; it is not a second canonical namespace.
 - Legacy evidence: `rails/config/routes.rb` namespace `:api`,
   `rails/app/controllers/api/*`, `rails/app/views/api/**/*.jbuilder`.
 
+## Browser test with the real client
+
+```bash
+npm ci
+npm run e2e:explore
+```
+
+The command builds
+[explore-terrastories](https://github.com/Terrastories/explore-terrastories)
+at the commit pinned in `scripts/explore-e2e/client.json`, with
+`VITE_API_BASE` set to `{V2 origin}/explore`. It runs V2 on SQLite with
+synthetic data and drives the client in headless Google Chrome. The client
+source is not edited.
+
+It needs Node 22, Google Chrome (or `EXPLORE_E2E_BROWSER` set to a Chromium
+binary), and access to GitHub and npm to fetch the client and its packages.
+Ports 4600 (API) and 4601 (client) must be free; `EXPLORE_E2E_API_PORT` and
+`EXPLORE_E2E_CLIENT_PORT` change them. The client checkout is kept in the
+temporary directory, or in `EXPLORE_E2E_CLIENT_DIR`. A failed check saves a
+screenshot, and the command prints where.
+
+The two servers use different host names, so CORS and the media
+`Cross-Origin-Resource-Policy` header are tested as between two sites. The Node
+server reads `HONO_CORS_ORIGINS`; a Workers deployment reads `CORS_ORIGINS`.
+
+While the browser runs, it can reach the two local servers only. The test
+answers map tile, map font and media player CDN requests with stubs. Any other
+address fails the run. No map token is used.
+
+It checks:
+
+- the community list and search;
+- the community page: branding, map and map points, the point popup with photo
+  and audio;
+- the story list, all four sort orders and all seven filter categories;
+- a story with image, audio and video that play, and its speaker details;
+- the place page;
+- that private, disabled and restricted rows do not appear in a list, on a
+  page, in an `/explore` answer or by direct address;
+- that there are no console errors or failed requests, except the expected 404
+  answers for hidden addresses.
+
+It does not check:
+
+- the look of the map, because the tiles are empty stubs;
+- Mapbox maps, 3D terrain, mobile layouts, other browsers and other languages
+  than English;
+- data that went through the Rails migration (see the
+  [sandbox](../scripts/shadow/sandbox/README.md)) or a Workers deployment;
+- a side-by-side comparison with the V1-backed public client.
+
+The client loads its media player icons from `cdn.plyr.io`. That happens with
+any server, so it is not a V2 difference.
+
 ## Rules enforced on every route
 
 | Rule                             | Enforcement                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |

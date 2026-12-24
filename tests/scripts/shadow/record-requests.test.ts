@@ -1,6 +1,8 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import {
   appendFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -11,14 +13,15 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { PassThrough, Readable } from 'node:stream';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   HEADER,
   parseLine,
   record,
 } from '../../../scripts/shadow/record-requests.js';
 
+const SCRIPT = path.resolve('scripts/shadow/record-requests.ts');
 const IP = '203.0.113.77';
 const HOST = 'marker-host.example.test';
 const REQUEST_ID = 'marker-request-id-1234';
@@ -36,7 +39,9 @@ const KEPT = [
   '/api/communities',
   `/api/communities?search=${WORD}`,
   '/api/communities/made_up-1',
-  '/api/communities/made-up/stories?page=2&sort_by=recent&places%5B%5D=3',
+  '/api/communities/made-up/stories?limit=20&offset=0&sort_by=title&sort_dir=asc',
+  '/api/communities/made-up/stories?places%5B%5D=3&speakers[]=4&places=5',
+  '/api/communities/made-up/stories?region%5b%5d=a%20b&language[]=x&topic=y&type_of_place=z&speaker_community=',
   '/api/communities/made-up/stories/42',
   '/api/communities/made-up/places/7',
 ];
@@ -56,6 +61,32 @@ const REFUSED = [
   '//api/communities',
   '/API/communities',
   `/en/member/stories?search=${WORD}`,
+];
+
+const STORIES = '/api/communities/made-up/stories';
+
+const REFUSED_QUERIES = [
+  `/api/communities?access_token=${WORD}`,
+  `/api/communities?search=a&${WORD}=1`,
+  `/api/communities?search[]=${WORD}`,
+  `/api/communities?limit=1&search=${WORD}`,
+  `/api/communities/made-up?search=${WORD}`,
+  `/api/communities/made-up/stories/42?token=${WORD}`,
+  `/api/communities/made-up/places/7?token=${WORD}`,
+  `/api/communities/stories?region=${WORD}`,
+  `${STORIES}?search=${WORD}`,
+  `${STORIES}?se%61rch=${WORD}`,
+  `${STORIES}?r%65gion=${WORD}`,
+  `${STORIES}?places%255B%255D=3`,
+  `${STORIES}?places%=${WORD}`,
+  `${STORIES}?limit[]=1`,
+  `${STORIES}?limit=${WORD}`,
+  `${STORIES}?offset=-1`,
+  `${STORIES}?sort_by=${WORD}`,
+  `${STORIES}?sort_dir=up`,
+  `${STORIES}?places[]=${WORD}`,
+  `${STORIES}?speakers=1;${WORD}`,
+  `${STORIES}?region=a&token=${WORD}`,
 ];
 
 let directory: string;
@@ -101,6 +132,13 @@ describe('parseLine', () => {
     expect(parseLine(line(request)).kind).toBe('ignored');
   });
 
+  it.each(REFUSED_QUERIES)('does not allow the query of %s', (request) => {
+    expect(parseLine(line(request))).toMatchObject({
+      kind: 'ignored',
+      reason: 'queryNotAllowed',
+    });
+  });
+
   it('reads unquoted values and ignores terminal colours', () => {
     const plain = line('/api/communities').replace(/"/g, '');
     expect(parseLine(`\x1b[36m${plain}\x1b[0m`).kind).toBe('kept');
@@ -142,12 +180,77 @@ describe('record', () => {
     ]);
     expect(statSync(file).mode & 0o777).toBe(0o600);
     expect(messages.join('\n')).toContain(
-      'seen=24 kept=6 alreadyStored=0 unparseable=1'
+      'seen=26 kept=8 alreadyStored=0 unparseable=1'
     );
     expect(messages.join('\n')).toContain(
       'notRouterLine=1 methodNotGet=1 otherApiPath=11 otherPath=3 redactedByHeroku=1'
     );
   });
+
+  it('counts a refused query without storing or printing it', async () => {
+    await run(REFUSED_QUERIES.map((request) => line(request)));
+    expect(records()).toEqual([]);
+    expect(messages.join('\n')).toContain(
+      `queryNotAllowed=${REFUSED_QUERIES.length}`
+    );
+    expectNoMarkers(messages.join('\n'), [WORD, 'token', 'search']);
+  });
+
+  it('counts the drain and tail overflow warnings of Heroku', async () => {
+    const warning = (code: string) =>
+      `2026-01-02T03:04:05+00:00 heroku[logplex]: Error ${code} (buffer overflow): 4 messages dropped`;
+    await run([warning('L10'), warning('L11')]);
+    expect(messages.join('\n')).toContain('logLossWarnings=2');
+  });
+
+  it('lets only one recorder write a file', async () => {
+    const input = new PassThrough();
+    const first = record({ input, file, log: () => {} });
+    expect(readFileSync(`${file}.lock`, 'utf8')).toBe(`${process.pid}\n`);
+    await expect(run([], true)).rejects.toThrow(
+      `locked by process ${process.pid}`
+    );
+    input.end();
+    await first;
+    expect(existsSync(`${file}.lock`)).toBe(false);
+  });
+
+  it('keeps a lock it did not create and says how to continue', async () => {
+    writeFileSync(`${file}.lock`, `${WORD}\n`);
+    const refused = run([]);
+    await expect(refused).rejects.toThrow('remove the .lock file');
+    await expect(refused).rejects.not.toThrow(WORD);
+    expect(existsSync(`${file}.lock`)).toBe(true);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it.each(['SIGINT', 'SIGTERM'] as const)(
+    'finishes cleanly on %s while the input is still open',
+    async (signal) => {
+      const child = spawn(
+        process.execPath,
+        ['--import', 'tsx', SCRIPT, '--output', file],
+        { stdio: ['pipe', 'ignore', 'pipe'] }
+      );
+      let stderr = '';
+      child.stderr.on('data', (chunk) => (stderr += chunk));
+      const closed = once(child, 'close');
+      try {
+        child.stdin.write(line('/api/communities') + '\n');
+        await vi.waitFor(
+          () => expect(readFileSync(file, 'utf8')).toContain('"status":200'),
+          { timeout: 20_000, interval: 100 }
+        );
+        child.kill(signal);
+        expect(await closed).toEqual([0, null]);
+      } finally {
+        child.kill('SIGKILL');
+      }
+      expect(stderr).toContain('[final] seen=1 kept=1');
+      expect(existsSync(`${file}.lock`)).toBe(false);
+    },
+    30_000
+  );
 
   it('resumes after a dropped connection with a partial last line', async () => {
     const first = line('/api/communities', { second: 1 });
@@ -170,7 +273,9 @@ describe('record', () => {
     await run([line('/api/communities', { second: 1 })]);
     messages = [];
     await run([line('/other', { second: 31 })], true);
-    expect(messages.join('\n')).toContain('up to 30s may be missing');
+    expect(messages.join('\n')).toContain(
+      'at most 30s may be missing (counted from the last stored request, so the real loss can be less)'
+    );
   });
 
   it('refuses to overwrite or to append to a file it did not make', async () => {
@@ -198,12 +303,11 @@ describe('record', () => {
   });
 
   it('never echoes input on the command line, even on errors', () => {
-    const script = path.resolve('scripts/shadow/record-requests.ts');
     const input = [line(KEPT[1]), `broken ${IP} ${WORD}`].join('\n');
     const cli = () =>
       spawnSync(
         process.execPath,
-        ['--import', 'tsx', script, '--output', file],
+        ['--import', 'tsx', SCRIPT, '--output', file],
         { input, encoding: 'utf8' }
       );
     const started = cli();

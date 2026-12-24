@@ -6,9 +6,15 @@ Terrastories is moving from the live app ("V1", on Heroku) to a new API ("V2"). 
 
 The recorder reads the Heroku router log that you pipe into it. It does not log in to Heroku, call it, or change V1.
 
-**What it stores**, one line per request: time, path with query, and response status. Only `GET` requests to the five public `/api/communities...` routes are stored. IP addresses, host names and request ids are never written.
+**What it stores**, one line per request: time, path with query, and response status. Only `GET` requests to the five public `/api/communities...` routes are stored, and only when every query key is one that the route reads ([list](../../docs/EXPLORE-ADAPTER.md)):
 
-**The file is sensitive.** Queries contain the words people searched for. Do not email it, upload it, paste it into an issue or chat, or put it in a git repository.
+- communities list: `search`;
+- stories list: `limit`, `offset`, `sort_by`, `sort_dir`, `places`, `region`, `language`, `speakers`, `topic`, `type_of_place`, `speaker_community` (the filters also as `key[]`);
+- the other three routes: none.
+
+`limit`, `offset`, `places` and `speakers` must be digits, and `sort_by` and `sort_dir` one of their known words (an empty value is also accepted). The IP address, host name and request id fields of a log line are never written.
+
+**The file is private.** `search`, `region`, `language`, `topic`, `type_of_place` and `speaker_community` are free text, stored on purpose: they can hold anything a visitor typed, including names, email addresses or passwords. The same is true of the community name part of the path. Do not email the file, upload it, paste it into an issue or chat, or put it in a git repository.
 
 ## Before you start
 
@@ -25,7 +31,7 @@ The owner's approval to read the production log must be recorded ([issue #427](h
    ```sh
    git clone https://github.com/Terrastories/terrastories-api.git
    cd terrastories-api
-   npm ci
+   npm ci --legacy-peer-deps
    ```
 
 5. Use a computer that stays awake and online for the whole recording (at least one full day).
@@ -35,9 +41,11 @@ The owner's approval to read the production log must be recorded ([issue #427](h
 Run this in the `terrastories-api` folder. Replace `APP` with the app name.
 
 ```sh
-heroku logs --tail --num 1500 --source heroku -d router -a APP \
+heroku logs --tail --num 1500 --source heroku -a APP \
   | npm run --silent shadow:record -- --output ~/shadow-requests.jsonl
 ```
+
+Do not add `-d router`: it would hide Heroku's warnings about dropped lines. The recorder counts and skips the other lines.
 
 `--num 1500` also reads the recent history that Heroku keeps. The file must be outside the code folder; your home folder is fine unless it is itself a git repository.
 
@@ -46,13 +54,15 @@ heroku logs --tail --num 1500 --source heroku -d router -a APP \
 Every 60 seconds a counter line appears:
 
 ```text
-record-requests: [running] seen=812 kept=40 alreadyStored=0 unparseable=0 logLossWarnings=0 ignored: notRouterLine=0 methodNotGet=31 otherApiPath=2 otherPath=739 redactedByHeroku=0 | gap after restart: none (new file)
+record-requests: [running] seen=812 kept=40 alreadyStored=0 unparseable=0 logLossWarnings=0 ignored: notRouterLine=0 methodNotGet=31 otherApiPath=2 otherPath=739 redactedByHeroku=0 queryNotAllowed=0 | gap after restart: none (new file)
 ```
 
 - `seen` must grow. If it stays at 0, the `heroku` command printed an error above, or the site has no traffic.
 - `kept` grows when someone uses the public Explore pages. To test, open one yourself and wait a minute.
 - `unparseable` should stay near 0. If it is close to `seen`, stop and report the counters (not the log).
 - `redactedByHeroku` above 0 means the app has the `http-router-no-log-query` feature on, so queries are hidden. Report it. Do not change the setting yourself.
+- `queryNotAllowed` counts requests to the five routes that were not stored because of a query key or value outside the list above. The key and value are not shown. Report it if it is large.
+- `logLossWarnings` counts Heroku's `L10` and `L11` warnings: some log lines were dropped.
 - `otherApiPath` counts `/api/` requests that are not one of the five routes. Report it if it is large.
 
 ## Stop
@@ -64,14 +74,16 @@ Press `Ctrl+C` once. A `[final]` counter line is printed. Keep a copy of that li
 The connection to Heroku can drop, and Heroku ends a tail after an hour without log lines. The recorder then prints `[final]` and exits. Run the same command again with `--append`:
 
 ```sh
-heroku logs --tail --num 1500 --source heroku -d router -a APP \
+heroku logs --tail --num 1500 --source heroku -a APP \
   | npm run --silent shadow:record -- --output ~/shadow-requests.jsonl --append
 ```
 
 Requests already in the file are not stored twice. Look at `gap after restart`:
 
 - `none`: the history Heroku kept reaches back to your file.
-- `up to Ns may be missing`: up to N seconds were lost. Note the number with your final counters.
+- `at most Ns may be missing`: counted from the last stored request, so the real loss can be less, for example after a quiet period. Note the number with your final counters.
+
+Only one recorder can write a file. While it runs, `shadow-requests.jsonl.lock` exists beside the file and holds its process id. A recorder that was killed, or a computer that lost power, leaves the lock behind, and the next run says `--output is locked`. Check that no recorder is still running, remove the `.lock` file, and run the restart command.
 
 ## What the counters cannot show
 

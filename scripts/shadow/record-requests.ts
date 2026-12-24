@@ -19,6 +19,7 @@ import {
   openSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -38,6 +39,48 @@ const USAGE = `Usage: heroku logs ... | record-requests --output FILE [--append]
  * trailing slash or ".json", does not match. */
 const PUBLIC_ROUTE =
   /^\/api\/communities(?:\/[A-Za-z0-9_-]+(?:\/stories(?:\/[0-9]+)?|\/places\/[0-9]+)?)?$/;
+
+// Query keys each route reads (docs/EXPLORE-ADAPTER.md), with the form of the
+// value where it is fixed. Other values are free text typed by a visitor.
+const TEXT = /^/;
+const NUMBER = /^\d{0,16}$/;
+const INDEX_KEYS = new Map([['search', TEXT]]);
+const STORY_KEYS = new Map([
+  ['limit', NUMBER],
+  ['offset', NUMBER],
+  ['sort_by', /^(created_at|title|updated_at)?$/],
+  ['sort_dir', /^(asc|desc)?$/],
+  // List filters are accepted as "key=" and "key[]=".
+  ...Object.entries({
+    places: NUMBER,
+    speakers: NUMBER,
+    region: TEXT,
+    language: TEXT,
+    topic: TEXT,
+    type_of_place: TEXT,
+    speaker_community: TEXT,
+  }).flatMap(([key, form]): [string, RegExp][] => [
+    [key, form],
+    [`${key}[]`, form],
+  ]),
+]);
+
+/**
+ * Keys are compared as written, except "%5B%5D" for "[]". Any other encoding
+ * of a key is refused, so nothing can pass under a disguised name.
+ */
+function queryAllowed(route: string, query: string): boolean {
+  let keys = new Map<string, RegExp>();
+  if (route === '/api/communities') keys = INDEX_KEYS;
+  else if (/^\/api\/communities\/[^/]+\/stories$/.test(route))
+    keys = STORY_KEYS;
+  return query.split('&').every((pair) => {
+    if (!pair) return true;
+    const [name] = pair.split('=', 1);
+    const form = keys.get(name.replace(/%5B%5D$/i, '[]'));
+    return form !== undefined && form.test(pair.slice(name.length + 1));
+  });
+}
 
 /** A refusal whose message is safe to print: it never holds input. */
 export class RecorderError extends Error {}
@@ -59,7 +102,8 @@ export type IgnoreReason =
   | 'methodNotGet'
   | 'otherApiPath'
   | 'otherPath'
-  | 'redactedByHeroku';
+  | 'redactedByHeroku'
+  | 'queryNotAllowed';
 
 export type LineResult =
   | { kind: 'kept'; time: string; path: string; status: number }
@@ -104,6 +148,9 @@ export function parseLine(raw: string): LineResult {
   if (!PUBLIC_ROUTE.test(route)) {
     return ignored(route.startsWith('/api/') ? 'otherApiPath' : 'otherPath');
   }
+  if (!queryAllowed(route, target.slice(route.length + 1))) {
+    return ignored('queryNotAllowed');
+  }
   return { kind: 'kept', time, path: target, status: Number(status) };
 }
 
@@ -128,7 +175,43 @@ interface Output {
   partialLineRemoved: boolean;
 }
 
-export function openOutput(file: string, append: boolean): Output {
+/** One recorder per output file. Returns the function that removes the lock. */
+function lockOutput(target: string): () => void {
+  const lockFile = `${target}.lock`;
+  let fd: number;
+  try {
+    fd = openSync(lockFile, 'wx', 0o600);
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code !== 'EEXIST') {
+      throw new RecorderError(
+        `cannot create the lock file (${code ?? 'unknown'})`
+      );
+    }
+    let holder = '';
+    try {
+      holder = readFileSync(lockFile, 'utf8').trim();
+    } catch {
+      // The message below works without the process id.
+    }
+    const who = /^\d+$/.test(holder)
+      ? `process ${holder}`
+      : 'an unknown process';
+    throw new RecorderError(
+      `--output is locked by ${who}. If that recorder is still running, stop it first. ` +
+        'If not, remove the .lock file beside --output and run again ' +
+        '(with --append if the output file exists).'
+    );
+  }
+  writeLine(fd, String(process.pid));
+  closeSync(fd);
+  return () => rmSync(lockFile, { force: true });
+}
+
+export function openOutput(
+  file: string,
+  append: boolean
+): Output & { unlock: () => void } {
   let directory: string;
   try {
     directory = realpathSync(path.dirname(path.resolve(file)));
@@ -141,6 +224,16 @@ export function openOutput(file: string, append: boolean): Output {
     );
   }
   const target = path.join(directory, path.basename(file));
+  const unlock = lockOutput(target);
+  try {
+    return { ...openTarget(target, append), unlock };
+  } catch (error) {
+    unlock();
+    throw error;
+  }
+}
+
+function openTarget(target: string, append: boolean): Output {
   const { O_APPEND, O_CREAT, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDWR } =
     constants;
   const flags = O_RDWR | O_APPEND | O_NOFOLLOW | O_NONBLOCK;
@@ -225,6 +318,7 @@ export async function record(options: RecordOptions): Promise<void> {
       otherApiPath: 0,
       otherPath: 0,
       redactedByHeroku: 0,
+      queryNotAllowed: 0,
     } satisfies Record<IgnoreReason, number>,
   };
   let gap = append ? 'unknown (no new log line yet)' : 'none (new file)';
@@ -255,7 +349,8 @@ export async function record(options: RecordOptions): Promise<void> {
     for await (const line of lines) {
       if (!line.trim()) continue;
       counts.seen += 1;
-      if (line.includes('Error L10')) counts.logLossWarnings += 1;
+      // L10: a log drain overflowed. L11: this tail session overflowed.
+      if (/Error L1[01]\b/.test(line)) counts.logLossWarnings += 1;
       const result = parseLine(line);
       if (result.kind === 'unparseable') {
         counts.unparseable += 1;
@@ -269,7 +364,7 @@ export async function record(options: RecordOptions): Promise<void> {
           const seconds = (Date.parse(result.time) - output.lastStored) / 1000;
           gap =
             seconds > 0
-              ? `up to ${Math.ceil(seconds)}s may be missing`
+              ? `at most ${Math.ceil(seconds)}s may be missing (counted from the last stored request, so the real loss can be less)`
               : 'none (the log history overlaps the file)';
         }
       }
@@ -293,6 +388,7 @@ export async function record(options: RecordOptions): Promise<void> {
   } finally {
     clearInterval(timer);
     closeSync(output.fd);
+    output.unlock();
     report('final');
     log(
       'The counters cannot show lines that Heroku dropped or never sent, ' +

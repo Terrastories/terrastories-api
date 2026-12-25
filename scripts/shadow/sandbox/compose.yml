@@ -14,8 +14,9 @@ services:
       - ../../../tests/fixtures/rails/data.sql:/docker-entrypoint-initdb.d/2-data.sql:ro
       - ../../../tests/fixtures/rails/edge-data.sql:/docker-entrypoint-initdb.d/3-edge-data.sql:ro
       - ../../../tests/fixtures/rails/golden-data.sql:/docker-entrypoint-initdb.d/4-golden-data.sql:ro
-      - ./media.sql:/docker-entrypoint-initdb.d/5-media.sql:ro
-      - ./sequences.sql:/docker-entrypoint-initdb.d/6-sequences.sql:ro
+      - ./edge-cases.sql:/docker-entrypoint-initdb.d/5-edge-cases.sql:ro
+      - ./media.sql:/docker-entrypoint-initdb.d/6-media.sql:ro
+      - ./sequences.sql:/docker-entrypoint-initdb.d/7-sequences.sql:ro
     healthcheck:
       # TCP only: the temporary server that runs the init files has no TCP.
       test:
@@ -60,6 +61,8 @@ services:
       RAILS_LOG_TO_STDOUT: '1'
       DATABASE_URL: postgresql://postgres@db:5432/terrastories
       ACTIVE_STORAGE_SRC: local
+      # V1 builds story preview URLs from this, not from the request.
+      HOST_HOSTNAME: 127.0.0.1:${SANDBOX_V1_PORT:-3300}
       # Fixed dummy value for a throwaway container; not a secret.
       SECRET_KEY_BASE: '0000000000000000000000000000000000000000000000000000000000000000'
     volumes:

@@ -40,6 +40,7 @@
     "shadow:record": "node --import tsx scripts/shadow/record-requests.ts",
     "e2e:explore": "tsc -p scripts/explore-e2e/tsconfig.json && tsx scripts/explore-e2e/run.ts",
     "shadow:replay": "tsx scripts/shadow/replay.ts",
+    "shadow:refresh": "tsx scripts/shadow/refresh.ts",
     "compare:api": "node scripts/api-comparison.js",
     "test:compatibility": "vitest run tests/comparison --reporter=dot --silent=true --maxWorkers=4",
     "compatibility:report": "node scripts/api-comparison.js report --output api-comparison-report.html",

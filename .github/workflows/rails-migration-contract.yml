@@ -13,6 +13,7 @@ on:
       - 'src/db/migrations/**'
       - 'src/db/index.ts'
       - 'src/db/dialect.ts'
+      - 'src/db/migration-status.ts'
       - 'src/node-storage.ts'
       - 'src/shared/utils/canonical-json.ts'
       - 'src/services/hono-foundation.service.ts'
@@ -24,9 +25,11 @@ on:
       - 'scripts/fixtures/gen-rails-fixture.ts'
       # the golden contract's allowlist
       - 'scripts/shadow/allowed.ts'
+      - 'scripts/shadow/refresh.ts'
       - 'tests/migration/**'
       # the legacy golden contract serves and edits migrated data through these
       - 'src/hono-app.ts'
+      - 'src/hono-server.ts'
       - 'src/worker.ts'
       - 'src/routes/**'
       - 'src/services/**'
@@ -52,6 +55,7 @@ on:
       - 'src/db/migrations/**'
       - 'src/db/index.ts'
       - 'src/db/dialect.ts'
+      - 'src/db/migration-status.ts'
       - 'src/node-storage.ts'
       - 'src/shared/utils/canonical-json.ts'
       - 'src/services/hono-foundation.service.ts'
@@ -63,9 +67,11 @@ on:
       - 'scripts/fixtures/gen-rails-fixture.ts'
       # the golden contract's allowlist
       - 'scripts/shadow/allowed.ts'
+      - 'scripts/shadow/refresh.ts'
       - 'tests/migration/**'
       # the legacy golden contract serves and edits migrated data through these
       - 'src/hono-app.ts'
+      - 'src/hono-server.ts'
       - 'src/worker.ts'
       - 'src/routes/**'
       - 'src/services/**'

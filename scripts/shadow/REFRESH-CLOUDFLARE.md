@@ -139,7 +139,7 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
 
    An object over 300 MiB cannot go with `--r2-via-wrangler`: the command says so before it uploads a file. Then leave out `--r2-via-wrangler` and give R2 credentials for the new bucket in the environment; `R2_ACCOUNT_ID` must be the same as `CLOUDFLARE_ACCOUNT_ID`.
 
-   After a failure the Worker still serves the old copy. Read `$WEEK/barbara.d1-sql/wrangler.log`, correct the cause and run the same command again. It skips what is done. If it says that a file may be partially applied, add `--wipe-and-retry`. It continues only with the same transform output: **after a new transform, use a new day**, which means a new capture. A copy that was verified is never loaded again either. The command with `--apply` writes the day beside the output, in `$WEEK/barbara.refresh-day`, and an output that was used for another day is refused from then on, also when that load never finished. When an earlier copy holds the same content, the command says so, which is right only when nothing changed in V1 since then.
+   After a failure the Worker still serves the old copy. Read `$WEEK/barbara.d1-sql/wrangler.log`, correct the cause and run the same command again. It skips what is done. If it says that a file may be partially applied, add `--wipe-and-retry`. It continues only with the same transform output: **after a new transform, use a new day**, which means a new capture. A copy that was verified is never loaded again either. The command with `--apply` writes the day in the output folder, in `$WEEK/barbara/refresh-day`, and an output that was used for another day is refused from then on, also when that load never finished. When an earlier copy holds the same content, the command says so, which is right only when nothing changed in V1 since then.
 
 5. **Switch. REQUIRES HUMAN APPROVAL.** The first command only prints the plan.
 
@@ -149,6 +149,8 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
    ```
 
    It refuses a copy that step 4 did not verify. The list of bindings that Wrangler prints must show the database **and** the bucket of `$DAY`.
+
+   The real deploy also sets `WRANGLER_OUTPUT_FILE_PATH`, so Wrangler writes the address of the Worker to `wrangler.refresh-$DAY.deploy.ndjson`, beside the config. Git ignores it. Step 7 needs it: before a secret or a test run goes to the Worker, the scripts check that `STAGING_URL` is that address and that the Worker serves the database and the bucket of `$DAY`. So deploy with this command, not with `wrangler deploy` by hand. A second run is safe. The address must be an `https://…workers.dev` or another address that Wrangler reports with `https://`; a custom domain is not accepted.
 
 6. **Check.** All testers must sign in again.
 
@@ -160,7 +162,7 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
 
    Expected: `health 200`, `ready 200`, `dev/seed 404`. `/ready` proves that the database answers, not which copy it is, and says nothing about the bucket. So a tester also signs in and opens a story with a photo.
 
-7. **Prove it** with check 5 of the owner's decision: the `barbara` user signs in with their existing V1 password, and types it themselves. After that, run the walkthrough ([CUTOVER-RUNBOOK.md, section 3](../../docs/CUTOVER-RUNBOOK.md#3-staging-rehearsal)); it writes to the copy. It needs a system administrator with a password, and a refreshed copy has none. So, in this order:
+7. **Prove it** with check 5 of the owner's decision: the `barbara` user signs in with their existing V1 password, and types it themselves. After that, a walkthrough writes to the copy. It needs a system administrator with a password, and a refreshed copy has none. So set up that account first, and run the walkthrough only at the end. In this order:
 
    **Make the account. REQUIRES HUMAN APPROVAL.** Make the code and `super-admin.sql` as in [SUPER-ADMIN-SETUP.md](../../docs/SUPER-ADMIN-SETUP.md#cloudflare-d1), and run its first command on this copy, never before step 4 ends, because that step checks the number of users:
 
@@ -177,24 +179,27 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
        FROM login_codes WHERE code_hash = '{{CODE_HASH}}' AND superseded_at IS NULL"
    ```
 
-   **Give the account a password.** The account has only the code, and the walkthrough signs in with a password. `scripts/staging/redeem-super-admin.ts` redeems the code and sets the password. It takes both from the environment. The lines below read them without echo, so they stay out of the history of the shell. The script goes to the copy that the Worker serves, so this comes after step 5:
+   **Give the account a password.** The account has only the code, and the walkthrough signs in with a password. `scripts/staging/redeem-super-admin.ts` redeems the code and sets the password. It takes both from the environment. The lines below read them without echo, so they stay out of the history of the shell. Before it sends them, the script checks that the Worker serves the copy of `$DAY`, so this comes after step 5:
 
    ```sh
    printf 'password of the system administrator: '; read -rs WT_SUPER_PASSWORD; echo
    printf 'the code: '; read -rs WT_SUPER_CODE; echo
    export WT_SUPER_PASSWORD WT_SUPER_CODE
-   npx tsx scripts/staging/redeem-super-admin.ts
+   npx tsx scripts/staging/redeem-super-admin.ts --refresh "$DAY"
    unset WT_SUPER_CODE
    ```
 
-   It prints `password set for the super admin` when the password is set, and otherwise one line on what was missing or failed, never the code or the password. The code works once and expires 72 hours after it was made.
+   It prints `password set for the super admin` when the password is set, and otherwise one line on what was missing, refused or failed, never the code or the password. The code works once and expires 72 hours after it was made. `answered 401` means that the code is wrong, already used or expired. If it says that the password may be set, try to sign in with it before you make a new code.
 
-   **Run the walkthrough** with that password. smoke cannot see which copy the Worker serves: with `--refresh` it takes the copy of `$DAY`, so step 5 comes first:
+   **Run the walkthrough** with that password ([CUTOVER-RUNBOOK.md, section 3](../../docs/CUTOVER-RUNBOOK.md#3-staging-rehearsal) says what it does). It stops if the Worker does not serve the copy of `$DAY`:
 
    ```sh
    export WT_SUPER_IDENTIFIER={{USERNAME}}   # as in super-admin.sql
    scripts/staging/smoke.sh --apply --skip-destructive --skip-r2-probe --refresh "$DAY"
+   unset WT_SUPER_PASSWORD WT_SUPER_IDENTIFIER
    ```
+
+   The walkthrough writes its transcripts to `walkthrough-out/`. That is **private output**: Git ignores it, and it stays on this machine.
 
    - `--refresh "$DAY"`: the marker of the day is kept per copy. The same copy is not walked twice in one UTC day, and another copy can be walked that day.
    - `--skip-destructive` leaves out withdrawal, erasure and the notices of a steward (rows V04, V05 and V06). So **this run proves nothing about them on the refreshed copy**. The walkthrough prints `FAIL` for that reason alone; the command accepts it only when nothing else is missing or failed.
@@ -216,7 +221,7 @@ This deploys the code of the checkout with the old data. If the release changed 
 
 ## Delete an old copy
 
-**REQUIRES HUMAN APPROVAL. It cannot be undone.** Keep the copy in use and the one before until the owner signs off. No script here deletes anything. First prove that the Worker does not use it: `npx wrangler deployments status --env staging` names the version in use, and `npx wrangler versions view VERSION --env staging` its bindings. Second, move `wrangler.refresh-DAY.jsonc` and `wrangler.refresh-DAY.jsonc.verified` of that day out of the checkout: with them, a new and empty bucket of the same name would pass as a verified copy. Only then the owner deletes the database and the bucket with exactly that day in the name, in the dashboard or with `wrangler d1 delete` and `wrangler r2 bucket delete`. A bucket must be empty first. Never delete `terrastories-staging-erasure-records`.
+**REQUIRES HUMAN APPROVAL. It cannot be undone.** Keep the copy in use and the one before until the owner signs off. No script here deletes anything. First prove that the Worker does not use it: `npx wrangler deployments status --env staging` names the version in use, and `npx wrangler versions view VERSION --env staging` its bindings. Second, move `wrangler.refresh-DAY.jsonc`, `wrangler.refresh-DAY.jsonc.verified` and `wrangler.refresh-DAY.deploy.ndjson` of that day out of the checkout: with them, a new and empty bucket of the same name would pass as a verified copy. Only then the owner deletes the database and the bucket with exactly that day in the name, in the dashboard or with `wrangler d1 delete` and `wrangler r2 bucket delete`. A bucket must be empty first. Never delete `terrastories-staging-erasure-records`.
 
 Delete `$WEEK/barbara` and `$WEEK/barbara.d1-sql` with the rest of `$WEEK` (step 8 of REFRESH.md).
 
@@ -224,4 +229,4 @@ Delete `$WEEK/barbara` and `$WEEK/barbara.d1-sql` with the rest of `$WEEK` (step
 
 With synthetic data only: a capture with several communities, the check of step 4, and the scripts with a stand-in for Wrangler. With a real Wrangler (4.169.0) in local mode: two copies loaded from the same SQL files, verified and served in turn, and a second load refused.
 
-Not tested: any call to Cloudflare. That includes creating the resources, the upload to R2, the time that a switch needs, the limits, and the commands for deletion.
+Not tested: any call to Cloudflare. That includes the form of the deploy record and of the answers of `wrangler deployments status` and `wrangler versions view`, which the check of step 7 reads: if they differ, it refuses. It also includes creating the resources, the upload to R2, the time that a switch needs, the limits, and the commands for deletion.

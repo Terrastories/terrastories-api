@@ -71,24 +71,46 @@ check_host() {
 # port variables of this shell may not be the ones that "up" was given.
 published() {
   local address
-  address="$(compose port proxy "$1")" && [[ $address == 127.0.0.1:* ]] ||
+  address="$(compose port proxy "$1")" ||
+    fail "the proxy of this worktree does not publish port $1; run: $0 up"
+  [[ $address == 127.0.0.1:* ]] ||
     fail "the proxy of this worktree does not publish port $1; run: $0 up"
   echo "http://$address"
 }
 
+# Rows of edge-cases.sql (id >= 1000, as table/id) that the transform is
+# expected to leave out of V2. None are expected today: every such row must
+# reach V2, hidden rows included. Name a row here, with its reason, before
+# accepting it as left out; any other left-out id >= 1000 fails "check".
+expected_left_out=()
+
 # The rows that the transform did not put into V2.
 print_left_out() {
-  compose exec -T v2 node -e '
+  local rows row table id code entry found
+  rows="$(compose exec -T v2 node -e '
     for (const row of require("/tmp/out/manifest.json").manual)
       console.log("left out of V2:", row.table, row.id, row.code);
-  ' || fail 'cannot read the list of left-out rows'
+  ')" || fail 'cannot read the list of left-out rows'
+  if [[ -n $rows ]]; then printf '%s\n' "$rows"; fi
+  while IFS= read -r row; do
+    [[ -n $row ]] || continue
+    read -r _ _ _ _ table id code <<<"$row"
+    [[ $id =~ ^[0-9]+$ ]] || continue
+    ((id >= 1000)) || continue
+    found=0
+    for entry in "${expected_left_out[@]}"; do
+      [[ $entry == "$table/$id" ]] && found=1
+    done
+    [[ $found == 1 ]] ||
+      fail "left out of V2: $table $id $code is an edge-cases.sql row and is not named as expected in $0"
+  done <<<"$rows"
 }
 
 # The answer must be 200 and hold the given text. No retries: an error that
 # goes away on the second request is still a difference.
 check_route() {
   local url=$1 expected=$2 answer status
-  answer="$(curl --silent --show-error --max-time 60 --write-out '\n%{http_code}' "$url")" ||
+  answer="$(curl --noproxy '*' --silent --show-error --max-time 60 --write-out '\n%{http_code}' "$url")" ||
     fail "no answer from $url"
   status="${answer##*$'\n'}"
   if [[ $status != 200 ]]; then
@@ -106,7 +128,7 @@ check_route() {
 # that both sides share, so each side is checked on its own.
 check_hidden() {
   local url=$1 status
-  status="$(curl --silent --show-error --max-time 60 --output /dev/null --write-out '%{http_code}' "$url")" ||
+  status="$(curl --noproxy '*' --silent --show-error --max-time 60 --output /dev/null --write-out '%{http_code}' "$url")" ||
     fail "no answer from $url"
   if [[ $status != 404 ]]; then
     echo "not ok: $url answered $status, not 404" >&2
@@ -118,12 +140,59 @@ check_hidden() {
 
 check_no_marker() {
   local url=$1 answer
-  answer="$(curl --silent --show-error --fail --max-time 60 "$url")" || fail "no answer from $url"
+  answer="$(curl --noproxy '*' --silent --show-error --fail --max-time 60 "$url")" || fail "no answer from $url"
   if grep -qF RESTRICTED-MARKER <<<"$answer"; then
     echo "not ok: $url holds a restricted row" >&2
     failed=1
   else
     echo "ok: $url holds no restricted row"
+  fi
+}
+
+# Pagination community muitas_vozes, from edge-cases.sql: 123 public
+# stories (ids 1000-1119 from generate_series(0,119), plus 1200, 1201 and
+# 1202), so storiesCount is 123. A story list joins a mapped place and a
+# speaker, so 1200 (no place), 1201 (no speaker) and 1202 (only place 1006,
+# without coordinates) are in no list: the list total is 120 and the ids
+# across pages of 50 are exactly 1000-1119. Asserted on each side alone.
+check_pagination() {
+  local base=$1 answer url total ids='' page_ids='' offset=0 pages=0 count expected actual
+  answer="$(curl --noproxy '*' --silent --show-error --fail --max-time 60 "$base/communities/muitas_vozes")" ||
+    fail "no answer from $base/communities/muitas_vozes"
+  if grep -qF '"storiesCount":123' <<<"$answer"; then
+    echo "ok: $base muitas_vozes counts 123 public stories"
+  else
+    echo "not ok: $base muitas_vozes does not count 123 public stories" >&2
+    failed=1
+  fi
+  while :; do
+    pages=$((pages + 1))
+    [[ $pages -le 10 ]] || fail "too many pages of $base/communities/muitas_vozes/stories"
+    url="$base/communities/muitas_vozes/stories?limit=50&offset=$offset"
+    answer="$(curl --noproxy '*' --silent --show-error --fail --max-time 60 "$url")" ||
+      fail "no answer from $url"
+    total="$(grep -om1 '"total":[0-9]*' <<<"$answer" | cut -d: -f2)" ||
+      fail "no total in $url"
+    if [[ $total != 120 ]]; then
+      echo "not ok: $url total $total, not 120" >&2
+      failed=1
+    fi
+    page_ids="$(grep -oE '"id":[0-9]+,"title":' <<<"$answer" | grep -oE '[0-9]+' || true)"
+    ids+="$page_ids"$'\n'
+    if grep -qF '"hasNextPage":true' <<<"$answer"; then
+      offset=$((offset + 50))
+    else
+      break
+    fi
+  done
+  count="$(printf '%s' "$ids" | grep -c . || true)"
+  expected="$(seq 1000 1119)"
+  actual="$(printf '%s' "$ids" | sort -n -u)"
+  if [[ $count == 120 && $actual == "$expected" ]]; then
+    echo "ok: $base muitas_vozes pages hold ids 1000-1119"
+  else
+    echo "not ok: $base muitas_vozes pages hold $count story ids, not exactly 1000-1119" >&2
+    failed=1
   fi
 }
 
@@ -146,7 +215,11 @@ check_routes() {
     check_hidden "$base/communities/so_membros"
     check_hidden "$base/communities/so_membros/stories"
     check_hidden "$base/communities/so_membros/stories/1205"
+    check_pagination "$base"
   done
+  # Place 1009 has only the restricted stories 1203 and 1204, so V2 must
+  # answer 404 for it, like the other restricted rows above.
+  check_hidden "$v2/explore/communities/muitas_vozes/places/1009"
   [[ $failed == 0 ]] || fail 'a public route failed'
 }
 

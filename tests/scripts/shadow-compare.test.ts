@@ -312,6 +312,46 @@ describe('shadow:compare over two servers', () => {
     expect(result.unexplained.map((r) => r.route)).toContain('media');
   });
 
+  it('learns from V1 which places have no coordinates', async () => {
+    const run = (mapped: boolean, points?: unknown) =>
+      cli({
+        change: (side, path, body) => {
+          if (path === '/communities/c') {
+            body.data.filters.push({
+              category: 'places',
+              value: 50,
+              label: MARK,
+            });
+            if (!mapped) body.data.points = points ?? [];
+          }
+          if (path === '/communities/c/places/50')
+            body.data.points =
+              side === 'v2'
+                ? []
+                : [
+                    {
+                      type: 'Feature',
+                      id: 50,
+                      geometry: { type: 'Point', coordinates: [0, 0] },
+                    },
+                  ];
+          return body;
+        },
+      });
+    const onPlace = (result: Awaited<ReturnType<typeof cli>>) =>
+      result.records.filter((r) => r.route === 'place');
+    expect(onPlace(await run(false))).toMatchObject([
+      { verdict: 'allowed', reason: 'unmappedPlace' },
+    ]);
+    expect(onPlace(await run(true))).toMatchObject([
+      { verdict: 'unexplained' },
+    ]);
+    // Without a list of points V1 says nothing about the place.
+    expect(onPlace(await run(false, {}))).toMatchObject([
+      { verdict: 'unexplained' },
+    ]);
+  });
+
   it('counts a failed connection as a failure', async () => {
     const report = await crawl({
       v1: 'http://127.0.0.1:1',
@@ -453,6 +493,46 @@ describe('compareAnswers', () => {
       compareAnswers('story', ...answers, { placeHasPublicStory: false })[0]!
         .verdict
     ).toBe('unexplained');
+  });
+
+  it('allows the 0,0 point of a place without coordinates, and no other', () => {
+    const point = (coordinates: unknown, id = 5) => ({
+      type: 'Feature',
+      id,
+      geometry: { type: 'Point', coordinates },
+    });
+    const place = (...points: object[]) => ({ data: { id: 5, points } });
+    const zero = place(point([0, 0]));
+    const count = (
+      v1: object,
+      v2: object,
+      placeHasCoordinates: boolean | undefined = false,
+      route: Parameters<typeof compareAnswers>[0] = 'place'
+    ) =>
+      compareAnswers(route, json(v1), json(v2), {
+        placeHasCoordinates,
+      }).filter((d) => d.verdict === 'unexplained').length;
+    expect(count(zero, place())).toBe(0);
+    // A real place at 0,0, or one nobody knows about.
+    expect(count(zero, place(), true)).toBe(1);
+    expect(compareAnswers('place', json(zero), json(place()))[0]!.verdict).toBe(
+      'unexplained'
+    );
+    // One missing coordinate, which V1 sends as 0 beside the other.
+    expect(count(place(point([0, 5])), place())).toBe(1);
+    expect(count(place(point([-60.5, 0])), place())).toBe(1);
+    expect(count(place(point([0, 0, 0])), place())).toBe(1);
+    expect(count(place(point(['0.0', '0.0'])), place())).toBe(1);
+    expect(count(place(point([null, null])), place())).toBe(1);
+    // Another place's point, a second point, and the reverse.
+    expect(count(place(point([0, 0], 6)), place())).toBe(1);
+    expect(count(place(point([0, 0]), point([1, 1], 6)), place())).toBe(1);
+    expect(count(place(), zero)).toBe(1);
+    // V2 has a point, but elsewhere.
+    expect(count(zero, place(point([1, 0])))).toBe(1);
+    // Lists of points: V1 leaves the place out of them.
+    for (const route of ['community', 'stories', 'story'] as const)
+      expect(count(zero, place(), false, route)).toBe(1);
   });
 
   it('allows a repeated place only when nothing else is missing', () => {
@@ -1548,4 +1628,132 @@ describe('repeats, pages and ties (#442 review)', () => {
       expect.objectContaining({ path: 'data.stories[].title' })
     );
   });
+});
+
+describe('cleaned descriptions (#428)', () => {
+  const verdict = (v1: unknown, v2: unknown, field = 'desc') =>
+    compareAnswers(
+      'story',
+      json({ data: { id: 1, [field]: v1 } }),
+      json({ data: { id: 1, [field]: v2 } })
+    ).map((d) => d.reason ?? d.verdict);
+  const allowed = ['sanitizedHtml'];
+  const LINK =
+    '<a href="https://example.org/" rel="noopener noreferrer nofollow">x</a>';
+
+  it.each([
+    ['<p>a</p><script>alert(1)</script>', '<p>a</p>'],
+    ['<h1>Title</h1><img src="x">', '<p>Title</p>'],
+    ['<a href="https://example.org/">x</a>', LINK],
+    ['a<!-- note -->b', 'ab'],
+    ['fish &amp; water', 'fish & water'],
+    ['caf&eacute;', 'café'],
+    ['caf&#233; &#xe9;', 'café é'],
+  ])('allows %j as %j', (v1, v2) => {
+    expect(verdict(v1, v2)).toEqual(allowed);
+    // Any other text, a cut one included, and any other field.
+    expect(verdict(v1, v2 + ' ')).toEqual(['unexplained']);
+    expect(verdict(v1, v2.slice(0, -1))).toEqual(['unexplained']);
+    expect(verdict(v1, v2, 'title')).toEqual(['unexplained']);
+    expect(verdict(v2 + '!', v1)).toEqual(['unexplained']);
+  });
+
+  it.each([
+    [
+      'no markup',
+      'https://example.org/?a=1&copy=2',
+      'https://example.org/?a=1©=2',
+    ],
+    ['no markup', 'a\r\nb', 'a\nb'],
+    ['no markup', 'ends <', 'ends &lt;'],
+    ['a tag that is not closed', 'a <b', 'a '],
+    ['an address in angle brackets', 'ana <ana@example.org>', 'ana '],
+    ['a word in angle brackets', '<b>a</b> <mata>', '<b>a</b> '],
+    ['a script V2 kept', 'a<script>b</script>', 'a<script>b</script>x'],
+    ['a text that became empty', '<img src="x">', null],
+  ])('reports %s: %j', (_name, v1, v2) => {
+    expect(verdict(v1, v2)).toEqual(['unexplained']);
+  });
+
+  it('names the rule and counts the texts', async () => {
+    const result = await cli({
+      change: (side, path, body) => {
+        const text =
+          side === 'v1'
+            ? '<p>' + MARK + '</p><script></script>'
+            : `<p>${MARK}</p>`;
+        if (path === '/communities/c/stories')
+          for (const row of body.data.stories) row.desc = text;
+        if (/\/stories\/[12]$/.test(path)) body.data.desc = text;
+        if (path === '/communities/c/places/50') body.data.description = text;
+        return body;
+      },
+    });
+    expect(result.unexplained).toEqual([]);
+    const found = result.records.filter((r) => r.reason === 'sanitizedHtml');
+    expect(found.length).toBeGreaterThan(3);
+    expect(result.lines).toContain(
+      `rule sanitizedHtml: ${found.length} differences, in the descriptions of 2 stories, 1 places, 0 communities`
+    );
+    expect(result.lines.join('\n')).toContain('rule=sanitizedHtml');
+  });
+});
+
+describe('empty descriptions (#428)', () => {
+  const unexplained = (
+    route: Parameters<typeof compareAnswers>[0],
+    a: unknown,
+    b: unknown
+  ) =>
+    compareAnswers(route, json(a), json(b)).filter(
+      (d) => d.verdict === 'unexplained'
+    );
+  const point = (fields: object) => ({ id: 5, properties: fields });
+
+  /** One answer per description field, with the field's name. */
+  const fields: Array<
+    [Parameters<typeof compareAnswers>[0], string, (row: object) => object]
+  > = [
+    [
+      'communities',
+      'description',
+      (row) => ({ data: [{ slug: 'c', ...row }] }),
+    ],
+    ['community', 'description', (row) => ({ data: row })],
+    ['community', 'description', (row) => ({ data: { details: row } })],
+    ['community', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['stories', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['stories', 'desc', (row) => ({ data: { stories: [{ id: 1, ...row }] } })],
+    ['story', 'desc', (row) => ({ data: { id: 1, ...row } })],
+    [
+      'story',
+      'description',
+      (row) => ({ data: { places: [{ id: 5, ...row }] } }),
+    ],
+    ['story', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['place', 'description', (row) => ({ data: { id: 5, ...row } })],
+    ['place', 'description', (row) => ({ data: { points: [point(row)] } })],
+  ];
+
+  it.each(fields)(
+    'takes V1 "" against V2 null, and nothing else: %s %s',
+    (route, name, wrap) => {
+      const count = (v1: unknown, v2: unknown, field = name) =>
+        unexplained(route, wrap({ [field]: v1 }), wrap({ [field]: v2 })).length;
+      expect(count('', null)).toBe(0);
+      // The reverse, a lost text, blanks, and another empty value.
+      expect(count(null, '')).toBe(1);
+      expect(count('x', null)).toBe(1);
+      expect(count(' ', null)).toBe(1);
+      expect(count('', 'x')).toBe(1);
+      expect(count('', false)).toBe(1);
+      expect(count(0, null)).toBe(1);
+      expect(unexplained(route, wrap({ [name]: '' }), wrap({}))).toHaveLength(
+        1
+      );
+      // Other fields of the same row.
+      for (const field of ['region', 'topic', 'name', 'typeOfPlace'])
+        expect(count('', null, field)).toBe(1);
+    }
+  );
 });

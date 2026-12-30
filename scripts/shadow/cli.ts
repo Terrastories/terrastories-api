@@ -27,7 +27,8 @@ const where = (at: Where) =>
 export const describe = (d: Difference) =>
   `${d.step} ${d.kind} ${d.path || '-'} ` +
   (d.query ? d.query + ' ' : '') +
-  `(${d.v1.status ?? d.v1.type} / ${d.v2.status ?? d.v2.type})`;
+  `(${d.v1.status ?? d.v1.type} / ${d.v2.status ?? d.v2.type})` +
+  (d.reason ? ` rule=${d.reason}` : '');
 
 /** A whole number option, or undefined when it is not given. */
 export function integer(
@@ -65,6 +66,24 @@ export function summarize(report: Report): string[] {
     `differences: allowed ${count('allowed')}, changed ${count('changed')}, unexplained ${count('unexplained')}`,
     `failures: ${report.failures.length}, skipped communities: ${report.skipped.length}`,
   ];
+  // Lists repeat a text, so each is counted once, in its own answer.
+  const cleaned = (route: string, path: string) =>
+    new Set(
+      report.records
+        .filter(
+          (r) =>
+            r.reason === 'sanitizedHtml' && r.route === route && r.path === path
+        )
+        .map((r) => `${r.request.community} ${r.request.id}`)
+    ).size;
+  const all = report.records.filter((r) => r.reason === 'sanitizedHtml').length;
+  if (all > 0)
+    lines.push(
+      `rule sanitizedHtml: ${all} differences, in the descriptions of ` +
+        `${cleaned('story', 'data.desc')} stories, ` +
+        `${cleaned('place', 'data.description')} places, ` +
+        `${cleaned('community', 'data.description')} communities`
+    );
   const groups = new Map<string, Report['records']>();
   for (const record of report.records) {
     const key = record.fingerprint + ' ' + record.verdict;

@@ -609,11 +609,11 @@ it('serves the Rails communities index envelope for public active communities on
       mapboxAccessToken: null,
       mapboxStyle: 'https://tiles.example.test/style.json',
       mapbox3dEnabled: false,
-      mapProjection: null,
+      mapProjection: 'mercator',
       center: [-20.25, 10.5],
-      zoom: null,
-      pitch: null,
-      bearing: null,
+      zoom: 2,
+      pitch: 0,
+      bearing: 0,
     },
   });
   expect(Object.keys(alpha)).toEqual([
@@ -626,7 +626,7 @@ it('serves the Rails communities index envelope for public active communities on
     'mapConfig',
   ]);
   expect(cards[1].mapConfig.mapboxStyle).toBeNull();
-  expect(cards[1].mapConfig.center).toEqual([null, null]);
+  expect(cards[1].mapConfig.center).toEqual([0, 15]);
   for (const secret of neverExposed) expect(page.text).not.toContain(secret);
   expect(page.headers.get('cache-control')).toBe('no-store');
 });
@@ -763,14 +763,158 @@ it('answers community show with the Rails detail shape', async () => {
       [-19.0, 11.0],
     ],
     center: [-20.25, 10.5],
-    zoom: null,
-    pitch: null,
-    bearing: null,
+    zoom: 2,
+    pitch: 0,
+    bearing: 0,
   });
   for (const secret of neverExposed) expect(page.text).not.toContain(secret);
   expect(page.text).not.toContain('secret-place-significance');
   expect(page.text).not.toContain('secret-context');
 });
+
+it('sends plain characters in every description, and no live markup (#428)', async () => {
+  const change = async (html: string | null) => {
+    for (const [table, id] of [
+      [tables.communities, ids.a],
+      [tables.stories, ids.st1],
+      [tables.places, ids.p1],
+    ] as const)
+      await db
+        .update(table as never)
+        .set({ description: html } as never)
+        .where(eq((table as typeof tables.places).id, id!));
+  };
+  const before = await db
+    .select({ description: tables.places.description })
+    .from(tables.places)
+    .where(eq(tables.places.id, ids.p1!));
+  expect(before).toEqual([{ description: 'Cold waters' }]);
+  await change('fish &amp; water, 1 &lt; 2 &lt;script&gt; &amp;lt;b');
+  try {
+    const plain = 'fish & water, 1 < 2 &lt;script&gt; &amp;lt;b';
+    const root = '/explore/communities/public-alpha';
+    const [list, show, stories, story, place] = await Promise.all(
+      [
+        '/explore/communities',
+        root,
+        root + '/stories',
+        `${root}/stories/${ids.st1}`,
+        `${root}/places/${ids.p1}`,
+      ].map(async (path) => (await body(path)).json)
+    );
+    const byId = (rows: any[], id?: number) =>
+      rows.find((row: any) => row.id === id);
+    const point = (answer: any) =>
+      byId(answer.data.points, ids.p1).properties.description;
+    expect([
+      list.data[0].description,
+      show.data.description,
+      show.data.details.description,
+      point(show),
+      byId(stories.data.stories, ids.st1).desc,
+      point(stories),
+      story.data.desc,
+      byId(story.data.places, ids.p1).description,
+      point(story),
+      place.data.description,
+      point(place),
+    ]).toEqual(Array(11).fill(plain));
+  } finally {
+    await db
+      .update(tables.communities)
+      .set({ description: 'Alpine stories' } as never)
+      .where(eq(tables.communities.id, ids.a!));
+    await db
+      .update(tables.stories)
+      .set({ description: 'River Song description' } as never)
+      .where(eq(tables.stories.id, ids.st1!));
+    await db
+      .update(tables.places)
+      .set({ description: 'Cold waters' } as never)
+      .where(eq(tables.places.id, ids.p1!));
+  }
+});
+
+it('fills in the Rails map defaults, field by field, on /explore only (#428)', async () => {
+  const defaults = {
+    mapbox3dEnabled: false,
+    mapProjection: 'mercator',
+    centerLat: 15,
+    centerLong: 0,
+    center: [0, 15],
+    zoom: 2,
+    pitch: 0,
+    bearing: 0,
+    // Rails has no default bounds.
+    swBoundaryLat: null,
+    swBoundaryLong: null,
+    neBoundaryLat: null,
+    neBoundaryLong: null,
+    maxBounds: null,
+  };
+  const mapConfig = async (path: string) =>
+    (await body(path)).json.data.mapConfig;
+  const beta = '/explore/communities/public-beta';
+  expect(await mapConfig(beta)).toMatchObject(defaults);
+
+  // A row with some values keeps them, zeros included.
+  await db.insert(tables.communityMapConfigs).values({
+    communityId: ids.b,
+    centerLatitude: 0,
+    zoom: 0,
+    bearing: -30,
+    projection: 'globe',
+    mapbox3d: true,
+    createdAt: T0,
+    updatedAt: T0,
+  } as never);
+  try {
+    expect(await mapConfig(beta)).toMatchObject({
+      ...defaults,
+      mapbox3dEnabled: true,
+      mapProjection: 'globe',
+      centerLat: 0,
+      center: [0, 0],
+      zoom: 0,
+      bearing: -30,
+    });
+    expect(await mapConfig('/v2/public/communities/public-beta')).toMatchObject(
+      { centerLongitude: null, pitch: null }
+    );
+  } finally {
+    await db
+      .delete(tables.communityMapConfigs)
+      .where(eq(tables.communityMapConfigs.communityId, ids.b!));
+  }
+});
+
+it.each([
+  [false, null, null],
+  [false, false, false],
+  [true, null, true],
+  [true, true, true],
+])(
+  'sends 3D %s with three_dimensional %s as %s (#428)',
+  async (mapbox3d, threeDimensional, expected) => {
+    await db.insert(tables.communityMapConfigs).values({
+      communityId: ids.b,
+      mapbox3d,
+      threeDimensional,
+      createdAt: T0,
+      updatedAt: T0,
+    } as never);
+    try {
+      const list = await body('/explore/communities?search=beta');
+      const show = await body('/explore/communities/public-beta');
+      expect(list.json.data[0].mapConfig.mapbox3dEnabled).toBe(expected);
+      expect(show.json.data.mapConfig.mapbox3dEnabled).toBe(expected);
+    } finally {
+      await db
+        .delete(tables.communityMapConfigs)
+        .where(eq(tables.communityMapConfigs.communityId, ids.b!));
+    }
+  }
+);
 
 it('falls back to the legacy theme style when the map-config row has no style', async () => {
   await db.insert(tables.communityMapConfigs).values({

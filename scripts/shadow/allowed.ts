@@ -5,6 +5,8 @@
  * RULES, each narrowed to routes, field paths, one kind of difference and a
  * check of the two values. No rule may cover a whole route.
  */
+import { exploreDescription } from '../../src/shared/utils/explore-description.js';
+import { sanitizeDescriptionForMigration } from '../../src/shared/utils/safe-description.js';
 import { sortByText } from '../../src/shared/utils/text-sort.js';
 import type { Kind, Route } from './compare.js';
 
@@ -43,10 +45,16 @@ export const DOCUMENTED = {
     'video and PDF have no preview (docs/EXPLORE-ADAPTER.md, "Deliberately not served")',
   pointOrder:
     'points come in place id order (docs/EXPLORE-ADAPTER.md, "Stories index": deterministic lowest place ids)',
+  unmappedPlace:
+    'a place without coordinates has no point; Rails sent one at 0,0 (docs/EXPLORE-ADAPTER.md, "Place show")',
   titleOrder:
     'title sort and filter lists use the application text order (docs/EXPLORE-ADAPTER.md, "Text order")',
   defaultedLanguage:
     'a NULL story language migrates as an empty string (docs/RAILS-MIGRATION.md, "Dispositions")',
+  sanitizedHtml:
+    'unsafe or unsupported HTML is removed from descriptions (docs/EXPLORE-ADAPTER.md, "Descriptions")',
+  emptyDescription:
+    'an empty description migrates as null (docs/EXPLORE-ADAPTER.md, "Descriptions")',
   speakerOrder:
     "a story's speakers come in speaker id order (docs/SPEC-V2.md 6.3, stable ID-based tie-breaker)",
   tieOrder:
@@ -80,6 +88,11 @@ export interface Context {
    * requested place. Unknown (undefined) never allows a 404.
    */
   placeHasPublicStory?: boolean;
+  /**
+   * Set to false only when the caller knows V1 holds no coordinates for the
+   * requested place. Unknown (undefined) never allows a lost point.
+   */
+  placeHasCoordinates?: boolean;
   /**
    * Filter options (see optionKey) whose V1 story list the caller requested
    * and found empty. Unknown never allows a missing option.
@@ -213,6 +226,58 @@ const mapConfig = (fields: string[]) => ({
   community: under('data.mapConfig.', fields),
 });
 
+const descriptions = {
+  communities: ['data[].description'],
+  community: [
+    'data.description',
+    'data.details.description',
+    'data.points[].properties.description',
+  ],
+  stories: ['data.stories[].desc', 'data.points[].properties.description'],
+  story: [
+    'data.desc',
+    'data.places[].description',
+    'data.points[].properties.description',
+  ],
+  place: ['data.description', 'data.points[].properties.description'],
+};
+
+/** HTML element names. "<ana@example.org>" and "<mata>" are not markup. */
+const ELEMENTS = new Set(
+  (
+    'a abbr address area article aside audio b base basefont bdi bdo big ' +
+    'blockquote body br button canvas caption center cite code col colgroup ' +
+    'data dd del details dfn div dl dt em embed fieldset figcaption figure ' +
+    'font footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html i ' +
+    'iframe img input ins kbd label legend li link main map mark math menu ' +
+    'meta nav noscript object ol optgroup option p param picture pre q s samp ' +
+    'script section select small source span strike strong style sub summary ' +
+    'sup svg table tbody td template textarea tfoot th thead time title tr ' +
+    'track tt u ul var video wbr'
+  ).split(' ')
+);
+
+/** Whether a text really holds markup or a complete entity, and no pseudo-tag. */
+const holdsMarkup = (text: string) => {
+  const tags = [...text.matchAll(/<\/?([a-z][^\s/>]*)[^>]*>/gi)];
+  return (
+    tags.every(([, name]) => ELEMENTS.has(name!.toLowerCase())) &&
+    (tags.length > 0 ||
+      /<!--[\s\S]*?-->/.test(text) ||
+      /&(?:[a-z][a-z0-9]*|#\d+|#x[0-9a-f]+);/i.test(text))
+  );
+};
+
+/** What V2 sends for a V1 description: cleaned at migration, then Explore's. */
+const cleaned = (text: string) => {
+  try {
+    return exploreDescription(sanitizeDescriptionForMigration(text).html);
+  } catch {
+    // Too large or too deep: V2 holds no such text.
+    return undefined;
+  }
+};
+
 /** Every option only V1 has is one whose V1 story list is empty. */
 const onlyUnlisted = (v1: Item[], v2: Item[], context: Context, at: At) => {
   const theirs = v1.map(optionKey);
@@ -237,6 +302,25 @@ export const RULES: readonly Rule[] = [
       story: ['data.language'],
     },
     when: (v1, v2) => v1 === null && v2 === '',
+  },
+  {
+    // V2's own code gives the expected text, so tests/unit/
+    // explore-description.test.ts pins what that code does.
+    reason: 'sanitizedHtml',
+    kind: 'value',
+    paths: descriptions,
+    when: (v1, v2) =>
+      typeof v1 === 'string' &&
+      typeof v2 === 'string' &&
+      holdsMarkup(v1) &&
+      v2 === cleaned(v1),
+  },
+  {
+    // Only this way round, and only "": a lost text stays unexplained.
+    reason: 'emptyDescription',
+    kind: 'type',
+    paths: descriptions,
+    when: (v1, v2) => v1 === '' && v2 === null,
   },
   {
     reason: 'speakerOrder',
@@ -493,6 +577,28 @@ export const RULES: readonly Rule[] = [
     kind: 'order',
     paths: { community: ['data.filters[]'] },
     when: (v1, v2) => inTextOrder(v1 as Item[], v2 as Item[]),
+  },
+  {
+    // RGeo reads an empty coordinate as 0. With one coordinate Rails sends 0
+    // beside the other, which stays unexplained, as does a real place at 0,0.
+    reason: 'unmappedPlace',
+    kind: 'length',
+    paths: { place: ['data.points'] },
+    when: (v1, v2, context, at) => {
+      if (context.placeHasCoordinates !== false) return false;
+      if (!Array.isArray(v1) || !Array.isArray(v2)) return false;
+      const point = v1[0] as Item | undefined;
+      const coordinates = point?.geometry?.coordinates;
+      return (
+        v1.length === 1 &&
+        v2.length === 0 &&
+        point?.id === at.siblings.id &&
+        point?.geometry?.type === 'Point' &&
+        Array.isArray(coordinates) &&
+        coordinates.length === 2 &&
+        coordinates.every((value) => value === 0)
+      );
+    },
   },
   {
     // The only status rule: it needs the caller's knowledge of the place.

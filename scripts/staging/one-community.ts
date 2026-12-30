@@ -6,7 +6,8 @@
  *
  * It runs the SQL files, as D1 would, in an empty database in memory, and reads
  * the result: the files are checked, not the database they were made from.
- * Prints table names and counts only, never a value.
+ * Prints table names, counts and the hash that identifies the dump, never a
+ * value.
  */
 import Database from 'better-sqlite3';
 import { readFileSync } from 'node:fs';
@@ -25,7 +26,7 @@ const readJson = (path: string) => JSON.parse(readFileSync(path, 'utf8'));
 export function checkOneCommunity(
   sqlOut: string,
   slug: string
-): { rows: number; objects: number } {
+): { rows: number; objects: number; dump: string } {
   const refuse = (what: string): never => {
     throw new Error('refused: ' + what);
   };
@@ -91,7 +92,12 @@ export function checkOneCommunity(
       !objects.every((o) => o.key.startsWith(`communities/${community.id}/`))
     )
       refuse('the media to upload are not the files of this community');
-    return { rows, objects: objects.length };
+    // The loader puts a hash of the whole dump in its first file.
+    const dump = db
+      .prepare(`SELECT sha256 FROM ${LEDGER} ORDER BY file LIMIT 1`)
+      .pluck()
+      .get() as string;
+    return { rows, objects: objects.length, dump };
   } finally {
     db.close();
   }
@@ -107,8 +113,9 @@ if (
     process.exitCode = 2;
   } else
     try {
-      const { rows, objects } = checkOneCommunity(sqlOut, slug);
+      const { rows, objects, dump } = checkOneCommunity(sqlOut, slug);
       console.log(`one community only: ${rows} rows, ${objects} media files`);
+      console.log('dump ' + dump);
     } catch (error) {
       const { name, message } = error as Error;
       // The message of SQLite could hold a value.

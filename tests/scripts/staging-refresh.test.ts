@@ -68,6 +68,7 @@ case "$*" in
   *"r2 bucket create"*) echo "name:  $5" >> "${dir}/r2" ;;
   *"d1 list"*) if [ -e "${dir}/d1" ]; then echo '${listed}'; else echo '[]'; fi ;;
   *"r2 bucket list"*) cat "${dir}/r2" 2>/dev/null ;;
+  *"SELECT sha256"*) cat "${dir}/ledger" 2>/dev/null || { echo '{"error":{"text":"no such table: _rails_migration_load: SQLITE_ERROR"}}'; exit 1; } ;;
   *"d1 export"*) while [ "$1" != --output ]; do shift; done; echo x > "$2" ;;
   *"d1 info"*) echo '{"database_size":1000}' ;;
   *"cors list"*) printf 'allowed_origins:  https://app.example.org\nallowed_methods:  PUT\nallowed_headers:  x-amz-content-sha256, content-type\nexposed_headers:  ETag\nmax_age_seconds:  3600\n' ;;
@@ -80,6 +81,7 @@ exit 0
   writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0\n');
   for (const name of ['npx', 'npm']) chmodSync(join(bin, name), 0o755);
   const config = join(dir, `wrangler.refresh-${DAY}.jsonc`);
+  const env: Record<string, string> = {};
   const run = (script: string, ...args: string[]) => {
     writeFileSync(log, '');
     const { status, stdout, stderr } = spawnSync(
@@ -93,6 +95,7 @@ exit 0
           PATH: bin + ':' + process.env.PATH,
           CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
           STAGING_FRONTEND_ORIGIN: 'https://app.example.org',
+          ...env,
         },
       }
     );
@@ -102,7 +105,7 @@ exit 0
       calls: readFileSync(log, 'utf8'),
     };
   };
-  return { dir, config, run };
+  return { dir, config, env, run };
 }
 
 /** A dump with one community, and one more when asked for. */
@@ -116,7 +119,10 @@ function dump(dir: string, second = false) {
     `INSERT INTO communities (id, name, slug, created_at, updated_at) VALUES (${id}, 'ZZSECRET', '${slug}', 1, 1);\n`;
   writeFileSync(
     join(sql, '0001-communities.sql'),
-    row(10, 'barbara') + (second ? row(11, 'other') : '')
+    row(10, 'barbara') +
+      (second ? row(11, 'other') : '') +
+      'CREATE TABLE _rails_migration_load (file TEXT, sha256 TEXT);\n' +
+      `INSERT INTO _rails_migration_load VALUES ('0001-communities.sql', '${HASH}');\n`
   );
   writeFileSync(join(sql, 'verify.sql'), 'SELECT 1;');
   writeFileSync(
@@ -130,14 +136,14 @@ function dump(dir: string, second = false) {
   );
   return ['--transform-output', transform, '--sql-out', sql];
 }
+const HASH = 'c'.repeat(64);
 const FLAGS = ['--refresh', DAY];
-const LOAD = [
-  ...FLAGS,
-  '--community',
-  'barbara',
-  '--r2-via-wrangler',
-  '--apply',
-];
+const COMMUNITY = ['--community', 'barbara'];
+/** Already the 15th in UTC, still the 14th where it was written. */
+const CAPTURED = ['--captured-at', '2027-01-14T23:30:00-03:00'];
+const S3_LOAD = [...FLAGS, ...COMMUNITY, ...CAPTURED, '--apply'];
+const LOAD = [...S3_LOAD, '--r2-via-wrangler'];
+const WRITES = /create|export|migrations|--file|object|deploy/;
 
 describe('the config of a refresh', () => {
   it('differs from the base only in the database and the bucket', () => {
@@ -188,7 +194,7 @@ describe('provision, load and switch', () => {
     const loaded = run('load-community.sh', ...files, ...LOAD);
     expect(loaded.status, loaded.output).toBe(0);
     expect(loaded.output).toContain('one community only: 1 rows');
-    const d1 = loaded.calls.split('\n').filter((c) => / d1 /.test(c));
+    const d1 = loaded.calls.split('\n').filter((c) => / d1 (?!list)/.test(c));
     expect(d1.length).toBeGreaterThan(4);
     for (const call of d1) expect(call).toContain(DB + ' ');
     for (const call of d1) expect(call).toContain('--config ' + config);
@@ -232,9 +238,102 @@ describe('provision, load and switch', () => {
     expect(status).toBe(1);
     expect(output).toContain('the dump holds 2 communities');
     expect(output).not.toContain('ZZSECRET');
-    expect(calls).not.toMatch(/ d1 | r2 /);
+    expect(calls).not.toMatch(WRITES);
     expect(existsSync(config + '.verified')).toBe(false);
-  }, 60_000);
+  }, 180_000);
+
+  it('writes nothing to a database that is not the one of the config', () => {
+    const { dir, config, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    writeFileSync(
+      config,
+      readFileSync(config, 'utf8').replace(NEW_ID, uuid('d'))
+    );
+    const { status, output, calls } = run(
+      'load-community.sh',
+      ...dump(dir),
+      ...LOAD
+    );
+    expect(status).toBe(1);
+    expect(output).toContain("guard 'd1-id' refused");
+    expect(calls).not.toMatch(WRITES);
+  }, 180_000);
+
+  it('resumes only the dump that the database holds', () => {
+    const { dir, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    const files = dump(dir);
+    const ledger = (answer: string) =>
+      writeFileSync(join(dir, 'ledger'), answer);
+    const of = (sha256: string) =>
+      JSON.stringify([{ results: [{ sha256 }], success: true }]);
+    for (const [answer, reason] of [
+      [of('d'.repeat(64)), 'another transform'],
+      ['not JSON', 'cannot be read'],
+    ] as const) {
+      ledger(answer);
+      const other = run(
+        'load-community.sh',
+        ...files,
+        ...LOAD,
+        '--wipe-and-retry'
+      );
+      expect(other.status).toBe(1);
+      expect(other.output).toContain(reason);
+      expect(other.calls).not.toMatch(/migrations|--file|object/);
+    }
+    ledger(of(HASH));
+    const same = run('load-community.sh', ...files, ...LOAD);
+    expect(same.status, same.output).toBe(0);
+  }, 180_000);
+
+  it('refuses S3 credentials of another account before it writes', () => {
+    const { dir, env, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    const files = dump(dir);
+    Object.assign(env, {
+      R2_ACCOUNT_ID: 'b'.repeat(32),
+      R2_ACCESS_KEY_ID: 'test',
+      R2_SECRET_ACCESS_KEY: 'test',
+    });
+    const other = run('load-community.sh', ...files, ...S3_LOAD);
+    expect(other.status).toBe(1);
+    expect(other.output).toContain('R2_ACCOUNT_ID');
+    expect(other.calls).not.toMatch(WRITES);
+    env.R2_ACCOUNT_ID = '';
+    const none = run('load-community.sh', ...files, ...S3_LOAD);
+    expect(none.status).toBe(1);
+    expect(none.calls).not.toMatch(WRITES);
+  }, 180_000);
+
+  it('refuses another community, or the day of another capture', () => {
+    const { dir, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    const files = dump(dir);
+    const load = (community: string, ...captured: string[]) =>
+      run(
+        'load-community.sh',
+        ...files,
+        ...FLAGS,
+        '--community',
+        community,
+        ...captured
+      );
+    const at = (time: string) => load('barbara', '--captured-at', time);
+    const refused = {
+      'another community': load('other', ...CAPTURED),
+      'no capture time': load('barbara'),
+      'the day before': at('2027-01-14T23:30:00Z'),
+      'no time zone': at('2027-01-15T10:00:00'),
+      'no such day': at('2027-02-31T10:00:00Z'),
+    };
+    for (const [name, { status, output, calls }] of Object.entries(refused)) {
+      expect(status, name).toBe(1);
+      expect(output, name).toMatch(/only for barbara|--captured-at/);
+      expect(calls, name).toBe('');
+    }
+    expect(load('barbara', ...CAPTURED).status).toBe(0);
+  }, 180_000);
 
   it('refuses options that do not belong together', () => {
     const { dir, run } = kit();
@@ -251,5 +350,5 @@ describe('provision, load and switch', () => {
       expect(status, args.join(' ')).toBe(1);
       expect(calls).toBe('');
     }
-  }, 60_000);
+  }, 180_000);
 });

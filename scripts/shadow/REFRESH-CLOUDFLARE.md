@@ -41,6 +41,8 @@ The capture (`$WEEK/bundle`) holds the rows of **every** community, also when it
 - `barbara/v2.sqlite`: not needed there, because the SQL files are made from it.
 - `barbara.d1-sql/wrangler.log` and `d1-backup-*.sql`.
 
+One thing about the whole capture does go along: the SQL files set the id counters of the database (`sqlite_sequence`) from the highest ids in the capture, so that a new row never gets an id that V1 used. Those are numbers only, one for each table, and no rows.
+
 Do not copy `$WEEK` or a part of it to another computer: run the upload on the machine itself.
 
 Before the first upload, step 4 runs the SQL files in an empty database in memory and stops unless they hold exactly one community, the one you name, every row belongs to it, and the list of media is exactly the files of those rows. A user without a community, such as a system administrator, also stops it.
@@ -53,8 +55,8 @@ It checks to whom rows belong. It cannot see that a text of `barbara` names some
 - Keep this checkout and its `wrangler.refresh-*` files between refreshes. Without them you cannot go back.
 - The machine may connect out to Cloudflare. It still accepts nothing from the internet.
 - One person at a time runs these steps.
-- Direct uploads of large files (`/v2/media/uploads`) use an R2 token that is limited to one bucket. After a switch they fail until the owner sets a token for the new bucket. All other media use the binding and need no token.
-- Nobody tests the erasure of `barbara` on Cloudflare. The record of an erasure is kept outside the copy, on purpose, and outlives it.
+- Direct uploads of large files (`/v2/media/uploads`) use an R2 token that is limited to one bucket. After a switch they fail until the owner sets a token for the bucket of that copy, also after going back. All other media use the binding and need no token.
+- All copies share one bucket of erasure records, on purpose, and a record names a community by its id, which is the same in every copy. A pending erasure would therefore also run on the copy that you switch to. So **switch, or go back, only when no erasure is pending**: no community waits for one, and no object in `terrastories-staging-erasure-records` has `"outcome":"pending"` without a completed record for the same community. Never request the erasure of `barbara` on Cloudflare. The erasure step of the walkthrough proves something on the first copy only: on a later one, records from before can already be there.
 
 ## Limits of the free plan
 
@@ -85,7 +87,9 @@ Do steps 1 to 7 of [REFRESH.md](REFRESH.md) first. Go on only when that comparis
 ```sh
 umask 077
 WEEK=/srv/captures/2027-01-15
-DAY=20270115                       # the UTC day of the capture
+CAPTURED_AT=2027-01-15T03:02:11Z   # the same as in REFRESH.md
+DAY=20270115                       # its day in UTC
+export STAGING_URL=https://...     # the address of the staging Worker
 export CLOUDFLARE_ACCOUNT_ID=...   # the expected account; the scripts refuse another one
 export STAGING_FRONTEND_ORIGIN=... # as in the first staging run
 unset CLOUDFLARE_API_TOKEN         # it could belong to another account
@@ -114,7 +118,8 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
 
    ```sh
    scripts/staging/load-community.sh --refresh "$DAY" --community barbara \
-     --transform-output "$WEEK/barbara" --r2-via-wrangler
+     --captured-at "$CAPTURED_AT" --transform-output "$WEEK/barbara" \
+     --r2-via-wrangler
    ```
 
    Compare `bytes=` and `estimatedRowsWritten=` with the limits above. A warning about the budget means stop.
@@ -123,12 +128,13 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
 
    ```sh
    scripts/staging/load-community.sh --refresh "$DAY" --community barbara \
-     --transform-output "$WEEK/barbara" --r2-via-wrangler --apply
+     --captured-at "$CAPTURED_AT" --transform-output "$WEEK/barbara" \
+     --r2-via-wrangler --apply
    ```
 
-   It must print `one community only` before the first upload, and end with `load complete and verified`. It then has checked the row count of each table in D1, and has downloaded each file again and compared its size and SHA-256. An object over 300 MiB cannot go this way: the command says so before it uploads a file. Then leave out `--r2-via-wrangler` and give R2 credentials in the environment.
+   It must print `one community only` before the first upload, and end with `load complete and verified`. It then has checked the row count of each table in D1, and has downloaded each file again and compared its size and SHA-256. An object over 300 MiB cannot go this way: the command says so before it uploads a file. Then leave out `--r2-via-wrangler` and give R2 credentials for the new bucket in the environment; `R2_ACCOUNT_ID` must be the same as `CLOUDFLARE_ACCOUNT_ID`.
 
-   After a failure the Worker still serves the old copy. Read `$WEEK/barbara.d1-sql/wrangler.log`, correct the cause and run the same command again. It skips what is done. If it says that a file may be partially applied, add `--wipe-and-retry`. A copy that was verified is never loaded again: use a new day.
+   After a failure the Worker still serves the old copy. Read `$WEEK/barbara.d1-sql/wrangler.log`, correct the cause and run the same command again. It skips what is done. If it says that a file may be partially applied, add `--wipe-and-retry`. It continues only with the same transform output: **after a new transform, use a new day**, which means a new capture. A copy that was verified is never loaded again either.
 
 5. **Switch. REQUIRES HUMAN APPROVAL.** The first command only prints the plan.
 
@@ -149,7 +155,19 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
 
    Expected: `health 200`, `ready 200`, `dev/seed 404`. `/ready` proves that the database answers, not which copy it is, and says nothing about the bucket. So a tester also signs in and opens a story with a photo.
 
-7. **Prove it** with check 5 of the owner's decision: the `barbara` user signs in with their existing V1 password, and types it themselves. After that, run the walkthrough (`scripts/staging/smoke.sh`, [CUTOVER-RUNBOOK.md, section 3](../../docs/CUTOVER-RUNBOOK.md#3-staging-rehearsal)); it writes to the copy. It needs a system administrator, and the copy has none: create one on the new database first ([SUPER-ADMIN-SETUP.md](../../docs/SUPER-ADMIN-SETUP.md#cloudflare-d1)), never before step 4 ends, because that step checks the number of users. Add `--skip-r2-probe`: the probe accepts only the first bucket.
+7. **Prove it** with check 5 of the owner's decision: the `barbara` user signs in with their existing V1 password, and types it themselves. After that, run the walkthrough (`scripts/staging/smoke.sh`, [CUTOVER-RUNBOOK.md, section 3](../../docs/CUTOVER-RUNBOOK.md#3-staging-rehearsal)); it writes to the copy. Add `--skip-r2-probe`: the probe accepts only the first bucket.
+
+   The walkthrough needs a system administrator, and the copy has none. **REQUIRES HUMAN APPROVAL**: make the code and `super-admin.sql` as in [SUPER-ADMIN-SETUP.md](../../docs/SUPER-ADMIN-SETUP.md#cloudflare-d1), and run its two commands on this copy, never before step 4 ends, because that step checks the number of users:
+
+   ```sh
+   npx wrangler d1 execute "terrastories-staging-db-$DAY" --remote --env staging \
+     --config "wrangler.refresh-$DAY.jsonc" --file super-admin.sql
+   npx wrangler d1 execute "terrastories-staging-db-$DAY" --remote --env staging \
+     --config "wrangler.refresh-$DAY.jsonc" --command "SELECT count(*) AS stored
+       FROM login_codes WHERE code_hash = '{{CODE_HASH}}' AND superseded_at IS NULL"
+   ```
+
+   `stored` must be `1`.
 
    What each role sees (`shadow:signed-in`) is compared on the dedicated machine, not here: its made-up accounts exist only in the private copies.
 
@@ -161,15 +179,15 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
 scripts/staging/provision.sh --refresh 20270115 --deploy --apply
 ```
 
-To go back to the very first staging database, run `scripts/staging/provision.sh --apply` without `--refresh`. What testers wrote on the old copy is still there. What they wrote on the new one stays in the new one.
+To go back to the very first staging database, run `scripts/staging/provision.sh --apply` without `--refresh`. What testers wrote on the old copy is still there. What they wrote on the new one stays in the new one. Set the R2 token for direct uploads back to the one of the old bucket.
 
 This deploys the code of the checkout with the old data. If the release changed in between, use the checkout of the old release with its `wrangler.refresh-*` files. `wrangler rollback` would bring back old code and old bindings together, but [refuses](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/#bindings) when a bucket is gone, and does not check the copy.
 
 ## Delete an old copy
 
-**REQUIRES HUMAN APPROVAL. It cannot be undone.** Keep the copy in use and the one before until the owner signs off. No script here deletes anything. First prove that the Worker does not use it: `npx wrangler deployments status --env staging` names the version in use, and `npx wrangler versions view VERSION --env staging` its bindings. Then the owner deletes the database and the bucket with exactly that day in the name, in the dashboard or with `wrangler d1 delete` and `wrangler r2 bucket delete`. A bucket must be empty first. Never delete `terrastories-staging-erasure-records`.
+**REQUIRES HUMAN APPROVAL. It cannot be undone.** Keep the copy in use and the one before until the owner signs off. No script here deletes anything. First prove that the Worker does not use it: `npx wrangler deployments status --env staging` names the version in use, and `npx wrangler versions view VERSION --env staging` its bindings. Second, move `wrangler.refresh-DAY.jsonc` and `wrangler.refresh-DAY.jsonc.verified` of that day out of the checkout: with them, a new and empty bucket of the same name would pass as a verified copy. Only then the owner deletes the database and the bucket with exactly that day in the name, in the dashboard or with `wrangler d1 delete` and `wrangler r2 bucket delete`. A bucket must be empty first. Never delete `terrastories-staging-erasure-records`.
 
-Delete `$WEEK/barbara` and `$WEEK/barbara.d1-sql` with the rest of `$WEEK` (step 8 of REFRESH.md), and move the `wrangler.refresh-*` files of that day away, so that nobody switches to it.
+Delete `$WEEK/barbara` and `$WEEK/barbara.d1-sql` with the rest of `$WEEK` (step 8 of REFRESH.md).
 
 ## Tested, and not
 

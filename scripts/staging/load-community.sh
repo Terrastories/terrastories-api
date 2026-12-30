@@ -3,12 +3,13 @@
 #
 #   scripts/staging/load-community.sh --transform-output DIR [--sql-out DIR]
 #       [--apply] [--wipe-and-retry] [--allow-over-budget] [--skip-r2]
-#       [--r2-via-wrangler] [--refresh YYYYMMDD --community SLUG]
+#       [--r2-via-wrangler]
+#       [--refresh YYYYMMDD --community barbara --captured-at TIME]
 #
 # --refresh loads the new database and bucket of one weekly refresh, made by
-# 'provision.sh --refresh', and not the ones in use. It needs --community, and
-# uploads nothing unless the SQL dump holds that community only
-# (scripts/shadow/REFRESH-CLOUDFLARE.md).
+# 'provision.sh --refresh', and not the ones in use. YYYYMMDD is the UTC day of
+# --captured-at, such as 2027-01-15T03:02:11Z. It uploads nothing unless the SQL
+# dump holds that community only (scripts/shadow/REFRESH-CLOUDFLARE.md).
 #
 # Flow (each step resumable; rerun the same command after a failure):
 #   1. migrate:rails:load --target d1 --dry-run   (row budget check)
@@ -47,7 +48,7 @@ set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-TRANSFORM="" SQL_OUT="" WIPE=0 OVER="" SKIP_R2=0 R2_WRANGLER=0 COMMUNITY=""
+TRANSFORM="" SQL_OUT="" WIPE=0 OVER="" SKIP_R2=0 R2_WRANGLER=0 COMMUNITY="" CAPTURED_AT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --apply) APPLY=1 ;;
@@ -59,6 +60,7 @@ while [ $# -gt 0 ]; do
     --r2-via-wrangler) R2_WRANGLER=1 ;;
     --refresh) use_refresh "${2:?}"; shift ;;
     --community) COMMUNITY="${2:?}"; shift ;;
+    --captured-at) CAPTURED_AT="${2:?}"; shift ;;
     # Print the whole comment header (line 2 up to the first non-comment line),
     # so growing the header never truncates --help.
     -h|--help) awk 'NR>1 {if (!/^#/) exit; print}' "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -70,14 +72,27 @@ done
 TRANSFORM="$(cd "$TRANSFORM" && pwd)"
 SQL_OUT="${SQL_OUT:-$TRANSFORM.d1-sql}"
 
+# Owner decision, #427: only this community goes to the free staging.
+REFRESH_COMMUNITY="barbara"
 if [ -n "$REFRESH" ]; then
-  [ -n "$COMMUNITY" ] || die "--refresh needs --community SLUG"
+  [ "$COMMUNITY" = "$REFRESH_COMMUNITY" ] || die "--refresh is only for $REFRESH_COMMUNITY: pass --community $REFRESH_COMMUNITY"
+  [[ "$CAPTURED_AT" =~ ^[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}(Z|[+-][0-9]{2}:[0-9]{2})$ ]] \
+    && day="$(date -u -d "$CAPTURED_AT" +%Y%m%d 2>/dev/null)" \
+    || die "--refresh needs --captured-at with the time of the capture, such as 2027-01-15T03:02:11Z"
+  [ "$day" = "$REFRESH" ] || die "--captured-at is on $day in UTC, not on $REFRESH: name a refresh after the day of its capture"
   [ "$SKIP_R2" = 0 ] || die "--refresh loads rows and media together: --skip-r2 is not possible"
   [ -f "$WRANGLER_CONFIG" ] || die "$WRANGLER_CONFIG missing: run provision.sh --refresh $REFRESH --apply first"
   # It may be in use already, and --wipe-and-retry would empty it.
   [ ! -e "$VERIFIED" ] || die "refresh $REFRESH is loaded and verified: a verified copy is never loaded again"
-elif [ -n "$COMMUNITY" ]; then
-  die "--community is only for --refresh"
+elif [ -n "$COMMUNITY$CAPTURED_AT" ]; then
+  die "--community and --captured-at are only for --refresh"
+fi
+# The S3 way names its account itself, so wrangler's account check misses it.
+if [ "$APPLY" = 1 ] && [ "$SKIP_R2" = 0 ] && [ "$R2_WRANGLER" = 0 ]; then
+  if [ -z "${R2_ACCESS_KEY_ID:-}" ] || [ -z "${R2_SECRET_ACCESS_KEY:-}" ] || [ -z "${R2_ACCOUNT_ID:-}" ]; then
+    die "R2_* S3 credentials are not set: export them, or rerun with --r2-via-wrangler"
+  fi
+  [ "$R2_ACCOUNT_ID" = "${CLOUDFLARE_ACCOUNT_ID:-}" ] || die "R2_ACCOUNT_ID is not CLOUDFLARE_ACCOUNT_ID"
 fi
 
 # Names are fixed and match env.staging of the Wrangler config (see provision.sh).
@@ -88,6 +103,10 @@ guard config "$WRANGLER_CONFIG" free ${REFRESH:+"$REFRESH"}
 check_account
 info "mode: $([ "$APPLY" = 1 ] && echo APPLY || echo DRY-RUN)"
 cd "$REPO_ROOT"
+if [ -n "$REFRESH" ]; then
+  d1_list="$(npx wrangler d1 list --json --config "$WRANGLER_CONFIG" 2>/dev/null)" || die "wrangler d1 list failed"
+  printf '%s' "$d1_list" | guard d1-id "$WRANGLER_CONFIG" "$REFRESH"
+fi
 
 load() { npm run --silent migrate:rails:load -- --transform-output "$TRANSFORM" "$@"; }
 
@@ -165,10 +184,27 @@ else
 fi
 if [ -n "$REFRESH" ]; then
   info "check: the dump holds $COMMUNITY only"
-  npx --no-install tsx scripts/staging/one-community.ts "$SQL_OUT" "$COMMUNITY" || die "nothing was uploaded"
+  checked="$(npx --no-install tsx scripts/staging/one-community.ts "$SQL_OUT" "$COMMUNITY")" || die "nothing was uploaded"
+  info "${checked%%$'\n'*}"
+  DUMP_SHA="${checked##*dump }"
 fi
 LOG="$SQL_OUT/wrangler.log"; : >> "$LOG"; chmod 600 "$LOG"
 wr() { npx wrangler "$@" >>"$LOG" 2>&1; }
+
+# An earlier run may have loaded a part of another transform. The files have the
+# same names, so skipping those already applied would mix the two.
+if [ -n "$REFRESH" ]; then
+  if ledger="$(npx wrangler d1 execute "$D1_NAME" --remote --env staging --config "$WRANGLER_CONFIG" --json \
+    --command "SELECT sha256 FROM _rails_migration_load ORDER BY file LIMIT 1" 2>&1)"; then
+    held="$(printf '%s' "$ledger" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"))[0].results; console.log(r.length ? r[0].sha256 : "")' 2>/dev/null)" \
+      || die "the record of applied files in $D1_NAME cannot be read"
+    [ -z "$held" ] || [ "$held" = "$DUMP_SHA" ] || die "$D1_NAME holds a part of another transform: use a new day, or the transform output of the first run"
+  else
+    printf '%s\n' "$ledger" >>"$LOG"
+    # The table comes with the first file.
+    printf '%s' "$ledger" | grep -q 'no such table: _rails_migration_load' || die "the record of applied files in $D1_NAME cannot be read; see $LOG"
+  fi
+fi
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 if [ ! -f "$SQL_OUT/.backup-done" ]; then
@@ -213,9 +249,6 @@ elif [ "$R2_WRANGLER" = 1 ]; then
   info "step 6: R2 upload via wrangler (reruns skip size-verified objects)"
   r2_via_wrangler
 else
-  if [ -z "${R2_ACCESS_KEY_ID:-}" ] || [ -z "${R2_SECRET_ACCESS_KEY:-}" ] || [ -z "${R2_ACCOUNT_ID:-}" ]; then
-    die "R2_* S3 credentials are not set: export them, or rerun with --r2-via-wrangler"
-  fi
   info "step 6: R2 upload (reruns skip verified objects)"
   load --target r2 --bucket "$BUCKET" --dry-run
   load --target r2 --bucket "$BUCKET"

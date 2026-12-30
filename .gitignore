@@ -81,6 +81,9 @@ temp/
 # with STAGING_FRONTEND_ORIGIN substituted by provision.sh) and its temp file
 scripts/staging/.r2-cors.json*
 
+# Wrangler config of one refresh, with real ids (provision.sh --refresh)
+wrangler.refresh-*
+
 # Test files and uploads (generated during development)
 test_media.txt
 uploads/

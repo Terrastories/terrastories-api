@@ -1102,6 +1102,46 @@ describe('compareOpenApi', () => {
     ]);
   });
 
+  it('reports a field of the document, a path or a part that it does not read', () => {
+    const baseline = one(operation());
+    const current = clone(baseline);
+    current.servers = [{ url: '/other' }];
+    current.paths['/v2/things'].parameters = [
+      { in: 'query', name: 'page', required: true },
+    ];
+    expect(changes([baseline, current])).toEqual([
+      'B parameters changed',
+      'B servers changed',
+    ]);
+    const form = (encoding: Json): Json =>
+      one(
+        operation({
+          requestBody: {
+            content: {
+              'multipart/form-data': {
+                schema: object({ file: { type: 'string' } }),
+                encoding: { file: { contentType: 'text/csv', ...encoding } },
+              },
+            },
+          },
+        })
+      );
+    expect(changes([form({}), form({ explode: true })])).toEqual([
+      'B part file encoding changed',
+    ]);
+  });
+
+  it('request: a new field narrows an object that said it takes anything', () => {
+    for (const open of [true, {}]) {
+      const record = object({}, { additionalProperties: open });
+      expect(
+        changes(
+          requests(record, (s) => (s.properties.count = { type: 'number' }))
+        )
+      ).toContainEqual(expect.stringMatching(/^B /));
+    }
+  });
+
   it('finds breaking changes in the generated document', () => {
     const baseline = released();
     const current = clone(baseline);

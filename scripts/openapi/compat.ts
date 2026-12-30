@@ -256,6 +256,33 @@ export function compareOpenApi(baseline: unknown, current: unknown): Finding[] {
     );
   }
 
+  // Fields that no part of this check reads: a change there cannot be judged.
+  const unread = (value: unknown, read: (key: string) => boolean): Json =>
+    isJson(value)
+      ? Object.fromEntries(
+          Object.entries(value).filter(
+            ([key]) => !read(key) && !ANNOTATIONS.has(key)
+          )
+        )
+      : {};
+  const changed = (before: Json, after: Json, at: string): void => {
+    for (const key of new Set([...Object.keys(before), ...Object.keys(after)]))
+      if (!equal(before[key], after[key])) r.breaking(at, `${key} changed`);
+  };
+  const ROOT = ['openapi', 'info', 'paths', 'components'];
+  changed(
+    unread(baseline, (key) => ROOT.includes(key)),
+    unread(current, (key) => ROOT.includes(key)),
+    'document'
+  );
+  for (const [path, item] of Object.entries(base.paths))
+    if (!path.startsWith('/explore/') && Object.hasOwn(cur.paths, path))
+      changed(
+        unread(item, (key) => METHODS.has(key)),
+        unread(cur.paths[path], (key) => METHODS.has(key)),
+        path
+      );
+
   // The transitional Explore adapter is removed once the V2 frontend uses
   // the canonical API, so it is not a released contract.
   const operations = (document: Document) => {
@@ -478,6 +505,14 @@ function compareEncoding(
   const now = partsOf(after, documents[1]);
   for (const part of new Set([...accepted.keys(), ...declared.keys()])) {
     const where = `${at} part ${part}`;
+    // Only the content type is compared; any other setting cannot be judged.
+    const settings = (media: Media): Json => {
+      const { contentType: _read, ...rest } = (media.encoding?.[part] ??
+        {}) as Json;
+      return rest;
+    };
+    if (!equal(settings(before), settings(after)))
+      r.breaking(where, `part ${part} encoding changed`);
     for (const type of accepted.get(part) ?? [])
       if (!declared.get(part)?.has(type))
         r.breaking(where, `part ${part} no longer takes ${type}`);
@@ -872,8 +907,9 @@ function compareProperties(
         `${now ? 'required' : 'optional'} request field ${show(name)} added`
       );
       // A released client could already send this name as an extra property.
-      const extra = extraOf(base.additionalProperties);
-      if (isJson(extra))
+      // Left out, the keyword says that the server ignores such a property.
+      const extra = base.additionalProperties;
+      if (extra === true || isJson(extra))
         diffSchema(extra, c[name], side, `${at}.${name}`, documents, r);
     }
   }

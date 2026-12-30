@@ -160,6 +160,7 @@ function label({ route, path: target }: Request): string | undefined {
 
 type Undecided =
   | 'option-may-have-no-story-in-v1'
+  | 'place-may-have-no-coordinates'
   | 'place-may-have-no-public-story'
   | 'row-may-be-on-another-page'
   | 'story-may-be-newer-than-copy';
@@ -226,6 +227,7 @@ function undecided(
       Array.isArray(filters) ? filters.map((o) => optionKey(o ?? {})) : []
     ),
     placeHasPublicStory: false,
+    placeHasCoordinates: false,
     rowCreatedAt: '9999-01-01T00:00:00Z',
   });
   return differences.map((d, i) => {
@@ -238,9 +240,11 @@ function undecided(
         : undefined;
     if (best[i]!.verdict === 'unexplained') return undefined;
     if (d.route === 'story') return 'story-may-be-newer-than-copy';
-    return d.route === 'place'
-      ? 'place-may-have-no-public-story'
-      : 'option-may-have-no-story-in-v1';
+    if (d.route === 'place')
+      return d.kind === 'status'
+        ? 'place-may-have-no-public-story'
+        : 'place-may-have-no-coordinates';
+    return 'option-may-have-no-story-in-v1';
   });
 }
 

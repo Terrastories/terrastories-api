@@ -80,18 +80,21 @@ export async function setSuperAdminPassword(
     code,
     password: await newVerifier(password),
   });
+  // The server may have taken the request before the answer was lost or failed.
+  const maybeSet =
+    'the password may be set; try to sign in before you make a new code';
   const res = await call(fetchImpl, baseUrl, REDEEM, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body,
   }).catch((error: Error) => {
-    // The server may have taken the request before the answer was lost.
-    throw new Error(
-      `${error.message}; the password may be set; try to sign in before you make a new code`
-    );
+    throw new Error(`${error.message}; ${maybeSet}`);
   });
   if (res.status !== 200)
-    throw new Error(`POST ${REDEEM} answered ${res.status}`);
+    throw new Error(
+      `POST ${REDEEM} answered ${res.status}` +
+        (res.status >= 500 ? `; ${maybeSet}` : '')
+    );
   // From here on the password is set, and a failure must say so.
   try {
     const cookie = res.headers

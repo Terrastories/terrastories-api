@@ -152,7 +152,11 @@ describe('setSuperAdminPassword', () => {
       const { calls, impl } = world(status);
       await expect(
         setSuperAdminPassword(impl, BASE, PASSWORD, CODE)
-      ).rejects.toThrow(new RegExp(`^POST ${REDEEM} answered ${status}$`));
+      ).rejects.toThrow(
+        new RegExp(
+          `^POST ${REDEEM} answered ${status}${status >= 500 ? `; ${MAY_BE_SET}` : ''}$`
+        )
+      );
       expect(callsOf(calls)).toEqual(REDEEMED);
     }
   });
@@ -434,7 +438,10 @@ describe('redeem-super-admin CLI', () => {
     for (const status of [400, 401, 503]) {
       const r = await cli(REFRESH, ENV, world(status).impl);
       expect(r.code).toBe(1);
-      expect(r.text).toBe(`POST ${REDEEM} answered ${status}\n`);
+      // After a 5xx the password may have been stored; after a 4xx it was not.
+      expect(r.text).toBe(
+        `POST ${REDEEM} answered ${status}${status >= 500 ? `; ${MAY_BE_SET}` : ''}\n`
+      );
     }
     // The text of a network error may hold anything: none of it is printed.
     const down = await cli(REFRESH, ENV, async () => {

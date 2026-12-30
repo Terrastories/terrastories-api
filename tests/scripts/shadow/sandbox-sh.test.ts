@@ -216,10 +216,20 @@ describe('the proof of the signed-in comparison', () => {
 describe('a writes run without differences', () => {
   it('is accepted when its records file is empty', () => {
     const { status, output } = docker().call(
-      'out=$(mktemp -d); : >"$out/v2-after.jsonl"; prove_fault() { :; }; prove_writes'
+      'out=$(mktemp -d); : >"$out/v2-after.jsonl"; echo same >"$out/writes-meta.txt"; check_source() { :; }; current_identity() { echo same; }; prove_fault() { :; }; prove_writes'
     );
     expect(status).toBe(0);
     expect(output).toContain('proved:');
+  });
+
+  it('is refused when another sandbox or code made its records', () => {
+    for (const meta of ['other', '']) {
+      const { status, output } = docker().call(
+        `out=$(mktemp -d); : >"$out/v2-after.jsonl"; printf '${meta}' >"$out/writes-meta.txt"; check_source() { :; }; current_identity() { echo same; }; prove_fault() { :; }; prove_writes`
+      );
+      expect(status).toBe(1);
+      expect(output).toContain('another sandbox or code');
+    }
   });
 
   it('is still refused when there is no records file', () => {

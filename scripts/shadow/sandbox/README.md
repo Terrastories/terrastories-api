@@ -135,8 +135,8 @@ with `BUILDX_BUILDER` or `docker buildx use` is not used.
 
 On a host short of disk, `SANDBOX_NO_BUILD=1` starts with the images of an
 earlier `up`. That is right only when nothing outside `scripts/shadow` changed.
-The container then has no source stamp, so `compare`, `prove`, `signed-in` and
-`prove-signed-in` refuse it.
+The container then has no source stamp, so every comparison and proof refuses it.
+Only `up` and `check` work.
 
 ## What runs
 
@@ -245,7 +245,8 @@ V2 databases with one schema. `../writes.ts` compares all four:
   changed on both sides. Sessions, audits and other bookkeeping of V2 are listed
   in `../writes.ts`; a table that it does not know stops the comparison.
 
-Exit 1 means differences. The records are in `SANDBOX_OUT`, in `v2-after.jsonl`;
+Exit 1 means differences. `writes-meta.txt` names the sandbox and code of the run;
+`prove-writes` refuses another one. The records are in `SANDBOX_OUT`, in `v2-after.jsonl`;
 they hold ids, aliases and column names, never a value. `plan.json` in
 `/tmp/writes` of the V2 container says what each side answered.
 

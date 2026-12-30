@@ -673,7 +673,7 @@ async function v2Import(
   );
   form.append('duplicateStrategy', 'skip');
   form.append('listDelimiter', ',');
-  // V1 reads every permission_level that is not blank as "members".
+  // The CSV files of this run use one audience, "members", or none.
   if (kind === 'stories')
     form.append('audienceMapping', JSON.stringify({ members: 'community' }));
   const { name, type, bytes } = csv(kind, rows);

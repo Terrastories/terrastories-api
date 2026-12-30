@@ -622,6 +622,14 @@ prove_writes() {
   # "writes" removes it first and only a finished comparison writes it, so an
   # empty file is a run without differences, not a missing run.
   [[ -f $out/v2-after.jsonl ]] || fail "no records of a normal run in $out; run: $0 writes"
+  # The baseline must be of this sandbox and this code.
+  local identity
+  check_source || return 1
+  identity="$(current_identity)" || fail 'cannot read the running sandbox identity'
+  if [[ ! -s $out/writes-meta.txt || $(cat "$out/writes-meta.txt") != "$identity" ]]; then
+    echo "sandbox: the records were made by another sandbox or code; run: $0 writes again" >&2
+    return 1
+  fi
   prove_fault none ''
   prove_fault field \
     '{"kind":"value","key":"places new:place-a","column":"region","v1":"text of 5","v2":"text of 13"}'
@@ -630,6 +638,7 @@ prove_writes() {
 {"kind":"only-v1","key":"story_places (stories new:story-a, places new:place-a)"}'
   prove_fault file '{"kind":"bytes","key":"files new:photo-of-place-a","side":"v2"}'
   prove_fault none ''
+  check_source || return 1
   echo 'proved: a wrong field, a lost link and a changed file are reported, and only that'
 }
 
@@ -877,9 +886,19 @@ case "${1:-}" in
   writes)
     mkdir -p "$out"
     rm -f "$out"/v2-after.jsonl "$out"/v2-fault.jsonl
+    : >"$out/writes-meta.txt"
     # Always a fresh stack: the writes cannot be done twice.
     up
-    run_writes
+    check_source || exit 1
+    status=0
+    run_writes || status=$?
+    check_source || exit 1
+    # Only a finished comparison leaves records.
+    if [[ -f $out/v2-after.jsonl ]]; then
+      current_identity >"$out/writes-meta.txt" ||
+        fail 'cannot read the running sandbox identity'
+    fi
+    exit "$status"
     ;;
   prove-writes) prove_writes ;;
   down) compose down --volumes --remove-orphans ;;

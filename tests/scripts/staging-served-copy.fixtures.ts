@@ -47,6 +47,17 @@ export const viewAnswer = (day: string, bindings?: unknown) =>
     },
   });
 
+/** The form that Wrangler 4.151.1 gives: the database id under both names. */
+export const liveViewAnswer = (day: string) =>
+  viewAnswer(day, [
+    { type: 'd1', name: 'DB', id: d1Id(day), database_id: d1Id(day) },
+    {
+      type: 'r2_bucket',
+      name: 'MEDIA',
+      bucket_name: stagingNames(day).media,
+    },
+  ]);
+
 /** Writes the config of `day` and the record of its deploy into `dir`. */
 export function writeCopy(dir: string, day: string): void {
   const base = readFileSync(join(ROOT, 'wrangler.jsonc'), 'utf8')

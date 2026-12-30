@@ -11,12 +11,16 @@ import {
   assertVersionBindsCopy,
   lastDeployOrigins,
 } from '../../scripts/staging/guards.js';
-import { assertServesCopy } from '../../scripts/staging/served-copy.js';
+import {
+  assertServesCopy,
+  wranglerIn,
+} from '../../scripts/staging/served-copy.js';
 import {
   ADDRESS,
   VERSION,
   d1Id,
   deployEntry,
+  liveViewAnswer,
   statusAnswer,
   uuid,
   viewAnswer,
@@ -56,6 +60,12 @@ describe('lastDeployOrigins', () => {
     ])
       expect(() => lastDeployOrigins(text), text).toThrow(/^refused: /);
   });
+
+  it('says to move the record away when a line is broken', () => {
+    expect(() => lastDeployOrigins('{"type":"depl\n' + deployEntry())).toThrow(
+      /move the record away and deploy this copy again$/
+    );
+  });
 });
 
 describe('activeVersionId', () => {
@@ -87,6 +97,9 @@ describe('assertVersionBindsCopy', () => {
 
   it('accepts the database and the bucket of the copy', () => {
     expect(() => assertVersionBindsCopy(viewAnswer(DAY), COPY)).not.toThrow();
+    expect(() =>
+      assertVersionBindsCopy(liveViewAnswer(DAY), COPY)
+    ).not.toThrow();
   });
 
   it('refuses another copy, a missing binding and other shapes', () => {
@@ -106,6 +119,28 @@ describe('assertVersionBindsCopy', () => {
       expect(() => assertVersionBindsCopy(text, COPY), text).toThrow(
         /^refused: /
       );
+  });
+});
+
+describe('wranglerIn', () => {
+  it('keeps every WT_ variable from wrangler, and passes the others', () => {
+    const bin = mkdtempSync(join(tmpdir(), 'served-copy-bin-'));
+    // A stand-in for npx that prints the names of its variables.
+    writeFileSync(
+      join(bin, 'npx'),
+      `#!${process.execPath}\nconsole.log(Object.keys(process.env).join('\\n'))`,
+      { mode: 0o755 }
+    );
+    const names = wranglerIn(bin, {
+      PATH: bin,
+      CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
+      WT_SUPER_PASSWORD: 'x',
+      WT_SUPER_CODE: 'x',
+      WT_SUPER_IDENTIFIER: 'x',
+      WT_D1: '1',
+    })(['whoami']).split('\n');
+    expect(names).toContain('CLOUDFLARE_ACCOUNT_ID');
+    expect(names.filter((name) => name.startsWith('WT_'))).toEqual([]);
   });
 });
 

@@ -727,7 +727,16 @@ export function lastDeployOrigins(ndjson: string): string[] {
   const deploy = ndjson
     .split('\n')
     .filter((line) => line.trim())
-    .map((line) => jsonObject(line, source))
+    .map((line) => {
+      try {
+        return jsonObject(line, source);
+      } catch {
+        // Wrangler appends, so another deploy would not remove the line.
+        throw new GuardError(
+          `refused: ${source} holds a broken line: move the record away and deploy this copy again`
+        );
+      }
+    })
     .filter((entry) => entry.type === 'deploy')
     .pop();
   const targets = deploy?.targets;

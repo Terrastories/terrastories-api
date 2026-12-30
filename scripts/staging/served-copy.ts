@@ -39,10 +39,14 @@ export const REPO_ROOT = resolve(
 export const wranglerIn =
   (root: string, env: NodeJS.ProcessEnv): Wrangler =>
   (args) => {
+    // Wrangler needs none of the walkthrough's variables, and some are secrets.
+    const childEnv = Object.fromEntries(
+      Object.entries(env).filter(([name]) => !name.startsWith('WT_'))
+    );
     try {
       return execFileSync('npx', ['wrangler', ...args], {
         cwd: root,
-        env,
+        env: childEnv,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 120_000,

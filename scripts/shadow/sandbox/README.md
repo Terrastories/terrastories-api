@@ -42,6 +42,13 @@ installs the V2 packages: allow several minutes and several GB of free disk.
   On V2, place 1009 also answers 404: its only stories are 1203 and 1204.
 - `muitas_vozes` counts 123 public stories, its story list totals 120, and
   pages of 50 hold exactly the ids 1000 to 1119, on each side separately.
+- The filter options of `muitas_vozes` are exactly the sets in
+  `filters.expected`, on each side separately. V2 lists no option without a
+  listable story (`docs/EXPLORE-ADAPTER.md`), so place 1006 (no coordinates),
+  its region and type, and the topics and languages of stories 1200-1202 are in
+  the V1 list only.
+- The detail route of stories 1200, 1201 and 1202 answers 200 on both sides,
+  and story 1202 holds no place 1006: its only place has no coordinates.
 
 It also prints the rows that are not in V2, and fails if one has an id of
 1000 or more and is not named as expected in `sandbox.sh`. It does **not**
@@ -64,7 +71,7 @@ against the two published ports, for every public community: `rio_verde`,
 
 Beside the records, `compare` writes `summary.json` (`failures`, `skipped`
 and `unexplained` counts) and `baseline-meta.txt` (the V1 and V2 container
-ids and the `git rev-parse HEAD` the baseline was made with).
+ids, this checkout's revision and the revision stamped in the V2 container).
 
 The summary has one line per fingerprint: the fingerprint, the verdict, the
 count, the step and kind of the difference, the field path, the types or status
@@ -95,7 +102,9 @@ fingerprint `1300436c242f`. Run `compare` first. Nothing in `src/` changes.
   confirmed**.
 - V2 from this checkout. It copies the same database through capture, transform
   (`--allow-manual --include-system-users`) and load into SQLite. Run `up` again
-  after a code change.
+  after a code change: `up` stamps the checkout's revision into the container,
+  and `compare` and `prove` refuse when the running stamp is not the checkout's
+  revision.
 - A proxy, the only container with published ports, bound to `127.0.0.1`.
 
 V1, V2 and the database are on an internal Docker network. V1 stores media on its
@@ -126,8 +135,9 @@ place, no speaker or only a place without coordinates. Rails refuses to create
 them, but deleting the last place or speaker, or clearing coordinates, leaves a
 story like this.
 
-Stories 1200, 1201 and 1202 are not opened one by one because no list returns
-them.
+No list returns stories 1200, 1201 and 1202, but `check` opens each one by id:
+both sides answer 200. Story 1202's only place, 1006, has no coordinates, so
+both sides leave it out of the answer.
 
 The sandbox database is PostgreSQL on Alpine, whose text order differs from a
 glibc server. A title order difference here may not be the same in production.

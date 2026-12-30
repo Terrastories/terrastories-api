@@ -31,7 +31,9 @@ function expectSameMeaning(raw: string) {
   const again = runSanitiser(out, 'migration', false);
   // Beside markup, HTML reads a served "&copy" as the sign: other text, but
   // never markup.
-  const read = out.includes('<') ? html.replace(/&amp;copy(?![A-Za-z0-9]*;)/g, '©') : html;
+  const read = out.includes('<')
+    ? html.replace(/&amp;copy(?![A-Za-z0-9]*;)/g, '©')
+    : html;
   expect(again.html, raw).toBe(read);
   expect(again.removedNodes, raw).toBe(0);
   expect(structure(out), raw).toBe(structure(html));

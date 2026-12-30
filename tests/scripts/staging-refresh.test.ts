@@ -25,6 +25,12 @@ import {
   refreshConfig,
   stagingNames,
 } from '../../scripts/staging/guards.js';
+import {
+  ADDRESS as SERVED_AT,
+  statusAnswer,
+  viewAnswer,
+  writeCopy,
+} from './staging-served-copy.fixtures.js';
 
 const ROOT = resolve(__dirname, '../..');
 const ACCOUNT = 'a'.repeat(32);
@@ -70,6 +76,9 @@ case "$*" in
   *"r2 bucket create"*) echo "name:  $5" >> "${dir}/r2" ;;
   *"d1 list"*) if [ -e "${dir}/d1" ]; then echo '${listed}'; else echo '[]'; fi ;;
   *"r2 bucket list"*) cat "${dir}/r2" 2>/dev/null ;;
+  *"wrangler deploy "*) echo "output=\${WRANGLER_OUTPUT_FILE_PATH:-none}" >> "${log}" ;;
+  *"deployments status"*) cat "${dir}/status" ;;
+  *"versions view"*) cat "${dir}/view" ;;
   *"SELECT sha256"*) echo "npm notice" >&2; cat "${dir}/ledger" 2>/dev/null || { echo '{"error":{"text":"no such table: _rails_migration_load: SQLITE_ERROR"}}'; exit 1; } ;;
   *"d1 export"*) while [ "$1" != --output ]; do shift; done; echo x > "$2" ;;
   *"d1 info"*) printf '{"database_size":%s}' "$(cat "${dir}/size" 2>/dev/null || echo 1000)" ;;
@@ -172,7 +181,7 @@ const HASH = 'c'.repeat(64);
 /** The SHA-256 of the transform output's manifest.json. */
 const MANIFEST_SHA = createHash('sha256').update('{}').digest('hex');
 /** What --apply leaves beside a transform output: the day of its first load. */
-const dayFile = (files: string[]) => files[1] + '.refresh-day';
+const dayFile = (files: string[]) => join(files[1]!, 'refresh-day');
 const FLAGS = ['--refresh', DAY];
 const COMMUNITY = ['--community', 'barbara'];
 /** Already the 15th in UTC, still the 14th where it was written. */
@@ -290,6 +299,11 @@ describe('provision, load and switch', () => {
       `wrangler deploy --env staging --config ${config}\n`
     );
     expect(switched.calls).not.toMatch(/create|cors set/);
+    // Only the real deploy leaves the record of where the Worker is.
+    expect(switched.calls).toContain('--dry-run\noutput=none\n');
+    expect(switched.calls).toContain(
+      `--config ${config}\noutput=${join(dir, `wrangler.refresh-${DAY}.deploy.ndjson`)}\n`
+    );
 
     // Back to the copy from before the first refresh.
     const back = run('provision.sh', '--apply');
@@ -535,7 +549,8 @@ describe('provision, load and switch', () => {
 });
 
 describe('smoke of a refreshed copy', () => {
-  const ADDRESS = 'https://terrastories-staging-api.example.workers.dev';
+  const ADDRESS = SERVED_AT;
+  const OTHER = '20270122';
   const SMOKE = [
     '--apply',
     '--skip-destructive',
@@ -570,7 +585,15 @@ case "$*" in *+%F) echo 2026-01-01 ;; *) echo 20260101T000000Z ;; esac
       WT_SUPER_PASSWORD: 'test',
     });
     const stamp = join(k.dir, `wrangler.refresh-${DAY}.jsonc.verified`);
-    return { ...k, marks, stamp };
+    // Both copies were deployed once; `serve` says which one is served now.
+    writeCopy(k.dir, DAY);
+    writeCopy(k.dir, OTHER);
+    const serve = (day: string) => {
+      writeFileSync(join(k.dir, 'status'), statusAnswer());
+      writeFileSync(join(k.dir, 'view'), viewAnswer(day));
+    };
+    serve(DAY);
+    return { ...k, marks, stamp, serve };
   };
   const marker = (marks: string, ...parts: string[]) =>
     join(
@@ -579,8 +602,7 @@ case "$*" in *+%F) echo 2026-01-01 ;; *) echo 20260101T000000Z ;; esac
     );
 
   it('walks another copy at the same address on the same day, each one once', () => {
-    const { dir, stamp, marks, run } = smokeKit();
-    const OTHER = '20270122';
+    const { dir, stamp, marks, run, serve } = smokeKit();
     writeFileSync(stamp, 'x\n');
     writeFileSync(join(dir, `wrangler.refresh-${OTHER}.jsonc.verified`), 'x\n');
     // The first copy was walked today, under the same address.
@@ -599,7 +621,8 @@ case "$*" in *+%F) echo 2026-01-01 ;; *) echo 20260101T000000Z ;; esac
     expect(again.status, again.output).toBe(0);
     expect(again.output).toContain('walkthrough already ran today');
     expect(again.calls).not.toContain('walkthrough');
-    // That stops no other copy.
+    // That stops no other copy, once the Worker serves it.
+    serve(OTHER);
     const third = smoke(OTHER);
     expect(third.status, third.output).toBe(0);
     expect(third.calls).toContain('run walkthrough');
@@ -628,6 +651,24 @@ case "$*" in *+%F) echo 2026-01-01 ;; *) echo 20260101T000000Z ;; esac
     expect(plan.status, plan.output).toBe(0);
     expect(plan.output).toContain(`refresh ${DAY}`);
     expect(plan.calls).not.toContain('walkthrough');
+  }, 120_000);
+
+  it('walks nothing and trusts no marker while the Worker serves another copy', () => {
+    const { stamp, marks, run, serve } = smokeKit();
+    writeFileSync(stamp, 'x\n');
+    // After a rollback: the other copy is served.
+    serve(OTHER);
+    for (const marked of [false, true]) {
+      if (marked) writeFileSync(marker(marks, DAY), '2026-01-01\n');
+      const { status, output, calls } = run('smoke.sh', ...SMOKE);
+      expect(status, output).toBe(1);
+      expect(output).toContain(
+        `the Worker does not serve the copy of refresh ${DAY}`
+      );
+      expect(output).not.toContain('already ran today');
+      expect(calls).not.toContain('walkthrough');
+      expect(existsSync(marker(marks, DAY))).toBe(marked);
+    }
   }, 120_000);
 
   it('refuses what does not fit a refreshed copy, before any call', () => {

@@ -15,6 +15,11 @@
  * array items and anyOf/oneOf/allOf; any other keyword that changes is
  * breaking.
  *
+ * What the check cannot judge is breaking, never additive: a reference it
+ * does not follow (only `#/components/schemas/*` inside a schema is), a
+ * keyword beside such a reference, a multipart entry for a part that was
+ * released without one, and a `oneOf` alternative that may meet another.
+ *
  * The document is all this can check: routes, statuses, content types,
  * authentication, caller and JSON schemas. Response ordering, and rules a
  * zod refinement cannot express as JSON Schema, stay with the canonical
@@ -118,7 +123,7 @@ const PARAMETER_FIELDS = new Set([
   'description',
   'deprecated',
 ]);
-/** Request constraints whose removal, unlike a lower bound's, only widens. */
+/** Request constraints whose removal only widens what a request takes. */
 const REMOVABLE = new Set([
   'pattern',
   'format',
@@ -127,6 +132,7 @@ const REMOVABLE = new Set([
   'multipleOf',
   'uniqueItems',
 ]);
+/** The least and the most a request may have of something. */
 const LOWEST = new Set(['minLength', 'minItems', 'minProperties']);
 const HIGHEST = new Set(['maxLength', 'maxItems', 'maxProperties']);
 const BOUNDS = {
@@ -168,7 +174,10 @@ class Reporter {
   }
 }
 
-/** A copy of `node` with every `#/components/schemas/*` reference replaced. */
+/**
+ * A copy of `node` with every `#/components/schemas/*` reference replaced.
+ * Keywords beside a reference also apply, which the check does not do.
+ */
 function inline(node: unknown, document: Document, seen: Set<string>): unknown {
   if (Array.isArray(node))
     return node.map((item) => inline(item, document, seen));
@@ -180,6 +189,14 @@ function inline(node: unknown, document: Document, seen: Set<string>): unknown {
     const target = document.components?.schemas?.[ref.slice(REF_PREFIX.length)];
     if (target === undefined)
       throw new Error(`reference ${ref} cannot be resolved`);
+    // Annotations are not compared, so they may stand beside a reference.
+    const beside = Object.keys(node).filter(
+      (key) => key !== '$ref' && !ANNOTATIONS.has(key)
+    );
+    if (beside.length > 0)
+      throw new Error(
+        `unsupported reference ${ref} with ${beside.join(', ')} beside it`
+      );
     if (seen.has(ref)) throw new Error(`circular reference ${ref}`);
     return inline(target, document, new Set(seen).add(ref));
   }
@@ -188,6 +205,19 @@ function inline(node: unknown, document: Document, seen: Set<string>): unknown {
       key,
       inline(value, document, seen),
     ])
+  );
+}
+
+/**
+ * References outside a schema, where `inline` follows them. What such a
+ * reference names is not read, so a change there would go unseen.
+ */
+function unfollowed(node: unknown): string[] {
+  if (Array.isArray(node)) return node.flatMap(unfollowed);
+  if (!isJson(node)) return [];
+  if (typeof node.$ref === 'string') return [node.$ref];
+  return Object.entries(node).flatMap(([key, value]) =>
+    key === 'schema' || ANNOTATIONS.has(key) ? [] : unfollowed(value)
   );
 }
 
@@ -208,6 +238,14 @@ export function compareOpenApi(baseline: unknown, current: unknown): Finding[] {
     ...Object.keys(schemes(base) ?? {}),
     ...Object.keys(schemes(cur) ?? {}),
   ])) {
+    for (const ref of new Set([
+      ...unfollowed(schemes(base)?.[name]),
+      ...unfollowed(schemes(cur)?.[name]),
+    ]))
+      r.breaking(
+        `components.securitySchemes.${name}`,
+        `unsupported reference ${ref}`
+      );
     if (equal(schemes(base)?.[name], schemes(cur)?.[name])) continue;
     r.breaking(
       `components.securitySchemes.${name}`,
@@ -252,6 +290,10 @@ function compareOperation(
   documents: Documents,
   r: Reporter
 ): void {
+  // A reference outside a schema is not followed: what it names can
+  // change unseen.
+  for (const ref of new Set([...unfollowed(base), ...unfollowed(cur)]))
+    r.breaking(at, `unsupported reference ${ref}`);
   for (const key of new Set([...Object.keys(base), ...Object.keys(cur)])) {
     const before = base[key];
     const after = cur[key];
@@ -375,7 +417,7 @@ function compareRequestBody(
       r.additive(where, `request content type ${type} added`);
       continue;
     }
-    compareEncoding(b.encoding, c.encoding, where, r);
+    compareEncoding(b, c, where, documents, r);
     compareSchemas(
       b.schema ?? true,
       c.schema ?? true,
@@ -388,8 +430,10 @@ function compareRequestBody(
 }
 
 /**
- * Content types each multipart part may carry (Encoding Object). A part
- * without one is sent as `application/octet-stream`.
+ * Content types each multipart part may carry (Encoding Object). An entry
+ * without `contentType` says `application/octet-stream`. A part without an
+ * entry is sent as the default content type of its schema, which the
+ * document does not name.
  */
 const partTypes = (
   encoding: Media['encoding'] = {}
@@ -406,22 +450,51 @@ const partTypes = (
     ])
   );
 
+/**
+ * The parts a multipart body names in its schema, or undefined when the
+ * schema cannot be read.
+ */
+const partsOf = (media: Media, document: Document): Set<string> | undefined => {
+  try {
+    const schema: unknown = inline(media.schema ?? true, document, new Set());
+    return new Set(Object.keys(isJson(schema) ? propertiesOf(schema) : {}));
+  } catch {
+    // `compareSchemas` says why.
+    return undefined;
+  }
+};
+
 function compareEncoding(
-  before: Media['encoding'],
-  after: Media['encoding'],
+  before: Media,
+  after: Media,
   at: string,
+  documents: Documents,
   r: Reporter
 ): void {
-  const accepted = partTypes(before);
-  const declared = partTypes(after);
+  const accepted = partTypes(before.encoding);
+  const declared = partTypes(after.encoding);
+  const was = partsOf(before, documents[0]);
+  const now = partsOf(after, documents[1]);
   for (const part of new Set([...accepted.keys(), ...declared.keys()])) {
     const where = `${at} part ${part}`;
     for (const type of accepted.get(part) ?? [])
       if (!declared.get(part)?.has(type))
         r.breaking(where, `part ${part} no longer takes ${type}`);
+    // An entry for a released part replaces a default content type the
+    // document does not name. Only a new part simply takes what it says.
+    const known = accepted.has(part);
+    const adds =
+      known ||
+      (was !== undefined &&
+        now !== undefined &&
+        now.has(part) &&
+        !was.has(part));
     for (const type of declared.get(part) ?? [])
       if (!accepted.get(part)?.has(type))
-        r.additive(where, `part ${part} now takes ${type}`);
+        r[adds ? 'additive' : 'breaking'](
+          where,
+          `part ${part} now takes ${type}${adds ? '' : ' instead of its default content type'}`
+        );
   }
 }
 
@@ -562,9 +635,15 @@ function diffSchema(
     const alone = Object.keys(after ? cur : base).every(
       (other) => ANNOTATIONS.has(other) || other === key
     );
+    // `oneOf` refuses a value that two alternatives take, so there the
+    // plain schema must meet one alternative only.
+    const met = branches.filter((branch) => !disjoint(plain, branch));
     if (
       alone &&
-      (after ? covered.length > 0 : covered.length === branches.length)
+      (after
+        ? covered.length > 0 &&
+          (key !== 'oneOf' || (met.length === 1 && covers(met[0])))
+        : covered.length === branches.length)
     ) {
       if (after) {
         for (const branch of covered)
@@ -703,7 +782,12 @@ function compareTypes(
     return;
   }
   const kept = b.length === c.length && b.every((type) => c.includes(type));
-  const widened = side === 'request' && b.every((type) => c.includes(type));
+  // An integer is a number.
+  const widened =
+    side === 'request' &&
+    b.every(
+      (type) => c.includes(type) || (type === 'integer' && c.includes('number'))
+    );
   if (!kept)
     r[widened ? 'additive' : 'breaking'](
       at,
@@ -725,12 +809,17 @@ function compareRequired(
 ): void {
   const b = requiredOf(base);
   const c = requiredOf(cur);
-  // A field that was added or removed is reported once, with that change.
-  const kept = (field: string) =>
+  // A property that was removed, or that only the current document
+  // declares, is reported once with that change. Anything else that is
+  // required is reported here, declared or not.
+  const gone = (field: string) =>
     Object.hasOwn(propertiesOf(base), field) &&
+    !Object.hasOwn(propertiesOf(cur), field);
+  const fresh = (field: string) =>
+    !Object.hasOwn(propertiesOf(base), field) &&
     Object.hasOwn(propertiesOf(cur), field);
   for (const field of b)
-    if (!c.includes(field) && kept(field))
+    if (!c.includes(field) && !gone(field))
       r[side === 'request' ? 'additive' : 'breaking'](
         at,
         side === 'request'
@@ -738,7 +827,7 @@ function compareRequired(
           : `response field ${show(field)} no longer required`
       );
   for (const field of c)
-    if (!b.includes(field) && kept(field))
+    if (!b.includes(field) && !gone(field) && !fresh(field))
       r[side === 'request' ? 'breaking' : 'additive'](
         at,
         side === 'request'
@@ -889,6 +978,33 @@ function unionOf(schema: Json): [Branching, unknown[]] | undefined {
   return undefined;
 }
 
+/**
+ * Whether two schemas cannot both accept a value, as far as what they say
+ * outright shows: other types, other `enum`/`const` values, or a required
+ * property that is a different constant in each. Anything else may meet.
+ */
+function disjoint(a: unknown, b: unknown): boolean {
+  if (!isJson(a) || !isJson(b)) return false;
+  const noneShared = (x: unknown[], y: unknown[]) =>
+    x.length > 0 && y.length > 0 && x.every((v) => !y.some((w) => equal(v, w)));
+  // An integer is a number.
+  const kind = (type: string) => (type === 'integer' ? 'number' : type);
+  const kinds = (schema: Json) => (typesOf(schema.type) ?? []).map(kind);
+  const constants = (schema: Json, name: string): unknown[] => {
+    const property = propertiesOf(schema)[name];
+    return requiredOf(schema).includes(name) && isJson(property)
+      ? (valuesOf(property) ?? [])
+      : [];
+  };
+  return (
+    noneShared(kinds(a), kinds(b)) ||
+    noneShared(valuesOf(a) ?? [], valuesOf(b) ?? []) ||
+    requiredOf(a).some((name) =>
+      noneShared(constants(a, name), constants(b, name))
+    )
+  );
+}
+
 function compareBranches(
   key: Branching,
   base: Json,
@@ -914,26 +1030,44 @@ function compareBranches(
   // not grow and a response alternative must not change, so there every
   // current one needs a released partner.
   const keptAlternatives = side === 'request' && junction;
+  // `oneOf` refuses a value that two alternatives take, so a request
+  // alternative that is new or changed must be apart from every other one.
+  const meets = (index: number) =>
+    key === 'oneOf' &&
+    side === 'request' &&
+    after.some(
+      (other, candidate) =>
+        candidate !== index && !disjoint(after[index], other)
+    );
   const pairs: Array<[number, number]> = [];
+  const paired = new Set<number>();
   const taken = new Set<number>();
   const drivers: [unknown[], unknown[]] = keptAlternatives
     ? [before, after]
     : [after, before];
-  drivers[0].forEach((schema, index) => {
-    const match = drivers[1].findIndex(
-      (other, candidate) =>
-        !taken.has(candidate) &&
-        compatible(
-          keptAlternatives ? schema : other,
-          keptAlternatives ? other : schema,
-          side,
-          documents
-        )
-    );
-    if (match < 0) return;
-    taken.add(match);
-    pairs.push(keptAlternatives ? [index, match] : [match, index]);
-  });
+  // An unchanged branch pairs with an unchanged one first, so a union that
+  // was only reordered pairs with itself.
+  const partners = [
+    (schema: unknown, other: unknown) => equal(schema, other),
+    (schema: unknown, other: unknown) =>
+      compatible(
+        keptAlternatives ? schema : other,
+        keptAlternatives ? other : schema,
+        side,
+        documents
+      ),
+  ];
+  for (const partner of partners)
+    drivers[0].forEach((schema, index) => {
+      if (paired.has(index)) return;
+      const match = drivers[1].findIndex(
+        (other, candidate) => !taken.has(candidate) && partner(schema, other)
+      );
+      if (match < 0) return;
+      paired.add(index);
+      taken.add(match);
+      pairs.push(keptAlternatives ? [index, match] : [match, index]);
+    });
   // An unpaired branch is reported against the side that has it.
   const keptReleased = new Set(pairs.map(([released]) => released));
   const keptCurrent = new Set(pairs.map(([, current]) => current));
@@ -945,12 +1079,18 @@ function compareBranches(
       );
   for (const index of after.keys())
     if (!keptCurrent.has(index))
-      r[side === 'request' && junction ? 'additive' : 'breaking'](
+      r[
+        side === 'request' && junction && !meets(index)
+          ? 'additive'
+          : 'breaking'
+      ](
         at,
-        `${key} ${part} ${side === 'response' ? 'added or changed' : 'added'}`
+        `${key} ${part} ${side === 'response' ? 'added or changed' : meets(index) ? 'added that meets another' : 'added'}`
       );
   // Additive edits inside a kept branch are still worth listing.
-  for (const [released, current] of pairs)
+  for (const [released, current] of pairs) {
+    if (meets(current) && !equal(before[released], after[current]))
+      r.breaking(at, `${key} alternative now meets another`);
     diffSchema(
       before[released],
       after[current],
@@ -959,6 +1099,7 @@ function compareBranches(
       documents,
       r
     );
+  }
 }
 
 /** Any keyword but the ones compared above. */
@@ -975,13 +1116,14 @@ function compareLeaf(
   const added = `${key} added: ${show(after)}`;
   const changed = `${key} changed: ${show(before)} -> ${show(after)}`;
   if (after === undefined || before === undefined) {
-    // A new constraint narrows a request. A dropped one widens it only when
-    // nothing else depends on it: a `default` is a promise, and a lower
-    // bound lets shorter values in.
+    // A new constraint narrows a request. A dropped one widens it, unless
+    // something else depends on it: a `default` is a promise, and any
+    // other keyword is not known to be only a constraint.
     const verdict: Verdict =
       after !== undefined
         ? 'breaking'
-        : side === 'request' && (REMOVABLE.has(key) || HIGHEST.has(key))
+        : side === 'request' &&
+            (REMOVABLE.has(key) || LOWEST.has(key) || HIGHEST.has(key))
           ? 'additive'
           : 'breaking';
     r[verdict](at, after !== undefined ? added : removed);

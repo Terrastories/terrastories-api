@@ -67,7 +67,8 @@ const api = (
     schemas,
   },
 });
-const one = (op: Json, path = '/v2/things') => api({ [path]: { get: op } });
+const one = (op: Json, path = '/v2/things', schemas?: Json): Json =>
+  api({ [path]: { get: op } }, schemas);
 
 /** Both documents answer `schema` on 200; the current one has `edit` applied. */
 const responses = (schema: Json, edit: (schema: Json) => void): Pair => {
@@ -79,7 +80,11 @@ const responses = (schema: Json, edit: (schema: Json) => void): Pair => {
   ];
 };
 /** Both documents take `schema` as the JSON request body; then `edit` is applied. */
-const requests = (schema: Json, edit: (schema: Json) => void): Pair => {
+const requests = (
+  schema: Json,
+  edit: (schema: Json) => void,
+  schemas?: Json
+): Pair => {
   const after = clone(schema);
   edit(after);
   const body = (accepted: Json): Json => ({
@@ -88,7 +93,10 @@ const requests = (schema: Json, edit: (schema: Json) => void): Pair => {
       content: { 'application/json': { schema: accepted } },
     },
   });
-  return [one(operation(body(schema))), one(operation(body(after)))];
+  return [
+    one(operation(body(schema)), '/v2/things', schemas),
+    one(operation(body(after)), '/v2/things', schemas),
+  ];
 };
 
 const compare = ([baseline, current]: Pair): Finding[] =>
@@ -237,6 +245,10 @@ describe('compareOpenApi', () => {
         responses({ type: 'string' }, (s) => (s.type = ['string', 'null']))
       )
     ).toEqual([expect.stringMatching(/^B type changed/)]);
+    // An integer is a number, but a client can depend on the exact type.
+    expect(
+      changes(responses({ type: 'integer' }, (s) => (s.type = 'number')))
+    ).toEqual(['B type changed from "integer" to "number"']);
   });
 
   it('request: a field may be added as optional or become optional', () => {
@@ -279,6 +291,54 @@ describe('compareOpenApi', () => {
     ).toEqual(['A field "note" no longer required']);
   });
 
+  it('request and response: a required name needs no declared property', () => {
+    // zod writes an enum-keyed record with `propertyNames` and no
+    // `properties`: `z.record` requires every key, `z.partialRecord` none.
+    const loose = {
+      type: 'object',
+      propertyNames: { type: 'string', enum: ['en', 'fr'] },
+      additionalProperties: { type: 'string' },
+    };
+    const strict = { ...loose, required: ['en', 'fr'] };
+    expect(changes(requests(loose, (s) => (s.required = ['en'])))).toEqual([
+      'B field "en" now required',
+    ]);
+    expect(changes(requests(loose, (s) => Object.assign(s, strict)))).toEqual([
+      'B field "en" now required',
+      'B field "fr" now required',
+    ]);
+    expect(changes(requests(strict, (s) => (s.required = ['fr'])))).toEqual([
+      'A field "en" no longer required',
+    ]);
+    expect(changes(responses(strict, (s) => (s.required = ['fr'])))).toEqual([
+      'B response field "en" no longer required',
+    ]);
+    expect(changes(responses(loose, (s) => (s.required = ['en'])))).toEqual([
+      'A response field "en" now required',
+    ]);
+    // Pairing alternatives follows the same rule.
+    expect(
+      changes(
+        requests(
+          { anyOf: [{ required: ['a'] }] },
+          (s) => (s.anyOf = [{ required: ['b'] }])
+        )
+      )
+    ).toEqual(['A anyOf alternative added', 'B anyOf alternative removed']);
+    // A key that becomes a declared, optional property is no longer promised.
+    expect(
+      changes(
+        responses(strict, (s) => {
+          s.properties = { en: { type: 'string' } };
+          s.required = ['fr'];
+        })
+      )
+    ).toEqual([
+      'A response field "en" added',
+      'B response field "en" no longer required',
+    ]);
+  });
+
   it('request: validation may widen', () => {
     const create = object({
       title: { type: 'string', minLength: 1, maxLength: 100 },
@@ -298,6 +358,7 @@ describe('compareOpenApi', () => {
       ['pattern', (s) => delete s.properties.slug.pattern],
       ['format', (s) => delete s.properties.email.format],
       ['type', (s) => (s.properties.title.type = ['string', 'null'])],
+      ['integer to number', (s) => (s.properties.count.type = 'number')],
     ];
     for (const [label, edit] of widened)
       expect(changes(requests(create, edit)), label).toEqual([
@@ -306,6 +367,17 @@ describe('compareOpenApi', () => {
     expect(
       changes(requests(create, (s) => delete s.properties.title.maxLength))
     ).toEqual(['A maxLength removed: 100']);
+    expect(
+      changes(requests(create, (s) => delete s.properties.title.minLength))
+    ).toEqual(['A minLength removed: 1']);
+    expect(
+      changes(
+        requests(
+          object({ name: { type: 'string' } }, { minProperties: 1 }),
+          (s) => delete s.minProperties
+        )
+      )
+    ).toEqual(['A minProperties removed: 1']);
     expect(
       changes(requests(create, (s) => (s.properties.count.minimum = undefined)))
     ).toEqual(['A minimum removed: 0']);
@@ -356,10 +428,22 @@ describe('compareOpenApi', () => {
         })
       )
     ).toEqual(['B validation narrowed: minimum 0 -> 0 (exclusive)']);
-    // A lower bound that goes lets shorter values in; an upper one lets longer.
+    // A lower bound that is new narrows too.
     expect(
-      changes(requests(create, (s) => delete s.properties.title.minLength))
-    ).toEqual(['B minLength removed: 1']);
+      changes(
+        requests(object({ note: { type: 'string' } }), (s) => {
+          s.properties.note.minLength = 1;
+        })
+      )
+    ).toEqual(['B minLength added: 1']);
+    // `integer` is inside `number`; the other way round narrows.
+    expect(
+      changes(
+        requests(object({ count: { type: 'number' } }), (s) => {
+          s.properties.count.type = 'integer';
+        })
+      )
+    ).toEqual(['B type changed from "number" to "integer"']);
   });
 
   it('request: a field may become nullable, whichever way the schema says it', () => {
@@ -453,7 +537,7 @@ describe('compareOpenApi', () => {
       'A maxItems removed: 5',
     ]);
     expect(changes(requests(tags, (s) => delete s.minItems))).toEqual([
-      'B minItems removed: 1',
+      'A minItems removed: 1',
     ]);
     const point = {
       type: 'array',
@@ -510,6 +594,84 @@ describe('compareOpenApi', () => {
         )
       )
     ).toEqual(['B oneOf alternative removed']);
+    // A union that was only reordered is the same union.
+    const overlapping = [{ type: 'string', maxLength: 5 }, { type: 'string' }];
+    expect(
+      changes(requests({ anyOf: overlapping }, (s) => s.anyOf.reverse()))
+    ).toEqual([]);
+    expect(
+      changes(requests({ oneOf: overlapping }, (s) => s.oneOf.reverse()))
+    ).toEqual([]);
+  });
+
+  it('request: a oneOf alternative is added only apart from the others', () => {
+    // `oneOf` refuses a value that two alternatives take.
+    expect(
+      changes(
+        requests({ oneOf: [{ type: 'integer' }] }, (s) =>
+          s.oneOf.push({ type: 'number' })
+        )
+      )
+    ).toEqual(['B oneOf alternative added that meets another']);
+    // zod writes a discriminated union this way.
+    const variant = (kind: string) =>
+      object({
+        kind: { type: 'string', const: kind },
+        name: { type: 'string' },
+      });
+    expect(
+      changes(
+        requests({ oneOf: [variant('a'), variant('b')] }, (s) =>
+          s.oneOf.push(variant('c'))
+        )
+      )
+    ).toEqual(['A oneOf alternative added']);
+    expect(
+      changes(
+        requests({ oneOf: [variant('a'), variant('b')] }, (s) => {
+          s.oneOf[0].properties.extra = { type: 'string' };
+        })
+      )
+    ).toEqual(['A optional request field "extra" added']);
+    // A kept alternative that now meets another is no widening.
+    expect(
+      changes(
+        requests(
+          { oneOf: [{ type: 'integer' }, { type: 'number', multipleOf: 0.5 }] },
+          (s) => (s.oneOf[0].type = 'number')
+        )
+      )
+    ).toEqual([
+      'A type widened from "integer" to "number"',
+      'B oneOf alternative now meets another',
+    ]);
+    // The same for a schema that becomes `oneOf`: the plain schema must
+    // meet one alternative only.
+    expect(
+      changes(
+        requests({ type: 'integer' }, (s) => {
+          s.oneOf = [{ type: 'integer' }, { type: 'number' }];
+          delete s.type;
+        })
+      )
+    ).toEqual(['A type removed: ["integer"]', 'B oneOf added']);
+    expect(
+      changes(
+        requests({ type: 'integer' }, (s) => {
+          s.oneOf = [{ type: 'integer' }, { type: 'string' }];
+          delete s.type;
+        })
+      )
+    ).toEqual(['A oneOf alternative added']);
+    // `anyOf` takes a value that one alternative takes, so there an
+    // alternative that meets another is a widening.
+    expect(
+      changes(
+        requests({ anyOf: [{ type: 'integer' }] }, (s) =>
+          s.anyOf.push({ type: 'number' })
+        )
+      )
+    ).toEqual(['A anyOf alternative added']);
   });
 
   it('response: an alternative may not change', () => {
@@ -525,6 +687,8 @@ describe('compareOpenApi', () => {
     expect(changes(responses(union, (s) => delete s.anyOf))).toEqual([
       'B anyOf removed',
     ]);
+    // A union that was only reordered is the same union.
+    expect(changes(responses(union, (s) => s.anyOf.reverse()))).toEqual([]);
     // A new optional field inside a kept alternative is still additive.
     expect(
       changes(
@@ -708,6 +872,83 @@ describe('compareOpenApi', () => {
     ).toEqual(['B part media no longer takes image/png']);
   });
 
+  it('multipart: an entry for a released part is breaking, for a new one additive', () => {
+    const text = { type: 'string' };
+    const form = (encoding: Json, properties: Json): Json => ({
+      requestBody: {
+        required: true,
+        content: {
+          'multipart/form-data': {
+            schema: object(properties, { required: ['file'] }),
+            encoding,
+          },
+        },
+      },
+    });
+    const parts = {
+      file: { type: 'string', format: 'binary' },
+      mappings: text,
+    };
+    const released = one(
+      operation(form({ file: { contentType: 'text/csv' } }, parts))
+    );
+    // A part with no entry is sent as the default content type of its
+    // schema. The new entry does not say that clients may keep sending it.
+    expect(
+      changes([
+        released,
+        one(
+          operation(
+            form(
+              {
+                file: { contentType: 'text/csv' },
+                mappings: { contentType: 'application/json' },
+              },
+              parts
+            )
+          )
+        ),
+      ])
+    ).toEqual([
+      'B part mappings now takes application/json instead of its default content type',
+    ]);
+    expect(
+      changes([
+        released,
+        one(
+          operation(
+            form(
+              {
+                file: { contentType: 'text/csv' },
+                note: { contentType: 'text/plain' },
+              },
+              { ...parts, note: text }
+            )
+          )
+        ),
+      ])
+    ).toEqual([
+      'A optional request field "note" added',
+      'A part note now takes text/plain',
+    ]);
+    // The generated document has such a part: the mappings of an import.
+    const baseline = JSON.parse(readFileSync(OPENAPI_PATH, 'utf8'));
+    const current = clone(baseline);
+    current.paths['/v2/imports/preview'].post.requestBody.content[
+      'multipart/form-data'
+    ].encoding.mappings = { contentType: 'application/json' };
+    expect(
+      compareOpenApi(baseline, current).filter((f) => f.kind === 'breaking')
+    ).toEqual([
+      {
+        kind: 'breaking',
+        at: 'POST /v2/imports/preview requestBody multipart/form-data part mappings',
+        change:
+          'part mappings now takes application/json instead of its default content type',
+      },
+    ]);
+  });
+
   it('follows a $ref into the shared error schema', () => {
     const baseline = one(operation());
     const removed = clone(baseline);
@@ -743,6 +984,48 @@ describe('compareOpenApi', () => {
         change: expect.stringMatching(/reference/),
       },
     ]);
+  });
+
+  it('reports a reference it does not follow, in a parameter, a body or a response', () => {
+    // The same reference in both documents can name a changed definition.
+    const baseline = one(
+      operation({
+        parameters: [{ $ref: '#/components/parameters/Limit' }],
+        requestBody: { $ref: '#/components/requestBodies/Thing' },
+        responses: { '200': { $ref: '#/components/responses/Thing' } },
+      })
+    );
+    baseline.components.securitySchemes.cookieAuth = {
+      $ref: '#/components/securitySchemes/Cookie',
+    };
+    const current = clone(baseline);
+    expect(changes([baseline, current])).toEqual([
+      'B unsupported reference #/components/parameters/Limit',
+      'B unsupported reference #/components/requestBodies/Thing',
+      'B unsupported reference #/components/responses/Thing',
+      'B unsupported reference #/components/securitySchemes/Cookie',
+    ]);
+    expect(compare([baseline, current]).map((finding) => finding.at)).toEqual([
+      'GET /v2/things',
+      'GET /v2/things',
+      'GET /v2/things',
+      'components.securitySchemes.cookieAuth',
+    ]);
+  });
+
+  it('reports keywords beside a $ref, which it does not apply', () => {
+    const schemas = {
+      V2Error: object({ error: { type: 'string' }, code: { type: 'string' } }),
+      Name: { type: 'string' },
+    };
+    const ref = { $ref: '#/components/schemas/Name' };
+    expect(changes(requests(ref, (s) => (s.maxLength = 5), schemas))).toEqual([
+      'B unsupported reference #/components/schemas/Name with maxLength beside it',
+    ]);
+    // Text beside it changes no contract.
+    expect(
+      changes(requests(ref, (s) => (s.description = 'A name'), schemas))
+    ).toEqual([]);
   });
 
   it('ignores descriptions and a deprecation marker', () => {

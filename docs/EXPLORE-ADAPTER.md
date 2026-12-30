@@ -131,9 +131,9 @@ Rails field → V2 source:
 | `mapConfig.mapboxAccessToken`          | `pk.*` token from `community_map_configs` when `exposeMapboxCredentials = true` (online mode); otherwise `null` (§6.6)                                                                      |
 | `mapConfig.mapboxStyle`                | `mapboxStyleUrl` when `exposeMapboxCredentials = true` and valid `pk.*` token is present (online mode), else credential-free `http(s)` `styleUrl` (or legacy active theme URL), else `null` |
 | `mapConfig.mapbox3dEnabled`            | `community_map_configs.mapbox_3d` (defaults `false`)                                                                                                                                        |
-| `mapConfig.mapProjection`              | `community_map_configs.projection` (`null` when unset)                                                                                                                                      |
-| `mapConfig.center`                     | `[centerLong, centerLat]`, nulls preserved                                                                                                                                                  |
-| `mapConfig.zoom` / `pitch` / `bearing` | `community_map_configs` values (`null` for legacy `themes` fallback)                                                                                                                        |
+| `mapConfig.mapProjection`              | `community_map_configs.projection`; `mercator` when unset, see "Map defaults"                                                                                                               |
+| `mapConfig.center`                     | `[centerLong, centerLat]`, each with its default when unset                                                                                                                                 |
+| `mapConfig.zoom` / `pitch` / `bearing` | `community_map_configs` values, each with its default when unset                                                                                                                            |
 | `search`                               | case-insensitive name substring (`containsInsensitive`, portable across SQLite/D1 and PostgreSQL); ordering `updated_at DESC` with id tie-break                                             |
 
 ### Community show (`:slug`)
@@ -156,7 +156,19 @@ Rails field → V2 source:
 Point features are Rails `public_point_feature`: `{ type: "Feature", id, geometry: { coordinates: [long, lat] }, properties: { name, description, placenameAudio, photo, thumbnail, region, typeOfPlace } }`. `photo` is the first browser-renderable `place_photo`; `thumbnail` is the same URL (V2 stores no variants).
 
 Multiple active themes (a V1 state) resolve deterministically to the lowest
-theme id; zero active themes produce an all-null mapConfig.
+theme id; with no active theme every value has its default below.
+
+#### Map defaults
+
+A value that is not set is sent as Rails sends it. `Theme` fills in each empty
+value when it is loaded (`set_map_defaults` in
+`rails/app/models/concerns/map_configurable.rb`): center latitude 15, center
+longitude 0, zoom 2, pitch 0, bearing 0, projection `mercator`. `mapbox_3d` is
+`false` by its column default; where an old Rails row holds NULL, Rails sends
+`null` and V2 `false`. Bounds have no default and stay `null`.
+
+Only the `/explore` answers do this. The stored settings and the `/v2` answers
+stay empty.
 
 ### Stories index
 
@@ -275,13 +287,13 @@ the bytes while direct navigation downloads them.
 
 ## Deliberately not served
 
-| Legacy field                                                                           | Treatment               | Reason                                                                                                                        |
-| -------------------------------------------------------------------------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Video and PDF thumbnails                                                               | `mediaPreviewUrl: null` | V2 stores no derived variants; the client shows a type icon                                                                   |
-| External media links                                                                   | not in `media`          | Rails `api/stories#show` did not serve them either                                                                            |
-| `mapboxAccessToken`, `mapbox://` styles (when unexposed)                               | `null`                  | withheld unless `exposeMapboxCredentials = true` on a public community (online mode, §6.6); secret `sk.*` tokens never served |
-| `mapConfig.zoom`, `pitch`, `bearing`, `mapProjection`, `mapbox3dEnabled` (legacy rows) | `null` / `false`        | populated when a `community_map_configs` row exists                                                                           |
-| Rails routes outside `namespace :api`                                                  | none                    | member/super-admin/session routes are not public Explore surfaces                                                             |
+| Legacy field                                                                     | Treatment               | Reason                                                                                                                        |
+| -------------------------------------------------------------------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Video and PDF thumbnails                                                         | `mediaPreviewUrl: null` | V2 stores no derived variants; the client shows a type icon                                                                   |
+| External media links                                                             | not in `media`          | Rails `api/stories#show` did not serve them either                                                                            |
+| `mapboxAccessToken`, `mapbox://` styles (when unexposed)                         | `null`                  | withheld unless `exposeMapboxCredentials = true` on a public community (online mode, §6.6); secret `sk.*` tokens never served |
+| `mapConfig` values of legacy `themes` rows without a `community_map_configs` row | defaults / `false`      | only center, bounds and style are read from a legacy row; see "Map defaults"                                                  |
+| Rails routes outside `namespace :api`                                            | none                    | member/super-admin/session routes are not public Explore surfaces                                                             |
 
 ## Intentional divergences from Rails (IMPROVE)
 

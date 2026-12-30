@@ -270,7 +270,7 @@ export class ExploreAdapterRepository {
    * The community's canonical map configuration, falling back to the legacy
    * active theme row when no `community_map_configs` row exists. Multiple
    * active theme rows resolve deterministically to the lowest theme id; zero
-   * rows yield null (an all-null mapConfig).
+   * rows yield null (the service then serves the Rails defaults).
    */
   async activeTheme(communityId: number): Promise<ExploreThemeRow | null> {
     return (await this.activeThemes(communityId)).get(communityId) ?? null;

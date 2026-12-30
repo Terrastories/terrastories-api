@@ -609,11 +609,11 @@ it('serves the Rails communities index envelope for public active communities on
       mapboxAccessToken: null,
       mapboxStyle: 'https://tiles.example.test/style.json',
       mapbox3dEnabled: false,
-      mapProjection: null,
+      mapProjection: 'mercator',
       center: [-20.25, 10.5],
-      zoom: null,
-      pitch: null,
-      bearing: null,
+      zoom: 2,
+      pitch: 0,
+      bearing: 0,
     },
   });
   expect(Object.keys(alpha)).toEqual([
@@ -626,7 +626,7 @@ it('serves the Rails communities index envelope for public active communities on
     'mapConfig',
   ]);
   expect(cards[1].mapConfig.mapboxStyle).toBeNull();
-  expect(cards[1].mapConfig.center).toEqual([null, null]);
+  expect(cards[1].mapConfig.center).toEqual([0, 15]);
   for (const secret of neverExposed) expect(page.text).not.toContain(secret);
   expect(page.headers.get('cache-control')).toBe('no-store');
 });
@@ -763,9 +763,9 @@ it('answers community show with the Rails detail shape', async () => {
       [-19.0, 11.0],
     ],
     center: [-20.25, 10.5],
-    zoom: null,
-    pitch: null,
-    bearing: null,
+    zoom: 2,
+    pitch: 0,
+    bearing: 0,
   });
   for (const secret of neverExposed) expect(page.text).not.toContain(secret);
   expect(page.text).not.toContain('secret-place-significance');
@@ -832,6 +832,59 @@ it('sends plain characters in every description, and no live markup (#428)', asy
       .update(tables.places)
       .set({ description: 'Cold waters' } as never)
       .where(eq(tables.places.id, ids.p1!));
+  }
+});
+
+it('fills in the Rails map defaults, field by field, on /explore only (#428)', async () => {
+  const defaults = {
+    mapbox3dEnabled: false,
+    mapProjection: 'mercator',
+    centerLat: 15,
+    centerLong: 0,
+    center: [0, 15],
+    zoom: 2,
+    pitch: 0,
+    bearing: 0,
+    // Rails has no default bounds.
+    swBoundaryLat: null,
+    swBoundaryLong: null,
+    neBoundaryLat: null,
+    neBoundaryLong: null,
+    maxBounds: null,
+  };
+  const mapConfig = async (path: string) =>
+    (await body(path)).json.data.mapConfig;
+  const beta = '/explore/communities/public-beta';
+  expect(await mapConfig(beta)).toMatchObject(defaults);
+
+  // A row with some values keeps them, zeros included.
+  await db.insert(tables.communityMapConfigs).values({
+    communityId: ids.b,
+    centerLatitude: 0,
+    zoom: 0,
+    bearing: -30,
+    projection: 'globe',
+    mapbox3d: true,
+    createdAt: T0,
+    updatedAt: T0,
+  } as never);
+  try {
+    expect(await mapConfig(beta)).toMatchObject({
+      ...defaults,
+      mapbox3dEnabled: true,
+      mapProjection: 'globe',
+      centerLat: 0,
+      center: [0, 0],
+      zoom: 0,
+      bearing: -30,
+    });
+    expect(await mapConfig('/v2/public/communities/public-beta')).toMatchObject(
+      { centerLongitude: null, pitch: null }
+    );
+  } finally {
+    await db
+      .delete(tables.communityMapConfigs)
+      .where(eq(tables.communityMapConfigs.communityId, ids.b!));
   }
 });
 

@@ -96,6 +96,21 @@ function mediaContentTypes(mimeTypes: string[]): string[] {
 }
 
 /**
+ * What Rails fills in for each empty value of a theme: `set_map_defaults`
+ * (rails/app/models/concerns/map_configurable.rb), where projection 0 is
+ * mercator (theme.rb). Bounds have no default. 3D is false by the column
+ * default (db/schema.rb), as in V2. Only the Explore answers use these.
+ */
+const RAILS_MAP_DEFAULTS = {
+  centerLat: 15,
+  centerLong: 0,
+  zoom: 2,
+  pitch: 0,
+  bearing: 0,
+  mapProjection: 'mercator',
+} as const;
+
+/**
  * MapConfig shared by the community card and detail (Rails jbuilder shape).
  *
  * Publicly exposes Mapbox style + public `pk.*` token only when
@@ -125,11 +140,14 @@ function baseMapConfig(theme: ExploreThemeRow | null, offlineMode = false) {
     ...(theme?.protomapsBasemapStyle
       ? { pmBasemapStyle: theme.protomapsBasemapStyle }
       : {}),
-    mapProjection: theme?.mapProjection ?? null,
-    center: [theme?.centerLong ?? null, theme?.centerLat ?? null],
-    zoom: theme?.zoom ?? null,
-    pitch: theme?.pitch ?? null,
-    bearing: theme?.bearing ?? null,
+    mapProjection: theme?.mapProjection ?? RAILS_MAP_DEFAULTS.mapProjection,
+    center: [
+      theme?.centerLong ?? RAILS_MAP_DEFAULTS.centerLong,
+      theme?.centerLat ?? RAILS_MAP_DEFAULTS.centerLat,
+    ],
+    zoom: theme?.zoom ?? RAILS_MAP_DEFAULTS.zoom,
+    pitch: theme?.pitch ?? RAILS_MAP_DEFAULTS.pitch,
+    bearing: theme?.bearing ?? RAILS_MAP_DEFAULTS.bearing,
   };
 }
 
@@ -145,8 +163,8 @@ function detailMapConfig(theme: ExploreThemeRow | null, offlineMode = false) {
       : null;
   return {
     ...baseMapConfig(theme, offlineMode),
-    centerLat: theme?.centerLat ?? null,
-    centerLong: theme?.centerLong ?? null,
+    centerLat: theme?.centerLat ?? RAILS_MAP_DEFAULTS.centerLat,
+    centerLong: theme?.centerLong ?? RAILS_MAP_DEFAULTS.centerLong,
     swBoundaryLat: theme?.swBoundaryLat ?? null,
     swBoundaryLong: theme?.swBoundaryLong ?? null,
     neBoundaryLat: theme?.neBoundaryLat ?? null,

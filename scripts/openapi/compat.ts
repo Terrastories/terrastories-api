@@ -1,0 +1,1072 @@
+/**
+ * V2 released-contract compatibility check (#148).
+ *
+ *   npm run openapi:compat -- --baseline <release tag>
+ *
+ * Compares docs/openapi/v2.json with the document at a git ref, or in a
+ * file, and sorts every difference into the breaking and additive lists of
+ * docs/CONTRACTS.md ("Versioning and deprecation"). A change on neither list
+ * is breaking. The transitional /explore/* adapter is not a released
+ * contract (SPEC-V2.md §9) and is not compared.
+ *
+ * A request schema may only grow and a response schema may only gain
+ * fields, or make one required. Widening is recognised for types, enum
+ * values, numeric bounds, lengths, patterns and formats, extra properties,
+ * array items and anyOf/oneOf/allOf; any other keyword that changes is
+ * breaking.
+ *
+ * The document is all this can check: routes, statuses, content types,
+ * authentication, caller and JSON schemas. Response ordering, and rules a
+ * zod refinement cannot express as JSON Schema, stay with the canonical
+ * contract tests.
+ *
+ * Exit status: 0; 1 with a breaking change; 2 when the comparison did not
+ * happen.
+ */
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { z } from 'zod';
+import { OPENAPI_PATH } from './generate.js';
+
+type Json = Record<string, unknown>;
+type Verdict = 'breaking' | 'additive';
+/** Which way a schema is used: what the server accepts, or what it answers. */
+type Side = 'request' | 'response';
+type Branching = 'anyOf' | 'oneOf' | 'allOf';
+/** The released and the current document, for resolving `$ref`. */
+type Documents = [Document, Document];
+/** One media type of a request body or a response. */
+interface Media {
+  schema?: unknown;
+  encoding?: Record<string, { contentType?: string }>;
+}
+
+export interface Finding {
+  kind: Verdict;
+  /** Operation, status, media type and schema location of the difference. */
+  at: string;
+  change: string;
+}
+
+/** Where `run` reads the two documents. */
+export interface Sources {
+  /** The released document at a git ref, or in a file. */
+  baseline(ref: string): string;
+  current(): string;
+}
+
+const USAGE = 'usage: npm run openapi:compat -- --baseline REF_OR_FILE';
+
+const documentSchema = z.object({
+  paths: z.record(z.string(), z.record(z.string(), z.unknown())),
+  components: z
+    .object({
+      securitySchemes: z.record(z.string(), z.unknown()).optional(),
+      schemas: z.record(z.string(), z.unknown()).optional(),
+    })
+    .optional(),
+});
+type Document = z.infer<typeof documentSchema>;
+
+const METHODS = new Set([
+  'get',
+  'put',
+  'post',
+  'delete',
+  'options',
+  'head',
+  'patch',
+  'trace',
+]);
+const REF_PREFIX = '#/components/schemas/';
+/** Text for people: changing it changes no contract. */
+const ANNOTATIONS = new Set([
+  'summary',
+  'description',
+  'title',
+  'examples',
+  'example',
+  'tags',
+  'deprecated',
+  'externalDocs',
+  '$comment',
+  'readOnly',
+  'writeOnly',
+]);
+/** Compared as one thing with another keyword, or before the keyword loop. */
+const PAIRED = new Set([
+  'enum',
+  'const',
+  'minimum',
+  'exclusiveMinimum',
+  'maximum',
+  'exclusiveMaximum',
+  'items',
+  'prefixItems',
+  'anyOf',
+  'oneOf',
+  'allOf',
+]);
+const PARAMETER_FIELDS = new Set([
+  'in',
+  'name',
+  'required',
+  'schema',
+  'description',
+  'deprecated',
+]);
+/** Request constraints whose removal, unlike a lower bound's, only widens. */
+const REMOVABLE = new Set([
+  'pattern',
+  'format',
+  'contentEncoding',
+  'contentMediaType',
+  'multipleOf',
+  'uniqueItems',
+]);
+const LOWEST = new Set(['minLength', 'minItems', 'minProperties']);
+const HIGHEST = new Set(['maxLength', 'maxItems', 'maxProperties']);
+const BOUNDS = {
+  minimum: ['exclusiveMinimum', 'minimum'],
+  maximum: ['exclusiveMaximum', 'maximum'],
+} as const;
+
+const isJson = (value: unknown): value is Json =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+const show = (value: unknown): string =>
+  value === undefined ? 'absent' : JSON.stringify(value);
+const compareCodeUnits = (a: string, b: string): number =>
+  a < b ? -1 : a > b ? 1 : 0;
+
+/** Key order does not matter to a schema, so it does not matter here. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (isJson(value))
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
+      .join(',')}}`;
+  return String(JSON.stringify(value));
+}
+const equal = (a: unknown, b: unknown): boolean =>
+  a === b || canonical(a) === canonical(b);
+
+/** Collects findings; a probe (`collect` off) only counts the breaking ones. */
+class Reporter {
+  findings: Finding[] = [];
+  narrowed = 0;
+  constructor(private readonly collect: boolean) {}
+  breaking(at: string, change: string): void {
+    this.narrowed += 1;
+    if (this.collect) this.findings.push({ kind: 'breaking', at, change });
+  }
+  additive(at: string, change: string): void {
+    if (this.collect) this.findings.push({ kind: 'additive', at, change });
+  }
+}
+
+/** A copy of `node` with every `#/components/schemas/*` reference replaced. */
+function inline(node: unknown, document: Document, seen: Set<string>): unknown {
+  if (Array.isArray(node))
+    return node.map((item) => inline(item, document, seen));
+  if (!isJson(node)) return node;
+  const ref = node.$ref;
+  if (typeof ref === 'string') {
+    if (!ref.startsWith(REF_PREFIX))
+      throw new Error(`unsupported reference ${ref}`);
+    const target = document.components?.schemas?.[ref.slice(REF_PREFIX.length)];
+    if (target === undefined)
+      throw new Error(`reference ${ref} cannot be resolved`);
+    if (seen.has(ref)) throw new Error(`circular reference ${ref}`);
+    return inline(target, document, new Set(seen).add(ref));
+  }
+  return Object.fromEntries(
+    Object.entries(node).map(([key, value]) => [
+      key,
+      inline(value, document, seen),
+    ])
+  );
+}
+
+/**
+ * Every difference between the released document and the current one, in
+ * path order. Throws when either is not an OpenAPI document.
+ */
+export function compareOpenApi(baseline: unknown, current: unknown): Finding[] {
+  const documents: Documents = [
+    documentSchema.parse(baseline),
+    documentSchema.parse(current),
+  ];
+  const [base, cur] = documents;
+  const r = new Reporter(true);
+
+  const schemes = (document: Document) => document.components?.securitySchemes;
+  for (const name of new Set([
+    ...Object.keys(schemes(base) ?? {}),
+    ...Object.keys(schemes(cur) ?? {}),
+  ])) {
+    if (equal(schemes(base)?.[name], schemes(cur)?.[name])) continue;
+    r.breaking(
+      `components.securitySchemes.${name}`,
+      name in (schemes(cur) ?? {})
+        ? 'security scheme changed'
+        : 'security scheme removed'
+    );
+  }
+
+  // The transitional Explore adapter is removed once the V2 frontend uses
+  // the canonical API, so it is not a released contract.
+  const operations = (document: Document) => {
+    const mounted = new Map<string, Json>();
+    for (const [path, item] of Object.entries(document.paths)) {
+      if (path.startsWith('/explore/')) continue;
+      for (const [method, op] of Object.entries(item))
+        if (METHODS.has(method) && isJson(op))
+          mounted.set(`${method.toUpperCase()} ${path}`, op);
+    }
+    return mounted;
+  };
+  const before = operations(base);
+  const after = operations(cur);
+  for (const [at, op] of before) {
+    const now = after.get(at);
+    if (now === undefined) r.breaking(at, 'operation removed');
+    else compareOperation(op, now, at, documents, r);
+  }
+  for (const at of after.keys())
+    if (!before.has(at)) r.additive(at, 'operation added');
+
+  return r.findings.sort(
+    (a, b) =>
+      compareCodeUnits(a.at, b.at) || compareCodeUnits(a.change, b.change)
+  );
+}
+
+function compareOperation(
+  base: Json,
+  cur: Json,
+  at: string,
+  documents: Documents,
+  r: Reporter
+): void {
+  for (const key of new Set([...Object.keys(base), ...Object.keys(cur)])) {
+    const before = base[key];
+    const after = cur[key];
+    if (key === 'responses') compareResponses(before, after, at, documents, r);
+    else if (key === 'parameters')
+      compareParameters(before, after, at, documents, r);
+    else if (key === 'requestBody')
+      compareRequestBody(before, after, at, documents, r);
+    else if (key === 'security') {
+      if (!equal(before ?? [], after ?? []))
+        r.breaking(at, 'authentication requirement changed');
+    } else if (key === 'x-registry-caller') {
+      if (String(before ?? '').trim() !== String(after ?? '').trim())
+        r.breaking(at, 'caller changed');
+    } else if (!ANNOTATIONS.has(key) && !equal(before, after))
+      r.breaking(at, `${key} changed`);
+  }
+}
+
+const listOf = (value: unknown): Json[] =>
+  Array.isArray(value) ? value.filter(isJson) : [];
+
+function compareParameters(
+  before: unknown,
+  after: unknown,
+  at: string,
+  documents: Documents,
+  r: Reporter
+): void {
+  // A client names a parameter by where it sends it.
+  const named = (value: unknown) =>
+    new Map(listOf(value).map((p) => [`${p.in} ${p.name}`, p] as const));
+  const base = named(before);
+  const cur = named(after);
+  for (const [name, b] of base) {
+    const c = cur.get(name);
+    const where = `${at} parameter ${name}`;
+    if (!c) {
+      r.breaking(where, `parameter ${name} removed`);
+      continue;
+    }
+    const now = c.required === true;
+    if (now !== (b.required === true))
+      r[now ? 'breaking' : 'additive'](
+        where,
+        now
+          ? `parameter ${name} became required`
+          : `parameter ${name} no longer required`
+      );
+    for (const key of new Set([...Object.keys(b), ...Object.keys(c)]))
+      if (!PARAMETER_FIELDS.has(key) && !equal(b[key], c[key]))
+        r.breaking(where, `parameter ${key} changed`);
+    compareSchemas(
+      b.schema ?? true,
+      c.schema ?? true,
+      'request',
+      where,
+      documents,
+      r
+    );
+  }
+  for (const [name, c] of cur) {
+    if (base.has(name)) continue;
+    const now = c.required === true;
+    r[now ? 'breaking' : 'additive'](
+      `${at} parameter ${name}`,
+      `${now ? 'required' : 'optional'} parameter ${name} added`
+    );
+  }
+}
+
+/** The body of an operation, or undefined when it takes none. */
+function bodyOf(
+  value: unknown
+): { required: boolean; content: Record<string, Media> } | undefined {
+  if (!isJson(value) || !isJson(value.content)) return undefined;
+  const content = value.content as Record<string, Media>;
+  if (Object.keys(content).length === 0) return undefined;
+  return { required: value.required === true, content };
+}
+
+function compareRequestBody(
+  before: unknown,
+  after: unknown,
+  at: string,
+  documents: Documents,
+  r: Reporter
+): void {
+  const base = bodyOf(before);
+  const cur = bodyOf(after);
+  if (!base || !cur) {
+    if (cur)
+      r[cur.required ? 'breaking' : 'additive'](
+        at,
+        cur.required
+          ? 'request body added and required'
+          : 'optional request body added'
+      );
+    else if (base) r.breaking(at, 'request body removed');
+    return;
+  }
+  if (base.required !== cur.required)
+    r[cur.required ? 'breaking' : 'additive'](
+      at,
+      cur.required
+        ? 'request body became required'
+        : 'request body no longer required'
+    );
+  for (const type of new Set([
+    ...Object.keys(base.content),
+    ...Object.keys(cur.content),
+  ])) {
+    const b = base.content[type];
+    const c = cur.content[type];
+    const where = `${at} requestBody ${type}`;
+    if (!c) {
+      r.breaking(where, `request content type ${type} removed`);
+      continue;
+    }
+    if (!b) {
+      r.additive(where, `request content type ${type} added`);
+      continue;
+    }
+    compareEncoding(b.encoding, c.encoding, where, r);
+    compareSchemas(
+      b.schema ?? true,
+      c.schema ?? true,
+      'request',
+      where,
+      documents,
+      r
+    );
+  }
+}
+
+/**
+ * Content types each multipart part may carry (Encoding Object). A part
+ * without one is sent as `application/octet-stream`.
+ */
+const partTypes = (
+  encoding: Media['encoding'] = {}
+): Map<string, Set<string>> =>
+  new Map(
+    Object.entries(encoding).map(([part, { contentType }]) => [
+      part,
+      new Set(
+        (contentType ?? 'application/octet-stream')
+          .split(',')
+          .map((type) => type.trim())
+          .filter(Boolean)
+      ),
+    ])
+  );
+
+function compareEncoding(
+  before: Media['encoding'],
+  after: Media['encoding'],
+  at: string,
+  r: Reporter
+): void {
+  const accepted = partTypes(before);
+  const declared = partTypes(after);
+  for (const part of new Set([...accepted.keys(), ...declared.keys()])) {
+    const where = `${at} part ${part}`;
+    for (const type of accepted.get(part) ?? [])
+      if (!declared.get(part)?.has(type))
+        r.breaking(where, `part ${part} no longer takes ${type}`);
+    for (const type of declared.get(part) ?? [])
+      if (!accepted.get(part)?.has(type))
+        r.additive(where, `part ${part} now takes ${type}`);
+  }
+}
+
+const mediaOf = (response: Json): Record<string, Media> =>
+  isJson(response.content) ? (response.content as Record<string, Media>) : {};
+
+function compareResponses(
+  before: unknown,
+  after: unknown,
+  at: string,
+  documents: Documents,
+  r: Reporter
+): void {
+  const base = isJson(before) ? before : {};
+  const cur = isJson(after) ? after : {};
+  for (const code of new Set([...Object.keys(base), ...Object.keys(cur)])) {
+    const b = base[code];
+    const c = cur[code];
+    if (!isJson(c)) {
+      r.breaking(at, `status ${code} removed`);
+      continue;
+    }
+    if (!isJson(b)) {
+      r.additive(at, `status ${code} added`);
+      continue;
+    }
+    const where = `${at} ${code}`;
+    for (const key of new Set([...Object.keys(b), ...Object.keys(c)]))
+      if (key !== 'content' && !ANNOTATIONS.has(key) && !equal(b[key], c[key]))
+        r.breaking(where, `response ${key} changed`);
+    const accepted = mediaOf(b);
+    const declared = mediaOf(c);
+    for (const type of new Set([
+      ...Object.keys(accepted),
+      ...Object.keys(declared),
+    ])) {
+      const media = `${where} ${type}`;
+      // A client that sends no Accept can be answered with any of these, so
+      // a new one is as breaking as a lost one.
+      if (!declared[type]) {
+        r.breaking(media, `response content type ${type} removed`);
+        continue;
+      }
+      if (!accepted[type]) {
+        r.breaking(media, `response content type ${type} added`);
+        continue;
+      }
+      const old = accepted[type];
+      const now = declared[type];
+      for (const key of new Set([...Object.keys(old), ...Object.keys(now)]))
+        if (key !== 'schema' && !equal((old as Json)[key], (now as Json)[key]))
+          r.breaking(media, `response ${key} changed`);
+      compareSchemas(
+        old.schema ?? true,
+        now.schema ?? true,
+        'response',
+        media,
+        documents,
+        r
+      );
+    }
+  }
+}
+
+/** The schema with its references replaced, or undefined after saying why not. */
+function resolved(
+  schema: unknown,
+  document: Document,
+  at: string,
+  r: Reporter
+): unknown {
+  try {
+    return inline(schema, document, new Set());
+  } catch (error) {
+    r.breaking(at, (error as Error).message);
+    return undefined;
+  }
+}
+
+function compareSchemas(
+  before: unknown,
+  after: unknown,
+  side: Side,
+  at: string,
+  documents: Documents,
+  r: Reporter
+): void {
+  const base = resolved(before, documents[0], at, r);
+  if (base === undefined) return;
+  const cur = resolved(after, documents[1], at, r);
+  if (cur === undefined) return;
+  diffSchema(base ?? true, cur ?? true, side, at, documents, r);
+}
+
+/**
+ * A request schema may only grow (every accepted request stays accepted)
+ * and a response schema may only gain fields, or make a field required.
+ * Anything else is breaking: a change that is not on the additive list of
+ * docs/CONTRACTS.md does not clearly belong there.
+ */
+function diffSchema(
+  base: unknown,
+  cur: unknown,
+  side: Side,
+  at: string,
+  documents: Documents,
+  r: Reporter
+): void {
+  if (!isJson(base) || !isJson(cur)) {
+    // A whole schema, like `additionalProperties` or `items`, accepts
+    // everything (`true`), nothing (`false`) or what it says (an object).
+    const b = extraOf(base);
+    const c = extraOf(cur);
+    if (b === c) return;
+    const change = `schema changed from ${show(base)} to ${show(cur)}`;
+    if (side === 'request' && (c === true ? b !== true : b === false))
+      r.additive(at, change);
+    else r.breaking(at, change);
+    return;
+  }
+  // A request schema that became a union still accepts everything it did
+  // when one alternative does; one that stopped being a union still does
+  // when the plain schema accepts every alternative. zod writes a nullable
+  // constrained string the first way.
+  const before = unionOf(base);
+  const after = unionOf(cur);
+  if (side === 'request' && (before === undefined) !== (after === undefined)) {
+    const [key, branches] = (after ?? before) as [Branching, unknown[]];
+    const plain = after ? base : cur;
+    const covers = (branch: unknown) =>
+      compatible(
+        after ? plain : branch,
+        after ? branch : plain,
+        side,
+        documents
+      );
+    const covered = branches.filter(covers);
+    const alone = Object.keys(after ? cur : base).every(
+      (other) => ANNOTATIONS.has(other) || other === key
+    );
+    if (
+      alone &&
+      (after ? covered.length > 0 : covered.length === branches.length)
+    ) {
+      if (after) {
+        for (const branch of covered)
+          diffSchema(plain, branch, side, at, documents, r);
+        for (const branch of branches)
+          if (!covered.includes(branch))
+            r.additive(at, `${key} alternative added`);
+      } else if (Object.keys(plain).every((other) => ANNOTATIONS.has(other)))
+        r.additive(at, `${key} removed`);
+      return;
+    }
+  }
+  compareValues(base, cur, at, side, r);
+  compareBound(base, cur, 'minimum', at, side, r);
+  compareBound(base, cur, 'maximum', at, side, r);
+  compareItems(base, cur, at, side, documents, r);
+  for (const key of new Set([...Object.keys(base), ...Object.keys(cur)])) {
+    if (ANNOTATIONS.has(key) || PAIRED.has(key)) continue;
+    if (key === 'type') compareTypes(base.type, cur.type, at, side, r);
+    else if (key === 'required') compareRequired(base, cur, at, side, r);
+    else if (key === 'properties')
+      compareProperties(base, cur, at, side, documents, r);
+    else if (key === 'additionalProperties')
+      compareAdditional(base, cur, at, side, documents, r);
+    else compareLeaf(key, base[key], cur[key], at, side, r);
+  }
+  for (const key of ['anyOf', 'oneOf', 'allOf'] as const)
+    if (key in base || key in cur)
+      compareBranches(key, base, cur, at, side, documents, r);
+}
+
+/** `enum` values; `const` is one of them. */
+const valuesOf = (schema: Json): unknown[] | undefined =>
+  'const' in schema
+    ? [schema.const]
+    : Array.isArray(schema.enum)
+      ? schema.enum
+      : undefined;
+
+function compareValues(
+  base: Json,
+  cur: Json,
+  at: string,
+  side: Side,
+  r: Reporter
+): void {
+  const b = valuesOf(base);
+  const c = valuesOf(cur);
+  if (b === undefined || c === undefined) {
+    if (b === undefined && c === undefined) return;
+    if (c !== undefined) r.breaking(at, `enum added: ${show(c)}`);
+    else if (side === 'request') r.additive(at, `enum removed: ${show(b)}`);
+    else r.breaking(at, `enum removed: ${show(b)}`);
+    return;
+  }
+  // A response may lose no value, because a client feature can depend on
+  // it, and gain none: only a new field is additive.
+  for (const value of b)
+    if (!c.some((other) => equal(value, other)))
+      r.breaking(at, `enum value ${show(value)} removed`);
+  for (const value of c)
+    if (!b.some((other) => equal(value, other)))
+      r[side === 'request' ? 'additive' : 'breaking'](
+        at,
+        `enum value ${show(value)} added`
+      );
+}
+
+/** An inclusive bound, or the exclusive one when the schema has that. */
+function boundOf(schema: Json, edge: 'minimum' | 'maximum') {
+  const [exclusive, inclusive] = BOUNDS[edge];
+  if (typeof schema[exclusive] === 'number')
+    return { value: schema[exclusive] as number, open: true };
+  if (typeof schema[inclusive] === 'number')
+    return { value: schema[inclusive] as number, open: false };
+  return undefined;
+}
+type Bound = NonNullable<ReturnType<typeof boundOf>>;
+const showBound = (bound: Bound): string =>
+  `${bound.value}${bound.open ? ' (exclusive)' : ''}`;
+
+function compareBound(
+  base: Json,
+  cur: Json,
+  edge: 'minimum' | 'maximum',
+  at: string,
+  side: Side,
+  r: Reporter
+): void {
+  const b = boundOf(base, edge);
+  const c = boundOf(cur, edge);
+  if (b === undefined || c === undefined) {
+    if (b !== undefined) {
+      if (side === 'request')
+        r.additive(at, `${edge} removed: ${showBound(b)}`);
+      else r.breaking(at, `${edge} removed: ${showBound(b)}`);
+    } else if (c !== undefined)
+      r.breaking(at, `${edge} added: ${showBound(c)}`);
+    return;
+  }
+  if (b.value === c.value && b.open === c.open) return;
+  // A lower bound loosens downwards and an upper one upwards; at the same
+  // value, leaving it out is tighter than including it.
+  const looser =
+    (edge === 'minimum' ? c.value < b.value : c.value > b.value) ||
+    (c.value === b.value && b.open && !c.open);
+  const detail = `${showBound(b)} -> ${showBound(c)}`;
+  if (side === 'request' && looser)
+    r.additive(at, `validation widened: ${edge} ${detail}`);
+  else if (side === 'request')
+    r.breaking(at, `validation narrowed: ${edge} ${detail}`);
+  else r.breaking(at, `${edge} changed: ${detail}`);
+}
+
+const typesOf = (value: unknown): string[] | undefined =>
+  typeof value === 'string'
+    ? [value]
+    : Array.isArray(value)
+      ? value.map(String)
+      : undefined;
+
+function compareTypes(
+  before: unknown,
+  after: unknown,
+  at: string,
+  side: Side,
+  r: Reporter
+): void {
+  const b = typesOf(before);
+  const c = typesOf(after);
+  if (b === undefined || c === undefined) {
+    if (b === undefined && c === undefined) return;
+    if (c !== undefined) r.breaking(at, `type added: ${show(c)}`);
+    else if (side === 'request') r.additive(at, `type removed: ${show(b)}`);
+    else r.breaking(at, `type removed: ${show(b)}`);
+    return;
+  }
+  const kept = b.length === c.length && b.every((type) => c.includes(type));
+  const widened = side === 'request' && b.every((type) => c.includes(type));
+  if (!kept)
+    r[widened ? 'additive' : 'breaking'](
+      at,
+      `type ${widened ? 'widened' : 'changed'} from ${show(before)} to ${show(after)}`
+    );
+}
+
+const requiredOf = (schema: Json): string[] =>
+  Array.isArray(schema.required) ? schema.required.map(String) : [];
+const propertiesOf = (schema: Json): Json =>
+  isJson(schema.properties) ? schema.properties : {};
+
+function compareRequired(
+  base: Json,
+  cur: Json,
+  at: string,
+  side: Side,
+  r: Reporter
+): void {
+  const b = requiredOf(base);
+  const c = requiredOf(cur);
+  // A field that was added or removed is reported once, with that change.
+  const kept = (field: string) =>
+    Object.hasOwn(propertiesOf(base), field) &&
+    Object.hasOwn(propertiesOf(cur), field);
+  for (const field of b)
+    if (!c.includes(field) && kept(field))
+      r[side === 'request' ? 'additive' : 'breaking'](
+        at,
+        side === 'request'
+          ? `field ${show(field)} no longer required`
+          : `response field ${show(field)} no longer required`
+      );
+  for (const field of c)
+    if (!b.includes(field) && kept(field))
+      r[side === 'request' ? 'breaking' : 'additive'](
+        at,
+        side === 'request'
+          ? `field ${show(field)} now required`
+          : `response field ${show(field)} now required`
+      );
+}
+
+function compareProperties(
+  base: Json,
+  cur: Json,
+  at: string,
+  side: Side,
+  documents: Documents,
+  r: Reporter
+): void {
+  const b = propertiesOf(base);
+  const c = propertiesOf(cur);
+  for (const [name, schema] of Object.entries(b)) {
+    if (!Object.hasOwn(c, name))
+      r.breaking(
+        at,
+        `${side === 'request' ? 'request' : 'response'} field ${show(name)} removed`
+      );
+    else diffSchema(schema, c[name], side, `${at}.${name}`, documents, r);
+  }
+  for (const name of Object.keys(c)) {
+    if (Object.hasOwn(b, name)) continue;
+    if (side === 'response')
+      r.additive(at, `response field ${show(name)} added`);
+    else {
+      const now = requiredOf(cur).includes(name);
+      r[now ? 'breaking' : 'additive'](
+        at,
+        `${now ? 'required' : 'optional'} request field ${show(name)} added`
+      );
+    }
+  }
+}
+
+/** `true` (or absent) accepts any extra property, `false` none, an object some. */
+const extraOf = (value: unknown): boolean | Json =>
+  value === false || value === true ? value : isJson(value) ? value : true;
+
+function compareAdditional(
+  base: Json,
+  cur: Json,
+  at: string,
+  side: Side,
+  documents: Documents,
+  r: Reporter
+): void {
+  const b = extraOf(base.additionalProperties);
+  const c = extraOf(cur.additionalProperties);
+  if (equal(b, c)) return;
+  if (isJson(b) && isJson(c)) {
+    diffSchema(b, c, side, `${at}.*`, documents, r);
+    return;
+  }
+  if (side === 'response') {
+    r.breaking(
+      at,
+      `additionalProperties changed from ${show(base.additionalProperties)} to ${show(cur.additionalProperties)}`
+    );
+    return;
+  }
+  if (b === false && c !== false)
+    r.additive(at, 'additional properties allowed');
+  else if (b !== false && c === false)
+    r.breaking(at, 'additional properties no longer allowed');
+  else
+    r[c === true ? 'additive' : 'breaking'](
+      at,
+      `additionalProperties changed from ${show(base.additionalProperties)} to ${show(cur.additionalProperties)}`
+    );
+}
+
+/** The fixed positions of a tuple, in either draft's spelling. */
+const tupleOf = (schema: Json): unknown[] | undefined =>
+  Array.isArray(schema.prefixItems)
+    ? schema.prefixItems
+    : Array.isArray(schema.items)
+      ? schema.items
+      : undefined;
+/** What an array accepts beyond its fixed positions. */
+const restOf = (schema: Json): boolean | Json =>
+  Array.isArray(schema.items) ? false : extraOf(schema.items);
+
+function compareItems(
+  base: Json,
+  cur: Json,
+  at: string,
+  side: Side,
+  documents: Documents,
+  r: Reporter
+): void {
+  const b = tupleOf(base);
+  const c = tupleOf(cur);
+  if (b !== undefined || c !== undefined) {
+    if (b === undefined || c === undefined || b.length !== c.length)
+      r.breaking(
+        at,
+        `tuple changed from ${show(b?.length)} to ${show(c?.length)} items`
+      );
+    else
+      b.forEach((schema, index) =>
+        diffSchema(schema, c[index], side, `${at}[${index}]`, documents, r)
+      );
+  }
+  const restB = restOf(base);
+  const restC = restOf(cur);
+  if (equal(restB, restC)) return;
+  if (isJson(restB) && isJson(restC)) {
+    diffSchema(restB, restC, side, `${at}[]`, documents, r);
+    return;
+  }
+  const change = `items changed from ${show(base.items)} to ${show(cur.items)}`;
+  if (side === 'response') {
+    r.breaking(at, change);
+    return;
+  }
+  if (restB === false && restC !== false) r.additive(at, 'items allowed');
+  else if (restB === true && restC !== true)
+    r.breaking(at, 'item validation added');
+  else
+    r[restC === true ? 'additive' : 'breaking'](
+      at,
+      restC === true ? 'item validation removed' : 'items no longer allowed'
+    );
+}
+
+/** Whether `diffSchema(base, cur)` finds nothing breaking. */
+function compatible(
+  base: unknown,
+  cur: unknown,
+  side: Side,
+  documents: Documents
+): boolean {
+  const probe = new Reporter(false);
+  diffSchema(base, cur, side, '', documents, probe);
+  return probe.narrowed === 0;
+}
+
+/** The `anyOf` or `oneOf` branches of a schema that has either. */
+function unionOf(schema: Json): [Branching, unknown[]] | undefined {
+  for (const key of ['anyOf', 'oneOf'] as const)
+    if (Array.isArray(schema[key])) return [key, schema[key]];
+  return undefined;
+}
+
+function compareBranches(
+  key: Branching,
+  base: Json,
+  cur: Json,
+  at: string,
+  side: Side,
+  documents: Documents,
+  r: Reporter
+): void {
+  const before = base[key];
+  const after = cur[key];
+  const junction = key !== 'allOf';
+  const part = junction ? 'alternative' : 'constraint';
+  if (!Array.isArray(before) || !Array.isArray(after)) {
+    if (Array.isArray(before) === Array.isArray(after)) return;
+    if (Array.isArray(after)) r.breaking(at, `${key} added`);
+    else if (side === 'request') r.additive(at, `${key} removed`);
+    else r.breaking(at, `${key} removed`);
+    return;
+  }
+  // Each released request alternative must still be accepted, so every
+  // released one needs a current partner. A request `allOf` constraint must
+  // not grow and a response alternative must not change, so there every
+  // current one needs a released partner.
+  const keptAlternatives = side === 'request' && junction;
+  const pairs: Array<[number, number]> = [];
+  const taken = new Set<number>();
+  const drivers: [unknown[], unknown[]] = keptAlternatives
+    ? [before, after]
+    : [after, before];
+  drivers[0].forEach((schema, index) => {
+    const match = drivers[1].findIndex(
+      (other, candidate) =>
+        !taken.has(candidate) &&
+        compatible(
+          keptAlternatives ? schema : other,
+          keptAlternatives ? other : schema,
+          side,
+          documents
+        )
+    );
+    if (match < 0) return;
+    taken.add(match);
+    pairs.push(keptAlternatives ? [index, match] : [match, index]);
+  });
+  // An unpaired branch is reported against the side that has it.
+  const keptReleased = new Set(pairs.map(([released]) => released));
+  const keptCurrent = new Set(pairs.map(([, current]) => current));
+  for (const index of before.keys())
+    if (!keptReleased.has(index))
+      r[side === 'request' && !junction ? 'additive' : 'breaking'](
+        at,
+        `${key} ${part} removed`
+      );
+  for (const index of after.keys())
+    if (!keptCurrent.has(index))
+      r[side === 'request' && junction ? 'additive' : 'breaking'](
+        at,
+        `${key} ${part} ${side === 'response' ? 'added or changed' : 'added'}`
+      );
+  // Additive edits inside a kept branch are still worth listing.
+  for (const [released, current] of pairs)
+    diffSchema(
+      before[released],
+      after[current],
+      side,
+      `${at}.${key}[${released}]`,
+      documents,
+      r
+    );
+}
+
+/** Any keyword but the ones compared above. */
+function compareLeaf(
+  key: string,
+  before: unknown,
+  after: unknown,
+  at: string,
+  side: Side,
+  r: Reporter
+): void {
+  if (equal(before, after)) return;
+  const removed = `${key} removed: ${show(before)}`;
+  const added = `${key} added: ${show(after)}`;
+  const changed = `${key} changed: ${show(before)} -> ${show(after)}`;
+  if (after === undefined || before === undefined) {
+    // A new constraint narrows a request. A dropped one widens it only when
+    // nothing else depends on it: a `default` is a promise, and a lower
+    // bound lets shorter values in.
+    const verdict: Verdict =
+      after !== undefined
+        ? 'breaking'
+        : side === 'request' && (REMOVABLE.has(key) || HIGHEST.has(key))
+          ? 'additive'
+          : 'breaking';
+    r[verdict](at, after !== undefined ? added : removed);
+    return;
+  }
+  if (LOWEST.has(key) || HIGHEST.has(key)) {
+    const low = Number(before);
+    const high = Number(after);
+    const looser = LOWEST.has(key) ? high < low : high > low;
+    r[side === 'request' && looser ? 'additive' : 'breaking'](
+      at,
+      side === 'response'
+        ? changed
+        : `validation ${looser ? 'widened' : 'narrowed'}: ${key} ${show(before)} -> ${show(after)}`
+    );
+    return;
+  }
+  if (side === 'request' && key === 'uniqueItems' && before === true)
+    r.additive(at, changed);
+  else r.breaking(at, changed);
+}
+
+/**
+ * 0 when nothing is breaking, 1 with a breaking change and 2 when the
+ * comparison did not happen. No error text is printed: it can carry an
+ * absolute path.
+ */
+export function run(
+  argv: string[],
+  sources: Sources,
+  print: (line: string) => void = console.log
+): number {
+  let ref: string | undefined;
+  try {
+    ref = parseArgs({
+      args: argv,
+      options: { baseline: { type: 'string' } },
+    }).values.baseline;
+  } catch {
+    // parseArgs errors repeat the input, so only the usage is printed.
+  }
+  if (!ref) {
+    print(USAGE);
+    return 2;
+  }
+  let findings: Finding[];
+  try {
+    findings = compareOpenApi(
+      JSON.parse(sources.baseline(ref)),
+      JSON.parse(sources.current())
+    );
+  } catch {
+    print(
+      'openapi compat: the baseline and the current document could not be read as OpenAPI JSON'
+    );
+    return 2;
+  }
+  for (const { kind, at, change } of findings)
+    print(`${kind}  ${at}: ${change}`);
+  const count = (kind: Verdict) =>
+    findings.filter((finding) => finding.kind === kind).length;
+  print(
+    `openapi compat: breaking=${count('breaking')} additive=${count('additive')}`
+  );
+  return count('breaking') === 0 ? 0 : 1;
+}
+
+/** The working tree's document, and the baseline from git or from a file. */
+export function gitSources(cwd: string = process.cwd()): Sources {
+  return {
+    current: () => readFileSync(path.resolve(cwd, OPENAPI_PATH), 'utf8'),
+    baseline: (ref) => {
+      const file = path.resolve(cwd, ref);
+      return existsSync(file)
+        ? readFileSync(file, 'utf8')
+        : execFileSync('git', ['show', `${ref}:${OPENAPI_PATH}`], {
+            cwd,
+            encoding: 'utf8',
+            // The document is larger than the default 1 MiB.
+            maxBuffer: 16 * 1024 * 1024,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+    },
+  };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+  process.exitCode = run(process.argv.slice(2), gitSources());

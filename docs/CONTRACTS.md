@@ -58,9 +58,21 @@ npm run shadow:signed-in -- --v1 http://127.0.0.1:3300 --v2 http://127.0.0.1:330
   --accounts-file accounts.json --out records.jsonl
 ```
 
-The accounts file must have mode 600 and hold a JSON list with one `{"role", "login", "password"}` for each role; `communitySlug` is optional. Without the option the same JSON is read from `SHADOW_ACCOUNTS`. All four accounts must belong to the same community on both sides. Use accounts made for the comparison: V2 replaces a migrated password verifier at its first sign-in, and the V2 sessions stay until they expire.
+The accounts file must have mode 600 and hold a JSON list with one `{"role", "login", "password"}` for each role; `communitySlug` is optional. Without the option the same JSON is read from `SHADOW_ACCOUNTS`. All four accounts must belong to the same community on both sides, otherwise the run is refused (exit 2). `--v1` and `--v2` take an origin only, without a path. Use accounts made for the comparison: V2 replaces a migrated password verifier at its first sign-in, and the V2 sessions stay until they expire.
 
-For each role the run compares record ids in the lists, V1's map screen, its story filters and searches. It then requests every story, place and speaker that any role saw on either side, so a record hidden from a role must be refused by both. Files are compared by size and SHA-256, and each file's address is tried with each role. An SVG or MPEG file that V2 serves converted is `allowed` (`convertedType`) and counted apart, because its bytes cannot match. No other difference is allowed by the tool.
+V2 answers a community admin without recovery codes with `403 recovery_codes_required` on every route the run reads, and the run fails with `recovery-codes-required`. The tool does not create them. Do it once after each load, because a load brings accounts without codes:
+
+1. Sign in as the admin account. The first sign-in replaces the migrated verifier with an Argon2id one; a run of the tool that ended with this failure has already done that.
+2. Ask `POST /v2/auth/prelogin` again and derive the current key from its answer. After the first sign-in that is the Argon2id key, not the bcrypt one.
+3. Send it with the session cookie as `{"currentDerivedKey": "…"}` to `POST /v2/auth/recovery-codes`. The answer shows the codes once; they are secrets, so do not log them.
+
+Searching needs a word. The run takes words from real titles and names and sends them in the address, so they stay in the request logs of both private servers. Those logs are private like the databases: agents must not read them, and they are deleted with the copy.
+
+For each role the run compares record ids in the lists, V1's map screen, its story filters and searches. It then requests every story, place and speaker that any role saw on either side, so a record hidden from a role must be refused by both. A relation that is repeated on one side only is a difference with `repeated` in its query. Speakers and the interviewer are compared apart, by name and count; birth date and birthplace are compared apart, by value.
+
+V1's map screen shows only stories with a speaker and a place that has a latitude or a longitude, and V1's story maps leave out places without either. The run therefore compares the map screen with the V2 stories and points that meet the same rule, and a story's map with its V2 places that have coordinates. What the rule leaves out is printed as `map rule` with its cause, count and first ids, and is not a difference. A story that V1 shows although V2's data does not meet the rule, for example because V2 has no coordinates, is a difference with `rule` in its query.
+
+Files are compared by size and SHA-256 as each role gets them, and each file's address is tried with each role. An SVG or MPEG file that V2 serves converted is `allowed` (`convertedType`) and counted apart as "bytes not proven". It is paired only when it is the one photo or audio of its record on both sides, or when its name is the same and unique in its story. No other difference is allowed by the tool.
 
 A failed sign-in, a login page, a page whose layout [`scripts/shadow/v1-pages.ts`](../scripts/shadow/v1-pages.ts) does not recognise, an incomplete list, or a kind of record that no role saw on both sides fails the run. Records hold route, role, counts and ids only. Exit codes are those of `shadow:compare`.
 

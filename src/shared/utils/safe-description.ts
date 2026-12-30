@@ -624,6 +624,26 @@ function transformChildren(
 }
 
 /**
+ * The names in a text, such as "&eacute;", that HTML knows. Of an unknown one it
+ * can read the start: "&copycat;" would become "©cat;". The parser is the only
+ * list of names here, and it is asked once for all of them.
+ */
+export function knownEntities(text: string): ReadonlySet<string> {
+  const names = [...new Set(text.match(/&[a-z][a-z0-9]*;/gi) ?? [])];
+  if (names.length === 0) return new Set();
+  // No entity stands for this private character.
+  const separator = '\u{F0000}';
+  const tree = fromHtml(names.join(separator), { fragment: true });
+  const read = tree.children
+    .map((node) => (node.type === 'text' ? node.value : ''))
+    .join('')
+    .split(separator);
+  return new Set(
+    names.filter((_, i) => read[i] === ';' || !read[i]!.endsWith(';'))
+  );
+}
+
+/**
  * In a text without markup, escape each "&" that does not start a complete
  * entity. HTML also reads some names, and every number, without the ";":
  * "?a=1&copy=2" would become "?a=1©=2". Only "<" before a letter, "/", "!"
@@ -631,10 +651,14 @@ function transformChildren(
  * is read depends on where it stands.
  */
 function escapeBareAmpersands(input: string): string {
-  if (/<[a-z/!?]/i.test(input)) return input;
+  if (!input.includes('&') || /<[a-z/!?]/i.test(input)) return input;
+  const known = knownEntities(input);
   return input.replace(
-    /&(?=[a-z#])(?![a-z][a-z0-9]*;|#\d+;|#x[0-9a-f]+;)/gi,
-    '&amp;'
+    /&(?=[a-z#])(?:[a-z][a-z0-9]*;|#\d+;|#x[0-9a-f]+;)?/gi,
+    (match) =>
+      match.startsWith('&#') || known.has(match)
+        ? match
+        : '&amp;' + match.slice(1)
   );
 }
 

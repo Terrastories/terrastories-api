@@ -6,7 +6,10 @@
  * check of the two values. No rule may cover a whole route.
  */
 import { exploreDescription } from '../../src/shared/utils/explore-description.js';
-import { sanitizeDescriptionForMigration } from '../../src/shared/utils/safe-description.js';
+import {
+  knownEntities,
+  sanitizeDescriptionForMigration,
+} from '../../src/shared/utils/safe-description.js';
 import { sortByText } from '../../src/shared/utils/text-sort.js';
 import type { Kind, Route } from './compare.js';
 
@@ -257,31 +260,58 @@ const ELEMENTS = new Set(
   ).split(' ')
 );
 
+/** Elements that V2 removes with everything up to their end tag. */
+const REMOVED_WITH_CONTENT = new Set(
+  (
+    'applet audio canvas frameset head iframe map math object picture script ' +
+    'style svg video'
+  ).split(' ')
+);
+
+/** One piece of a text whose meaning in HTML is beyond doubt. */
+const PIECE = new RegExp(
+  [
+    '[^&<]+',
+    // "<" and "&" that HTML reads as text.
+    '<(?=[\\s\\d=])',
+    '&(?![a-z#])',
+    '(?<comment><!--(?!-?>)(?:(?!--)[^])*-->)',
+    // A quote that is not closed hides the end of a tag.
+    '<(?<end>/?)(?<tag>[a-z][a-z0-9]*)(?=[\\s/>])(?:"[^"]*"|\'[^\']*\'|[^"\'<>])*>',
+    '(?<entity>&(?:[a-z][a-z0-9]*|#\\d+|#x[0-9a-f]+);)',
+  ].join('|'),
+  'iy'
+);
+
 /**
- * Whether a text really holds markup or a complete entity, and nothing that
- * HTML may drop as a tag although it is text: "<ana@example.org" or "<mata>".
- * So each "<" must start a whole comment or a whole tag of a known element, or
- * stand before a space, a digit or "=", where HTML reads it as text. A quote
- * that is not closed hides the end of a tag, so such a tag is not whole. And a
- * "&copy" without ";", which HTML may read as a sign, must arrive as typed.
+ * Whether a text holds markup or an entity, and nothing that HTML may drop or
+ * change although it is text, such as "<ana@example.org", "<mata>" or
+ * "?a=1&copy=2". It does not guess: every piece of the text must be one of the
+ * whole pieces above, with known names, and an element that V2 removes with its
+ * content must be closed. Anything else is reported.
  */
-const holdsMarkup = (text: string, sent: string) => {
-  const rest = text
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(
-      /<\/?([a-z][a-z0-9]*)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^"'<>])*>/gi,
-      (tag, name: string) => (ELEMENTS.has(name.toLowerCase()) ? '' : tag)
-    );
-  const bare = rest.match(
-    /&(?![a-z][a-z0-9]*;|#\d+;|#x[0-9a-f]+;)[a-z#][a-z0-9]*/gi
-  );
-  return (
-    !/<(?![\s\d=])/.test(rest) &&
-    (bare ?? []).every(
-      (part) => sent.includes(part) || sent.includes('&amp;' + part.slice(1))
-    ) &&
-    (rest !== text || /&(?:[a-z][a-z0-9]*|#\d+|#x[0-9a-f]+);/i.test(text))
-  );
+const holdsMarkup = (text: string) => {
+  const known = knownEntities(text);
+  const open: string[] = [];
+  let found = false;
+  for (let at = 0; at < text.length;) {
+    PIECE.lastIndex = at;
+    const match = PIECE.exec(text);
+    if (!match) return false;
+    at = PIECE.lastIndex;
+    const { comment, end, tag, entity } = match.groups!;
+    if (entity && !entity.startsWith('&#') && !known.has(entity)) return false;
+    if (tag) {
+      const name = tag.toLowerCase();
+      if (!ELEMENTS.has(name)) return false;
+      if (REMOVED_WITH_CONTENT.has(name)) {
+        if (!end) open.push(name);
+        else if (open.pop() !== name) return false;
+      }
+    }
+    found ||= Boolean(comment || tag || entity);
+  }
+  return found && open.length === 0;
 };
 
 /** What V2 sends for a V1 description: cleaned at migration, then Explore's. */
@@ -343,7 +373,7 @@ export const RULES: readonly Rule[] = [
     when: (v1, v2) =>
       typeof v1 === 'string' &&
       typeof v2 === 'string' &&
-      holdsMarkup(v1, v2) &&
+      holdsMarkup(v1) &&
       v2 === cleaned(v1),
   },
   {

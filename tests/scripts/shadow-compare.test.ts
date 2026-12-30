@@ -1690,6 +1690,22 @@ describe('cleaned descriptions (#428)', () => {
     ['an address in angle brackets', 'ana <ana@example.org>', 'ana '],
     ['an address that is not closed', 'See <ana@example.org &amp;', 'See '],
     ['an address named like a tag', 'to <b@example.org> &amp;', 'to  &'],
+    [
+      'an address with an unknown name',
+      'https://e.org/?a=1&copycat;=2',
+      'https://e.org/?a=1©cat;=2',
+    ],
+    [
+      'an address after a short comment',
+      'See <!--> <ana@example.org> -->',
+      'See   -->',
+    ],
+    [
+      'one of two signs changed',
+      '<b>D</b> &copy &amp;copy',
+      '<b>D</b> © &copy',
+    ],
+    ['text after an open script', 'a <script> important', 'a '],
     ['a quote that is not closed', 'Keep <p title="> important', 'Keep '],
     [
       'a changed address in markup',

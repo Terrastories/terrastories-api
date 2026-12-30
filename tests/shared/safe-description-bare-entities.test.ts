@@ -36,6 +36,11 @@ describe('"&" without a complete entity', () => {
       '1 &lt; 2, A &amp; B: https://e.org/?a=1&amp;copy=2',
     ],
     ['a <&ltscript> <3 &gt', 'a &lt;&amp;ltscript> &lt;3 &amp;gt'],
+    // Only names that HTML knows are entities.
+    [
+      'https://e.org/?a=1&copycat;=2&notin;&semi;',
+      'https://e.org/?a=1&amp;copycat;=2∉;',
+    ],
     // Beside a tag or comment, HTML also reads names and numbers without the ";".
     ['<b>&lt</b>script', '<b>&lt;</b>script'],
     ['&<script>x</script>lt;b', '&amp;lt;b'],

@@ -43,6 +43,8 @@ export const DOCUMENTED = {
     'video and PDF have no preview (docs/EXPLORE-ADAPTER.md, "Deliberately not served")',
   pointOrder:
     'points come in place id order (docs/EXPLORE-ADAPTER.md, "Stories index": deterministic lowest place ids)',
+  unmappedPlace:
+    'a place without coordinates has no point; Rails sent one at 0,0 (docs/EXPLORE-ADAPTER.md, "Place show")',
   titleOrder:
     'title sort and filter lists use the application text order (docs/EXPLORE-ADAPTER.md, "Text order")',
   defaultedLanguage:
@@ -82,6 +84,11 @@ export interface Context {
    * requested place. Unknown (undefined) never allows a 404.
    */
   placeHasPublicStory?: boolean;
+  /**
+   * Set to false only when the caller knows V1 holds no coordinates for the
+   * requested place. Unknown (undefined) never allows a lost point.
+   */
+  placeHasCoordinates?: boolean;
   /**
    * Filter options (see optionKey) whose V1 story list the caller requested
    * and found empty. Unknown never allows a missing option.
@@ -516,6 +523,28 @@ export const RULES: readonly Rule[] = [
     kind: 'order',
     paths: { community: ['data.filters[]'] },
     when: (v1, v2) => inTextOrder(v1 as Item[], v2 as Item[]),
+  },
+  {
+    // RGeo reads an empty coordinate as 0. With one coordinate Rails sends 0
+    // beside the other, which stays unexplained, as does a real place at 0,0.
+    reason: 'unmappedPlace',
+    kind: 'length',
+    paths: { place: ['data.points'] },
+    when: (v1, v2, context, at) => {
+      if (context.placeHasCoordinates !== false) return false;
+      if (!Array.isArray(v1) || !Array.isArray(v2)) return false;
+      const point = v1[0] as Item | undefined;
+      const coordinates = point?.geometry?.coordinates;
+      return (
+        v1.length === 1 &&
+        v2.length === 0 &&
+        point?.id === at.siblings.id &&
+        point?.geometry?.type === 'Point' &&
+        Array.isArray(coordinates) &&
+        coordinates.length === 2 &&
+        coordinates.every((value) => value === 0)
+      );
+    },
   },
   {
     // The only status rule: it needs the caller's knowledge of the place.

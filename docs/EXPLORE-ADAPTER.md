@@ -241,7 +241,14 @@ served only when SPEC §6.4a makes it visible to an anonymous caller: it must be
 associated with a publicly readable story through a `story_places` edge or as
 that story's `interview_location_id`. Otherwise the same 404 as a missing id.
 Coordinates are not required: a place without a valid pair is served with
-`points: []` (Rails sent one feature there).
+`points: []`. Rails sends one point there, because RGeo reads an empty
+coordinate as 0: at 0,0 when both are empty, and at 0 beside the other value
+when one is. V2 leaves the point out on purpose, since 0,0 is a real position
+in the Atlantic. `shadow:compare` allows the 0,0 point only
+(`unmappedPlace`), and only when V1's community answer offers the place as a
+filter option but does not map it, which proves that it has no coordinates. A
+place at 0,0 and a place with one coordinate stay unexplained. Confirmed by the
+owner on 2026-12-30.
 
 ### Descriptions
 

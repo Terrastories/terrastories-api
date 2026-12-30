@@ -312,6 +312,46 @@ describe('shadow:compare over two servers', () => {
     expect(result.unexplained.map((r) => r.route)).toContain('media');
   });
 
+  it('learns from V1 which places have no coordinates', async () => {
+    const run = (mapped: boolean, points?: unknown) =>
+      cli({
+        change: (side, path, body) => {
+          if (path === '/communities/c') {
+            body.data.filters.push({
+              category: 'places',
+              value: 50,
+              label: MARK,
+            });
+            if (!mapped) body.data.points = points ?? [];
+          }
+          if (path === '/communities/c/places/50')
+            body.data.points =
+              side === 'v2'
+                ? []
+                : [
+                    {
+                      type: 'Feature',
+                      id: 50,
+                      geometry: { type: 'Point', coordinates: [0, 0] },
+                    },
+                  ];
+          return body;
+        },
+      });
+    const onPlace = (result: Awaited<ReturnType<typeof cli>>) =>
+      result.records.filter((r) => r.route === 'place');
+    expect(onPlace(await run(false))).toMatchObject([
+      { verdict: 'allowed', reason: 'unmappedPlace' },
+    ]);
+    expect(onPlace(await run(true))).toMatchObject([
+      { verdict: 'unexplained' },
+    ]);
+    // Without a list of points V1 says nothing about the place.
+    expect(onPlace(await run(false, {}))).toMatchObject([
+      { verdict: 'unexplained' },
+    ]);
+  });
+
   it('counts a failed connection as a failure', async () => {
     const report = await crawl({
       v1: 'http://127.0.0.1:1',
@@ -453,6 +493,46 @@ describe('compareAnswers', () => {
       compareAnswers('story', ...answers, { placeHasPublicStory: false })[0]!
         .verdict
     ).toBe('unexplained');
+  });
+
+  it('allows the 0,0 point of a place without coordinates, and no other', () => {
+    const point = (coordinates: unknown, id = 5) => ({
+      type: 'Feature',
+      id,
+      geometry: { type: 'Point', coordinates },
+    });
+    const place = (...points: object[]) => ({ data: { id: 5, points } });
+    const zero = place(point([0, 0]));
+    const count = (
+      v1: object,
+      v2: object,
+      placeHasCoordinates: boolean | undefined = false,
+      route: Parameters<typeof compareAnswers>[0] = 'place'
+    ) =>
+      compareAnswers(route, json(v1), json(v2), {
+        placeHasCoordinates,
+      }).filter((d) => d.verdict === 'unexplained').length;
+    expect(count(zero, place())).toBe(0);
+    // A real place at 0,0, or one nobody knows about.
+    expect(count(zero, place(), true)).toBe(1);
+    expect(compareAnswers('place', json(zero), json(place()))[0]!.verdict).toBe(
+      'unexplained'
+    );
+    // One missing coordinate, which V1 sends as 0 beside the other.
+    expect(count(place(point([0, 5])), place())).toBe(1);
+    expect(count(place(point([-60.5, 0])), place())).toBe(1);
+    expect(count(place(point([0, 0, 0])), place())).toBe(1);
+    expect(count(place(point(['0.0', '0.0'])), place())).toBe(1);
+    expect(count(place(point([null, null])), place())).toBe(1);
+    // Another place's point, a second point, and the reverse.
+    expect(count(place(point([0, 0], 6)), place())).toBe(1);
+    expect(count(place(point([0, 0]), point([1, 1], 6)), place())).toBe(1);
+    expect(count(place(), zero)).toBe(1);
+    // V2 has a point, but elsewhere.
+    expect(count(zero, place(point([1, 0])))).toBe(1);
+    // Lists of points: V1 leaves the place out of them.
+    for (const route of ['community', 'stories', 'story'] as const)
+      expect(count(zero, place(), false, route)).toBe(1);
   });
 
   it('allows a repeated place only when nothing else is missing', () => {

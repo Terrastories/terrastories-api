@@ -282,6 +282,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     query?: string,
     extra: {
       rowCreatedAt?: string;
+      placeHasCoordinates?: boolean;
       /** What only further requests can tell about these two bodies. */
       emptyOptions?: (v1: Body, v2: Body) => Promise<Set<string>>;
       /**
@@ -343,6 +344,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     const differences = compareAnswers(where.route, ...answers, {
       ...context,
       emptyOptions,
+      placeHasCoordinates: extra.placeHasCoordinates,
     });
     record(where, differences);
     // A row written after the copy was taken is expected not to be found.
@@ -477,6 +479,20 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       ))
         places.add(id);
     }
+    // V1 offers every place of a public story as a filter option, and maps all
+    // of them but those without any coordinate (Place.with_valid_coordinates).
+    const mapped = show.v1.data?.points;
+    const unmapped = new Set(
+      Array.isArray(mapped)
+        ? ids(
+            ((show.v1.data?.filters ?? []) as Body[]).filter(
+              (o) => o?.category === 'places'
+            ),
+            'value'
+          )
+        : []
+    );
+    for (const id of ids(mapped)) unmapped.delete(id);
 
     // ---- story list: every sort, a few values of every filter -------------
     const queries: Array<Array<[string, string]>> = [[]];
@@ -618,7 +634,9 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       await pair(
         { route: 'place', community, id },
         `${root}/places/${id}`,
-        slug
+        slug,
+        undefined,
+        { placeHasCoordinates: unmapped.has(id) ? false : undefined }
       );
   }
 

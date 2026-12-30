@@ -404,6 +404,24 @@ describe('shadow:replay', () => {
     );
   });
 
+  it('cannot tell a place without coordinates from one at 0,0', async () => {
+    const at = async (...coordinates: number[]) => {
+      change = (side, path, body) => {
+        if (path.endsWith('/places/5'))
+          body.data.points =
+            side === 'v2'
+              ? []
+              : [{ id: 5, geometry: { type: 'Point', coordinates } }];
+        return undefined;
+      };
+      const result = await replay([line(COMMUNITY + '/places/5')]);
+      expect(result.records).toMatchObject([{ verdict: 'unexplained' }]);
+      return result.text;
+    };
+    expect(await at(0, 0)).toContain('undecided=place-may-have-no-coordinates');
+    expect(await at(0, 5)).not.toContain('undecided=');
+  });
+
   /** Stories of one page, by id and day of January, newest first. */
   const dated = (...rows: Array<[number, number]>) =>
     rows.map(([id, day]) => ({

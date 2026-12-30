@@ -139,6 +139,15 @@ const BOOKKEEPING = new Set([
   'login_codes',
   'sessions',
 ]);
+/**
+ * The tables that the end comparison covers, apart from the bookkeeping ones:
+ * the named rows, the links, and the plain rows.
+ */
+export const COMPARED_TABLES = [
+  ...Object.keys(NAMES),
+  ...Object.keys(LINKS),
+  ...PLAIN,
+];
 /** Every sign-in moves these. */
 const SIGN_IN = new Set([
   'last_login_at',
@@ -473,16 +482,31 @@ const hasChanges = ({ added, removed, changed }: Seen) =>
 function aboutAction(action: Action, side: 'v1' | 'v2'): Set<string> {
   const seen = action.seen[side];
   const [row, ...adds] = action.rows;
+  const named = new Set(action.rows);
+  const own = new Set([...named, ...(action.also ?? [])]);
   const about = new Set<string>([
     ...(row !== undefined && seen[action.effect].includes(row) ? [row] : []),
     ...adds,
     ...(action.also ?? []),
   ]);
+  const removed = new Set(seen.removed);
   for (const label of [...seen.added, ...seen.removed, ...seen.changed]) {
     const table = label.slice(0, label.indexOf(' '));
     if (!LINKS[table]) continue;
     const parts = label.slice(label.indexOf('(') + 1, -1).split(', ');
-    if (!parts.some((part) => about.has(part))) continue;
+    let planned: boolean;
+    if (table === 'attachments')
+      // An attachment follows its owner row, added, changed or removed.
+      planned = own.has(parts[0]!) || removed.has(parts[0]!);
+    else if (seen.added.includes(label))
+      // A new link: named by the action, or between two of its rows.
+      planned = named.has(label) || parts.every((part) => own.has(part));
+    else
+      // A removed or changed link: only when the action removes one of its
+      // ends, or when it is about the link's story (its first row, or the
+      // "also" name of that row): a story edit replaces its own links.
+      planned = parts.some((part) => removed.has(part)) || own.has(parts[0]!);
+    if (!planned) continue;
     about.add(label);
     for (const part of parts) if (part.startsWith('files ')) about.add(part);
   }

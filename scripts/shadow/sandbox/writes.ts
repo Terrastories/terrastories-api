@@ -35,6 +35,7 @@ import type {
 import { sanitizeDescriptionForMigration } from '../../../src/shared/utils/safe-description.js';
 import {
   attemptOn,
+  COMPARED_TABLES,
   idList,
   labelOf,
   NAME_PREFIX,
@@ -47,6 +48,7 @@ import {
   type Snapshot,
 } from '../writes.js';
 import { accounts, newActor, signInV1, signInV2 } from './accounts.js';
+import { V1_TABLES } from './tables.js';
 
 const V1 = 'http://proxy:3000';
 const V2 = 'http://proxy:3001';
@@ -251,25 +253,6 @@ const v1Database = new Pool({
 const v2Database = () =>
   new Database('/tmp/data/v2.sqlite', { readonly: true });
 
-/** V1's tables under the names of V2. */
-const V1_TABLES = {
-  stories: 'SELECT * FROM stories',
-  places: 'SELECT * FROM places',
-  speakers: 'SELECT * FROM speakers',
-  users: 'SELECT *, encrypted_password AS password_hash FROM users',
-  story_places: 'SELECT * FROM places_stories',
-  story_speakers: 'SELECT * FROM speaker_stories',
-  attachments: `
-    SELECT a.id, a.blob_id AS file_id, b.checksum,
-      CASE WHEN m.id IS NULL THEN lower(a.record_type) ELSE 'story' END AS owner_type,
-      COALESCE(m.story_id, a.record_id) AS owner_id,
-      CASE WHEN m.id IS NULL THEN lower(a.record_type) || '_' || a.name
-        ELSE 'story_media' END AS role
-    FROM active_storage_attachments a
-    JOIN active_storage_blobs b ON b.id = a.blob_id
-    LEFT JOIN media m ON a.record_type = 'Media' AND m.id = a.record_id`,
-};
-
 async function v1Tables(): Promise<Snapshot['tables']> {
   const tables: Snapshot['tables'] = {};
   for (const [name, query] of Object.entries(V1_TABLES)) {
@@ -322,14 +305,21 @@ async function v1Migrated(): Promise<Snapshot['tables']> {
 function v2Tables(): Snapshot['tables'] {
   const db = v2Database();
   try {
+    // Every compared table that this database has, V2-only ones included.
+    const exists = new Set(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .pluck()
+        .all() as string[]
+    );
     return Object.fromEntries(
-      Object.keys(V1_TABLES).map((name) => [
+      COMPARED_TABLES.filter((name) => exists.has(name)).map((name) => [
         name,
         db
           .prepare(
             name === 'attachments'
               ? 'SELECT a.*, f.checksum FROM attachments a LEFT JOIN files f ON f.id = a.file_id'
-              : `SELECT * FROM ${name}`
+              : `SELECT * FROM "${name}"`
           )
           .all() as Row[],
       ])

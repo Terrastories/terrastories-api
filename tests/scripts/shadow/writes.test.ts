@@ -5,6 +5,7 @@ import { pageToken, V1Form } from '../../../scripts/shadow/v1-forms.js';
 import {
   attemptOn,
   compareWrites,
+  COMPARED_TABLES,
   isVoid,
   NAME_PREFIX,
   notAsSent,
@@ -16,6 +17,10 @@ import {
   type Seen,
   type Snapshot,
 } from '../../../scripts/shadow/writes.js';
+import {
+  V1_TABLES,
+  V2_ONLY_TABLES,
+} from '../../../scripts/shadow/sandbox/tables.js';
 
 const START = 1000;
 
@@ -237,6 +242,191 @@ describe('the comparison of what writes left behind', () => {
       }),
     };
     expect(records(input({}, {}, [action]))).toEqual([]);
+  });
+
+  it('reads every compared table around an action, and no bookkeeping one', () => {
+    expect([...Object.keys(V1_TABLES), ...V2_ONLY_TABLES].sort()).toEqual(
+      [...COMPARED_TABLES].sort()
+    );
+    // V1 has no such table; Active Storage holds the files and attachments.
+    expect(V2_ONLY_TABLES).toEqual(
+      expect.arrayContaining([
+        'community_map_configs',
+        'community_media',
+        'external_media_links',
+      ])
+    );
+    expect(Object.keys(V1_TABLES)).toEqual(
+      expect.arrayContaining([
+        'attachments',
+        'communities',
+        'files',
+        'story_places',
+        'story_speakers',
+        'themes',
+      ])
+    );
+  });
+
+  it('plans a link only when the action replaces it, removes an end, or adds it', () => {
+    const link = (story: string, place: string) =>
+      `story_places (${story}, ${place})`;
+    const edit = (
+      name: string,
+      rows: string[],
+      seen: Partial<Seen>
+    ): Action => ({
+      ...create,
+      name,
+      rows,
+      effect: 'changed',
+      seen: onBoth(seen),
+    });
+    const found = (name: string, column: string) => [
+      { kind: 'unplanned', key: name, column, side: 'v1' },
+      { kind: 'unplanned', key: name, column, side: 'v2' },
+    ];
+
+    // A place edit that drops the place's link to an unrelated story.
+    const dropped = link('stories 30', 'places 52');
+    expect(
+      records(
+        input({}, {}, [
+          create,
+          edit('edit place 52', ['places 52'], {
+            changed: ['places 52'],
+            removed: [dropped],
+          }),
+        ])
+      )
+    ).toEqual(found('edit place 52', dropped));
+    // A story edit replaces its own links.
+    expect(
+      records(
+        input({}, {}, [
+          create,
+          edit('edit story 30', ['stories 30'], {
+            changed: ['stories 30'],
+            removed: [link('stories 30', 'places 50')],
+          }),
+        ])
+      )
+    ).toEqual([]);
+    // A delete removes an end of the link.
+    const end = {
+      places: [place(50), added(90)],
+    };
+    expect(
+      records(
+        input(end, end, [
+          create,
+          {
+            ...create,
+            name: 'delete place 52',
+            rows: ['places 52'],
+            effect: 'removed',
+            seen: onBoth({
+              removed: ['places 52', link('stories 30', 'places 52')],
+            }),
+          },
+        ])
+      )
+    ).toEqual([]);
+  });
+
+  it('plans an added link only when it is named or both ends are rows', () => {
+    const named = 'story_places (stories 30, places new:a)';
+    const action = (rows: string[], added: string[]): Action => ({
+      ...create,
+      name: 'link',
+      rows,
+      seen: onBoth({ added }),
+    });
+    // Named in the action's rows, and present at the end on both sides.
+    const linked = (id: number) => ({
+      story_places: [
+        { id: 1, story_id: 30, place_id: 50, sort_order: 0 },
+        { id: 2, story_id: 30, place_id: id, sort_order: 1 },
+      ],
+    });
+    expect(
+      records(
+        input(linked(90), linked(77), [
+          create,
+          action(['places new:a', named], ['places new:a', named]),
+        ])
+      )
+    ).toEqual([]);
+    // Only one end is a row of the action.
+    expect(
+      records(
+        input({}, {}, [
+          create,
+          action(['places new:a'], ['places new:a', named]),
+        ])
+      )
+    ).toEqual([
+      { kind: 'unplanned', key: 'link', column: named, side: 'v1' },
+      { kind: 'unplanned', key: 'link', column: named, side: 'v2' },
+    ]);
+    // Both ends are rows of the action.
+    const namedStory = (id: number) => story(id, { title: NAME_PREFIX + 's' });
+    const both = (placeId: number, storyId: number) => ({
+      places: [place(50), place(52), added(placeId)],
+      stories: [story(30), namedStory(storyId)],
+      story_places: [
+        { id: 1, story_id: 30, place_id: 50, sort_order: 0 },
+        { id: 2, story_id: storyId, place_id: placeId, sort_order: 1 },
+      ],
+    });
+    const two = 'story_places (stories new:s, places new:a)';
+    expect(
+      records(
+        input(both(90, 31), both(77, 32), [
+          create,
+          action(
+            ['places new:a', 'stories new:s'],
+            ['places new:a', 'stories new:s', two]
+          ),
+        ])
+      )
+    ).toEqual([]);
+  });
+
+  it('lets an attachment and its file follow the owner row', () => {
+    const photo = 'attachments (places new:a, place_photo, files new:p)';
+    expect(
+      records(
+        input({}, {}, [
+          create,
+          {
+            ...create,
+            name: 'photo',
+            rows: ['places new:a'],
+            seen: onBoth({ added: ['places new:a', photo, 'files new:p'] }),
+          },
+        ])
+      )
+    ).toEqual([]);
+    const stray = 'attachments (places 52, place_photo, files new:p)';
+    expect(
+      records(
+        input({}, {}, [
+          create,
+          {
+            ...create,
+            name: 'photo',
+            rows: ['places new:a'],
+            seen: onBoth({ added: ['places new:a', stray, 'files new:p'] }),
+          },
+        ])
+      )
+    ).toEqual([
+      { kind: 'unplanned', key: 'photo', column: stray, side: 'v1' },
+      { kind: 'unplanned', key: 'photo', column: 'files new:p', side: 'v1' },
+      { kind: 'unplanned', key: 'photo', column: stray, side: 'v2' },
+      { kind: 'unplanned', key: 'photo', column: 'files new:p', side: 'v2' },
+    ]);
   });
 
   it('does not plan the row of an edit that removed it', () => {

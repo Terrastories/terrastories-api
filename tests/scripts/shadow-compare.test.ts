@@ -1711,6 +1711,11 @@ describe('cleaned descriptions (#428)', () => {
       'Intro ',
     ],
     [
+      'text after an end tag with another space',
+      'Intro <style>example</style\u00a0>Keep this text',
+      'Intro ',
+    ],
+    [
       'text after a comment that is text',
       '<textarea><!--<iframe></textarea><style><!--></b>Keep this text',
       '&lt;!--&lt;iframe>',

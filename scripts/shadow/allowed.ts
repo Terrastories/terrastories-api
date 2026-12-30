@@ -274,18 +274,21 @@ const OWN_CONTENT = new Set(
 /** Elements without content, which may stand in those. */
 const EMPTY = new Set('area embed img param source track'.split(' '));
 
-/** One piece of a text whose meaning in HTML is beyond doubt. */
+/**
+ * One piece of a text whose meaning in HTML is beyond doubt. HTML knows five
+ * space characters; "\s" would also take a non-breaking space.
+ */
 const PIECE = new RegExp(
   [
     '[^&<]+',
     // "<" and "&" that HTML reads as text.
-    '<(?=[\\s\\d=])',
+    '<(?=[\\t\\n\\f\\r \\d=])',
     '&(?![a-z#])',
     '(?<comment><!--(?!-?>)(?:(?!--)[^])*-->)',
     // Whole attributes only: a stray quote hides the end of a tag.
     '<(?<end>/?)(?<tag>[a-z][a-z0-9]*)' +
-      '(?:\\s+[a-z][a-z0-9:_-]*(?:\\s*=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s"\'<>=`]+))?)*' +
-      '\\s*/?>',
+      '(?:[\\t\\n\\f\\r ]+[a-z][a-z0-9:_-]*(?:[\\t\\n\\f\\r ]*=[\\t\\n\\f\\r ]*(?:"[^"]*"|\'[^\']*\'|[^\\t\\n\\f\\r "\'<>=`]+))?)*' +
+      '[\\t\\n\\f\\r ]*/?>',
     '(?<entity>&(?:[a-z][a-z0-9]*|#\\d+|#x[0-9a-f]+);)',
   ].join('|'),
   'iy'

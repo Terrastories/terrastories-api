@@ -49,6 +49,21 @@ The run covers these only in part:
 
 The crawl (`scripts/shadow/crawl.ts`) uses `compareAnswers` from [`scripts/shadow/compare.ts`](../scripts/shadow/compare.ts). `npm run shadow:replay` uses the same function and the same requests code on recorded requests; see [its operator guide](../scripts/shadow/REPLAY-REQUESTS.md) (#434). In both, a JSON answer over 32 MiB is a failed request.
 
+### Signed-in reads
+
+`npm run shadow:signed-in` compares what a viewer, member, editor and admin of one community see in the private V1's HTML pages and in the signed-in V2 API (#433, check 2 of #426). It sends `GET` requests and the sign-ins only.
+
+```bash
+npm run shadow:signed-in -- --v1 http://127.0.0.1:3300 --v2 http://127.0.0.1:3301 \
+  --accounts-file accounts.json --out records.jsonl
+```
+
+The accounts file must have mode 600 and hold a JSON list with one `{"role", "login", "password"}` for each role; `communitySlug` is optional. Without the option the same JSON is read from `SHADOW_ACCOUNTS`. All four accounts must belong to the same community on both sides. Use accounts made for the comparison: V2 replaces a migrated password verifier at its first sign-in, and the V2 sessions stay until they expire.
+
+For each role the run compares record ids in the lists, V1's map screen, its story filters and searches. It then requests every story, place and speaker that any role saw on either side, so a record hidden from a role must be refused by both. Files are compared by size and SHA-256, and each file's address is tried with each role. An SVG or MPEG file that V2 serves converted is `allowed` (`convertedType`) and counted apart, because its bytes cannot match. No other difference is allowed by the tool.
+
+A failed sign-in, a login page, a page whose layout [`scripts/shadow/v1-pages.ts`](../scripts/shadow/v1-pages.ts) does not recognise, an incomplete list, or a kind of record that no role saw on both sides fails the run. Records hold route, role, counts and ids only. Exit codes are those of `shadow:compare`.
+
 ## Adding a canonical contract case
 
 1. **Seed and assert in [`scripts/qa/hono-fixture.ts`](../scripts/qa/hono-fixture.ts).** Add any isolated fixture data (one fixture per gate) and a `Step` with its `expected` status and exact `check` predicate to the relevant persona journey.

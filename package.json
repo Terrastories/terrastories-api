@@ -61,7 +61,8 @@
     "perf:load:sqlite": "tsx scripts/perf/load.ts",
     "perf:load:postgres": "tsx scripts/perf/load.ts --backend postgres",
     "scope": "node scripts/scope/scope-guard.mjs",
-    "shadow:compare": "tsx scripts/shadow/cli.ts"
+    "shadow:compare": "tsx scripts/shadow/cli.ts",
+    "shadow:signed-in": "tsx scripts/shadow/signed-in.ts"
   },
   "dependencies": {
     "@fastify/cookie": "^11.1.6",

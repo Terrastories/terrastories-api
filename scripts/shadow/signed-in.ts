@@ -41,6 +41,7 @@ import {
   type Role,
 } from './signed-in-session.js';
 import {
+  dateOf,
   KINDS,
   listPage,
   placePage,
@@ -55,6 +56,7 @@ import {
   v2Community,
   v2Ids,
   v2Place,
+  v2Points,
   v2Speaker,
   v2Story,
   type V2File,
@@ -100,6 +102,7 @@ export type MapCause =
   | 'story-without-speaker'
   | 'story-without-mapped-place'
   | 'place-of-such-a-story'
+  | 'place-of-an-interview'
   | 'place-without-coordinates';
 
 export interface SignedInReport {
@@ -223,7 +226,18 @@ interface Persona {
   v2: V2Session;
   /** Files as this role got them. Never shared between roles. */
   files: Map<string, FileRead>;
+  /** Records that this role saw on each side, in any list or relation. */
+  seen: Record<Side, Record<Kind, Set<number>>>;
+  /** Records asked for by address. */
+  asked: Record<Kind, Set<number>>;
+  /** Records that both sides refused by address, with the statuses. */
+  refused: Array<{ kind: Kind; id: number } & Record<Side, number>>;
 }
+const idSets = (): Record<Kind, Set<number>> => ({
+  stories: new Set(),
+  places: new Set(),
+  speakers: new Set(),
+});
 
 /** What a persona's sign-in and first reads returned. */
 interface Opened {
@@ -457,17 +471,33 @@ export async function compareSignedIn(
       ...requested,
     }),
     files: new Map(),
+    seen: { v1: idSets(), v2: idSets() },
+    asked: idSets(),
+    refused: [],
   }));
 
   /** Every record that any role saw anywhere, to ask for with every role. */
-  const known = {
-    stories: new Set<number>(),
-    places: new Set<number>(),
-    speakers: new Set<number>(),
+  const known = idSets();
+  const see = (
+    { seen }: Persona,
+    side: Side,
+    kind: Kind,
+    ids: Iterable<number>
+  ) => {
+    for (const id of ids) {
+      known[kind].add(id);
+      seen[side][kind].add(id);
+    }
   };
-  const see = (kind: Kind, ids: Iterable<number>) => {
-    for (const id of ids) known[kind].add(id);
+  const seeStory = (persona: Persona, story: V2Story) => {
+    const { interviewer, interviewLocation: at } = story;
+    see(persona, 'v2', 'places', idsOf(story.places));
+    see(persona, 'v2', 'places', at === null ? [] : [at]);
+    see(persona, 'v2', 'speakers', idsOf(story.speakers));
+    see(persona, 'v2', 'speakers', interviewer ? [interviewer.id] : []);
   };
+  /** Dates, as V1 prints them, that are the name of a place. */
+  const datedPlaces = new Set<string>();
   const words = new Map<string, Set<string>>();
   const learn = (group: string, text: unknown) => {
     if (typeof text !== 'string') return;
@@ -502,6 +532,7 @@ export async function compareSignedIn(
   // ---- lists, map screen and filters ---------------------------------------
   const lists = async ({ persona, home, first, own }: Opened) => {
     const { role, v1, v2 } = persona;
+    let shares = false;
     for (const kind of KINDS) {
       const where = { route: kind, role };
       const [a, b] = await both(
@@ -516,15 +547,20 @@ export async function compareSignedIn(
           };
         }
       );
-      if (a) see(kind, idsOf(a.refs));
-      if (b) see(kind, idsOf(b.rows as Array<{ id: number }>));
-      for (const row of b?.rows ?? [])
+      if (a) see(persona, 'v1', kind, idsOf(a.refs));
+      if (b) see(persona, 'v2', kind, idsOf(b.rows as Array<{ id: number }>));
+      for (const story of b?.stories ?? []) seeStory(persona, story);
+      for (const row of b?.rows ?? []) {
         learn(kind + ' ' + String(row.visibility), row.title ?? row.name);
+        const date = kind === 'places' && dateOf(plain(String(row.name)));
+        if (date) datedPlaces.add(date);
+      }
       if (!a || !b) continue;
       const listed = b.rows.map((row) => row.id as number);
       const counts = compareRows(where, 'id', idsOf(a.refs), listed);
       report.lists.push({ ...where, path: 'id', ...counts });
       if (counts.both > 0) seenOnBoth.add(kind);
+      if (counts.both > 0 && kind !== 'speakers') shares = true;
       if (kind !== 'stories') continue;
 
       const map = { route: 'home' as const, role };
@@ -561,6 +597,11 @@ export async function compareSignedIn(
       const v1Points = [...new Set(shown.flatMap((story) => story.places))];
       const offOnly = without(mappedOf(left), [...onMap, ...v1Points]);
       explain(role, 'place-of-such-a-story', offOnly);
+      const interviewOnly = interviewPoints(role, b.stories, b.points, [
+        ...onMap,
+        ...offOnly,
+        ...v1Points,
+      ]);
       recordRows(
         map,
         'stories',
@@ -569,12 +610,11 @@ export async function compareSignedIn(
         [shown.length, expected.length],
         'rule'
       );
-      see('stories', idsOf(shown));
+      see(persona, 'v1', 'stories', shownIds);
+      see(persona, 'v1', 'places', v1Points);
       see(
-        'places',
-        shown.flatMap((story) => story.places)
-      );
-      see(
+        persona,
+        'v1',
         'speakers',
         shown.flatMap((story) => story.speakers)
       );
@@ -591,7 +631,12 @@ export async function compareSignedIn(
       report.lists.push({
         ...map,
         path: 'points',
-        ...compareRows(map, 'points', v1Points, without(b.points, offOnly)),
+        ...compareRows(
+          map,
+          'points',
+          v1Points,
+          without(b.points, [...offOnly, ...interviewOnly])
+        ),
       });
       for (const story of shown) {
         const row = byId.get(story.id);
@@ -604,10 +649,20 @@ export async function compareSignedIn(
       }
     }
 
+    // V1 states its community by name only. Without a common record, nothing
+    // shows that this role's accounts belong to the same one.
+    if (!shares)
+      report.failures.push({
+        route: 'sign-in',
+        role,
+        code: 'nothing-compared',
+      });
+
     for (const path of ['places', 'speakers'] as const) {
       const where = { route: 'filters' as const, role };
       const offered = first.options![path];
-      see(path, offered);
+      see(persona, 'v1', path, offered);
+      see(persona, 'v2', path, own[path]);
       report.lists.push({
         ...where,
         path,
@@ -623,8 +678,22 @@ export async function compareSignedIn(
     return idsOf(story.places.filter((place) => place.mapped));
   };
 
+  /** V2's points that are only the place of an interview: V1 maps none. */
+  const interviewPoints = (
+    role: Role,
+    stories: V2Story[],
+    points: number[],
+    others: number[]
+  ) => {
+    const at = stories.map((story) => story.interviewLocation);
+    const only = without(points, others).filter((id) => at.includes(id));
+    explain(role, 'place-of-an-interview', only);
+    return only;
+  };
+
   // ---- searches ------------------------------------------------------------
-  const searches = async ({ role, v1, v2 }: Persona, terms: string[]) => {
+  const searches = async (persona: Persona, terms: string[]) => {
+    const { role, v1, v2 } = persona;
     const where = { route: 'search' as const, role };
     const found = Object.fromEntries(
       KINDS.map((kind) => [
@@ -664,8 +733,8 @@ export async function compareSignedIn(
       for (const kind of KINDS) {
         const mine = new Set(idsOf(a.refs.filter((ref) => ref.kind === kind)));
         const theirs = new Set(b[kind]);
-        see(kind, mine);
-        see(kind, theirs);
+        see(persona, 'v1', kind, mine);
+        see(persona, 'v2', kind, theirs);
         const sum = found[kind];
         const missing = without(mine, theirs);
         for (const id of missing) sum.missing.add(id);
@@ -839,19 +908,28 @@ export async function compareSignedIn(
   const details = async (persona: Persona, kind: Kind) => {
     const { role, v1, v2 } = persona;
     const readRow = {
-      stories: (data: unknown) => ({ story: v2Story(data) }),
+      stories: (data: unknown) => ({
+        story: v2Story(data),
+        points: v2Points(data),
+      }),
       places: (data: unknown) => ({ place: v2Place(data) }),
       speakers: (data: unknown) => ({ speaker: v2Speaker(data) }),
     };
-    const totals = { role, route: kind, served: 0, refused: 0 };
-    report.details.push(totals);
-    let samples = filterSamples;
+    let totals = report.details.find(
+      (one) => one.role === role && one.route === kind
+    );
+    if (!totals) {
+      totals = { role, route: kind, served: 0, refused: 0 };
+      report.details.push(totals);
+    }
+    let samples = filterSamples - persona.asked[kind].size;
     const readers = {
       stories: storyPage,
       places: placePage,
       speakers: speakerPage,
     };
-    for (const id of numeric([...known[kind]])) {
+    for (const id of numeric(without(known[kind], persona.asked[kind]))) {
+      persona.asked[kind].add(id);
       const where = { route: ROUTE_OF[kind], role, id };
       const [a, b] = await both(
         where,
@@ -870,8 +948,10 @@ export async function compareSignedIn(
       );
       if (!a || !b) continue;
       if (a.refused || b.refused) {
-        if (a.refused && b.refused) totals.refused++;
-        else compareStatus(where, a.status, b.status, [id]);
+        if (a.refused && b.refused) {
+          totals.refused++;
+          persona.refused.push({ kind, id, v1: a.status, v2: b.status });
+        } else compareStatus(where, a.status, b.status, [id]);
         continue;
       }
       totals.served++;
@@ -886,15 +966,22 @@ export async function compareSignedIn(
       const { page } = a;
       const { row } = b;
       if ('speakers' in page && 'story' in row) {
-        const { story } = row;
+        const { story, points } = row;
+        see(persona, 'v1', 'places', page.places);
+        seeStory(persona, story);
         compareRows(where, 'places', page.places, mapped(role, story));
+        // Each side has one marker for a place, however often it is related.
+        const markers = [...new Set(page.places)];
+        const others = [...markers, ...idsOf(story.places)];
+        const interview = interviewPoints(role, [story], points, others);
+        compareRows(where, 'points', markers, without(points, interview));
         const names = story.speakers.map(({ name }) => name);
         compareNames(where, 'speakers', page.speakers, names);
         compareNames(
           where,
           'interviewer',
           page.interviewer === null ? [] : [page.interviewer],
-          story.interviewer === null ? [] : [story.interviewer]
+          story.interviewer === null ? [] : [story.interviewer.name]
         );
         await compareFiles(persona, where, 'media', page.media, story.files);
         continue;
@@ -911,7 +998,22 @@ export async function compareSignedIn(
         await files('audio', page.audio, row.place.audio);
       } else if ('birthDate' in page && 'speaker' in row) {
         await files('photo', page.photo, row.speaker.photo);
+        // V1 prints a birth date and a birthplace alike, so a lone date is a
+        // birth date only when no birthplace could have that name.
+        const { birthplace } = row.speaker;
+        const ambiguous =
+          page.birthDate !== null &&
+          page.birthplace === null &&
+          (datedPlaces.has(page.birthDate) ||
+            dateOf(plain(birthplace ?? '')) !== undefined);
+        if (ambiguous)
+          report.failures.push({
+            ...where,
+            side: 'v1',
+            code: 'ambiguous-birth',
+          });
         for (const path of ['birthDate', 'birthplace'] as const) {
+          if (ambiguous) break;
           const [mine, theirs] = [page[path], row.speaker[path]];
           if (plain(mine ?? '') === plain(theirs ?? '')) continue;
           const shape = (value: string | null) => ({
@@ -932,6 +1034,7 @@ export async function compareSignedIn(
           );
         }
       } else throw new Error('a page and a row of different kinds');
+      see(persona, 'v1', 'stories', page.stories);
       const filter = { [ROUTE_OF[kind]]: String(id) };
       const sampled = samples-- > 0;
       const [filtered, stories] = await both(
@@ -942,6 +1045,8 @@ export async function compareSignedIn(
       if (!stories) continue;
       // V2's filtered list holds each story once, so V1's cards count once.
       const theirs = stories.rows.map((row) => row.id as number);
+      see(persona, 'v2', 'stories', theirs);
+      see(persona, 'v1', 'stories', idsOf(filtered?.refs));
       compareRows(where, 'stories', [...new Set(page.stories)], theirs);
       if (filtered)
         compareRows(
@@ -1023,14 +1128,39 @@ export async function compareSignedIn(
   ];
   for (const persona of active) await searches(persona, terms);
 
-  const renewed: Persona[] = [];
-  for (const persona of active) {
-    const where = { route: 'sign-in' as const, role: persona.role };
-    if (!(await attempt(where, 'v1', () => persona.v1.signIn()))) continue;
-    renewed.push(persona);
-    for (const kind of KINDS) await details(persona, kind);
+  // Again while a record page names a record that no list did.
+  const isPending = ({ asked }: Persona) =>
+    KINDS.some((kind) => without(known[kind], asked[kind]).length > 0);
+  while (active.some(isPending)) {
+    const renewed: Persona[] = [];
+    for (const persona of active) {
+      const where = { route: 'sign-in' as const, role: persona.role };
+      if (!(await attempt(where, 'v1', () => persona.v1.signIn()))) continue;
+      renewed.push(persona);
+      for (const kind of KINDS) await details(persona, kind);
+    }
+    active = renewed;
   }
-  active = renewed;
+  // A side that showed a record to a role must also open it for that role.
+  for (const { role, seen, refused } of personas)
+    for (const { kind, id, ...status } of refused) {
+      const shape = (side: Side) => ({
+        type: seen[side][kind].has(id) ? 'seen' : 'not seen',
+        status: status[side],
+      });
+      if (seen.v1[kind].has(id) || seen.v2[kind].has(id))
+        record(
+          { route: ROUTE_OF[kind], role, id },
+          {
+            step: 'status',
+            kind: 'status',
+            path: 'listed',
+            v1: shape('v1'),
+            v2: shape('v2'),
+          },
+          [id]
+        );
+    }
   for (const persona of active) await addresses(persona);
 
   // Two empty sides agree on nothing.

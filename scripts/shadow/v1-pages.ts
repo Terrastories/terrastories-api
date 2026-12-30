@@ -445,7 +445,7 @@ const MONTHS =
   );
 
 /** V1's long English date, "January 01, 1950", as YYYY-MM-DD. */
-const dateOf = (text: string): string | undefined => {
+export const dateOf = (text: string): string | undefined => {
   const match = /^([A-Z][a-z]+) (\d{2}), (\d{4,})$/.exec(text);
   const month = MONTHS.indexOf(match?.[1] ?? '') + 1;
   return match && month > 0

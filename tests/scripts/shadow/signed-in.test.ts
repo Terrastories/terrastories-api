@@ -47,6 +47,7 @@ interface Row {
   places?: number[];
   speakers?: number[];
   interviewer?: number;
+  interviewedAt?: number;
   media?: string[];
   photo?: string;
   audio?: string;
@@ -389,6 +390,17 @@ function v2(url: URL, method: string, body: string, cookie: string): Reply {
     fileId: fileId(name),
     originalName: name === 'film' ? 'v.mp4' : name + '.png',
   });
+  const pointsOf = (shown: Row[]) =>
+    [
+      ...new Set(
+        shown.flatMap((s) => [
+          ...s.places!,
+          ...(s.interviewedAt ? [s.interviewedAt] : []),
+        ])
+      ),
+    ]
+      .filter(isMapped)
+      .map((id) => ({ id }));
   const project = (kind: Kind, row: Row): Record<string, unknown> =>
     kind === 'stories'
       ? {
@@ -402,6 +414,10 @@ function v2(url: URL, method: string, body: string, cookie: string): Reply {
           })),
           speakers: row.speakers!.map(person),
           interviewer: row.interviewer ? person(row.interviewer) : null,
+          interviewLocation: row.interviewedAt
+            ? { id: row.interviewedAt }
+            : null,
+          points: pointsOf([row]),
           attachments: mediaOf(row).map(file),
           externalMediaLinks: [{ id: row.id + 100 }],
         }
@@ -420,15 +436,15 @@ function v2(url: URL, method: string, body: string, cookie: string): Reply {
               }),
         };
   const stories = visible('v2', role, 'stories');
-  const points = [...new Set(stories.flatMap((s) => s.places!))]
-    .filter(isMapped)
-    .map((id) => ({ id }));
+  const points = pointsOf(stories);
   if (path === '/v2/community')
     return send({
       data: {
         name: MARK + ' &  community',
         filters: [
-          ...points.map(({ id }) => ({ category: 'place', value: id })),
+          ...pointsOf(
+            stories.map((s) => ({ ...s, interviewedAt: undefined }))
+          ).map(({ id }) => ({ category: 'place', value: id })),
           ...visible('v2', role, 'speakers').map(({ id }) => ({
             category: 'speaker',
             value: id,
@@ -628,6 +644,60 @@ describe('signed-in comparison', () => {
     expect(brief(await compare())).toEqual(['editor place status  13']);
   });
 
+  describe('when a role saw a record that both sides then refuse', () => {
+    it('reports one from the lists', async () => {
+      world = {
+        ...same,
+        v1: (path, role) =>
+          role === 'viewer' && path === 'GET /member/stories/1'
+            ? { status: 302, location: '/en/member' }
+            : undefined,
+        json: (role, path, body) =>
+          role === 'viewer' && path === '/v2/stories/1' ? undefined : body,
+      };
+      const report = await compare();
+      expect(brief(report)).toEqual(['viewer story listed  1']);
+      expect(report.records[0]).toMatchObject({
+        v1: { type: 'seen', status: 302 },
+        v2: { type: 'seen', status: 404 },
+      });
+      expect(passed(report)).toBe(false);
+    });
+
+    it('reports one from a search', async () => {
+      world = { ...same, searchDiffers: true };
+      const report = await compare();
+      expect(brief(report)).toContain('viewer story listed  3');
+      expect(report.records.find((r) => r.path === 'listed')).toMatchObject({
+        v1: { type: 'not seen' },
+        v2: { type: 'seen' },
+      });
+    });
+
+    it('reports one that only a relation names', async () => {
+      world = {
+        ...same,
+        json: (role, path, body) => {
+          if (role === 'viewer' && path === '/v2/stories/1')
+            body.data.places.push({ id: 99, latitude: null, longitude: null });
+          return body;
+        },
+      };
+      expect(brief(await compare())).toEqual(['viewer place listed  99']);
+    });
+  });
+
+  it('reports lost points of a story whose places are intact', async () => {
+    world = {
+      ...same,
+      json: (role, path, body) =>
+        role === 'admin' && path === '/v2/stories/1'
+          ? { data: { ...body.data, points: [] } }
+          : body,
+    };
+    expect(brief(await compare())).toEqual(['admin story points missing 10']);
+  });
+
   it('reports a difference between searches', async () => {
     world = { ...same, searchDiffers: true };
     const found = brief(await compare());
@@ -679,6 +749,38 @@ describe('signed-in comparison', () => {
     ]);
     world = born({ birthDate: '1950-01-02' });
     expect(brief(await compare())).toEqual(['admin speaker birthDate  21']);
+  });
+
+  it('fails when a birth date could be the name of a birthplace', async () => {
+    const name = 'January 01, 1950';
+    world = {
+      ...same,
+      json: (role, path, body) =>
+        role === 'admin' && path === '/v2/speakers/21'
+          ? {
+              data: {
+                ...body.data,
+                birthDate: null,
+                birthplace: { id: 13, name },
+              },
+            }
+          : body,
+    };
+    const one = await compare();
+    expect(codes(one)).toEqual(['admin v1 speaker ambiguous-birth']);
+    expect(JSON.stringify(one)).not.toContain(name);
+    // V2 holds it as a date, and a place has that name.
+    world = {
+      ...same,
+      json: (_role, path, body) => {
+        if (path === '/v2/places')
+          for (const row of body.data) if (row.id === 13) row.name = name;
+        return body;
+      },
+    };
+    expect(codes(await compare())).toContain(
+      'viewer v1 speaker ambiguous-birth'
+    );
   });
 
   it('reports a lost interviewer who is also a speaker', async () => {
@@ -773,6 +875,28 @@ describe('signed-in comparison', () => {
       expect(lines).toContain(
         'viewer map rule: story-without-speaker 1 (ids 4)'
       );
+    });
+
+    it('explains the place of an interview', async () => {
+      world = {
+        ...same,
+        extraStories: [
+          {
+            ...noSpeaker,
+            visibility: 'editors',
+            speakers: [20],
+            places: [10],
+            interviewedAt: 13,
+          },
+        ],
+      };
+      const report = await compare();
+      expect(brief(report)).toEqual([]);
+      expect(report.mapRule[0]).toEqual({
+        role: 'editor',
+        cause: 'place-of-an-interview',
+        ids: [13],
+      });
     });
 
     it('still reports a story that only one side shows', async () => {
@@ -943,6 +1067,26 @@ describe('files', () => {
     expect(report.records[0]).toMatchObject({ route: 'story', kind: 'bytes' });
   });
 
+  it('pairs no converted file when V2 has two candidates', async () => {
+    const other = { fileId: fileId('other'), originalName: 'picture.png' };
+    for (const [file, path, list] of [
+      ['picture', '/v2/stories/1', 'attachments'],
+      ['bend', '/v2/places/10', 'photos'],
+    ] as const) {
+      const convert = converted(file, 'other');
+      world = {
+        ...convert,
+        json: (_role, at, body) => {
+          if (at === path) body.data[list].push(other);
+          return body;
+        },
+      };
+      const report = await compare();
+      expect(report.files.converted).toBe(0);
+      expect(passed(report)).toBe(false);
+    }
+  });
+
   it('reports a file that V2 had to convert and did not', async () => {
     world = {
       ...same,
@@ -1065,6 +1209,14 @@ describe('fails closed', () => {
       await expect(compare()).rejects.toThrow('one community');
       expect(seen.some(({ url }) => /places|speakers/.test(url))).toBe(false);
     }
+  });
+
+  it('when a role shares no record between the sides', async () => {
+    world = {
+      ...same,
+      shows: (_side, role) => (role === 'viewer' ? false : undefined),
+    };
+    expect(codes(await compare())).toEqual(['viewer sign-in nothing-compared']);
   });
 
   it('when the V2 admin has no recovery codes', async () => {

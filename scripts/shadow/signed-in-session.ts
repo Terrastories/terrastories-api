@@ -107,6 +107,7 @@ export type Code =
   | 'paging'
   | 'media-origin'
   | 'media-unavailable'
+  | 'ambiguous-birth' // a birth date in V1 that could name a birthplace
   | 'media-unidentified' // V1 shows a file without its address
   | 'nothing-compared';
 

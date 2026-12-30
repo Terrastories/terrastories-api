@@ -20,7 +20,9 @@ export interface V2Story {
   /** Mapped: V1 shows it on maps, which needs a latitude or a longitude. */
   places: Array<{ id: number; mapped: boolean }>;
   speakers: Array<{ id: number; name: string }>;
-  interviewer: string | null;
+  interviewer: { id: number; name: string } | null;
+  /** V2 maps it with the story's places; V1 does not. */
+  interviewLocation: number | null;
   files: V2File[];
   links: number[];
 }
@@ -46,6 +48,7 @@ const nameOf = (row: Json): string => {
   demand(typeof row.name === 'string', 'a row without a name');
   return row.name;
 };
+const personOf = (row: Json) => ({ id: idOf(row), name: nameOf(row) });
 const coordinate = (value: unknown) => {
   demand(value === null || typeof value === 'number', 'not a coordinate');
   return value;
@@ -73,15 +76,19 @@ export function v2Story(value: unknown): V2Story {
       const at = [coordinate(place.latitude), coordinate(place.longitude)];
       return { id: idOf(place), mapped: at.some((value) => value !== null) };
     }),
-    speakers: listOf(row.speakers).map((person) => ({
-      id: idOf(person),
-      name: nameOf(person),
-    })),
-    interviewer: maybe(row.interviewer, (person) => nameOf(objectOf(person))),
+    speakers: listOf(row.speakers).map(personOf),
+    interviewer: maybe(row.interviewer, (person) => personOf(objectOf(person))),
+    interviewLocation: maybe(row.interviewLocation, (place) =>
+      idOf(objectOf(place))
+    ),
     files: listOf(row.attachments).map(fileOf),
     links: v2Ids(row.externalMediaLinks),
   };
 }
+
+/** The points that V2 gives a story's own map. */
+export const v2Points = (value: unknown): number[] =>
+  v2Ids(objectOf(value).points);
 
 export function v2Place(value: unknown) {
   const row = objectOf(value);

@@ -10,14 +10,20 @@ import { writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { ROUTES, type Difference } from './compare.js';
-import { crawl, RefusedError, type Report, type Where } from './crawl.js';
+import {
+  crawl,
+  RefusedError,
+  storyRefs,
+  type Report,
+  type Where,
+} from './crawl.js';
 
 const USAGE =
   'usage: shadow:compare --v1 URL --v2 URL --community SLUG [--community SLUG] ' +
   '--captured-at ISO_TIME --out FILE [--summary FILE] [--media-origin URL] ' +
   '[--delay-ms N] [--timeout-ms N] [--page-size 1-100] [--media-samples N] ' +
-  '[--filter-samples N] [--mapbox-exposed SLUG] [--mapbox-hidden SLUG] ' +
-  '[--v1-default-style URL]';
+  '[--filter-samples N] [--story SLUG:ID] [--mapbox-exposed SLUG] ' +
+  '[--mapbox-hidden SLUG] [--v1-default-style URL]';
 
 const where = (at: Where) =>
   ROUTES[at.route] +
@@ -144,6 +150,7 @@ export async function run(
         'page-size': { type: 'string' },
         'media-samples': { type: 'string' },
         'filter-samples': { type: 'string' },
+        story: { type: 'string', multiple: true },
         'mapbox-exposed': { type: 'string', multiple: true },
         'mapbox-hidden': { type: 'string', multiple: true },
         'v1-default-style': { type: 'string' },
@@ -177,6 +184,7 @@ export async function run(
       v1: values.v1,
       v2: values.v2,
       communities: values.community,
+      stories: storyRefs(values.story, values.community),
       capturedAt,
       mediaOrigins: values['media-origin'],
       delayMs: number(values['delay-ms'], 0, 60_000),

@@ -1976,3 +1976,109 @@ describe('--summary and --filter-samples', () => {
     ).toBe(true);
   });
 });
+
+describe('stories opened by --story (#433)', () => {
+  // Story 4 is served by both sides but returned by no list (1-3 are).
+  const otherTitle = onV2('/communities/c/stories/4', (body) => {
+    body.data.title = 'other';
+  });
+  const onStory = (result: Awaited<ReturnType<typeof cli>>, id: number) =>
+    result.records.filter((r) => r.route === 'story' && r.request.id === id);
+
+  it('compares a story that no list returns', async () => {
+    expect(onStory(await cli(otherTitle), 4)).toEqual([]);
+    const opened = await cli(otherTitle, ['c'], ['--story', 'c:4']);
+    expect(opened.unexplained).toContainEqual(
+      expect.objectContaining({
+        route: 'story',
+        path: 'data.title',
+        request: expect.objectContaining({ id: 4 }),
+      })
+    );
+  });
+
+  it('opens a story that a list returned only once', async () => {
+    const changed: Partial<World> = {
+      change: (side, path, body) => {
+        if (side === 'v2' && /\/stories\/\d+$/.test(path))
+          body.data.title = 'other';
+        return body;
+      },
+    };
+    const plain = await cli(changed);
+    const again = await cli(changed, ['c'], ['--story', 'c:1']);
+    expect(onStory(plain, 1)).toHaveLength(1);
+    expect(onStory(again, 1)).toHaveLength(1);
+  });
+
+  const refuse = async (story: string) => {
+    const lines: string[] = [];
+    const code = await run(
+      [
+        ...['--v1', origins.v1, '--v2', origins.v2, '--community', 'c'],
+        ...['--captured-at', CAPTURED.toISOString(), '--out', 'unused'],
+        ...['--story', story],
+      ],
+      (line) => lines.push(line)
+    );
+    return { code, lines };
+  };
+
+  it('refuses an unknown slug or a bad id', async () => {
+    for (const value of ['d:1', 'c:x', 'c:-1', 'c:0', 'c:1.5', 'c', 'c:1:2'])
+      expect((await refuse(value)).code).toBe(2);
+    const bad = await refuse('d:' + MARK);
+    expect(bad.code).toBe(2);
+    expect(bad.lines.join()).not.toContain(MARK);
+  });
+
+  it('counts a 404 on both sides as a failure, not a pass', async () => {
+    const result = await cli(
+      {
+        status: (_side, path) =>
+          path === '/communities/c/stories/4' ? 404 : undefined,
+      },
+      ['c'],
+      ['--story', 'c:4']
+    );
+    expect(result.code).toBe(1);
+    const failed = result.lines.filter(
+      (line) => line.startsWith('failed') && line.endsWith('id=4')
+    );
+    expect(failed.join('\n')).toContain('failed v1 unexpected-status');
+    expect(failed.join('\n')).toContain('failed v2 unexpected-status');
+  });
+
+  it('reports a 404 on one side as an unexplained difference', async () => {
+    const result = await cli(
+      {
+        status: (side, path) =>
+          side === 'v2' && path === '/communities/c/stories/4'
+            ? 404
+            : undefined,
+      },
+      ['c'],
+      ['--story', 'c:4']
+    );
+    expect(onStory(result, 4)).toMatchObject([
+      { kind: 'status', verdict: 'unexplained' },
+    ]);
+  });
+
+  it('no longer counts an opened story in the coverage gap', async () => {
+    const more: Partial<World> = {
+      change: (_side, path, body) => {
+        if (path === '/communities/c') body.data.storiesCount = 5;
+        return body;
+      },
+    };
+    expect((await cli(more)).lines).toContain(
+      'coverage gap: 2 stories not listed, community#1'
+    );
+    expect((await cli(more, ['c'], ['--story', 'c:4'])).lines).toContain(
+      'coverage gap: 1 stories not listed, community#1'
+    );
+    const none = await cli(more, ['c'], ['--story', 'c:4', '--story', 'c:5']);
+    expect(none.lines.join('\n')).not.toContain('coverage gap');
+  });
+});

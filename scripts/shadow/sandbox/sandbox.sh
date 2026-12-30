@@ -280,13 +280,15 @@ check_filters() {
 # or only a place without coordinates. Each side's source serves their detail:
 # V1 api/stories_controller.rb:10-13 finds the anonymous story of the
 # community, V2 storyShow serves any public story and then filters places and
-# speakers. Both answer 200, and both leave place 1006 (no coordinates) out of
-# story 1202: V1 scopes Story#places with_valid_coordinates
-# (rails/app/models/story.rb:9), V2 needs a coordinate pair.
+# speakers. Both answer 200 with the story's own id at the start of "data"
+# (V1 api/stories/show.json.jbuilder, V2 storyShow), and both leave place 1006
+# (no coordinates) out of story 1202: V1 scopes Story#places
+# with_valid_coordinates (rails/app/models/story.rb:9), V2 needs a coordinate
+# pair.
 check_story_details() {
   local base=$1 id
   for id in 1200 1201 1202; do
-    check_route "$base/communities/muitas_vozes/stories/$id" "\"id\":$id"
+    check_route "$base/communities/muitas_vozes/stories/$id" "\"data\":{\"id\":$id"
   done
   check_route_absent "$base/communities/muitas_vozes/stories/1202" '"id":1006'
 }
@@ -345,6 +347,8 @@ run_compare() {
   # --filter-samples 20 covers every filter value of the fixtures: the
   # largest category is topic in muitas_vozes, with 13 values in the
   # edge-cases.sql array, and every other category and community has fewer.
+  # --story opens stories 1200, 1201 and 1202, which no list returns, so their
+  # details are compared too and the coverage gap no longer counts them.
   (cd ../../.. && npm run --silent shadow:compare -- \
     --v1 "$v1" --v2 "$v2" \
     --community rio_verde --community lago_azul \
@@ -353,6 +357,8 @@ run_compare() {
     --mapbox-hidden muitas_vozes --mapbox-hidden sem_nada \
     --captured-at 9999-01-01T00:00:00Z \
     --filter-samples 20 \
+    --story muitas_vozes:1200 --story muitas_vozes:1201 \
+    --story muitas_vozes:1202 \
     --out "$1" --summary "$2")
 }
 

@@ -68,6 +68,9 @@ against the two published ports, for every public community: `rio_verde`,
 - `--filter-samples 20`: every filter value of the fixtures is queried.
   The largest category is `topic` in `muitas_vozes`, with 13 values in
   `edge-cases.sql`; every other category and community has fewer.
+- `--story muitas_vozes:1200`, `:1201` and `:1202`: no list returns these
+  stories, so their details are opened and compared here, and the coverage gap
+  does not count them.
 
 Beside the records, `compare` writes `summary.json` (`failures`, `skipped`
 and `unexplained` counts) and `baseline-meta.txt` (the V1 and V2 container
@@ -104,7 +107,9 @@ fingerprint `1300436c242f`. Run `compare` first. Nothing in `src/` changes.
   (`--allow-manual --include-system-users`) and load into SQLite. Run `up` again
   after a code change: `up` stamps the checkout's revision into the container,
   and `compare` and `prove` refuse when the running stamp is not the checkout's
-  revision.
+  revision. Uncommitted tracked changes are part of the stamp as
+  `HEAD-dirty-<digest>`, a digest of the diff, so two different edits never
+  share one stamp.
 - A proxy, the only container with published ports, bound to `127.0.0.1`.
 
 V1, V2 and the database are on an internal Docker network. V1 stores media on its
@@ -135,9 +140,10 @@ place, no speaker or only a place without coordinates. Rails refuses to create
 them, but deleting the last place or speaker, or clearing coordinates, leaves a
 story like this.
 
-No list returns stories 1200, 1201 and 1202, but `check` opens each one by id:
-both sides answer 200. Story 1202's only place, 1006, has no coordinates, so
-both sides leave it out of the answer.
+No list returns stories 1200, 1201 and 1202. `check` opens each one by id and
+expects the story's own id at the start of `data` on both sides, and `compare`
+opens them with `--story`: both sides answer 200. Story 1202's only place, 1006,
+has no coordinates, so both sides leave it out of the answer.
 
 The sandbox database is PostgreSQL on Alpine, whose text order differs from a
 glibc server. A title order difference here may not be the same in production.

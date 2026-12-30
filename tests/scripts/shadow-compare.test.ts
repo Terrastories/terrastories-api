@@ -27,6 +27,17 @@ import {
 import { checkUrl, crawl } from '../../scripts/shadow/crawl.js';
 
 /** Everything that must never appear in output holds this marker. */
+/** What Rails puts in every point. */
+const PROPERTIES = {
+  name: 'P',
+  description: null,
+  placenameAudio: null,
+  photo: null,
+  thumbnail: null,
+  region: null,
+  typeOfPlace: null,
+};
+
 const MARK = 'ZZSECRET';
 const UUID = '0b0f6c3e-1111-4222-8333-944445555666';
 const CAPTURED = new Date('2026-06-01T00:00:00.000Z');
@@ -333,7 +344,7 @@ describe('shadow:compare over two servers', () => {
                       type,
                       id: 50,
                       geometry: { type: 'Point', coordinates: [0, 0] },
-                      properties: {},
+                      properties: PROPERTIES,
                     },
                   ];
           return body;
@@ -505,7 +516,7 @@ describe('compareAnswers', () => {
       type: 'Feature',
       id,
       geometry: { type: 'Point', coordinates },
-      properties: {},
+      properties: PROPERTIES,
     });
     const place = (...points: object[]) => ({ data: { id: 5, points } });
     const zero = place(point([0, 0]));
@@ -530,6 +541,9 @@ describe('compareAnswers', () => {
     expect(count(place(point([0, 0, 0])), place())).toBe(1);
     expect(count(place(point(['0.0', '0.0'])), place())).toBe(1);
     expect(count(place(point([null, null])), place())).toBe(1);
+    // Not the point that Rails sends.
+    for (const properties of [{}, [], null, { name: 'P' }])
+      expect(count(place({ ...point([0, 0]), properties }), place())).toBe(1);
     // Another place's point, a second point, and the reverse.
     expect(count(place(point([0, 0], 6)), place())).toBe(1);
     expect(count(place(point([0, 0]), point([1, 1], 6)), place())).toBe(1);
@@ -1675,6 +1689,13 @@ describe('cleaned descriptions (#428)', () => {
     ['a tag that is not closed', 'a <b', 'a '],
     ['an address in angle brackets', 'ana <ana@example.org>', 'ana '],
     ['an address that is not closed', 'See <ana@example.org &amp;', 'See '],
+    ['an address named like a tag', 'to <b@example.org> &amp;', 'to  &'],
+    ['a quote that is not closed', 'Keep <p title="> important', 'Keep '],
+    [
+      'a changed address in markup',
+      '<b>a</b> https://e.org/?a=1&copy=2',
+      '<b>a</b> https://e.org/?a=1©=2',
+    ],
     ['such an address in markup', '<b>a</b> <ana@example.org', '<b>a</b> '],
     ['a word in angle brackets', '<b>a</b> <mata>', '<b>a</b> '],
     ['a script V2 kept', 'a<script>b</script>', 'a<script>b</script>x'],

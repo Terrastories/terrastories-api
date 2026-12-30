@@ -416,7 +416,15 @@ describe('shadow:replay', () => {
                     type: 'Feature',
                     id: 5,
                     geometry: { type: 'Point', coordinates },
-                    properties: {},
+                    properties: {
+                      name: 'P',
+                      description: null,
+                      placenameAudio: null,
+                      photo: null,
+                      thumbnail: null,
+                      region: null,
+                      typeOfPlace: null,
+                    },
                   },
                 ];
         return undefined;

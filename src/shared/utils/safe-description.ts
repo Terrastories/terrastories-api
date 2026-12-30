@@ -624,13 +624,14 @@ function transformChildren(
 }
 
 /**
- * In a text without "<", escape each "&" that does not start a complete
+ * In a text without markup, escape each "&" that does not start a complete
  * entity. HTML also reads some names, and every number, without the ";":
- * "?a=1&copy=2" would become "?a=1©=2". A text with "<" is markup and is left
- * to HTML: whether an "&" there is read depends on where it stands.
+ * "?a=1&copy=2" would become "?a=1©=2". Only "<" before a letter, "/", "!"
+ * or "?" can open markup. A text with one is left to HTML: whether an "&" there
+ * is read depends on where it stands.
  */
 function escapeBareAmpersands(input: string): string {
-  if (input.includes('<')) return input;
+  if (/<[a-z/!?]/i.test(input)) return input;
   return input.replace(
     /&(?=[a-z#])(?![a-z][a-z0-9]*;|#\d+;|#x[0-9a-f]+;)/gi,
     '&amp;'

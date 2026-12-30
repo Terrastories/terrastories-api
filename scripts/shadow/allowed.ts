@@ -261,16 +261,25 @@ const ELEMENTS = new Set(
  * Whether a text really holds markup or a complete entity, and nothing that
  * HTML may drop as a tag although it is text: "<ana@example.org" or "<mata>".
  * So each "<" must start a whole comment or a whole tag of a known element, or
- * stand before a space, a digit or "=", where HTML reads it as text.
+ * stand before a space, a digit or "=", where HTML reads it as text. A quote
+ * that is not closed hides the end of a tag, so such a tag is not whole. And a
+ * "&copy" without ";", which HTML may read as a sign, must arrive as typed.
  */
-const holdsMarkup = (text: string) => {
+const holdsMarkup = (text: string, sent: string) => {
   const rest = text
     .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<\/?([a-z][^\s/<>]*)[^<>]*>/gi, (tag, name: string) =>
-      ELEMENTS.has(name.toLowerCase()) ? '' : tag
+    .replace(
+      /<\/?([a-z][a-z0-9]*)(?=[\s/>])(?:"[^"]*"|'[^']*'|[^"'<>])*>/gi,
+      (tag, name: string) => (ELEMENTS.has(name.toLowerCase()) ? '' : tag)
     );
+  const bare = rest.match(
+    /&(?![a-z][a-z0-9]*;|#\d+;|#x[0-9a-f]+;)[a-z#][a-z0-9]*/gi
+  );
   return (
     !/<(?![\s\d=])/.test(rest) &&
+    (bare ?? []).every(
+      (part) => sent.includes(part) || sent.includes('&amp;' + part.slice(1))
+    ) &&
     (rest !== text || /&(?:[a-z][a-z0-9]*|#\d+|#x[0-9a-f]+);/i.test(text))
   );
 };
@@ -310,8 +319,10 @@ const isPointFeature = (point: Item | undefined): point is Item =>
   hasKeys(point, 'geometry,id,properties,type') &&
   point!.type === 'Feature' &&
   hasKeys(point!.geometry, 'coordinates,type') &&
-  typeof point!.properties === 'object' &&
-  point!.properties !== null;
+  hasKeys(
+    point!.properties,
+    'description,name,photo,placenameAudio,region,thumbnail,typeOfPlace'
+  );
 
 export const RULES: readonly Rule[] = [
   {
@@ -332,7 +343,7 @@ export const RULES: readonly Rule[] = [
     when: (v1, v2) =>
       typeof v1 === 'string' &&
       typeof v2 === 'string' &&
-      holdsMarkup(v1) &&
+      holdsMarkup(v1, v2) &&
       v2 === cleaned(v1),
   },
   {

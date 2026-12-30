@@ -1,7 +1,7 @@
 /**
- * In a description without "<", "&" that does not start a complete entity is
+ * In a description without markup, "&" that does not start a complete entity is
  * text (#428). HTML would read "&copy=2" as "©=2", which breaks addresses.
- * With a "<" the text is markup, and HTML reads it as usual.
+ * Beside a tag or a comment, HTML reads it as usual.
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -30,7 +30,13 @@ describe('"&" without a complete entity', () => {
     ['&#x3cscript>x', '&amp;#x3cscript>x'],
     ['&ampltscript', '&amp;ampltscript'],
     ['&amp;lt;script&amp;gt;', '&amp;lt;script&amp;gt;'],
-    // With a "<", HTML also reads names and numbers without the ";".
+    // A "<" that cannot open a tag is text too.
+    [
+      '1 < 2, A &amp; B: https://e.org/?a=1&copy=2',
+      '1 &lt; 2, A &amp; B: https://e.org/?a=1&amp;copy=2',
+    ],
+    ['a <&ltscript> <3 &gt', 'a &lt;&amp;ltscript> &lt;3 &amp;gt'],
+    // Beside a tag or comment, HTML also reads names and numbers without the ";".
     ['<b>&lt</b>script', '<b>&lt;</b>script'],
     ['&<script>x</script>lt;b', '&amp;lt;b'],
     ['<img alt="&copy" src=x onerror=x>&copy', '©'],

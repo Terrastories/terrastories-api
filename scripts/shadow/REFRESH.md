@@ -84,7 +84,7 @@ local_pg() {
 
    ```sh
    heroku pg:backups --app APP
-   heroku pg:backups:download OLD_ID --app APP --output /srv/captures/OLD_ID.dump   # each one to keep
+   heroku pg:backups:download OLD_ID --app APP --output /srv/captures/OLD_ID.dump
    ```
 
    Then take the new one. `capture` prints its ID, such as `b251`. Use that ID, not "the latest", in the other two commands:
@@ -141,10 +141,10 @@ local_pg() {
 4. **Give the private V1 the same files.** Rails expects them in subdirectories. These are links to the captured files and use no space:
 
    ```sh
-   mkdir "$WEEK/v1-media"
    link_media() {
-     [ -f "$WEEK/bundle/manifest.json" ] || return 1   # no complete capture
-     [ -d "$WEEK/bundle/blobs" ] || return 0           # a capture without media
+     mkdir "$WEEK/v1-media" || return 1
+     [ -f "$WEEK/bundle/manifest.json" ] || return 1
+     [ -d "$WEEK/bundle/blobs" ] || return 0
      (cd "$WEEK/bundle/blobs" && find . -type f -exec sh -c '
        to=$1; shift
        for f do
@@ -157,7 +157,7 @@ local_pg() {
      echo "media: done"
    ```
 
-   Go on only after `media: done`. A capture without any media file is valid: the directory then stays empty. After a failure, correct the cause, move the unfinished directory aside (`mv "$WEEK/v1-media" "$WEEK/v1-media.failed"`) and repeat the whole step. The `UPDATE` is needed: the rows name the production bucket, and the private V1 must never read or write it.
+   Go on only after `media: done`. Without `manifest.json` the capture is not complete, and the step stops. A capture without any media file (no `blobs` directory) is valid: `v1-media` then stays empty. After a failure, correct the cause, move the unfinished directory aside (`mv "$WEEK/v1-media" "$WEEK/v1-media.failed"`) and repeat the whole step. The `UPDATE` is needed: the rows name the production bucket, and the private V1 must never read or write it.
 
 5. **Load the copy into V2.** The running V2 is not disturbed.
 
@@ -176,10 +176,10 @@ local_pg() {
 6. **Restart both servers.** Stop the private V1, point it at `$V1_DB` and `$WEEK/v1-media` (its `/media`, with `ACTIVE_STORAGE_SRC=local`), give it a new key, and start it:
 
    ```sh
-   export SECRET_KEY_BASE=$(openssl rand -hex 64)   # new each time, also when you go back
+   export SECRET_KEY_BASE=$(openssl rand -hex 64)
    ```
 
-   V1 keeps a session in an encrypted cookie, not in the database, so without a new key a session from before the refresh stays valid until 30 minutes after its last use. Never use the key of the live V1: a live session would then open the private copy, and the reverse. The signed Active Storage (media) links also depend on the key: links from before stop working, and pages and API answers contain new ones.
+   Make a new key each time, also when you go back to an older copy. V1 keeps a session in an encrypted cookie, not in the database, so without a new key a session from before the refresh stays valid until 30 minutes after its last use. Never use the key of the live V1: a live session would then open the private copy, and the reverse. The signed Active Storage (media) links also depend on the key: links from before stop working, and pages and API answers contain new ones.
 
    Stop V2. Until it stops, it serves the old copy, rows and files. Before you start it again, prove that no old process is left (`fuser` is in the package `psmisc`; `sudo` lets it see the processes of all users):
 

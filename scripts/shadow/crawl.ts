@@ -40,7 +40,7 @@ const mayBeConverted = ({ v1, contentType = '' }: MediaPair) =>
  * V1's payload or its served type. The name counts only when V1 states
  * neither: an opaque download and no contentType.
  */
-const convertedTo = ({ v1, contentType }: MediaPair, served: string) =>
+export const convertedTo = ({ v1, contentType }: MediaPair, served: string) =>
   CONVERTED[contentType ?? ''] ??
   CONVERTED[served] ??
   (!contentType && served === 'application/octet-stream'

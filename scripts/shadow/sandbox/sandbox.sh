@@ -11,15 +11,17 @@ project="shadow-sandbox-$(pwd -P | cksum | cut -d ' ' -f 1)"
 
 compose() { docker compose -p "$project" -f compose.yml "$@"; }
 
-# The revision of this checkout: HEAD, plus "-dirty" when a tracked file has
-# changes. The V2 image holds the files copied at "up", not HEAD, so "up"
-# stamps this into the container and "compare"/"prove" read it back from the
-# running one.
+# The revision of this checkout: HEAD, plus "-dirty-DIGEST" when a tracked file
+# has changes, DIGEST being the first 12 characters of the SHA-256 of the binary
+# diff, so that two different edits never share one stamp. The V2 image holds
+# the files copied at "up", not HEAD, so "up" stamps this into the container and
+# "compare"/"prove" read it back from the running one.
 source_revision() {
-  local revision
+  local revision changes
   revision="$(git rev-parse HEAD)" || return 1
   if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-    revision+='-dirty'
+    changes="$(git diff HEAD --binary | sha256sum | cut -c1-12)" || return 1
+    revision+="-dirty-$changes"
   fi
   printf '%s' "$revision"
 }

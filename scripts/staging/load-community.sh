@@ -72,6 +72,13 @@ done
 TRANSFORM="$(cd "$TRANSFORM" && pwd)"
 SQL_OUT="${SQL_OUT:-$TRANSFORM.d1-sql}"
 
+# The hash of the manifest identifies the transform output: the SQL dump
+# keeps it, and so does the .verified file of a copy.
+manifest_sha() {
+  [ -f "$TRANSFORM/manifest.json" ] || die "$TRANSFORM/manifest.json missing: not a Stage-2 output"
+  MANIFEST_SHA="$(sha256sum "$TRANSFORM/manifest.json" | cut -d' ' -f1)"
+}
+
 # Owner decision, #427: only this community goes to the free staging.
 REFRESH_COMMUNITY="barbara"
 if [ -n "$REFRESH" ]; then
@@ -84,6 +91,14 @@ if [ -n "$REFRESH" ]; then
   [ -f "$WRANGLER_CONFIG" ] || die "$WRANGLER_CONFIG missing: run provision.sh --refresh $REFRESH --apply first"
   # It may be in use already, and --wipe-and-retry would empty it.
   [ ! -e "$VERIFIED" ] || die "refresh $REFRESH is loaded and verified: a verified copy is never loaded again"
+  # A transform output that another copy was made from is not this week's.
+  manifest_sha
+  for stamp in "$REPO_ROOT"/wrangler.refresh-*.jsonc.verified; do
+    [ -e "$stamp" ] || continue
+    [ "$(cat "$stamp")" = "$MANIFEST_SHA" ] || continue
+    loaded="${stamp##*wrangler.refresh-}"
+    die "this transform output was already loaded as refresh ${loaded%.jsonc.verified}: check the --transform-output path"
+  done
 elif [ -n "$COMMUNITY$CAPTURED_AT" ]; then
   die "--community and --captured-at are only for --refresh"
 fi
@@ -169,8 +184,8 @@ if [ "$APPLY" != 1 ]; then
   exit 0
 fi
 
-[ -f "$TRANSFORM/manifest.json" ] || die "$TRANSFORM/manifest.json missing: not a Stage-2 output"
-MANIFEST_SHA="$(sha256sum "$TRANSFORM/manifest.json" | cut -d' ' -f1)"
+# With --refresh the hash was taken before any call (see above).
+[ -n "$REFRESH" ] || manifest_sha
 STAMP_FILE="$SQL_OUT/.transform-manifest.sha256"
 if [ -e "$SQL_OUT" ]; then
   [ -f "$STAMP_FILE" ] || die "$SQL_OUT exists without a transform stamp: refusing to reuse it; pass a new --sql-out"

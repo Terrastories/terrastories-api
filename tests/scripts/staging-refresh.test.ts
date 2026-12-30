@@ -10,12 +10,14 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   assertStagingConfig,
@@ -73,12 +75,22 @@ case "$*" in
   *"d1 info"*) printf '{"database_size":%s}' "$(cat "${dir}/size" 2>/dev/null || echo 1000)" ;;
   *"cors list"*) printf 'allowed_origins:  https://app.example.org\nallowed_methods:  PUT\nallowed_headers:  x-amz-content-sha256, content-type\nexposed_headers:  ETag\nmax_age_seconds:  3600\n' ;;
   *"lifecycle list"*) printf 'name:  abort\nenabled:  Yes\nprefix:  (all prefixes)\naction:  Abort incomplete multipart uploads after 1 day\n' ;;
-  *"r2 object get"*) echo "The specified key does not exist."; exit 1 ;;
+  # Objects are kept per bucket, as in R2: a get answers from there, or not found.
+  *"r2 object get"*) object="${dir}/r2-objects/$5"; while [ "$1" != --file ] && [ $# -gt 0 ]; do shift; done
+    if [ -f "$object" ]; then cp "$object" "$2"; else echo "The specified key does not exist."; exit 1; fi ;;
+  *"r2 object put"*) object="${dir}/r2-objects/$5"; while [ "$1" != --file ] && [ $# -gt 0 ]; do shift; done
+    mkdir -p "$(dirname "$object")" && cp "$2" "$object" ;;
 esac
 exit 0
 `
   );
-  writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0\n');
+  writeFileSync(
+    join(bin, 'npm'),
+    `#!/usr/bin/env bash
+echo "npm $*" >> "${log}"
+exit 0
+`
+  );
   for (const name of ['npx', 'npm']) chmodSync(join(bin, name), 0o755);
   const config = join(dir, `wrangler.refresh-${DAY}.jsonc`);
   const env: Record<string, string> = {};
@@ -108,19 +120,30 @@ exit 0
   return { dir, config, env, run };
 }
 
-/** A dump with one community, and one more when asked for. */
+/** One media file of the community, as a transform output holds it. */
+const MEDIA_KEY = 'communities/10/photo.png';
+const MEDIA = Buffer.from('the photo of a story of barbara');
+const MEDIA_SHA = createHash('sha256').update(MEDIA).digest('hex');
+
+/** A dump with one community and one media file, and one more community when asked for. */
 function dump(dir: string, second = false) {
   const transform = join(dir, 'transform');
   const sql = join(dir, 'sql');
   mkdirSync(transform);
   mkdirSync(sql);
   writeFileSync(join(transform, 'manifest.json'), '{}');
+  mkdirSync(join(transform, 'v2-media', 'communities', '10'), {
+    recursive: true,
+  });
+  writeFileSync(join(transform, 'v2-media', MEDIA_KEY), MEDIA);
   const row = (id: number, slug: string) =>
     `INSERT INTO communities (id, name, slug, created_at, updated_at) VALUES (${id}, 'ZZSECRET', '${slug}', 1, 1);\n`;
   writeFileSync(
     join(sql, '0001-communities.sql'),
     row(10, 'barbara') +
       (second ? row(11, 'other') : '') +
+      `INSERT INTO files (id, filename, original_name, path, storage_key, url, mime_type, size, checksum, community_id, created_at, updated_at)
+       VALUES ('photo', 'photo.png', 'photo.png', '${MEDIA_KEY}', '${MEDIA_KEY}', '/v2/media/photo', 'image/png', ${MEDIA.length}, '${MEDIA_SHA}', 10, 1, 1);\n` +
       'CREATE TABLE _rails_migration_load (file TEXT, sha256 TEXT);\n' +
       `INSERT INTO _rails_migration_load VALUES ('0001-communities.sql', '${HASH}');\n`
   );
@@ -129,7 +152,19 @@ function dump(dir: string, second = false) {
     join(sql, 'd1-import.json'),
     JSON.stringify({ files: ['0001-communities.sql'], verify: 'verify.sql' })
   );
-  writeFileSync(join(sql, 'r2-upload-manifest.json'), '{"objects":[]}');
+  writeFileSync(
+    join(sql, 'r2-upload-manifest.json'),
+    JSON.stringify({
+      objects: [
+        {
+          key: MEDIA_KEY,
+          size: MEDIA.length,
+          contentType: 'image/png',
+          sha256: MEDIA_SHA,
+        },
+      ],
+    })
+  );
   writeFileSync(
     join(sql, '.transform-manifest.sha256'),
     createHash('sha256').update('{}').digest('hex')
@@ -141,7 +176,8 @@ const FLAGS = ['--refresh', DAY];
 const COMMUNITY = ['--community', 'barbara'];
 /** Already the 15th in UTC, still the 14th where it was written. */
 const CAPTURED = ['--captured-at', '2027-01-14T23:30:00-03:00'];
-const S3_LOAD = [...FLAGS, ...COMMUNITY, ...CAPTURED, '--apply'];
+const CHECK = [...FLAGS, ...COMMUNITY, ...CAPTURED];
+const S3_LOAD = [...CHECK, '--apply'];
 const LOAD = [...S3_LOAD, '--r2-via-wrangler'];
 const WRITES = /create|export|migrations|--file|object|deploy/;
 
@@ -193,11 +229,28 @@ describe('provision, load and switch', () => {
     const files = dump(dir);
     const loaded = run('load-community.sh', ...files, ...LOAD);
     expect(loaded.status, loaded.output).toBe(0);
-    expect(loaded.output).toContain('one community only: 1 rows');
-    const d1 = loaded.calls.split('\n').filter((c) => / d1 (?!list)/.test(c));
+    expect(loaded.output).toContain(
+      'one community only: 2 rows, 1 media files'
+    );
+    expect(loaded.output).toContain('objects=1 uploaded=1 already_present=0');
+    const d1 = loaded.calls
+      .split('\n')
+      .filter((c) => /^wrangler d1 (?!list)/.test(c));
     expect(d1.length).toBeGreaterThan(4);
     for (const call of d1) expect(call).toContain(DB + ' ');
     for (const call of d1) expect(call).toContain('--config ' + config);
+    // Every object call goes to the bucket of this copy, and the file went up once.
+    const objects = loaded.calls
+      .split('\n')
+      .filter((call) => call.includes('r2 object '));
+    expect(objects.length).toBeGreaterThan(1);
+    for (const call of objects)
+      expect(call).toMatch(
+        new RegExp(`^wrangler r2 object (get|put) ${BUCKET}/communities/10/`)
+      );
+    expect(
+      objects.filter((call) => call.includes('r2 object put '))
+    ).toHaveLength(1);
 
     const again = run(
       'load-community.sh',
@@ -342,6 +395,53 @@ describe('provision, load and switch', () => {
     expect(load('barbara', ...CAPTURED).status).toBe(0);
   }, 180_000);
 
+  it('refuses a transform output that another day already loaded', () => {
+    const { dir, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    const files = dump(dir);
+    const OTHER_DAY = '20270122';
+    const stamp = join(dir, `wrangler.refresh-${OTHER_DAY}.jsonc.verified`);
+    // What load-community.sh leaves: the hash of the manifest, on one line.
+    const same = createHash('sha256').update('{}').digest('hex');
+    for (const [held, refused] of [
+      [same, true],
+      ['f'.repeat(64), false],
+    ] as const) {
+      writeFileSync(stamp, held + '\n');
+      for (const args of [CHECK, LOAD]) {
+        const { status, output, calls } = run(
+          'load-community.sh',
+          ...files,
+          ...args
+        );
+        expect(status, output).toBe(refused ? 1 : 0);
+        expect(output.includes('already loaded as refresh')).toBe(refused);
+        if (refused) {
+          expect(output).toContain(`already loaded as refresh ${OTHER_DAY}`);
+          expect(output).toContain('--transform-output');
+          expect(calls).toBe('');
+        }
+      }
+    }
+  }, 180_000);
+
+  it('refuses a missing manifest.json before any call', () => {
+    const { dir, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    const files = dump(dir);
+    unlinkSync(join(dir, 'transform/manifest.json'));
+    for (const args of [CHECK, LOAD]) {
+      const { status, output, calls } = run(
+        'load-community.sh',
+        ...files,
+        ...args
+      );
+      expect(status, output).toBe(1);
+      expect(output).toContain('manifest.json missing');
+      expect(calls).toBe('');
+    }
+  }, 180_000);
+
   it('refuses options that do not belong together', () => {
     const { dir, run } = kit();
     const files = dump(dir);
@@ -358,4 +458,130 @@ describe('provision, load and switch', () => {
       expect(calls).toBe('');
     }
   }, 180_000);
+});
+
+describe('smoke of a refreshed copy', () => {
+  const ADDRESS = 'https://terrastories-staging-api.example.workers.dev';
+  const SMOKE = [
+    '--apply',
+    '--skip-destructive',
+    '--skip-r2-probe',
+    '--refresh',
+    DAY,
+  ];
+  /** A kit where smoke needs no network: curl answers, date says one day. */
+  const smokeKit = () => {
+    const k = kit();
+    const bin = join(k.dir, 'bin');
+    writeFileSync(
+      join(bin, 'curl'),
+      `#!/usr/bin/env bash
+for a in "$@"; do url="$a"; done
+case "$url" in */health) printf 200 ;; *) printf 404 ;; esac
+`
+    );
+    writeFileSync(
+      join(bin, 'date'),
+      `#!/usr/bin/env bash
+case "$*" in *+%F) echo 2026-01-01 ;; *) echo 20260101T000000Z ;; esac
+`
+    );
+    for (const name of ['curl', 'date']) chmodSync(join(bin, name), 0o755);
+    const marks = join(k.dir, 'marks');
+    mkdirSync(marks);
+    Object.assign(k.env, {
+      STAGING_URL: ADDRESS,
+      STAGING_MARKER_DIR: marks,
+      WT_SUPER_IDENTIFIER: 'operator',
+      WT_SUPER_PASSWORD: 'test',
+    });
+    const stamp = join(k.dir, `wrangler.refresh-${DAY}.jsonc.verified`);
+    return { ...k, marks, stamp };
+  };
+  const marker = (marks: string, ...parts: string[]) =>
+    join(
+      marks,
+      `.staging-import-utc-day-${createHash('sha256').update(ADDRESS).digest('hex').slice(0, 12)}${parts.map((p) => '-' + p).join('')}`
+    );
+
+  it('walks another copy at the same address on the same day, each one once', () => {
+    const { dir, stamp, marks, run } = smokeKit();
+    const OTHER = '20270122';
+    writeFileSync(stamp, 'x\n');
+    writeFileSync(join(dir, `wrangler.refresh-${OTHER}.jsonc.verified`), 'x\n');
+    // The first copy was walked today, under the same address.
+    const firstCopy = marker(marks);
+    writeFileSync(firstCopy, '2026-01-01\n');
+    const smoke = (day: string) => run('smoke.sh', ...SMOKE.slice(0, -1), day);
+
+    // Its marker does not stop the copy of a refresh.
+    const walked = smoke(DAY);
+    expect(walked.status, walked.output).toBe(0);
+    expect(walked.calls).toContain('run walkthrough');
+    expect(walked.output).toContain(`refresh ${DAY}`);
+    expect(readFileSync(marker(marks, DAY), 'utf8')).toBe('2026-01-01\n');
+    // The same copy is not walked twice that day.
+    const again = smoke(DAY);
+    expect(again.status, again.output).toBe(0);
+    expect(again.output).toContain('walkthrough already ran today');
+    expect(again.calls).not.toContain('walkthrough');
+    // That stops no other copy.
+    const third = smoke(OTHER);
+    expect(third.status, third.output).toBe(0);
+    expect(third.calls).toContain('run walkthrough');
+    expect(readFileSync(marker(marks, OTHER), 'utf8')).toBe('2026-01-01\n');
+
+    // Each has a marker of its own; the one without a refresh is as before.
+    expect(
+      readdirSync(marks)
+        .filter((name) => name.startsWith('.staging-'))
+        .sort()
+    ).toEqual(
+      [marker(marks), marker(marks, DAY), marker(marks, OTHER)]
+        .map((path) => basename(path))
+        .sort()
+    );
+    expect(readFileSync(firstCopy, 'utf8')).toBe('2026-01-01\n');
+
+    // A dry run says which copy it takes, and walks nothing.
+    const plan = run(
+      'smoke.sh',
+      '--skip-destructive',
+      '--skip-r2-probe',
+      '--refresh',
+      DAY
+    );
+    expect(plan.status, plan.output).toBe(0);
+    expect(plan.output).toContain(`refresh ${DAY}`);
+    expect(plan.calls).not.toContain('walkthrough');
+  }, 120_000);
+
+  it('refuses what does not fit a refreshed copy, before any call', () => {
+    const { stamp, run } = smokeKit();
+    // What is asked for, with the arguments, the reason, and whether the copy
+    // of the refresh was loaded and verified on this machine.
+    for (const [what, args, reason, verified] of [
+      ['--local', [...SMOKE, '--local'], /--local/, true],
+      [
+        'the erasure',
+        ['--apply', '--skip-r2-probe', '--refresh', DAY],
+        /--skip-destructive/,
+        true,
+      ],
+      [
+        'the probe',
+        ['--apply', '--skip-destructive', '--refresh', DAY],
+        /--skip-r2-probe/,
+        true,
+      ],
+      ['a copy not verified', SMOKE, /not loaded and verified/, false],
+    ] as const) {
+      if (verified) writeFileSync(stamp, 'x\n');
+      else unlinkSync(stamp);
+      const { status, output, calls } = run('smoke.sh', ...args);
+      expect(status, what).toBe(1);
+      expect(output, what).toMatch(reason);
+      expect(calls, what).toBe('');
+    }
+  }, 120_000);
 });

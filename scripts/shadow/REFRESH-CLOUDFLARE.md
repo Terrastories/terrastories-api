@@ -160,26 +160,45 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
 
    Expected: `health 200`, `ready 200`, `dev/seed 404`. `/ready` proves that the database answers, not which copy it is, and says nothing about the bucket. So a tester also signs in and opens a story with a photo.
 
-7. **Prove it** with check 5 of the owner's decision: the `barbara` user signs in with their existing V1 password, and types it themselves. After that, run the walkthrough ([CUTOVER-RUNBOOK.md, section 3](../../docs/CUTOVER-RUNBOOK.md#3-staging-rehearsal)); it writes to the copy:
+7. **Prove it** with check 5 of the owner's decision: the `barbara` user signs in with their existing V1 password, and types it themselves. After that, run the walkthrough ([CUTOVER-RUNBOOK.md, section 3](../../docs/CUTOVER-RUNBOOK.md#3-staging-rehearsal)); it writes to the copy. It needs a system administrator with a password, and a refreshed copy has none. So, in this order:
 
-   ```sh
-   scripts/staging/smoke.sh --apply --skip-destructive --skip-r2-probe
-   ```
-
-   - `--skip-destructive` leaves out withdrawal, erasure and the notices of a steward (rows V04, V05 and V06). So **this run proves nothing about them on the refreshed copy**. The walkthrough prints `FAIL` for that reason alone; the command accepts it only when nothing else is missing or failed.
-   - `--skip-r2-probe`: the probe accepts only the first bucket. That R2 refuses damaged parts of a direct upload is not proven here either.
-
-   The walkthrough needs a system administrator, and the copy has none. **REQUIRES HUMAN APPROVAL**: make the code and `super-admin.sql` as in [SUPER-ADMIN-SETUP.md](../../docs/SUPER-ADMIN-SETUP.md#cloudflare-d1), and run its two commands on this copy, never before step 4 ends, because that step checks the number of users:
+   **Make the account. REQUIRES HUMAN APPROVAL.** Make the code and `super-admin.sql` as in [SUPER-ADMIN-SETUP.md](../../docs/SUPER-ADMIN-SETUP.md#cloudflare-d1), and run its first command on this copy, never before step 4 ends, because that step checks the number of users:
 
    ```sh
    npx wrangler d1 execute "terrastories-staging-db-$DAY" --remote --env staging \
      --config "wrangler.refresh-$DAY.jsonc" --file super-admin.sql
+   ```
+
+   **Check that the code is stored.** Run its second command. `stored` must be `1`.
+
+   ```sh
    npx wrangler d1 execute "terrastories-staging-db-$DAY" --remote --env staging \
      --config "wrangler.refresh-$DAY.jsonc" --command "SELECT count(*) AS stored
        FROM login_codes WHERE code_hash = '{{CODE_HASH}}' AND superseded_at IS NULL"
    ```
 
-   `stored` must be `1`.
+   **Give the account a password.** The account has only the code, and the walkthrough signs in with a password. `scripts/staging/redeem-super-admin.ts` redeems the code and sets the password. It takes both from the environment. The lines below read them without echo, so they stay out of the history of the shell. The script goes to the copy that the Worker serves, so this comes after step 5:
+
+   ```sh
+   printf 'password of the system administrator: '; read -rs WT_SUPER_PASSWORD; echo
+   printf 'the code: '; read -rs WT_SUPER_CODE; echo
+   export WT_SUPER_PASSWORD WT_SUPER_CODE
+   npx tsx scripts/staging/redeem-super-admin.ts
+   unset WT_SUPER_CODE
+   ```
+
+   It prints `password set for the super admin` when the password is set, and otherwise one line on what was missing or failed, never the code or the password. The code works once and expires 72 hours after it was made.
+
+   **Run the walkthrough** with that password. smoke cannot see which copy the Worker serves: with `--refresh` it takes the copy of `$DAY`, so step 5 comes first:
+
+   ```sh
+   export WT_SUPER_IDENTIFIER={{USERNAME}}   # as in super-admin.sql
+   scripts/staging/smoke.sh --apply --skip-destructive --skip-r2-probe --refresh "$DAY"
+   ```
+
+   - `--refresh "$DAY"`: the marker of the day is kept per copy. The same copy is not walked twice in one UTC day, and another copy can be walked that day.
+   - `--skip-destructive` leaves out withdrawal, erasure and the notices of a steward (rows V04, V05 and V06). So **this run proves nothing about them on the refreshed copy**. The walkthrough prints `FAIL` for that reason alone; the command accepts it only when nothing else is missing or failed.
+   - `--skip-r2-probe`: the probe accepts only the first bucket. That R2 refuses damaged parts of a direct upload is not proven here either.
 
    What each role sees (`shadow:signed-in`) is compared on the dedicated machine, not here: its made-up accounts exist only in the private copies.
 

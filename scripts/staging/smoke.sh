@@ -5,6 +5,7 @@
 #   STAGING_URL=https://terrastories-staging-api.<sub>.workers.dev \
 #     scripts/staging/smoke.sh [--apply] [--community SLUG] [--cpu-procedure] [--local]
 #       [--skip-walkthrough] [--skip-destructive] [--skip-r2-probe]
+#       [--refresh YYYYMMDD]
 #
 # Refuses any STAGING_URL whose host is not a staging host (or a production
 # host); STAGING_ALLOW_HOST=<exact host> overrides for a custom staging domain.
@@ -36,6 +37,13 @@
 # Withdrawal, erasure and steward notices (V04, V05, V06) are then not walked.
 # The walkthrough itself ends as FAIL because of that; smoke accepts it only
 # when results.json shows no failure and exactly those three rows uncovered.
+# --refresh YYYYMMDD: the walkthrough runs on the copy of that refresh
+# (scripts/shadow/REFRESH-CLOUDFLARE.md). Each copy has its own daily import,
+# so the marker then ends in -YYYYMMDD: another copy at the same address is
+# walked on the same day, the same copy is not. smoke cannot see which copy the
+# Worker serves: it takes the one named, and prints that. It needs
+# --skip-destructive, --skip-r2-probe (the probe accepts only the first
+# bucket), a copy that load-community.sh verified, and never --local.
 # Env (names only, values never printed):
 #   WORKERS_PLAN                                free (default) or paid; selects
 #     the CPU pass rule and passes --workers-plan to the walkthrough (anything
@@ -60,6 +68,7 @@ while [ $# -gt 0 ]; do
     --skip-walkthrough) SKIP_WT=1 ;;
     --skip-destructive) DESTRUCTIVE="" ;;
     --skip-r2-probe) SKIP_R2_PROBE=1 ;;
+    --refresh) use_refresh "${2:?}"; shift ;;
     # Print the whole comment header (line 2 up to the first non-comment line),
     # so growing the header never truncates --help.
     -h|--help) awk 'NR>1 {if (!/^#/) exit; print}' "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -67,6 +76,14 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+# The copy of a refresh is walked by its own rules (see --refresh above).
+if [ -n "$REFRESH" ]; then
+  [ "$LOCAL" = 0 ] || die "--refresh is not for --local"
+  [ -z "$DESTRUCTIVE" ] || die "--refresh needs --skip-destructive: the copies share the erasure records"
+  [ "$SKIP_R2_PROBE" = 1 ] || die "--refresh needs --skip-r2-probe: the probe accepts only the first bucket"
+  [ -f "$VERIFIED" ] || die "refresh $REFRESH was not loaded and verified: run load-community.sh --refresh $REFRESH first"
+fi
 
 resolve_workers_plan
 PLAN="$WORKERS_PLAN_RESOLVED"
@@ -163,6 +180,7 @@ need_env STAGING_URL
 if [ "$LOCAL" = 1 ]; then guard url "$STAGING_URL" --local; else guard url "$STAGING_URL"; fi
 BASE="${STAGING_URL%/}"
 info "mode: $([ "$APPLY" = 1 ] && echo APPLY || echo DRY-RUN) target host checked"
+[ -z "$REFRESH" ] || info "refresh $REFRESH: taken as the copy at this address. smoke cannot see which copy the Worker serves"
 
 # code <curl args>: print the HTTP status; a curl failure is the function's
 # exit status, so callers must check it before comparing the code.
@@ -231,7 +249,7 @@ only_destructive_missing() {
 MARK_DIR="${STAGING_MARKER_DIR:-$REPO_ROOT/walkthrough-out}"
 # Absolute once, before any cd: a relative override means the caller's cwd.
 case "$MARK_DIR" in /*) ;; *) MARK_DIR="$PWD/$MARK_DIR" ;; esac
-MARK="$MARK_DIR/.staging-import-utc-day-$(printf '%s' "$BASE" | sha256sum | cut -c1-12)"; TODAY="$(date -u +%F)"
+MARK="$MARK_DIR/.staging-import-utc-day-$(printf '%s' "$BASE" | sha256sum | cut -c1-12)${REFRESH:+"-$REFRESH"}"; TODAY="$(date -u +%F)"
 WT_MSG="walkthrough already ran today (UTC $TODAY): D1 allows one committed import per UTC day. Rerun after 00:00 UTC, or use --skip-walkthrough."
 WT_SUMMARY=""
 WT_GAP=""

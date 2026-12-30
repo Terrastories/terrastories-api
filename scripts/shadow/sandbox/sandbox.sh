@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Start, check and stop the V1/V2 sandbox. See README.md.
 set -euo pipefail
+started_in=$PWD
 cd "$(dirname "$0")"
 
 export SANDBOX_WAIT_SECONDS="${SANDBOX_WAIT_SECONDS:-600}"
@@ -12,6 +13,8 @@ compose() { docker compose -p "$project" -f compose.yml "$@"; }
 
 # Where "compare" and "prove" write their records.
 out="${SANDBOX_OUT:-${TMPDIR:-/tmp}/$project}"
+# A relative path means: from where the command was started.
+[[ $out == /* ]] || out="$started_in/$out"
 # The one difference that the planted fault must add: route "place", field
 # data.typeOfPlace, a changed string.
 fault_fingerprint=1300436c242f

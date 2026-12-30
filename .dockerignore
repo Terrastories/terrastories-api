@@ -21,24 +21,36 @@ yarn-error.log*
 .env.production
 .env.field-kit
 .env.offline
+**/.env
 **/.env.*
 !**/.env.example
+**/.dev.vars*
 
-# Real data and other private local files, at any depth
+# Real data, credentials and other private local files, at any depth
 **/*.dump
-**/d1-backup-*.sql
-dump-analysis
-migration-analysis
-backup-*
-rails-source
-.worktrees
-graft
-.ai-bridge
-.wrangler
 **/*.d1-sql
-.dotenv-setup-probe-*
-wrangler.refresh-*
-walkthrough-out
+**/d1-backup-*.sql
+**/d1-export*.sql
+**/super-admin.sql
+**/accounts.json
+**/cpu-tail*.json
+**/terrastories_backup_*
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite-*
+**/*.sqlite3
+**/backup-*
+**/dump-analysis
+**/migration-analysis
+**/rails-source
+**/.worktrees
+**/graft
+**/.ai-bridge
+**/.wrangler
+**/.dotenv-setup-probe-*
+**/wrangler.refresh-*
+**/walkthrough-out
 
 # IDE and editor files
 .vscode

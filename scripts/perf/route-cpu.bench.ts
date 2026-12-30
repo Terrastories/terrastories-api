@@ -6,9 +6,13 @@
  *
  * Per request or call, on an in-memory SQLite database with an in-memory
  * storage adapter:
- *  - CPU time per operation (process.cpuUsage, user + system);
- *  - CPU time of the first call in the process, before any warm-up;
- *  - SQL statements per request (one D1 round trip each on Workers);
+ *  - CPU time per operation (process.cpuUsage, user + system), taken while the
+ *    V8 profiler samples, so its own cost is in the number;
+ *  - CPU time of the first call of each route, in the order of the report and
+ *    without the profiler: a later route finds shared code already compiled;
+ *  - SQL statements per request, as better-sqlite3 runs them. On Workers a
+ *    repository can send several of them as one D1 batch, so this is not a
+ *    count of D1 round trips;
  *  - where one V8 CPU profile spends its time, by package and by function.
  *
  * A LOCAL BENCHMARK IS NOT WORKERS CPU TIME. Node's V8 shares the engine
@@ -16,7 +20,7 @@
  * informative; the absolute numbers are not (they also depend on the machine
  * and its load: compare runs on the same machine, never across machines).
  * Not represented here: isolate startup, the D1 client's serialisation and
- * round trips, R2 bindings, the native stream tee and FixedLengthStream of
+ * round trips, the `db.batch` branches that repositories take on D1 only, R2 bindings, the native stream tee and FixedLengthStream of
  * the Workers upload path (this bench runs the Node pass-through), console
  * logging, and Node's own `Request`/`Headers` implementations, which are
  * slower than the platform's. SQLite is synchronous, so its native time is in
@@ -226,14 +230,17 @@ export async function profileWorkloads(
         current !== undefined && depth < 512;
         current = parents.get(current), depth += 1
       ) {
-        const where = whereOf(byId.get(current)!.callFrame.url);
-        if (!seen.has(where)) {
+        const { functionName, url } = byId.get(current)!.callFrame;
+        const where = whereOf(url);
+        // V8 puts every sample under a synthetic root, which is no package.
+        if (functionName !== '(root)' && !seen.has(where)) {
           seen.add(where);
           total[index]!.set(where, (total[index]!.get(where) ?? 0) + 1);
         }
       }
     }
-    for (const [index, sample] of samples.entries()) {
+    // Fewer windows than samples means that a workload threw: keep its error.
+    for (const [index, sample] of samples.slice(0, windows.length).entries()) {
       sample.buckets = [...self[index]!.values()]
         .map((bucket) => ({
           ...bucket,
@@ -358,6 +365,8 @@ export async function runRouteCpuBench(
 
   const jpeg = new Uint8Array(16 * 1024);
   jpeg.set(JPEG_HEAD);
+  // The client's work, so it is not part of the measured request.
+  const jpegSha256 = createHash('sha256').update(jpeg).digest('hex');
   const mediaRequest = async (): Promise<Response> =>
     app.request(
       `${origin}/v2/media?filename=photo.jpg&role=user_photo&ownerType=user&ownerId=${user!.id}`,
@@ -366,7 +375,7 @@ export async function runRouteCpuBench(
         headers: {
           'Content-Type': 'image/jpeg',
           'Content-Length': String(jpeg.byteLength),
-          'x-content-sha256': createHash('sha256').update(jpeg).digest('hex'),
+          'x-content-sha256': jpegSha256,
           Cookie: `ts_session=${token}`,
         },
         body: jpeg,
@@ -421,8 +430,7 @@ export async function runRouteCpuBench(
     return deriveDescriptionForWrite(parsed.data!.description);
   };
 
-  // SQL statements of one request each: one D1 round trip per statement on
-  // Workers. Taken right after the first calls, so nothing is warmed up early
+  // SQL statements of one request each. Taken right after the first calls, so nothing is warmed up early
   // and the session's once-a-minute last-seen touch (two more statements) has
   // not fired yet.
   const statements = new Map<string, number>();

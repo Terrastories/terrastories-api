@@ -14,9 +14,10 @@ import { crawl, RefusedError, type Report, type Where } from './crawl.js';
 
 const USAGE =
   'usage: shadow:compare --v1 URL --v2 URL --community SLUG [--community SLUG] ' +
-  '--captured-at ISO_TIME --out FILE [--media-origin URL] [--delay-ms N] ' +
-  '[--timeout-ms N] [--page-size 1-100] [--media-samples N] ' +
-  '[--mapbox-exposed SLUG] [--mapbox-hidden SLUG] [--v1-default-style URL]';
+  '--captured-at ISO_TIME --out FILE [--summary FILE] [--media-origin URL] ' +
+  '[--delay-ms N] [--timeout-ms N] [--page-size 1-100] [--media-samples N] ' +
+  '[--filter-samples N] [--mapbox-exposed SLUG] [--mapbox-hidden SLUG] ' +
+  '[--v1-default-style URL]';
 
 const where = (at: Where) =>
   ROUTES[at.route] +
@@ -136,11 +137,13 @@ export async function run(
         community: { type: 'string', multiple: true },
         'captured-at': { type: 'string' },
         out: { type: 'string' },
+        summary: { type: 'string' },
         'media-origin': { type: 'string', multiple: true },
         'delay-ms': { type: 'string' },
         'timeout-ms': { type: 'string' },
         'page-size': { type: 'string' },
         'media-samples': { type: 'string' },
+        'filter-samples': { type: 'string' },
         'mapbox-exposed': { type: 'string', multiple: true },
         'mapbox-hidden': { type: 'string', multiple: true },
         'v1-default-style': { type: 'string' },
@@ -170,6 +173,7 @@ export async function run(
       mapboxExposed,
       v1DefaultStyle: values['v1-default-style'],
       mediaSamples: number(values['media-samples'], 0, 100_000),
+      filterSamples: number(values['filter-samples'], 0, 100_000),
       v1: values.v1,
       v2: values.v2,
       communities: values.community,
@@ -183,6 +187,18 @@ export async function run(
       values.out,
       report.records.map((r) => JSON.stringify(r) + '\n').join('')
     );
+    // Only a finished comparison writes a summary; a refused or unfinished
+    // run leaves any path given here untouched for the caller to truncate.
+    if (values.summary)
+      await writeFile(
+        values.summary,
+        JSON.stringify({
+          failures: report.failures.length,
+          skipped: report.skipped.length,
+          unexplained: report.records.filter((r) => r.verdict === 'unexplained')
+            .length,
+        }) + '\n'
+      );
     for (const line of summarize(report)) print(line);
     return passed(report) ? 0 : 1;
   } catch (error) {

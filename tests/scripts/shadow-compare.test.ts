@@ -1757,3 +1757,125 @@ describe('empty descriptions (#428)', () => {
     }
   );
 });
+
+describe('--summary and --filter-samples', () => {
+  const runWithSummary = async (
+    changes: Partial<World> = {},
+    slugs = ['c']
+  ) => {
+    world = { ...same, ...changes };
+    const dir = await mkdtemp(join(tmpdir(), 'shadow-'));
+    const out = join(dir, 'records.jsonl');
+    const summary = join(dir, 'summary.json');
+    const lines: string[] = [];
+    const code = await run(
+      [
+        ...['--v1', origins.v1, '--v2', origins.v2, '--out', out],
+        ...['--captured-at', CAPTURED.toISOString()],
+        ...['--delay-ms', '0', '--page-size', '2', '--summary', summary],
+        ...slugs.flatMap((slug) => ['--community', slug]),
+      ],
+      (line) => lines.push(line)
+    );
+    const records = (await readFile(out, 'utf8'))
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    return {
+      code,
+      lines,
+      records,
+      summary: JSON.parse(await readFile(summary, 'utf8')),
+    };
+  };
+
+  it('writes the counts of a finished run', async () => {
+    const clean = await runWithSummary();
+    expect(clean.code).toBe(0);
+    expect(clean.summary).toEqual({ failures: 0, skipped: 0, unexplained: 0 });
+
+    const broken = await runWithSummary(
+      onV2('/communities/c', (b) => (b.data.name = 1))
+    );
+    expect(broken.code).toBe(1);
+    expect(broken.summary).toEqual({
+      failures: 0,
+      skipped: 0,
+      unexplained: broken.records.filter((r) => r.verdict === 'unexplained')
+        .length,
+    });
+    expect(broken.summary.unexplained).toBeGreaterThan(0);
+
+    const skipped = await runWithSummary({}, ['c', MARK]);
+    expect(skipped.code).toBe(1);
+    expect(skipped.summary.skipped).toBe(1);
+  });
+
+  it('writes no summary when the run is refused', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'shadow-'));
+    const summary = join(dir, 'summary.json');
+    const lines: string[] = [];
+    const code = await run(
+      [
+        '--v1',
+        'https://our.terrastories.app',
+        '--v2',
+        origins.v2,
+        '--community',
+        'c',
+        '--captured-at',
+        CAPTURED.toISOString(),
+        '--out',
+        join(dir, 'records.jsonl'),
+        '--summary',
+        summary,
+      ],
+      (line) => lines.push(line)
+    );
+    expect(code).toBe(2);
+    expect(lines).toEqual(['refusing to run against the live V1 app']);
+    await expect(readFile(summary, 'utf8')).rejects.toThrow();
+  });
+
+  /** V2 breaks only the story list of the third topic filter value. */
+  const thirdTopicBroken: Partial<World> = {
+    change: (side, path, body, query) => {
+      if (path === '/communities/c')
+        body.data.filters = ['one', 'two', 'three'].map((value) => ({
+          category: 'topic',
+          value,
+          label: value,
+        }));
+      if (
+        side === 'v2' &&
+        path === '/communities/c/stories' &&
+        query.getAll('topic[]').includes('three')
+      )
+        body.meta.total += 0.5;
+      return body;
+    },
+  };
+
+  it('keeps two filter values a category by default', async () => {
+    const result = await cli(thirdTopicBroken);
+    expect(result.code).toBe(0);
+    expect(result.unexplained).toEqual([]);
+  });
+
+  it('samples as many filter values as --filter-samples gives', async () => {
+    const none = await cli(thirdTopicBroken, ['c'], ['--filter-samples', '0']);
+    expect(none.unexplained).toEqual([]);
+
+    const sampled = await cli(
+      thirdTopicBroken,
+      ['c'],
+      ['--filter-samples', '3']
+    );
+    expect(sampled.code).toBe(1);
+    expect(
+      sampled.unexplained.some(
+        (r) => r.path === 'meta.total' && r.query === 'filter=topic'
+      )
+    ).toBe(true);
+  });
+});

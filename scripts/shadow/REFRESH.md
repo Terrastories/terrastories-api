@@ -163,9 +163,18 @@ local_pg() {
 
    ```sh
    npm run --silent shadow:refresh -- load --root "$ROOT" --bundle "$WEEK/bundle" \
-     --captured-at "$CAPTURED_AT" --include-system-users \
-     --assign-users /srv/captures/assigned-users.csv
+     --captured-at "$CAPTURED_AT" --community SLUG
    ```
+
+   This is the command when only some communities take part. **Do not add `--include-system-users` to it**: every V1 user without a community, also one who has nothing to do with the selected communities, then becomes a MANUAL row, and `load` stops. V2 gets no system administrator from V1 this way. If a test needs one, create it after the load, again at each refresh ([SUPER-ADMIN-SETUP.md](../../docs/SUPER-ADMIN-SETUP.md)).
+
+   For all communities, leave out `--community` and add both of these:
+
+   ```sh
+     --include-system-users --assign-users /srv/captures/assigned-users.csv
+   ```
+
+   `--include-system-users` brings the V1 system administrators. The users without a community who are not on the list are still MANUAL.
 
    `--assign-users` puts V1 users without a community in one, as the owner decided ([format and rules](../../docs/RAILS-MIGRATION.md#users-without-a-community---assign-users)). Leave it out when there is no such list. The list is private: keep it outside the repository, readable by the owner only, and never commit it. Use the same file every week; without it those users are missing from the new copy. It needs a full capture (step 3). A wrong entry stops `load`, and `error.txt` says which one.
 
@@ -226,7 +235,7 @@ local_pg() {
 
 ## Not covered
 
-- Cloudflare: a refresh of D1 and R2 needs its own procedure (a new database and bucket, and new bindings).
+- Cloudflare: see [REFRESH-CLOUDFLARE.md](REFRESH-CLOUDFLARE.md).
 - V2 on PostgreSQL. The loader supports it, this command does not.
 - Starting the private V1 on real data. The [sandbox](sandbox/README.md) is for synthetic data only.
 - Backups in Heroku, and copies of the backup file elsewhere: the owner deletes those.

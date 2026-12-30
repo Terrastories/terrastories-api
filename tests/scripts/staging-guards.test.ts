@@ -964,6 +964,58 @@ PATH="\${PATH#*:}" exec npx "$@"
     }
   };
 
+  // Without --allow-destructive the walkthrough ends as FAIL, because three rows
+  // are not walked. Only that failure may pass.
+  const DESTRUCTIVE = ['V04', 'V05', 'V06'];
+  const runSkipping = (results: unknown, args = ['--skip-destructive']) => {
+    const fixture = join(work, 'results-fixture.json');
+    writeFileSync(fixture, JSON.stringify(results));
+    writeFileSync(join(work, 'date.state'), '0');
+    writeFileSync(join(work, 'npm.log'), '');
+    cleanMarker();
+    try {
+      const r = run(['--apply', '--local', ...args], {
+        WT_SUPER_IDENTIFIER: 'test-super',
+        WT_SUPER_PASSWORD: 'test-password',
+        WT_RESULTS_FIXTURE: fixture,
+        NPM_RC: '1',
+      });
+      return { ...r, npm: readFileSync(join(work, 'npm.log'), 'utf8') };
+    } finally {
+      cleanMarker();
+    }
+  };
+  const incomplete = {
+    failed: 0,
+    runFailed: false,
+    uncovered: DESTRUCTIVE,
+    steps: [],
+  };
+
+  it('--skip-destructive walks no erasure and says what is not verified', () => {
+    const r = runSkipping(incomplete);
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(r.npm).toContain('run walkthrough');
+    expect(r.npm).not.toContain('--allow-destructive');
+    expect(r.stdout).toMatch(/V04, V05 and V06 .*NOT verified/);
+    expect(r.stdout).not.toContain('89/89');
+  });
+
+  it('--skip-destructive still fails on any other gap or failure', () => {
+    for (const results of [
+      { ...incomplete, failed: 1 },
+      { ...incomplete, runFailed: true },
+      { ...incomplete, runFailed: undefined },
+      { ...incomplete, uncovered: [...DESTRUCTIVE, 'V07'] },
+      { ...incomplete, uncovered: [] },
+      null,
+    ])
+      expect(runSkipping(results).status, JSON.stringify(results)).not.toBe(0);
+    const whole = runSkipping(incomplete, []);
+    expect(whole.status).not.toBe(0);
+    expect(whole.npm).toContain('--allow-destructive');
+  });
+
   it('marker falls back to the walkthrough START day, never the end time', () => {
     // no results.json: the fake npm writes nothing without a fixture
     writeFileSync(join(work, 'date.state'), '0');

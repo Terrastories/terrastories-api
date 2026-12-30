@@ -145,6 +145,126 @@ describe('the comparison of what writes left behind', () => {
     ]);
   });
 
+  it('reports a row that another action changed, also when a later one restores it', () => {
+    const about = (name: string, own: string): Action => ({
+      ...create,
+      name,
+      rows: [own],
+      effect: 'changed',
+      seen: onBoth({ changed: [own, 'users 21'] }),
+    });
+    const found = (name: string, side: 'v1' | 'v2') => ({
+      kind: 'unplanned',
+      key: name,
+      column: 'users 21',
+      side,
+    });
+    expect(
+      records(
+        input({}, {}, [
+          create,
+          about('edit place 50', 'places 50'),
+          about('edit place 52', 'places 52'),
+        ])
+      )
+    ).toEqual([
+      found('edit place 50', 'v1'),
+      found('edit place 52', 'v1'),
+      found('edit place 50', 'v2'),
+      found('edit place 52', 'v2'),
+    ]);
+  });
+
+  it('reports a row that an action added and a later one removed again', () => {
+    const createC: Action = {
+      ...create,
+      name: 'create place c',
+      rows: ['places new:c'],
+      seen: onBoth({ added: ['places new:c', 'places new:side'] }),
+    };
+    const deleteD: Action = {
+      ...create,
+      name: 'delete place d',
+      rows: ['places new:d'],
+      effect: 'removed',
+      seen: onBoth({ removed: ['places new:d', 'places new:side'] }),
+    };
+    const end = {
+      places: [place(50), place(52), added(90, { name: NAME_PREFIX + 'c' })],
+    };
+    // The row of the addition is there at the end; the removed one is not.
+    expect(records(input(end, end, [createC, deleteD]))).toEqual([
+      {
+        kind: 'unplanned',
+        key: 'create place c',
+        column: 'places new:side',
+        side: 'v1',
+      },
+      {
+        kind: 'unplanned',
+        key: 'delete place d',
+        column: 'places new:side',
+        side: 'v1',
+      },
+      {
+        kind: 'unplanned',
+        key: 'create place c',
+        column: 'places new:side',
+        side: 'v2',
+      },
+      {
+        kind: 'unplanned',
+        key: 'delete place d',
+        column: 'places new:side',
+        side: 'v2',
+      },
+    ]);
+  });
+
+  it('plans the rows that an action says may come with it, and their files', () => {
+    const action: Action = {
+      ...create,
+      name: 'import place',
+      rows: ['places new:a'],
+      also: ['files new:csv'],
+      seen: onBoth({
+        added: [
+          'places new:a',
+          'files new:csv',
+          'attachments (places new:a, place_photo, files new:photo)',
+          'files new:photo',
+        ],
+      }),
+    };
+    expect(records(input({}, {}, [action]))).toEqual([]);
+  });
+
+  it('does not plan the row of an edit that removed it', () => {
+    const action: Action = {
+      ...create,
+      name: 'edit place 52',
+      rows: ['places 52'],
+      effect: 'changed',
+      seen: onBoth({ removed: ['places 52'] }),
+    };
+    expect(records(input({}, {}, [create, action]))).toEqual([
+      { kind: 'no-effect', key: 'edit place 52', side: 'v1' },
+      {
+        kind: 'unplanned',
+        key: 'edit place 52',
+        column: 'places 52',
+        side: 'v1',
+      },
+      { kind: 'no-effect', key: 'edit place 52', side: 'v2' },
+      {
+        kind: 'unplanned',
+        key: 'edit place 52',
+        column: 'places 52',
+        side: 'v2',
+      },
+    ]);
+  });
+
   it('reports a password that changed with nothing else', () => {
     const users = [
       { id: 21, role: 'member', password_hash: 'other', sign_in_count: 2 },
@@ -451,8 +571,31 @@ describe('the comparison of what writes left behind', () => {
     };
     const files = { fa: 'a', fb: 'b' };
     const [v1, v2] = [swapped(90), swapped(77)];
-    const side = (tables: Record<string, Row[]>) =>
-      seenChanges(snapshot().tables, snapshot(tables).tables, files);
+    // What one upload left behind: its place, its file and its attachment.
+    // The files are swapped, so place a got the file of b.
+    const around = (id: number, alias: string, file: string): Seen =>
+      seenChanges(
+        snapshot().tables,
+        snapshot({
+          places: [
+            place(50),
+            place(52),
+            added(id, { name: NAME_PREFIX + alias }),
+          ],
+          files: [{ id: file, checksum: file, stored: file }],
+          attachments: [
+            {
+              id: 1,
+              owner_type: 'place',
+              owner_id: id,
+              role: 'place_photo',
+              file_id: file,
+              checksum: file,
+            },
+          ],
+        }).tables,
+        files
+      );
     const make = (alias: string): Action => ({
       ...create,
       name: 'create ' + alias,
@@ -460,17 +603,22 @@ describe('the comparison of what writes left behind', () => {
         'places new:' + alias,
         `attachments (places new:${alias}, place_photo, files new:${alias})`,
       ],
-      seen: { v1: side(v1), v2: side(v2) },
+      seen: onBoth(),
     });
     const value = input(v1, v2, [make('a'), make('b')]);
-    value.plan.files = files;
     value.plan.files = { fa: 'b', fb: 'a' };
     for (const action of value.plan.actions)
       action.seen = onBoth({ added: action.rows });
     expect(records(value)).toEqual([]);
     value.plan.files = files;
-    for (const action of value.plan.actions)
-      action.seen = { v1: side(v1), v2: side(v2) };
+    value.plan.actions[0]!.seen = {
+      v1: around(90, 'a', 'fb'),
+      v2: around(77, 'a', 'fb'),
+    };
+    value.plan.actions[1]!.seen = {
+      v1: around(91, 'b', 'fa'),
+      v2: around(78, 'b', 'fa'),
+    };
     for (const later of [undefined, true] as const) {
       if (later) for (const action of value.plan.actions) action.later = later;
       expect(records(value)).toEqual([

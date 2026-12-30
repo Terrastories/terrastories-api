@@ -74,7 +74,7 @@ export interface WriteRecord {
     | 'only-v2'
     | 'only-one-side' // one of the two above, where the side must not be named
     | 'value'
-    | 'unplanned'; // a row changed that no action is about
+    | 'unplanned'; // a row changed that no action is about, or did not name
   key: string;
   column?: string;
   side?: 'v1' | 'v2';
@@ -199,6 +199,9 @@ export const labelOf = (
 ): string => {
   const parts = LINKS[table];
   if (!parts) {
+    // A file is named by the alias of its bytes, as keyed() names it.
+    const file = table === 'files' ? aliases[String(row.checksum)] : undefined;
+    if (file) return 'files new:' + file;
     const name = String(row[NAMES[table] ?? ''] ?? '');
     return (
       table +
@@ -462,6 +465,30 @@ const wrongBytes = (rows: Keyed, side: 'v1' | 'v2'): WriteRecord[] =>
 const hasChanges = ({ added, removed, changed }: Seen) =>
   added.length + removed.length + changed.length > 0;
 
+/**
+ * The labels that one action's own records explain on one side. The effect
+ * must be the one that the action names: an edit whose row was removed is not
+ * planned. A link, attachment or file of a planned row belongs to it.
+ */
+function aboutAction(action: Action, side: 'v1' | 'v2'): Set<string> {
+  const seen = action.seen[side];
+  const [row, ...adds] = action.rows;
+  const about = new Set<string>([
+    ...(row !== undefined && seen[action.effect].includes(row) ? [row] : []),
+    ...adds,
+    ...(action.also ?? []),
+  ]);
+  for (const label of [...seen.added, ...seen.removed, ...seen.changed]) {
+    const table = label.slice(0, label.indexOf(' '));
+    if (!LINKS[table]) continue;
+    const parts = label.slice(label.indexOf('(') + 1, -1).split(', ');
+    if (!parts.some((part) => about.has(part))) continue;
+    about.add(label);
+    for (const part of parts) if (part.startsWith('files ')) about.add(part);
+  }
+  return about;
+}
+
 export function compareWrites({ plan, v1, v2 }: Input): WritesReport {
   const key = (side: { before: Snapshot }, snapshot: Snapshot) =>
     keyed(snapshot, side.before, plan.start, plan.files);
@@ -621,6 +648,17 @@ export function compareWrites({ plan, v1, v2 }: Input): WritesReport {
         (effect === 'removed' ? !is.has(row!) : rows.every((r) => is.has(r)));
       if (!atOnce || !atTheEnd)
         report({ kind: 'no-effect', key: name, side }, rows);
+      // Rows that it changed but did not name: another row, a link of it or a
+      // file. A later action may put them back; this one still reports them.
+      const about = aboutAction(action, side);
+      const touched = [
+        ...new Set([...seen.added, ...seen.removed, ...seen.changed]),
+      ].sort();
+      for (const row of touched) {
+        if (about.has(row)) continue;
+        if (BOOKKEEPING.has(row.slice(0, row.indexOf(' ')))) continue;
+        records.push({ kind: 'unplanned', key: name, column: row, side });
+      }
     }
   }
 

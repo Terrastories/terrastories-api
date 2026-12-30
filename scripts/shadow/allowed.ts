@@ -47,6 +47,8 @@ export const DOCUMENTED = {
     'title sort and filter lists use the application text order (docs/EXPLORE-ADAPTER.md, "Text order")',
   defaultedLanguage:
     'a NULL story language migrates as an empty string (docs/RAILS-MIGRATION.md, "Dispositions")',
+  emptyDescription:
+    'an empty description migrates as null (docs/EXPLORE-ADAPTER.md, "Descriptions")',
   speakerOrder:
     "a story's speakers come in speaker id order (docs/SPEC-V2.md 6.3, stable ID-based tie-breaker)",
   tieOrder:
@@ -237,6 +239,27 @@ export const RULES: readonly Rule[] = [
       story: ['data.language'],
     },
     when: (v1, v2) => v1 === null && v2 === '',
+  },
+  {
+    // Only this way round, and only "": a lost text stays unexplained.
+    reason: 'emptyDescription',
+    kind: 'type',
+    paths: {
+      communities: ['data[].description'],
+      community: [
+        'data.description',
+        'data.details.description',
+        'data.points[].properties.description',
+      ],
+      stories: ['data.stories[].desc', 'data.points[].properties.description'],
+      story: [
+        'data.desc',
+        'data.places[].description',
+        'data.points[].properties.description',
+      ],
+      place: ['data.description', 'data.points[].properties.description'],
+    },
+    when: (v1, v2) => v1 === '' && v2 === null,
   },
   {
     reason: 'speakerOrder',

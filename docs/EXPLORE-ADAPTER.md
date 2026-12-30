@@ -272,6 +272,12 @@ These descriptions therefore still differ from Rails:
   V2 stores the same HTML for `&` and `&amp;`, so it cannot tell them apart;
 - Windows line ends, which HTML reads as one line break.
 
+An empty description is `null` in V2 and `""` in Rails. This is intended: the
+migration stores a blank description as no description, and the client shows
+nothing for either. `shadow:compare` allows `""` against `null` in description
+fields only (`emptyDescription`), not the reverse. Confirmed by the owner on
+2026-12-30.
+
 ### Media
 
 Every media URL in a payload points at the canonical

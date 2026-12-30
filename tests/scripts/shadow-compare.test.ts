@@ -1549,3 +1549,62 @@ describe('repeats, pages and ties (#442 review)', () => {
     );
   });
 });
+
+describe('empty descriptions (#428)', () => {
+  const unexplained = (
+    route: Parameters<typeof compareAnswers>[0],
+    a: unknown,
+    b: unknown
+  ) =>
+    compareAnswers(route, json(a), json(b)).filter(
+      (d) => d.verdict === 'unexplained'
+    );
+  const point = (fields: object) => ({ id: 5, properties: fields });
+
+  /** One answer per description field, with the field's name. */
+  const fields: Array<
+    [Parameters<typeof compareAnswers>[0], string, (row: object) => object]
+  > = [
+    [
+      'communities',
+      'description',
+      (row) => ({ data: [{ slug: 'c', ...row }] }),
+    ],
+    ['community', 'description', (row) => ({ data: row })],
+    ['community', 'description', (row) => ({ data: { details: row } })],
+    ['community', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['stories', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['stories', 'desc', (row) => ({ data: { stories: [{ id: 1, ...row }] } })],
+    ['story', 'desc', (row) => ({ data: { id: 1, ...row } })],
+    [
+      'story',
+      'description',
+      (row) => ({ data: { places: [{ id: 5, ...row }] } }),
+    ],
+    ['story', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['place', 'description', (row) => ({ data: { id: 5, ...row } })],
+    ['place', 'description', (row) => ({ data: { points: [point(row)] } })],
+  ];
+
+  it.each(fields)(
+    'takes V1 "" against V2 null, and nothing else: %s %s',
+    (route, name, wrap) => {
+      const count = (v1: unknown, v2: unknown, field = name) =>
+        unexplained(route, wrap({ [field]: v1 }), wrap({ [field]: v2 })).length;
+      expect(count('', null)).toBe(0);
+      // The reverse, a lost text, blanks, and another empty value.
+      expect(count(null, '')).toBe(1);
+      expect(count('x', null)).toBe(1);
+      expect(count(' ', null)).toBe(1);
+      expect(count('', 'x')).toBe(1);
+      expect(count('', false)).toBe(1);
+      expect(count(0, null)).toBe(1);
+      expect(unexplained(route, wrap({ [name]: '' }), wrap({}))).toHaveLength(
+        1
+      );
+      // Other fields of the same row.
+      for (const field of ['region', 'topic', 'name', 'typeOfPlace'])
+        expect(count('', null, field)).toBe(1);
+    }
+  );
+});

@@ -44,7 +44,8 @@
 # first proves that the Worker at STAGING_URL serves that copy, before the
 # marker is trusted and before the walkthrough (needs CLOUDFLARE_ACCOUNT_ID).
 # --refresh needs --skip-destructive, --skip-r2-probe (the probe accepts only
-# the first bucket), a copy that load-community.sh verified, and never --local.
+# the first bucket), a copy that load-community.sh verified, and never --local nor a
+# --community other than barbara: a copy holds no other.
 # Env (names only, values never printed):
 #   WORKERS_PLAN                                free (default) or paid; selects
 #     the CPU pass rule and passes --workers-plan to the walkthrough (anything
@@ -83,6 +84,9 @@ if [ -n "$REFRESH" ]; then
   [ "$LOCAL" = 0 ] || die "--refresh is not for --local"
   [ -z "$DESTRUCTIVE" ] || die "--refresh needs --skip-destructive: the copies share the erasure records"
   [ "$SKIP_R2_PROBE" = 1 ] || die "--refresh needs --skip-r2-probe: the probe accepts only the first bucket"
+  # The walkthrough only reads that community, and takes a 404: under another
+  # name it would pass without reading one row of the migrated data.
+  [ "$COMMUNITY" = barbara ] || die "--refresh is for barbara only, the one community of a copy: leave out --community"
   [ -f "$VERIFIED" ] || die "refresh $REFRESH was not loaded and verified: run load-community.sh --refresh $REFRESH first"
 fi
 

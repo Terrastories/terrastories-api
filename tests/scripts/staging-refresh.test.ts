@@ -25,6 +25,7 @@ import {
   refreshConfig,
   stagingNames,
 } from '../../scripts/staging/guards.js';
+import { checkOneCommunity } from '../../scripts/staging/one-community.js';
 import {
   ADDRESS as SERVED_AT,
   statusAnswer,
@@ -182,6 +183,8 @@ const HASH = 'c'.repeat(64);
 const MANIFEST_SHA = createHash('sha256').update('{}').digest('hex');
 /** What --apply leaves beside a transform output: the day of its first load. */
 const dayFile = (files: string[]) => join(files[1]!, 'refresh-day');
+/** The directory of the D1 dump among the arguments that dump() returns. */
+const sqlDir = (files: string[]) => files[3];
 const FLAGS = ['--refresh', DAY];
 const COMMUNITY = ['--community', 'barbara'];
 /** Already the 15th in UTC, still the 14th where it was written. */
@@ -329,6 +332,60 @@ describe('provision, load and switch', () => {
     expect(existsSync(config + '.verified')).toBe(false);
     // No upload was about to happen, so the day is not written either.
     expect(existsSync(dayFile(files))).toBe(false);
+  }, 180_000);
+
+  it('refuses an object over 300 MiB before any write, in a dry run too', () => {
+    const { dir, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    const files = dump(dir);
+    const manifest = join(sqlDir(files), 'r2-upload-manifest.json');
+    const { objects } = JSON.parse(readFileSync(manifest, 'utf8'));
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        objects: objects.map((o: { size: number }) => ({
+          ...o,
+          size: 314572801,
+        })),
+      })
+    );
+    // The dump is there from the start, as after an earlier run: the dry run
+    // sees it too.
+    for (const args of [[...CHECK, '--r2-via-wrangler'], LOAD]) {
+      const { status, output, calls } = run(
+        'load-community.sh',
+        ...files,
+        ...args
+      );
+      expect(status, output).toBe(1);
+      expect(calls, output).not.toMatch(WRITES);
+      expect(output).toContain('an object is over 300 MiB');
+    }
+  }, 180_000);
+
+  it('creates nothing while the base config has a placeholder', () => {
+    const { dir, run } = kit();
+    // As committed, the id of the database and the address are not filled in;
+    // then with only the address left.
+    const committed = readFileSync(join(ROOT, 'wrangler.jsonc'), 'utf8');
+    const address = base().replace(
+      'example.workers.dev',
+      'REPLACE-WITH-SUBDOMAIN.workers.dev'
+    );
+    for (const [held, text] of [
+      ['as committed', committed],
+      ['without its address', address],
+    ] as const) {
+      writeFileSync(join(dir, 'wrangler.jsonc'), text);
+      for (const args of [FLAGS, [...FLAGS, '--apply']]) {
+        const { status, output, calls } = run('provision.sh', ...args);
+        expect(status, `${held}: ${output}`).toBe(1);
+        expect(output, held).toContain(
+          'unreplaced placeholder at env.staging.'
+        );
+        expect(calls, held).not.toMatch(/create|cors set|lifecycle add|deploy/);
+      }
+    }
   }, 180_000);
 
   it('writes nothing to a database that is not the one of the config', () => {
@@ -562,7 +619,60 @@ describe('provision, load and switch', () => {
       expect(status, args.join(' ')).toBe(1);
       expect(calls).toBe('');
     }
+    // The copy is not provisioned here, so another refusal would end the run
+    // the same way: --skip-r2 must be what stopped it.
+    const skipR2 = run('load-community.sh', ...files, ...LOAD, '--skip-r2');
+    expect(skipR2.output).toContain(
+      '--refresh loads rows and media together: --skip-r2 is not possible'
+    );
   }, 180_000);
+});
+
+describe('the check of the dump before the first upload', () => {
+  it('refuses a media file outside the folder of the community, when the rows name it too', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'staging-community-'));
+    const sql = sqlDir(dump(dir));
+    const rows = join(sql, '0001-communities.sql');
+    const list = join(sql, 'r2-upload-manifest.json');
+    const good = readFileSync(rows, 'utf8');
+    // The same key in the rows and in the upload list: the list is right, and
+    // only the folder of the key is not that of the community.
+    for (const key of ['elsewhere/photo.png', 'communities/11/photo.png']) {
+      writeFileSync(rows, good.replaceAll(MEDIA_KEY, key));
+      writeFileSync(
+        list,
+        JSON.stringify({
+          objects: [
+            {
+              key,
+              size: MEDIA.length,
+              contentType: 'image/png',
+              sha256: MEDIA_SHA,
+            },
+          ],
+        })
+      );
+      expect(() => checkOneCommunity(sql, 'barbara'), key).toThrow(
+        'refused: the media to upload are not the files of this community'
+      );
+    }
+  });
+});
+
+describe('what step 7 of the guide leaves in the checkout', () => {
+  it('keeps the output of the walkthrough and the SQL of the code out of git', () => {
+    // The output of smoke.sh holds the content of barbara, a real community,
+    // and super-admin.sql the hash of a code that opens the system administrator.
+    // The slash says that the first path is the folder, as it is once it exists.
+    const ignored = (path: string) =>
+      spawnSync('git', ['check-ignore', '-q', path], { cwd: ROOT }).status;
+    for (const path of [
+      'walkthrough-out/',
+      'walkthrough-out/staging-20270115T031200Z/results.json',
+      'super-admin.sql',
+    ])
+      expect(ignored(path), path).toBe(0);
+  });
 });
 
 describe('smoke of a refreshed copy', () => {
@@ -693,7 +803,13 @@ case "$*" in *+%F) echo 2026-01-01 ;; *) echo 20260101T000000Z ;; esac
     // What is asked for, with the arguments, the reason, and whether the copy
     // of the refresh was loaded and verified on this machine.
     for (const [what, args, reason, verified] of [
-      ['--local', [...SMOKE, '--local'], /--local/, true],
+      ['--local', [...SMOKE, '--local'], /--refresh is not for --local/, true],
+      [
+        'another community',
+        [...SMOKE, '--community', 'sierra_alta'],
+        /--refresh is for barbara only/,
+        true,
+      ],
       [
         'the erasure',
         ['--apply', '--skip-r2-probe', '--refresh', DAY],

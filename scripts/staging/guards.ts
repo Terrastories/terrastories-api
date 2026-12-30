@@ -18,6 +18,8 @@
  *                                              stdin: `wrangler d1 list --json`; prints the config of that refresh
  *   tsx guards.ts prod-config <wrangler.jsonc> [free|paid]
  *                                              env.production has no placeholders and valid bindings, crons, and plan limits
+ *   tsx guards.ts no-placeholder <wrangler.jsonc> <env>
+ *                                              env.<env> holds no REPLACE-WITH-* placeholder
  *   tsx guards.ts url <staging-url> [--local]  URL is a staging origin (--local: loopback http only)
  *   tsx guards.ts origin <origin>              bare frontend origin (scheme://host[:port])
  *   tsx guards.ts cors-file <path> <origin>    R2 CORS rules[] file allows that origin's part PUT
@@ -619,6 +621,18 @@ export function assertStagingD1Id(
 }
 
 /**
+ * `env.<env>` must hold no `REPLACE-WITH-*` placeholder. The config of a
+ * refresh is env.staging of the base config with another database and bucket,
+ * so provision.sh checks the base before it creates either.
+ */
+export function assertNoPlaceholders(config: unknown, env: string): void {
+  const block = (config as WranglerConfig).env?.[env];
+  const placeholder = findPlaceholderValue(block, `env.${env}`);
+  if (placeholder)
+    throw new GuardError('refused: unreplaced placeholder at ' + placeholder);
+}
+
+/**
  * The Wrangler config of one refresh: the staging environment of the base
  * config with the database and the bucket of that refresh, and nothing else
  * changed. Deploying it switches the Worker to that copy, both at once.
@@ -650,9 +664,7 @@ export function refreshConfig(
     names.media;
   staging.vars!.R2_BUCKET_NAME = names.media;
   const config = { ...top, env: { staging } };
-  const placeholder = findPlaceholderValue(staging, 'env.staging');
-  if (placeholder)
-    throw new GuardError('refused: unreplaced placeholder at ' + placeholder);
+  assertNoPlaceholders(config, 'staging');
   assertStagingConfig(config, 'free', refresh);
   assertStagingD1Id(config, d1ListJson, refresh);
   return config;
@@ -1133,6 +1145,11 @@ export function main(argv: string[]): number {
         parseJsonc(readFileSync(rest[0] as string, 'utf8')),
         parseWorkersPlan(rest[1])
       );
+    else if (cmd === 'no-placeholder' && rest.length === 2)
+      assertNoPlaceholders(
+        parseJsonc(readFileSync(rest[0] as string, 'utf8')),
+        rest[1] as string
+      );
     else if (cmd === 'account' && rest.length === 1)
       assertAccountMatches(readStdin(), rest[0]);
     else if (cmd === 'crons' && rest.length >= 2 && rest.length <= 4) {
@@ -1185,7 +1202,7 @@ export function main(argv: string[]): number {
       assertCorsPreflight(rest[0] as string, readStdin());
     else {
       process.stderr.write(
-        'usage: guards.ts name|has-name|account|crons|d1-size|d1-id|config|refresh-config|prod-config|url|' +
+        'usage: guards.ts name|has-name|account|crons|d1-size|d1-id|config|refresh-config|prod-config|no-placeholder|url|' +
           'origin|cors-file|cors-policy|media-bucket|lifecycle|preflight ...\n'
       );
       return 2;

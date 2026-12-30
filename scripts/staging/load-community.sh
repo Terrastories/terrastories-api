@@ -30,8 +30,10 @@
 #      exist."); any other read error, or an existing object whose size/sha256
 #      does not match the manifest, aborts the load without overwriting. If
 #      any object is over 300 MiB (wrangler limit) the whole path is refused
-#      up front: the S3 loader needs x-amz-meta-sha256 on existing objects,
-#      which wrangler cannot set, so do not mix the two paths in one bucket.
+#      once the D1 dump is written and before anything is written to
+#      Cloudflare (a dry run refuses too when that dump is there): the S3
+#      loader needs x-amz-meta-sha256 on existing objects, which wrangler
+#      cannot set, so do not mix the two paths in one bucket.
 #   7. [apply] verify.sql
 # Prints counts and step status only. Wrangler output goes to a mode-600 log
 # under the --sql-out directory, never to the terminal.
@@ -144,6 +146,17 @@ load() { npm run --silent migrate:rails:load -- --transform-output "$TRANSFORM" 
 
 info "step 1: D1 budget dry run"
 load --target d1 --dry-run ${OVER:+"$OVER"}
+
+# Wrangler cannot set the x-amz-meta-sha256 the S3 loader requires on existing
+# objects, so the two paths must not be mixed: refuse before anything is
+# written to the copy. The upload list exists once the D1 dump is written.
+r2_via_wrangler_size() {
+  local manifest="$SQL_OUT/r2-upload-manifest.json"
+  [ -f "$manifest" ] || die "$manifest missing: run the D1 dump step first"
+  node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(m.objects.some(o=>o.size>314572800)?1:0)' "$manifest" \
+    || die "an object is over 300 MiB: --r2-via-wrangler cannot upload it, and objects it uploads lack the checksum metadata the S3 loader needs; use the S3 path for the whole load"
+}
+
 # wrangler-based R2 upload: get first, put only a confirmed-absent key, then
 # verify size and sha256. Any other outcome aborts without overwriting.
 r2_via_wrangler() {
@@ -153,10 +166,6 @@ r2_via_wrangler() {
   # contentType) keep their position instead of collapsing into the next field.
   listing="$(node -e 'for (const o of JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).objects) console.log([o.key,o.size,o.contentType,o.sha256].join("\x1f"))' "$manifest")"
   total="$(printf '%s\n' "$listing" | grep -c . || true)"
-  # Wrangler cannot set the x-amz-meta-sha256 the S3 loader requires on existing
-  # objects, so the two paths must not be mixed: refuse before uploading anything.
-  node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(m.objects.some(o=>o.size>314572800)?1:0)' "$manifest" \
-    || die "an object is over 300 MiB: --r2-via-wrangler cannot upload it, and objects it uploads lack the checksum metadata the S3 loader needs; use the S3 path for the whole load"
   tmp="$(mktemp)"; chmod 600 "$tmp"
   while IFS=$'\x1f' read -r key size ct sha; do
     [ -n "$key" ] || continue
@@ -197,6 +206,8 @@ r2_via_wrangler() {
 
 if [ "$APPLY" != 1 ]; then
   info "dry run only. Planned: d1 sql dump -> backup+bookmark -> migrations -> SQL files -> r2 upload -> verify.sql"
+  # A dry run writes no dump; the size is checked when one is there already.
+  [ "$R2_WRANGLER" = 0 ] || [ "$SKIP_R2" = 1 ] || [ ! -f "$SQL_OUT/r2-upload-manifest.json" ] || r2_via_wrangler_size
   [ "$SKIP_R2" = 1 ] || { info "r2 dry run"; if [ "$R2_WRANGLER" = 1 ]; then info "--r2-via-wrangler: objects are put and size-verified with wrangler at apply time"; elif [ -n "${R2_ACCESS_KEY_ID:-}" ]; then load --target r2 --bucket "$BUCKET" --dry-run; else info "R2_* not set: skipping r2 dry run"; fi; }
   exit 0
 fi
@@ -214,6 +225,8 @@ else
   load --target d1 --sql-out "$SQL_OUT" ${OVER:+"$OVER"}
   printf '%s' "$MANIFEST_SHA" > "$STAMP_FILE"
 fi
+# From here on the load writes to the copy, so this comes first.
+[ "$R2_WRANGLER" = 0 ] || [ "$SKIP_R2" = 1 ] || r2_via_wrangler_size
 if [ -n "$REFRESH" ]; then
   info "check: the dump holds $COMMUNITY only"
   checked="$(npx --no-install tsx scripts/staging/one-community.ts "$SQL_OUT" "$COMMUNITY")" || die "nothing was uploaded"

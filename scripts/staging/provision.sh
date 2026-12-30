@@ -77,6 +77,10 @@ fi
 
 guard name "$D1_NAME" "$BUCKET" "$ERASURE_BUCKET" "$WORKER" "$LIFECYCLE_RULE"
 guard config "$BASE_CONFIG" "$PLAN"
+# The config of a refresh is env.staging of the base with another database and
+# bucket. A base with a placeholder in it cannot give one: refuse now, before
+# a database or a bucket is made.
+[ "$DEPLOY" = 1 ] || [ -z "$REFRESH" ] || guard no-placeholder "$BASE_CONFIG" staging
 check_account
 guard crons "$BASE_CONFIG" staging "${OTHER_CRON_TRIGGERS:-0}" "$PLAN"
 need_env STAGING_FRONTEND_ORIGIN

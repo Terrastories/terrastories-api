@@ -29,6 +29,7 @@ import {
 import { PublicCommunitiesRepository } from '../repositories/public-communities.repository.js';
 import { PublicContentRepository } from '../repositories/public-content.repository.js';
 import { isBrowserRenderableMime } from '../shared/schemas/media-v2.js';
+import { exploreDescription } from '../shared/utils/explore-description.js';
 import { MAX_DATABASE_ID } from '../shared/types/public.js';
 import {
   sanitizeMapboxStyleUrl,
@@ -169,7 +170,7 @@ function pointFeature(place: ExplorePlaceRow, media: PlaceMedia) {
     },
     properties: {
       name: place.name,
-      description: place.description,
+      description: exploreDescription(place.description),
       placenameAudio: media.audioUrl,
       photo: media.photoUrl,
       thumbnail: media.photoUrl,
@@ -395,7 +396,7 @@ export class ExploreAdapterService {
       const staticMap = maps.get(community.id)?.staticMapFileId;
       cards.push({
         name: community.name,
-        description: community.description,
+        description: exploreDescription(community.description),
         slug: community.slug,
         createdAt: iso(community.createdAt),
         updatedAt: iso(community.updatedAt),
@@ -487,10 +488,10 @@ export class ExploreAdapterService {
         data: {
           name: community.name,
           slug: community.slug,
-          description: community.description,
+          description: exploreDescription(community.description),
           details: {
             name: community.name,
-            description: community.description,
+            description: exploreDescription(community.description),
             sponsorLogos: branding.sponsorLogos.map((logo) => ({
               url: urlFor(logo.fileId),
               blobId: logo.fileId,
@@ -550,7 +551,7 @@ export class ExploreAdapterService {
               id: story.id,
               title: story.title,
               topic: story.topic,
-              desc: story.description,
+              desc: exploreDescription(story.description),
               language: story.language,
               mediaContentTypes: mediaContentTypes(
                 media.map((item) => item.mimeType)
@@ -621,7 +622,7 @@ export class ExploreAdapterService {
         data: {
           id: story.id,
           title: story.title,
-          desc: story.description,
+          desc: exploreDescription(story.description),
           topic: story.topic,
           language: story.language,
           media: (attachments.get(story.id) ?? []).map((item) => ({
@@ -651,7 +652,7 @@ export class ExploreAdapterService {
           places: places.map((place) => ({
             id: place.id,
             name: place.name,
-            description: place.description,
+            description: exploreDescription(place.description),
             region: place.region,
             placenameAudio: mediaOf(place.id).audioUrl,
             photoUrl: mediaOf(place.id).photoUrl,
@@ -685,7 +686,7 @@ export class ExploreAdapterService {
         data: {
           id: place.id,
           name: place.name,
-          description: place.description,
+          description: exploreDescription(place.description),
           region: place.region,
           placenameAudio: mediaOf(place.id).audioUrl,
           typeOfPlace: place.typeOfPlace,

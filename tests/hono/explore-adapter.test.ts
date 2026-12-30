@@ -772,6 +772,69 @@ it('answers community show with the Rails detail shape', async () => {
   expect(page.text).not.toContain('secret-context');
 });
 
+it('sends plain characters in every description, and no live markup (#428)', async () => {
+  const change = async (html: string | null) => {
+    for (const [table, id] of [
+      [tables.communities, ids.a],
+      [tables.stories, ids.st1],
+      [tables.places, ids.p1],
+    ] as const)
+      await db
+        .update(table as never)
+        .set({ description: html } as never)
+        .where(eq((table as typeof tables.places).id, id!));
+  };
+  const before = await db
+    .select({ description: tables.places.description })
+    .from(tables.places)
+    .where(eq(tables.places.id, ids.p1!));
+  expect(before).toEqual([{ description: 'Cold waters' }]);
+  await change('fish &amp; water, 1 &lt; 2 &lt;script&gt; &amp;lt;b');
+  try {
+    const plain = 'fish & water, 1 < 2 &lt;script&gt; &amp;lt;b';
+    const root = '/explore/communities/public-alpha';
+    const [list, show, stories, story, place] = await Promise.all(
+      [
+        '/explore/communities',
+        root,
+        root + '/stories',
+        `${root}/stories/${ids.st1}`,
+        `${root}/places/${ids.p1}`,
+      ].map(async (path) => (await body(path)).json)
+    );
+    const byId = (rows: any[], id?: number) =>
+      rows.find((row: any) => row.id === id);
+    const point = (answer: any) =>
+      byId(answer.data.points, ids.p1).properties.description;
+    expect([
+      list.data[0].description,
+      show.data.description,
+      show.data.details.description,
+      point(show),
+      byId(stories.data.stories, ids.st1).desc,
+      point(stories),
+      story.data.desc,
+      byId(story.data.places, ids.p1).description,
+      point(story),
+      place.data.description,
+      point(place),
+    ]).toEqual(Array(11).fill(plain));
+  } finally {
+    await db
+      .update(tables.communities)
+      .set({ description: 'Alpine stories' } as never)
+      .where(eq(tables.communities.id, ids.a!));
+    await db
+      .update(tables.stories)
+      .set({ description: 'River Song description' } as never)
+      .where(eq(tables.stories.id, ids.st1!));
+    await db
+      .update(tables.places)
+      .set({ description: 'Cold waters' } as never)
+      .where(eq(tables.places.id, ids.p1!));
+  }
+});
+
 it('falls back to the legacy theme style when the map-config row has no style', async () => {
   await db.insert(tables.communityMapConfigs).values({
     communityId: ids.a,

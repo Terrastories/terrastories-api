@@ -10,6 +10,7 @@ API**; it is not a second canonical namespace.
 - Implementation: `src/explore-adapter.ts` (routes, mounted by
   `src/hono-app.ts`), `src/services/explore-adapter.service.ts` (Rails shapes),
   `src/repositories/explore-adapter.repository.ts` (read-only queries).
+- Description text: `src/shared/utils/explore-description.ts`.
 - Contract tests: `tests/hono/explore-adapter.test.ts` (SQLite), `tests/hono/explore-adapter-media.test.ts`,
   `tests/migration/explore-adapter.integration.test.ts`, using request
   shapes recorded from the Explore client's `src/api/*`.
@@ -230,6 +231,35 @@ that story's `interview_location_id`. Otherwise the same 404 as a missing id.
 Coordinates are not required: a place without a valid pair is served with
 `points: []` (Rails sent one feature there).
 
+### Descriptions
+
+Rails sends a description exactly as stored (Jbuilder adds no HTML escaping),
+and the client prints it as text, not as HTML. V2 stores sanitised HTML
+(SPEC-V2 §6.9), in which `&` is `&amp;` and `<` is `&lt;`, so people would
+read `fish &amp; water`. The adapter sends the plain character again
+(`src/shared/utils/explore-description.ts`):
+
+- `&`, unless the text after it could make it an entity (`&amp;lt;`,
+  `&amp;#60;`, `&amp;copy` stay as they are);
+- `<`, only before a space, a line break, a digit or `=`, where HTML cannot
+  read it as a tag.
+
+Read as HTML, the answer still means exactly what the stored HTML means:
+`&lt;script&gt;` stays escaped, attributes are not changed, and nothing that was
+removed comes back. `/v2` answers are not changed.
+
+These descriptions therefore still differ from Rails:
+
+- removed or rewritten markup: scripts, images, headings, attributes, unsafe
+  links, unclosed tags, and links, which get a `rel`;
+- `&` before `#` or before a word that ends in `;` (`&#x`, `&foo;`), which
+  stays `&amp;` because it looks like an entity;
+- `<` before a letter, `/`, `!`, `?` or other sign, or at the end;
+- text that Rails holds with entities: `&amp;` is sent as `&`, `&gt;` as `>`,
+  and `&eacute;`, `&nbsp;` or a bare `&copy=1` as the character HTML reads.
+  V2 stores the same HTML for `&` and `&amp;`, so it cannot tell them apart;
+- Windows line ends, which HTML reads as one line break.
+
 ### Media
 
 Every media URL in a payload points at the canonical
@@ -274,7 +304,8 @@ true)` only; V2 adds the lifecycle gate, §4).
 
 ## Removal
 
-Delete `src/explore-adapter.ts`, the two adapter modules, the
+Delete `src/explore-adapter.ts`, the two adapter modules,
+`src/shared/utils/explore-description.ts` and its test, the
 `registerExploreAdapter` call in `src/hono-app.ts`, the `connection` getter on
 `HonoFoundationRepository`, this document, and the contract test when the V2
 frontend consumes the canonical API (#185). The route set is also registered in

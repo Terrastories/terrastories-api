@@ -456,6 +456,23 @@ describe('provision, load and switch', () => {
     }
   }, 180_000);
 
+  it('refuses a folder with the marker of an earlier version beside it', () => {
+    const { dir, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    const files = dump(dir);
+    writeFileSync(`${files[1]!}.refresh-day`, DAY + '\n');
+    for (const args of [CHECK, LOAD]) {
+      const { status, output, calls } = run(
+        'load-community.sh',
+        ...files,
+        ...args
+      );
+      expect(status, output).toBe(1);
+      expect(output).toContain('transform into a new folder');
+      expect(calls).toBe('');
+    }
+  }, 180_000);
+
   it('refuses a file that holds no day, and continues the same day', () => {
     const { dir, run } = kit();
     expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);

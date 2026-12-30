@@ -63,7 +63,7 @@
                                 "type": ["string", "null"]
                               },
                               "mapbox3dEnabled": {
-                                "type": "boolean"
+                                "type": ["boolean", "null"]
                               },
                               "protomapsApiKey": {
                                 "type": ["string", "null"]
@@ -380,7 +380,7 @@
                               "type": ["string", "null"]
                             },
                             "mapbox3dEnabled": {
-                              "type": "boolean"
+                              "type": ["boolean", "null"]
                             },
                             "protomapsApiKey": {
                               "type": ["string", "null"]

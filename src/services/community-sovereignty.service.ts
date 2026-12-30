@@ -287,6 +287,7 @@ export class CommunitySovereigntyService {
       if (!constantTimeEqual(digest, stored)) {
         return rejectPassword();
       }
+      await this.authRepository.assertThrottleWritable(account, nowMs, secret);
 
       return {
         ok: true,

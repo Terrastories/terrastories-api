@@ -275,6 +275,7 @@ export class AuthRecoveryService {
       if (!constantTimeEqual(digest, stored)) {
         return rejectPasswordStepUp();
       }
+      await this.authRepo.assertThrottleWritable(account, nowMs, secret);
 
       const codes = Array.from({ length: RECOVERY_CODE_COUNT }, () =>
         generateEntropyCode()

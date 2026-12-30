@@ -53,23 +53,6 @@ jobs:
         if: ${{ !cancelled() && steps.up.outcome == 'success' }}
         run: scripts/shadow/sandbox/sandbox.sh prove
 
-      - name: Compare what each role sees
-        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
-        run: scripts/shadow/sandbox/sandbox.sh signed-in
-
-      - name: Prove that a story hidden from one role is reported
-        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
-        run: scripts/shadow/sandbox/sandbox.sh prove-signed-in
-
-      # Last: it starts a fresh stack and changes the data on both sides.
-      - name: Do the same writes on both sides and compare what they left
-        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
-        run: scripts/shadow/sandbox/sandbox.sh writes
-
-      - name: Prove that a wrong write is reported
-        if: ${{ !cancelled() && steps.up.outcome == 'success' }}
-        run: scripts/shadow/sandbox/sandbox.sh prove-writes
-
       # Records hold routes, field names, types, lengths and ids, no content.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}

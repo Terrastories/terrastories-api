@@ -604,6 +604,34 @@ describe('compareOpenApi', () => {
     ).toEqual([]);
   });
 
+  it('request: a schema that became empty cannot be judged', () => {
+    const write = object({ on: { type: 'string' } });
+    expect(
+      changes(requests(write, (s) => (s.properties.on = { description: 'D' })))
+    ).toEqual(['B type removed, nothing left: "string"']);
+  });
+
+  it('request: a new field is held to what extra properties accepted', () => {
+    const open = object({}, { additionalProperties: { type: 'string' } });
+    const add = (schema: Json) =>
+      changes(requests(open, (s) => (s.properties.count = schema)));
+    expect(add({ type: 'number' })).toEqual([
+      'A optional request field "count" added',
+      'B type changed from "string" to "number"',
+    ]);
+    expect(add({ type: 'string' })).toEqual([
+      'A optional request field "count" added',
+    ]);
+  });
+
+  it('request: an empty additionalProperties schema is the same as none', () => {
+    const write = object({ name: { type: 'string' } });
+    delete write.additionalProperties;
+    expect(
+      changes(requests(write, (s) => (s.additionalProperties = {})))
+    ).toEqual([]);
+  });
+
   it('request: a oneOf alternative is added only apart from the others', () => {
     // `oneOf` refuses a value that two alternatives take.
     expect(

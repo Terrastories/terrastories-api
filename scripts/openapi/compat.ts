@@ -17,7 +17,8 @@
  *
  * What the check cannot judge is breaking, never additive: a reference it
  * does not follow (only `#/components/schemas/*` inside a schema is), a
- * keyword beside such a reference, a multipart entry for a part that was
+ * keyword beside such a reference, a request field whose schema became empty
+ * (zod writes a date or a custom check that way), a multipart entry for a part that was
  * released without one, and a `oneOf` alternative that may meet another.
  *
  * The document is all this can check: routes, statuses, content types,
@@ -662,8 +663,14 @@ function diffSchema(
   compareItems(base, cur, at, side, documents, r);
   for (const key of new Set([...Object.keys(base), ...Object.keys(cur)])) {
     if (ANNOTATIONS.has(key) || PAIRED.has(key)) continue;
-    if (key === 'type') compareTypes(base.type, cur.type, at, side, r);
-    else if (key === 'required') compareRequired(base, cur, at, side, r);
+    if (key === 'type') {
+      // zod writes a date, a bigint or a custom check as `{}`, exactly like a
+      // field that accepts anything, so the document cannot tell them apart.
+      const bare = Object.keys(cur).every((name) => ANNOTATIONS.has(name));
+      if (side === 'request' && typesOf(base.type) !== undefined && bare)
+        r.breaking(at, `type removed, nothing left: ${show(base.type)}`);
+      else compareTypes(base.type, cur.type, at, side, r);
+    } else if (key === 'required') compareRequired(base, cur, at, side, r);
     else if (key === 'properties')
       compareProperties(base, cur, at, side, documents, r);
     else if (key === 'additionalProperties')
@@ -864,13 +871,21 @@ function compareProperties(
         at,
         `${now ? 'required' : 'optional'} request field ${show(name)} added`
       );
+      // A released client could already send this name as an extra property.
+      const extra = extraOf(base.additionalProperties);
+      if (isJson(extra))
+        diffSchema(extra, c[name], side, `${at}.${name}`, documents, r);
     }
   }
 }
 
 /** `true` (or absent) accepts any extra property, `false` none, an object some. */
 const extraOf = (value: unknown): boolean | Json =>
-  value === false || value === true ? value : isJson(value) ? value : true;
+  value === false
+    ? false
+    : isJson(value) && Object.keys(value).length > 0
+      ? value
+      : true;
 
 function compareAdditional(
   base: Json,

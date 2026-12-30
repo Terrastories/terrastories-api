@@ -4,7 +4,7 @@
 #
 #   STAGING_URL=https://terrastories-staging-api.<sub>.workers.dev \
 #     scripts/staging/smoke.sh [--apply] [--community SLUG] [--cpu-procedure] [--local]
-#       [--skip-walkthrough] [--skip-r2-probe]
+#       [--skip-walkthrough] [--skip-destructive] [--skip-r2-probe]
 #
 # Refuses any STAGING_URL whose host is not a staging host (or a production
 # host); STAGING_ALLOW_HOST=<exact host> overrides for a custom staging domain.
@@ -31,6 +31,11 @@
 # stays unchecked until the probe actually runs.
 # --allow-destructive is passed to the walkthrough: it only creates and erases
 # a disposable community, but it is a write run, so it stays staging-only.
+# --skip-destructive: do not pass it, for a refreshed copy, which shares the
+# erasure records with the other copies (scripts/shadow/REFRESH-CLOUDFLARE.md).
+# Withdrawal, erasure and steward notices (V04, V05, V06) are then not walked.
+# The walkthrough itself ends as FAIL because of that; smoke accepts it only
+# when results.json shows no failure and exactly those three rows uncovered.
 # Env (names only, values never printed):
 #   WORKERS_PLAN                                free (default) or paid; selects
 #     the CPU pass rule and passes --workers-plan to the walkthrough (anything
@@ -45,7 +50,7 @@ set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-COMMUNITY="barbara" CPU_ONLY=0 LOCAL=0 SKIP_WT=0 SKIP_R2_PROBE=0
+COMMUNITY="barbara" CPU_ONLY=0 LOCAL=0 SKIP_WT=0 SKIP_R2_PROBE=0 DESTRUCTIVE="--allow-destructive"
 while [ $# -gt 0 ]; do
   case "$1" in
     --apply) APPLY=1 ;;
@@ -53,6 +58,7 @@ while [ $# -gt 0 ]; do
     --cpu-procedure) CPU_ONLY=1 ;;
     --local) LOCAL=1 ;;
     --skip-walkthrough) SKIP_WT=1 ;;
+    --skip-destructive) DESTRUCTIVE="" ;;
     --skip-r2-probe) SKIP_R2_PROBE=1 ;;
     # Print the whole comment header (line 2 up to the first non-comment line),
     # so growing the header never truncates --help.
@@ -211,6 +217,16 @@ import_commit_day() {
   ' "$1"
 }
 
+# only_destructive_missing <results.json>: true when nothing failed and V04, V05
+# and V06 are the only rows that were not walked.
+only_destructive_missing() {
+  node -e '
+    const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    process.exit(r.failed === 0 && r.runFailed === false &&
+      [...r.uncovered].sort().join() === "V04,V05,V06" ? 0 : 1);
+  ' "$1" 2>/dev/null
+}
+
 # STAGING_MARKER_DIR overrides where the marker and walkthrough output live (tests).
 MARK_DIR="${STAGING_MARKER_DIR:-$REPO_ROOT/walkthrough-out}"
 # Absolute once, before any cd: a relative override means the caller's cwd.
@@ -218,7 +234,11 @@ case "$MARK_DIR" in /*) ;; *) MARK_DIR="$PWD/$MARK_DIR" ;; esac
 MARK="$MARK_DIR/.staging-import-utc-day-$(printf '%s' "$BASE" | sha256sum | cut -c1-12)"; TODAY="$(date -u +%F)"
 WT_MSG="walkthrough already ran today (UTC $TODAY): D1 allows one committed import per UTC day. Rerun after 00:00 UTC, or use --skip-walkthrough."
 WT_SUMMARY=""
-wt_summary() { [ -z "$WT_SUMMARY" ] || info "summary: walkthrough NOT run ($WT_SUMMARY)"; }
+WT_GAP=""
+wt_summary() {
+  [ -z "$WT_SUMMARY" ] || info "summary: walkthrough NOT run ($WT_SUMMARY)"
+  [ -z "$WT_GAP" ] || info "summary: $WT_GAP"
+}
 if [ "$SKIP_WT" = 1 ]; then
   info "walkthrough skipped (--skip-walkthrough)"
   WT_SUMMARY="--skip-walkthrough; not verified, not a pass"
@@ -233,7 +253,11 @@ else
   WT_START_DAY="$(date -u +%F)"
   WT_RC=0
   (cd "$REPO_ROOT" && run npm run walkthrough -- --base-url "$BASE" --community "$COMMUNITY" --d1 \
-    --workers-plan "$PLAN" --super-credentials-env --allow-destructive --out "$WT_OUT") || WT_RC=$?
+    --workers-plan "$PLAN" --super-credentials-env ${DESTRUCTIVE:+"$DESTRUCTIVE"} --out "$WT_OUT") || WT_RC=$?
+  if [ -z "$DESTRUCTIVE" ]; then
+    WT_GAP="V04, V05 and V06 (withdrawal, erasure, steward notices) NOT verified (--skip-destructive)"
+    if [ "$WT_RC" = 1 ] && only_destructive_missing "$WT_OUT/results.json"; then WT_RC=0; fi
+  fi
   if [ "$WT_RC" != 0 ]; then
     info "hint: if another run already committed an import today (UTC $TODAY), the import steps fail by design; read summary.md, and rerun after 00:00 UTC or with --skip-walkthrough"
     die "walkthrough failed (exit $WT_RC)"
@@ -254,7 +278,7 @@ else
         printf '%s\n' "${IMPORT_DAY:-$WT_START_DAY}" > "$MARK"
       fi
     fi
-    info "go/no-go needs summary.md to show PASS with every interaction row covered (89/89)"
+    [ -z "$DESTRUCTIVE" ] || info "go/no-go needs summary.md to show PASS with every interaction row covered (89/89)"
   fi
 fi
 

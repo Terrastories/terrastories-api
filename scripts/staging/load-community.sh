@@ -194,15 +194,16 @@ wr() { npx wrangler "$@" >>"$LOG" 2>&1; }
 # An earlier run may have loaded a part of another transform. The files have the
 # same names, so skipping those already applied would mix the two.
 if [ -n "$REFRESH" ]; then
+  log_start="$(stat -c %s "$LOG")"
   if ledger="$(npx wrangler d1 execute "$D1_NAME" --remote --env staging --config "$WRANGLER_CONFIG" --json \
-    --command "SELECT sha256 FROM _rails_migration_load ORDER BY file LIMIT 1" 2>&1)"; then
+    --command "SELECT sha256 FROM _rails_migration_load ORDER BY file LIMIT 1" 2>>"$LOG")"; then
     held="$(printf '%s' "$ledger" | node -e 'const r=JSON.parse(require("fs").readFileSync(0,"utf8"))[0].results; console.log(r.length ? r[0].sha256 : "")' 2>/dev/null)" \
-      || die "the record of applied files in $D1_NAME cannot be read"
+      || { printf '%s\n' "$ledger" >>"$LOG"; die "the record of applied files in $D1_NAME cannot be read; see $LOG"; }
     [ -z "$held" ] || [ "$held" = "$DUMP_SHA" ] || die "$D1_NAME holds a part of another transform: use a new day, or the transform output of the first run"
   else
     printf '%s\n' "$ledger" >>"$LOG"
     # The table comes with the first file.
-    printf '%s' "$ledger" | grep -q 'no such table: _rails_migration_load' || die "the record of applied files in $D1_NAME cannot be read; see $LOG"
+    grep -q 'no such table: _rails_migration_load' < <(tail -c +"$((log_start + 1))" "$LOG") || die "the record of applied files in $D1_NAME cannot be read; see $LOG"
   fi
 fi
 

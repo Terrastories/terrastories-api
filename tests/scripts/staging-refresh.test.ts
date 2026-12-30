@@ -68,9 +68,9 @@ case "$*" in
   *"r2 bucket create"*) echo "name:  $5" >> "${dir}/r2" ;;
   *"d1 list"*) if [ -e "${dir}/d1" ]; then echo '${listed}'; else echo '[]'; fi ;;
   *"r2 bucket list"*) cat "${dir}/r2" 2>/dev/null ;;
-  *"SELECT sha256"*) cat "${dir}/ledger" 2>/dev/null || { echo '{"error":{"text":"no such table: _rails_migration_load: SQLITE_ERROR"}}'; exit 1; } ;;
+  *"SELECT sha256"*) echo "npm notice" >&2; cat "${dir}/ledger" 2>/dev/null || { echo '{"error":{"text":"no such table: _rails_migration_load: SQLITE_ERROR"}}'; exit 1; } ;;
   *"d1 export"*) while [ "$1" != --output ]; do shift; done; echo x > "$2" ;;
-  *"d1 info"*) echo '{"database_size":1000}' ;;
+  *"d1 info"*) printf '{"database_size":%s}' "$(cat "${dir}/size" 2>/dev/null || echo 1000)" ;;
   *"cors list"*) printf 'allowed_origins:  https://app.example.org\nallowed_methods:  PUT\nallowed_headers:  x-amz-content-sha256, content-type\nexposed_headers:  ETag\nmax_age_seconds:  3600\n' ;;
   *"lifecycle list"*) printf 'name:  abort\nenabled:  Yes\nprefix:  (all prefixes)\naction:  Abort incomplete multipart uploads after 1 day\n' ;;
   *"r2 object get"*) echo "The specified key does not exist."; exit 1 ;;
@@ -208,6 +208,13 @@ describe('provision, load and switch', () => {
     expect(again.status).toBe(1);
     expect(again.output).toContain('never loaded again');
     expect(again.calls).not.toContain('d1');
+
+    writeFileSync(join(dir, 'size'), '499000000');
+    const large = run('provision.sh', ...FLAGS, '--deploy', '--apply');
+    expect(large.status).toBe(1);
+    expect(large.output).toContain("guard 'd1-size' refused");
+    expect(large.calls).not.toContain('wrangler deploy');
+    writeFileSync(join(dir, 'size'), '1000');
 
     const plan = run('provision.sh', ...FLAGS, '--deploy');
     expect(plan.status, plan.output).toBe(0);

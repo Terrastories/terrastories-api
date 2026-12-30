@@ -96,6 +96,9 @@ if [ "$DEPLOY" = 1 ]; then
   guard config "$WRANGLER_CONFIG" "$PLAN" "$REFRESH"
   printf '%s' "$d1_list" | guard d1-id "$WRANGLER_CONFIG" "$REFRESH"
   printf '%s' "$r2_list" | has_name "$BUCKET" || die "R2 bucket $BUCKET does not exist"
+  d1_info="$(npx wrangler d1 info "$D1_NAME" --json --config "$WRANGLER_CONFIG" 2>/dev/null)" \
+    || die "wrangler d1 info failed"
+  printf '%s' "$d1_info" | guard d1-size --json "$PLAN"
   run npx wrangler deploy --env staging --config "$WRANGLER_CONFIG" --dry-run
   run npx wrangler deploy --env staging --config "$WRANGLER_CONFIG"
   info "done ($WORKER, refresh $REFRESH)"

@@ -56,7 +56,7 @@ It checks to whom rows belong. It cannot see that a text of `barbara` names some
 - The machine may connect out to Cloudflare. It still accepts nothing from the internet.
 - One person at a time runs these steps.
 - Direct uploads of large files (`/v2/media/uploads`) use an R2 token that is limited to one bucket. After a switch they fail until the owner sets a token for the bucket of that copy, also after going back. All other media use the binding and need no token.
-- All copies share one bucket of erasure records, on purpose, and a record names a community by its id, which is the same in every copy. A pending erasure would therefore also run on the copy that you switch to. So **switch, or go back, only when no erasure is pending**: no community waits for one, and no object in `terrastories-staging-erasure-records` has `"outcome":"pending"` without a completed record for the same community. Never request the erasure of `barbara` on Cloudflare. The erasure step of the walkthrough proves something on the first copy only: on a later one, records from before can already be there.
+- All copies share one bucket of erasure records, on purpose, and a record names a community by its id, which is the same in every copy. A pending erasure would therefore also run on the copy that you switch to. So **switch, or go back, only when no erasure is pending**: no community waits for one, and no object in `terrastories-staging-erasure-records` has `"outcome":"pending"` without a completed record for the same community. Never request the erasure of `barbara` on Cloudflare. For the same reason the walkthrough on a refreshed copy leaves out its erasure (step 7): the communities that it makes can get the same id on two copies.
 
 ## Limits of the free plan
 
@@ -132,7 +132,12 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
      --r2-via-wrangler --apply
    ```
 
-   It must print `one community only` before the first upload, and end with `load complete and verified`. It then has checked the row count of each table in D1, and has downloaded each file again and compared its size and SHA-256. An object over 300 MiB cannot go this way: the command says so before it uploads a file. Then leave out `--r2-via-wrangler` and give R2 credentials for the new bucket in the environment; `R2_ACCOUNT_ID` must be the same as `CLOUDFLARE_ACCOUNT_ID`.
+   It must print `one community only` before the first upload, and end with `load complete and verified`. "Verified" means, for the rows: the count of each table in D1 is right. For the files it depends on the way:
+
+   - With `--r2-via-wrangler`, each file was downloaded again, and its size and the SHA-256 of its bytes are right.
+   - With the S3 way, the size and the checksum that the upload stored beside the file are right. The bytes were not downloaded again.
+
+   An object over 300 MiB cannot go with `--r2-via-wrangler`: the command says so before it uploads a file. Then leave out `--r2-via-wrangler` and give R2 credentials for the new bucket in the environment; `R2_ACCOUNT_ID` must be the same as `CLOUDFLARE_ACCOUNT_ID`.
 
    After a failure the Worker still serves the old copy. Read `$WEEK/barbara.d1-sql/wrangler.log`, correct the cause and run the same command again. It skips what is done. If it says that a file may be partially applied, add `--wipe-and-retry`. It continues only with the same transform output: **after a new transform, use a new day**, which means a new capture. A copy that was verified is never loaded again either.
 
@@ -155,7 +160,14 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
 
    Expected: `health 200`, `ready 200`, `dev/seed 404`. `/ready` proves that the database answers, not which copy it is, and says nothing about the bucket. So a tester also signs in and opens a story with a photo.
 
-7. **Prove it** with check 5 of the owner's decision: the `barbara` user signs in with their existing V1 password, and types it themselves. After that, run the walkthrough (`scripts/staging/smoke.sh`, [CUTOVER-RUNBOOK.md, section 3](../../docs/CUTOVER-RUNBOOK.md#3-staging-rehearsal)); it writes to the copy. Add `--skip-r2-probe`: the probe accepts only the first bucket.
+7. **Prove it** with check 5 of the owner's decision: the `barbara` user signs in with their existing V1 password, and types it themselves. After that, run the walkthrough ([CUTOVER-RUNBOOK.md, section 3](../../docs/CUTOVER-RUNBOOK.md#3-staging-rehearsal)); it writes to the copy:
+
+   ```sh
+   scripts/staging/smoke.sh --apply --skip-destructive --skip-r2-probe
+   ```
+
+   - `--skip-destructive` leaves out withdrawal, erasure and the notices of a steward (rows V04, V05 and V06). So **this run proves nothing about them on the refreshed copy**. The walkthrough prints `FAIL` for that reason alone; the command accepts it only when nothing else is missing or failed.
+   - `--skip-r2-probe`: the probe accepts only the first bucket. That R2 refuses damaged parts of a direct upload is not proven here either.
 
    The walkthrough needs a system administrator, and the copy has none. **REQUIRES HUMAN APPROVAL**: make the code and `super-admin.sql` as in [SUPER-ADMIN-SETUP.md](../../docs/SUPER-ADMIN-SETUP.md#cloudflare-d1), and run its two commands on this copy, never before step 4 ends, because that step checks the number of users:
 

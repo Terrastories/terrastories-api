@@ -27,6 +27,17 @@ import {
 import { checkUrl, crawl } from '../../scripts/shadow/crawl.js';
 
 /** Everything that must never appear in output holds this marker. */
+/** What Rails puts in every point. */
+const PROPERTIES = {
+  name: 'P',
+  description: null,
+  placenameAudio: null,
+  photo: null,
+  thumbnail: null,
+  region: null,
+  typeOfPlace: null,
+};
+
 const MARK = 'ZZSECRET';
 const UUID = '0b0f6c3e-1111-4222-8333-944445555666';
 const CAPTURED = new Date('2026-06-01T00:00:00.000Z');
@@ -312,6 +323,51 @@ describe('shadow:compare over two servers', () => {
     expect(result.unexplained.map((r) => r.route)).toContain('media');
   });
 
+  it('learns from V1 which places have no coordinates', async () => {
+    const run = (mapped: boolean, points?: unknown, type?: string) =>
+      cli({
+        change: (side, path, body) => {
+          if (path === '/communities/c') {
+            body.data.filters.push({
+              category: 'places',
+              value: 50,
+              label: MARK,
+            });
+            if (!mapped) body.data.points = points ?? [];
+          }
+          if (path === '/communities/c/places/50')
+            body.data.points =
+              side === 'v2'
+                ? []
+                : [
+                    {
+                      type,
+                      id: 50,
+                      geometry: { type: 'Point', coordinates: [0, 0] },
+                      properties: PROPERTIES,
+                    },
+                  ];
+          return body;
+        },
+      });
+    const onPlace = (result: Awaited<ReturnType<typeof cli>>) =>
+      result.records.filter((r) => r.route === 'place');
+    expect(onPlace(await run(false, undefined, 'Feature'))).toMatchObject([
+      { verdict: 'allowed', reason: 'unmappedPlace' },
+    ]);
+    // A point that V1 would not send is not the one V2 leaves out.
+    expect(onPlace(await run(false))).toMatchObject([
+      { verdict: 'unexplained' },
+    ]);
+    expect(onPlace(await run(true, undefined, 'Feature'))).toMatchObject([
+      { verdict: 'unexplained' },
+    ]);
+    // Without a list of points V1 says nothing about the place.
+    expect(onPlace(await run(false, {}, 'Feature'))).toMatchObject([
+      { verdict: 'unexplained' },
+    ]);
+  });
+
   it('counts a failed connection as a failure', async () => {
     const report = await crawl({
       v1: 'http://127.0.0.1:1',
@@ -453,6 +509,50 @@ describe('compareAnswers', () => {
       compareAnswers('story', ...answers, { placeHasPublicStory: false })[0]!
         .verdict
     ).toBe('unexplained');
+  });
+
+  it('allows the 0,0 point of a place without coordinates, and no other', () => {
+    const point = (coordinates: unknown, id = 5) => ({
+      type: 'Feature',
+      id,
+      geometry: { type: 'Point', coordinates },
+      properties: PROPERTIES,
+    });
+    const place = (...points: object[]) => ({ data: { id: 5, points } });
+    const zero = place(point([0, 0]));
+    const count = (
+      v1: object,
+      v2: object,
+      placeHasCoordinates: boolean | undefined = false,
+      route: Parameters<typeof compareAnswers>[0] = 'place'
+    ) =>
+      compareAnswers(route, json(v1), json(v2), {
+        placeHasCoordinates,
+      }).filter((d) => d.verdict === 'unexplained').length;
+    expect(count(zero, place())).toBe(0);
+    // A real place at 0,0, or one nobody knows about.
+    expect(count(zero, place(), true)).toBe(1);
+    expect(compareAnswers('place', json(zero), json(place()))[0]!.verdict).toBe(
+      'unexplained'
+    );
+    // One missing coordinate, which V1 sends as 0 beside the other.
+    expect(count(place(point([0, 5])), place())).toBe(1);
+    expect(count(place(point([-60.5, 0])), place())).toBe(1);
+    expect(count(place(point([0, 0, 0])), place())).toBe(1);
+    expect(count(place(point(['0.0', '0.0'])), place())).toBe(1);
+    expect(count(place(point([null, null])), place())).toBe(1);
+    // Not the point that Rails sends.
+    for (const properties of [{}, [], null, { name: 'P' }])
+      expect(count(place({ ...point([0, 0]), properties }), place())).toBe(1);
+    // Another place's point, a second point, and the reverse.
+    expect(count(place(point([0, 0], 6)), place())).toBe(1);
+    expect(count(place(point([0, 0]), point([1, 1], 6)), place())).toBe(1);
+    expect(count(place(), zero)).toBe(1);
+    // V2 has a point, but elsewhere.
+    expect(count(zero, place(point([1, 0])))).toBe(1);
+    // Lists of points: V1 leaves the place out of them.
+    for (const route of ['community', 'stories', 'story'] as const)
+      expect(count(zero, place(), false, route)).toBe(1);
   });
 
   it('allows a repeated place only when nothing else is missing', () => {
@@ -933,6 +1033,23 @@ describe('second review findings', () => {
       { kind: 'bytes', v1: { type: 'bytes' }, v2: { type: 'bytes' } },
     ]);
     expect(Object.keys(result.unexplained[0].v1)).toEqual(['type']);
+  });
+
+  it('notices a swapped media order when the files differ in bytes', async () => {
+    // V2 serves the two files in the opposite positions. Each URL pair at a
+    // position is sampled, so their different bytes are a difference; with
+    // one shared PNG for every blob the hashes would have matched.
+    const swapped = stories({
+      1: [
+        ['a', 'b'],
+        ['b', 'a'],
+      ],
+    });
+    const result = await cli({
+      ...swapped,
+      mediaBody: (_side, name) => MARK + name,
+    });
+    expect(kinds(result)).toContain('bytes');
   });
 
   it('counts the files whose identity it cannot prove', async () => {
@@ -1547,5 +1664,421 @@ describe('repeats, pages and ties (#442 review)', () => {
     expect(onStories(result)).toContainEqual(
       expect.objectContaining({ path: 'data.stories[].title' })
     );
+  });
+});
+
+describe('cleaned descriptions (#428)', () => {
+  const verdict = (v1: unknown, v2: unknown, field = 'desc') =>
+    compareAnswers(
+      'story',
+      json({ data: { id: 1, [field]: v1 } }),
+      json({ data: { id: 1, [field]: v2 } })
+    ).map((d) => d.reason ?? d.verdict);
+  const allowed = ['sanitizedHtml'];
+  const LINK =
+    '<a href="https://example.org/" rel="noopener noreferrer nofollow">x</a>';
+
+  it.each([
+    ['<p>a</p><script>alert(1)</script>', '<p>a</p>'],
+    ['<h1>Title</h1><img src="x">', '<p>Title</p>'],
+    ['<a href="https://example.org/">x</a>', LINK],
+    ['a<!-- note -->b', 'ab'],
+    ['fish &amp; water', 'fish & water'],
+    ['caf&eacute;', 'café'],
+    ['caf&#233; &#xe9;', 'café é'],
+  ])('allows %j as %j', (v1, v2) => {
+    expect(verdict(v1, v2)).toEqual(allowed);
+    // Any other text, a cut one included, and any other field.
+    expect(verdict(v1, v2 + ' ')).toEqual(['unexplained']);
+    expect(verdict(v1, v2.slice(0, -1))).toEqual(['unexplained']);
+    expect(verdict(v1, v2, 'title')).toEqual(['unexplained']);
+    expect(verdict(v2 + '!', v1)).toEqual(['unexplained']);
+  });
+
+  it.each([
+    [
+      'no markup',
+      'https://example.org/?a=1&copy=2',
+      'https://example.org/?a=1©=2',
+    ],
+    ['no markup', 'a\r\nb', 'a\nb'],
+    ['no markup', 'ends <', 'ends &lt;'],
+    ['a tag that is not closed', 'a <b', 'a '],
+    ['an address in angle brackets', 'ana <ana@example.org>', 'ana '],
+    ['an address that is not closed', 'See <ana@example.org &amp;', 'See '],
+    ['an address named like a tag', 'to <b@example.org> &amp;', 'to  &'],
+    [
+      'an address with an unknown name',
+      'https://e.org/?a=1&copycat;=2',
+      'https://e.org/?a=1©cat;=2',
+    ],
+    [
+      'an address after a short comment',
+      'See <!--> <ana@example.org> -->',
+      'See   -->',
+    ],
+    [
+      'one of two signs changed',
+      '<b>D</b> &copy &amp;copy',
+      '<b>D</b> © &copy',
+    ],
+    [
+      'text after an end tag that is script text',
+      'Intro <script><b title="<!--<script>"></script>Keep this text',
+      'Intro ',
+    ],
+    [
+      'text that HTML moved out of a table',
+      'Entry <table>first<tr><td>second</td></tr>third</table>',
+      'Entry firstthird<p>second</p>',
+    ],
+    [
+      'text after an image that is script text',
+      'Intro <script><img title="<!--<script>"></script>Keep this text',
+      'Intro ',
+    ],
+    [
+      'text after an end tag with another space',
+      'Intro <style>example</style\u00a0>Keep this text',
+      'Intro ',
+    ],
+    [
+      'text after a comment that is text',
+      '<textarea><!--<iframe></textarea><style><!--></b>Keep this text',
+      '&lt;!--&lt;iframe>',
+    ],
+    [
+      'text after a quote in the wrong place',
+      '<b title="<a href="https://e.org/"><script>">Keep this text',
+      '<b></b>',
+    ],
+    [
+      'text after an end tag in a text area',
+      'a <video><textarea></video> important',
+      'a ',
+    ],
+    ['text after an open script', 'a <script> important', 'a '],
+    ['a quote that is not closed', 'Keep <p title="> important', 'Keep '],
+    [
+      'a changed address in markup',
+      '<b>a</b> https://e.org/?a=1&copy=2',
+      '<b>a</b> https://e.org/?a=1©=2',
+    ],
+    ['such an address in markup', '<b>a</b> <ana@example.org', '<b>a</b> '],
+    ['a word in angle brackets', '<b>a</b> <mata>', '<b>a</b> '],
+    ['a script V2 kept', 'a<script>b</script>', 'a<script>b</script>x'],
+    ['a text that became empty', '<img src="x">', null],
+  ])('reports %s: %j', (_name, v1, v2) => {
+    expect(verdict(v1, v2)).toEqual(['unexplained']);
+  });
+
+  it('names the rule and counts the texts', async () => {
+    const result = await cli({
+      change: (side, path, body) => {
+        const text =
+          side === 'v1'
+            ? '<p>' + MARK + '</p><script></script>'
+            : `<p>${MARK}</p>`;
+        if (path === '/communities/c/stories')
+          for (const row of body.data.stories) row.desc = text;
+        if (/\/stories\/[12]$/.test(path)) body.data.desc = text;
+        if (path === '/communities/c/places/50') body.data.description = text;
+        return body;
+      },
+    });
+    expect(result.unexplained).toEqual([]);
+    const found = result.records.filter((r) => r.reason === 'sanitizedHtml');
+    expect(found.length).toBeGreaterThan(3);
+    expect(result.lines).toContain(
+      `rule sanitizedHtml: ${found.length} differences, in the descriptions of 2 stories, 1 places, 0 communities`
+    );
+    expect(result.lines.join('\n')).toContain('rule=sanitizedHtml');
+  });
+});
+
+describe('empty descriptions (#428)', () => {
+  const unexplained = (
+    route: Parameters<typeof compareAnswers>[0],
+    a: unknown,
+    b: unknown
+  ) =>
+    compareAnswers(route, json(a), json(b)).filter(
+      (d) => d.verdict === 'unexplained'
+    );
+  const point = (fields: object) => ({ id: 5, properties: fields });
+
+  /** One answer per description field, with the field's name. */
+  const fields: Array<
+    [Parameters<typeof compareAnswers>[0], string, (row: object) => object]
+  > = [
+    [
+      'communities',
+      'description',
+      (row) => ({ data: [{ slug: 'c', ...row }] }),
+    ],
+    ['community', 'description', (row) => ({ data: row })],
+    ['community', 'description', (row) => ({ data: { details: row } })],
+    ['community', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['stories', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['stories', 'desc', (row) => ({ data: { stories: [{ id: 1, ...row }] } })],
+    ['story', 'desc', (row) => ({ data: { id: 1, ...row } })],
+    [
+      'story',
+      'description',
+      (row) => ({ data: { places: [{ id: 5, ...row }] } }),
+    ],
+    ['story', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['place', 'description', (row) => ({ data: { id: 5, ...row } })],
+    ['place', 'description', (row) => ({ data: { points: [point(row)] } })],
+  ];
+
+  it.each(fields)(
+    'takes V1 "" against V2 null, and nothing else: %s %s',
+    (route, name, wrap) => {
+      const count = (v1: unknown, v2: unknown, field = name) =>
+        unexplained(route, wrap({ [field]: v1 }), wrap({ [field]: v2 })).length;
+      expect(count('', null)).toBe(0);
+      // The reverse, a lost text, blanks, and another empty value.
+      expect(count(null, '')).toBe(1);
+      expect(count('x', null)).toBe(1);
+      expect(count(' ', null)).toBe(1);
+      expect(count('', 'x')).toBe(1);
+      expect(count('', false)).toBe(1);
+      expect(count(0, null)).toBe(1);
+      expect(unexplained(route, wrap({ [name]: '' }), wrap({}))).toHaveLength(
+        1
+      );
+      // Other fields of the same row.
+      for (const field of ['region', 'topic', 'name', 'typeOfPlace'])
+        expect(count('', null, field)).toBe(1);
+    }
+  );
+});
+
+describe('--summary and --filter-samples', () => {
+  const runWithSummary = async (
+    changes: Partial<World> = {},
+    slugs = ['c']
+  ) => {
+    world = { ...same, ...changes };
+    const dir = await mkdtemp(join(tmpdir(), 'shadow-'));
+    const out = join(dir, 'records.jsonl');
+    const summary = join(dir, 'summary.json');
+    const lines: string[] = [];
+    const code = await run(
+      [
+        ...['--v1', origins.v1, '--v2', origins.v2, '--out', out],
+        ...['--captured-at', CAPTURED.toISOString()],
+        ...['--delay-ms', '0', '--page-size', '2', '--summary', summary],
+        ...slugs.flatMap((slug) => ['--community', slug]),
+      ],
+      (line) => lines.push(line)
+    );
+    const records = (await readFile(out, 'utf8'))
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    return {
+      code,
+      lines,
+      records,
+      summary: JSON.parse(await readFile(summary, 'utf8')),
+    };
+  };
+
+  it('writes the counts of a finished run', async () => {
+    const clean = await runWithSummary();
+    expect(clean.code).toBe(0);
+    expect(clean.summary).toEqual({ failures: 0, skipped: 0, unexplained: 0 });
+
+    const broken = await runWithSummary(
+      onV2('/communities/c', (b) => (b.data.name = 1))
+    );
+    expect(broken.code).toBe(1);
+    expect(broken.summary).toEqual({
+      failures: 0,
+      skipped: 0,
+      unexplained: broken.records.filter((r) => r.verdict === 'unexplained')
+        .length,
+    });
+    expect(broken.summary.unexplained).toBeGreaterThan(0);
+
+    const skipped = await runWithSummary({}, ['c', MARK]);
+    expect(skipped.code).toBe(1);
+    expect(skipped.summary.skipped).toBe(1);
+  });
+
+  it('writes no summary when the run is refused', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'shadow-'));
+    const summary = join(dir, 'summary.json');
+    const lines: string[] = [];
+    const code = await run(
+      [
+        '--v1',
+        'https://our.terrastories.app',
+        '--v2',
+        origins.v2,
+        '--community',
+        'c',
+        '--captured-at',
+        CAPTURED.toISOString(),
+        '--out',
+        join(dir, 'records.jsonl'),
+        '--summary',
+        summary,
+      ],
+      (line) => lines.push(line)
+    );
+    expect(code).toBe(2);
+    expect(lines).toEqual(['refusing to run against the live V1 app']);
+    await expect(readFile(summary, 'utf8')).rejects.toThrow();
+  });
+
+  /** V2 breaks only the story list of the third topic filter value. */
+  const thirdTopicBroken: Partial<World> = {
+    change: (side, path, body, query) => {
+      if (path === '/communities/c')
+        body.data.filters = ['one', 'two', 'three'].map((value) => ({
+          category: 'topic',
+          value,
+          label: value,
+        }));
+      if (
+        side === 'v2' &&
+        path === '/communities/c/stories' &&
+        query.getAll('topic[]').includes('three')
+      )
+        body.meta.total += 0.5;
+      return body;
+    },
+  };
+
+  it('keeps two filter values a category by default', async () => {
+    const result = await cli(thirdTopicBroken);
+    expect(result.code).toBe(0);
+    expect(result.unexplained).toEqual([]);
+  });
+
+  it('samples as many filter values as --filter-samples gives', async () => {
+    const none = await cli(thirdTopicBroken, ['c'], ['--filter-samples', '0']);
+    expect(none.unexplained).toEqual([]);
+
+    const sampled = await cli(
+      thirdTopicBroken,
+      ['c'],
+      ['--filter-samples', '3']
+    );
+    expect(sampled.code).toBe(1);
+    expect(
+      sampled.unexplained.some(
+        (r) => r.path === 'meta.total' && r.query === 'filter=topic'
+      )
+    ).toBe(true);
+  });
+});
+
+describe('stories opened by --story (#433)', () => {
+  // Story 4 is served by both sides but returned by no list (1-3 are).
+  const otherTitle = onV2('/communities/c/stories/4', (body) => {
+    body.data.title = 'other';
+  });
+  const onStory = (result: Awaited<ReturnType<typeof cli>>, id: number) =>
+    result.records.filter((r) => r.route === 'story' && r.request.id === id);
+
+  it('compares a story that no list returns', async () => {
+    expect(onStory(await cli(otherTitle), 4)).toEqual([]);
+    const opened = await cli(otherTitle, ['c'], ['--story', 'c:4']);
+    expect(opened.unexplained).toContainEqual(
+      expect.objectContaining({
+        route: 'story',
+        path: 'data.title',
+        request: expect.objectContaining({ id: 4 }),
+      })
+    );
+  });
+
+  it('opens a story that a list returned only once', async () => {
+    const changed: Partial<World> = {
+      change: (side, path, body) => {
+        if (side === 'v2' && /\/stories\/\d+$/.test(path))
+          body.data.title = 'other';
+        return body;
+      },
+    };
+    const plain = await cli(changed);
+    const again = await cli(changed, ['c'], ['--story', 'c:1']);
+    expect(onStory(plain, 1)).toHaveLength(1);
+    expect(onStory(again, 1)).toHaveLength(1);
+  });
+
+  const refuse = async (story: string) => {
+    const lines: string[] = [];
+    const code = await run(
+      [
+        ...['--v1', origins.v1, '--v2', origins.v2, '--community', 'c'],
+        ...['--captured-at', CAPTURED.toISOString(), '--out', 'unused'],
+        ...['--story', story],
+      ],
+      (line) => lines.push(line)
+    );
+    return { code, lines };
+  };
+
+  it('refuses an unknown slug or a bad id', async () => {
+    for (const value of ['d:1', 'c:x', 'c:-1', 'c:0', 'c:1.5', 'c', 'c:1:2'])
+      expect((await refuse(value)).code).toBe(2);
+    const bad = await refuse('d:' + MARK);
+    expect(bad.code).toBe(2);
+    expect(bad.lines.join()).not.toContain(MARK);
+  });
+
+  it('counts a 404 on both sides as a failure, not a pass', async () => {
+    const result = await cli(
+      {
+        status: (_side, path) =>
+          path === '/communities/c/stories/4' ? 404 : undefined,
+      },
+      ['c'],
+      ['--story', 'c:4']
+    );
+    expect(result.code).toBe(1);
+    const failed = result.lines.filter(
+      (line) => line.startsWith('failed') && line.endsWith('id=4')
+    );
+    expect(failed.join('\n')).toContain('failed v1 unexpected-status');
+    expect(failed.join('\n')).toContain('failed v2 unexpected-status');
+  });
+
+  it('reports a 404 on one side as an unexplained difference', async () => {
+    const result = await cli(
+      {
+        status: (side, path) =>
+          side === 'v2' && path === '/communities/c/stories/4'
+            ? 404
+            : undefined,
+      },
+      ['c'],
+      ['--story', 'c:4']
+    );
+    expect(onStory(result, 4)).toMatchObject([
+      { kind: 'status', verdict: 'unexplained' },
+    ]);
+  });
+
+  it('no longer counts an opened story in the coverage gap', async () => {
+    const more: Partial<World> = {
+      change: (_side, path, body) => {
+        if (path === '/communities/c') body.data.storiesCount = 5;
+        return body;
+      },
+    };
+    expect((await cli(more)).lines).toContain(
+      'coverage gap: 2 stories not listed, community#1'
+    );
+    expect((await cli(more, ['c'], ['--story', 'c:4'])).lines).toContain(
+      'coverage gap: 1 stories not listed, community#1'
+    );
+    const none = await cli(more, ['c'], ['--story', 'c:4', '--story', 'c:5']);
+    expect(none.lines.join('\n')).not.toContain('coverage gap');
   });
 });

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Start, check and stop the V1/V2 sandbox. See README.md.
 set -euo pipefail
+started_in=$PWD
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
 export SANDBOX_WAIT_SECONDS="${SANDBOX_WAIT_SECONDS:-600}"
@@ -10,12 +11,44 @@ project="shadow-sandbox-$(pwd -P | cksum | cut -d ' ' -f 1)"
 
 compose() { docker compose -p "$project" -f compose.yml "$@"; }
 
+# The revision of this checkout: HEAD, plus "-dirty-DIGEST" when any file that
+# the V2 build could copy differs from HEAD: tracked changes and untracked files
+# that are not ignored. The image holds the files copied at "up", so "up" stamps
+# this into the container and "compare"/"prove" read it back from the running
+# one.
+source_revision() {
+  local root revision changes
+  root="$(git rev-parse --show-toplevel)" || return 1
+  revision="$(git rev-parse HEAD)" || return 1
+  if [[ -n "$(git -C "$root" status --porcelain -- . ':!node_modules')" ]]; then
+    changes="$(cd "$root" && {
+      git diff HEAD --binary &&
+        git ls-files -z --others --exclude-standard --exclude=node_modules |
+        LC_ALL=C sort -z | xargs -0 -r sha256sum
+    } | sha256sum | cut -c1-12)" || return 1
+    revision+="-dirty-$changes"
+  fi
+  printf '%s' "$revision"
+}
+
 # Where "compare" and "prove" write their records.
 out="${SANDBOX_OUT:-${TMPDIR:-/tmp}/$project}"
+# A relative path means: from where the command was started.
+[[ $out == /* ]] || out="$started_in/$out"
+# Files in the checkout are part of the source stamp below.
+case "$(realpath -m "$out")/" in
+  "$(realpath "$(git rev-parse --show-toplevel)")"/*)
+    echo 'sandbox: SANDBOX_OUT must be a folder outside the checkout' >&2
+    exit 2
+    ;;
+esac
 # The one difference that the planted fault must add: route "place", field
 # data.typeOfPlace, a changed string.
 fault_fingerprint=1300436c242f
 fault_route=/explore/communities/rio_verde/places/50
+# The request the added record names: place 50 of rio_verde, the first
+# community passed to the comparison (run_compare), as crawl.ts writes it.
+fault_request='"request":{"route":"place","community":1,"id":50}'
 
 fail() {
   echo "sandbox: $1" >&2
@@ -94,24 +127,46 @@ check_host() {
 # port variables of this shell may not be the ones that "up" was given.
 published() {
   local address
-  address="$(compose port proxy "$1")" && [[ $address == 127.0.0.1:* ]] ||
+  address="$(compose port proxy "$1")" ||
+    fail "the proxy of this worktree does not publish port $1; run: $0 up"
+  [[ $address == 127.0.0.1:* ]] ||
     fail "the proxy of this worktree does not publish port $1; run: $0 up"
   echo "http://$address"
 }
 
+# Rows of edge-cases.sql (id >= 1000, as table/id) that the transform is
+# expected to leave out of V2. None are expected today: every such row must
+# reach V2, hidden rows included. Name a row here, with its reason, before
+# accepting it as left out; any other left-out id >= 1000 fails "check".
+expected_left_out=()
+
 # The rows that the transform did not put into V2.
 print_left_out() {
-  compose exec -T v2 node -e '
+  local rows row table id code entry found
+  rows="$(compose exec -T v2 node -e '
     for (const row of require("/tmp/out/manifest.json").manual)
       console.log("left out of V2:", row.table, row.id, row.code);
-  ' || fail 'cannot read the list of left-out rows'
+  ')" || fail 'cannot read the list of left-out rows'
+  if [[ -n $rows ]]; then printf '%s\n' "$rows"; fi
+  while IFS= read -r row; do
+    [[ -n $row ]] || continue
+    read -r _ _ _ _ table id code <<<"$row"
+    [[ $id =~ ^[0-9]+$ ]] || continue
+    ((id >= 1000)) || continue
+    found=0
+    for entry in "${expected_left_out[@]}"; do
+      [[ $entry == "$table/$id" ]] && found=1
+    done
+    [[ $found == 1 ]] ||
+      fail "left out of V2: $table $id $code is an edge-cases.sql row and is not named as expected in $0"
+  done <<<"$rows"
 }
 
 # The answer must be 200 and hold the given text. No retries: an error that
 # goes away on the second request is still a difference.
 check_route() {
   local url=$1 expected=$2 answer status
-  answer="$(curl --silent --show-error --max-time 60 --write-out '\n%{http_code}' "$url")" ||
+  answer="$(curl --noproxy '*' --silent --show-error --max-time 60 --write-out '\n%{http_code}' "$url")" ||
     fail "no answer from $url"
   status="${answer##*$'\n'}"
   if [[ $status != 200 ]]; then
@@ -125,14 +180,35 @@ check_route() {
   fi
 }
 
+# The answer must be 200 and must not hold the given text.
+check_route_absent() {
+  local url=$1 unexpected=$2 answer status
+  answer="$(curl --noproxy '*' --silent --show-error --max-time 60 --write-out '\n%{http_code}' "$url")" ||
+    fail "no answer from $url"
+  status="${answer##*$'\n'}"
+  if [[ $status != 200 ]]; then
+    echo "not ok: $url answered $status" >&2
+    failed=1
+  elif grep -qF -- "$unexpected" <<<"$answer"; then
+    echo "not ok: $url holds $unexpected" >&2
+    failed=1
+  else
+    echo "ok: $url does not hold $unexpected"
+  fi
+}
+
 # Rows of edge-cases.sql that are not public. The comparison cannot see a leak
 # that both sides share, so each side is checked on its own.
 check_hidden() {
-  local url=$1 status
-  status="$(curl --silent --show-error --max-time 60 --output /dev/null --write-out '%{http_code}' "$url")" ||
+  local url=$1 answer status
+  answer="$(curl --noproxy '*' --silent --show-error --max-time 60 --write-out '\n%{http_code}' "$url")" ||
     fail "no answer from $url"
+  status="${answer##*$'\n'}"
   if [[ $status != 404 ]]; then
     echo "not ok: $url answered $status, not 404" >&2
+    failed=1
+  elif grep -qF RESTRICTED-MARKER <<<"$answer"; then
+    echo "not ok: $url answered 404 but holds a restricted row" >&2
     failed=1
   else
     echo "ok: $url is hidden"
@@ -141,7 +217,7 @@ check_hidden() {
 
 check_no_marker() {
   local url=$1 answer
-  answer="$(curl --silent --show-error --fail --max-time 60 "$url")" || fail "no answer from $url"
+  answer="$(curl --noproxy '*' --silent --show-error --fail --max-time 60 "$url")" || fail "no answer from $url"
   if grep -qF RESTRICTED-MARKER <<<"$answer"; then
     echo "not ok: $url holds a restricted row" >&2
     failed=1
@@ -150,12 +226,122 @@ check_no_marker() {
   fi
 }
 
-# The five public read routes on both sides, with ids from the fixtures:
-# community rio_verde, story 30 and place 50.
+# Pagination community muitas_vozes, from edge-cases.sql: 123 public
+# stories (ids 1000-1119 from generate_series(0,119), plus 1200, 1201 and
+# 1202), so storiesCount is 123. A story list joins a mapped place and a
+# speaker, so 1200 (no place), 1201 (no speaker) and 1202 (only place 1006,
+# without coordinates) are in no list: the list total is 120 and the ids
+# across pages of 50 are exactly 1000-1119. Asserted on each side alone.
+check_pagination() {
+  local base=$1 answer url total ids='' page_ids='' offset=0 pages=0 count expected actual
+  answer="$(curl --noproxy '*' --silent --show-error --fail --max-time 60 "$base/communities/muitas_vozes")" ||
+    fail "no answer from $base/communities/muitas_vozes"
+  if grep -qF '"storiesCount":123' <<<"$answer"; then
+    echo "ok: $base muitas_vozes counts 123 public stories"
+  else
+    echo "not ok: $base muitas_vozes does not count 123 public stories" >&2
+    failed=1
+  fi
+  while :; do
+    pages=$((pages + 1))
+    [[ $pages -le 10 ]] || fail "too many pages of $base/communities/muitas_vozes/stories"
+    url="$base/communities/muitas_vozes/stories?limit=50&offset=$offset"
+    answer="$(curl --noproxy '*' --silent --show-error --fail --max-time 60 "$url")" ||
+      fail "no answer from $url"
+    total="$(grep -om1 '"total":[0-9]*' <<<"$answer" | cut -d: -f2)" ||
+      fail "no total in $url"
+    if [[ $total != 120 ]]; then
+      echo "not ok: $url total $total, not 120" >&2
+      failed=1
+    fi
+    page_ids="$(grep -oE '"id":[0-9]+,"title":' <<<"$answer" | grep -oE '[0-9]+' || true)"
+    ids+="$page_ids"$'\n'
+    if grep -qF '"hasNextPage":true' <<<"$answer"; then
+      offset=$((offset + 50))
+    else
+      break
+    fi
+  done
+  count="$(printf '%s' "$ids" | grep -c . || true)"
+  expected="$(seq 1000 1119)"
+  actual="$(printf '%s' "$ids" | sort -n -u)"
+  if [[ $count == 120 && $actual == "$expected" ]]; then
+    echo "ok: $base muitas_vozes pages hold ids 1000-1119"
+  else
+    echo "not ok: $base muitas_vozes pages hold $count story ids, not exactly 1000-1119" >&2
+    failed=1
+  fi
+}
+
+# The filter options of muitas_vozes, asserted on each side alone from
+# filters.expected: every option edge-cases.sql gives is listed there, so a
+# missing or extra one fails. Values only: Rails returns rows in database
+# order, V2 sorts by text.
+check_filters() {
+  local base=$1 side=$2 answer options line_side category value
+  local expected count total bad=0
+  answer="$(curl --noproxy '*' --silent --show-error --fail --max-time 60 "$base/communities/muitas_vozes")" ||
+    fail "no answer from $base/communities/muitas_vozes"
+  # One filter option per line. The newlines of the answer are formatting
+  # only (a JSON string holds "\n", not a newline), so they go first. Rails
+  # escapes <, > and & in JSON, V2 does not.
+  options="$(tr -d '\r\n' <<<"$answer" |
+    sed -E 's/},[[:space:]]*\{/}\n{/g' |
+    sed -e 's/\\u0026/\&/g' -e 's/\\u003c/</g' -e 's/\\u003e/>/g')"
+  while IFS=$'\t' read -r line_side category value; do
+    [[ -z $line_side || $line_side == '#'* || $line_side != "$side" ]] && continue
+    if grep -F -- "\"category\":\"$category\"" <<<"$options" |
+      grep -qF -- "\"value\":$value,"; then
+      continue
+    fi
+    echo "not ok: $base has no $category option $value" >&2
+    bad=1
+  done <filters.expected
+  for category in places region type_of_place topic language speakers speaker_community; do
+    expected="$(grep -c "^$side"$'\t'"$category"$'\t' filters.expected || true)"
+    count="$(grep -cF -- "\"category\":\"$category\"" <<<"$options" || true)"
+    if [[ $count != "$expected" ]]; then
+      echo "not ok: $base has $count $category options, not $expected" >&2
+      bad=1
+    fi
+  done
+  total="$(grep -c "^$side"$'\t' filters.expected || true)"
+  count="$(grep -cF -- '"category":' <<<"$options" || true)"
+  if [[ $count != "$total" ]]; then
+    echo "not ok: $base has $count filter options, not $total" >&2
+    bad=1
+  fi
+  if [[ $bad == 0 ]]; then
+    echo "ok: $base filter options of muitas_vozes"
+  else
+    failed=1
+  fi
+}
+
+# Stories 1200, 1201 and 1202 are public but in no list: no place, no speaker,
+# or only a place without coordinates. Each side's source serves their detail:
+# V1 api/stories_controller.rb:10-13 finds the anonymous story of the
+# community, V2 storyShow serves any public story and then filters places and
+# speakers. Both answer 200 with the story's own id at the start of "data"
+# (V1 api/stories/show.json.jbuilder, V2 storyShow), and both leave place 1006
+# (no coordinates) out of story 1202: V1 scopes Story#places
+# with_valid_coordinates (rails/app/models/story.rb:9), V2 needs a coordinate
+# pair.
+check_story_details() {
+  local base=$1 id
+  for id in 1200 1201 1202; do
+    check_route "$base/communities/muitas_vozes/stories/$id" "\"data\":{\"id\":$id"
+  done
+  check_route_absent "$base/communities/muitas_vozes/stories/1202" '"id":1006'
+}
+
+# The public read routes on both sides, with ids from the fixtures: community
+# rio_verde, story 30 and place 50.
 check_routes() {
-  local base
+  local base side
   failed=0
-  for base in "$v1/api" "$v2/explore"; do
+  for side in v1 v2; do
+    if [[ $side == v1 ]]; then base="$v1/api"; else base="$v2/explore"; fi
     check_route "$base/communities" '"slug":"rio_verde"'
     check_route "$base/communities/rio_verde" '"slug":"rio_verde"'
     check_route "$base/communities/rio_verde/stories" '"id":30'
@@ -169,7 +355,13 @@ check_routes() {
     check_hidden "$base/communities/so_membros"
     check_hidden "$base/communities/so_membros/stories"
     check_hidden "$base/communities/so_membros/stories/1205"
+    check_pagination "$base"
+    check_filters "$base" "$side"
+    check_story_details "$base"
   done
+  # Place 1009 has only the restricted stories 1203 and 1204, so V2 must
+  # answer 404 for it, like the other restricted rows above.
+  check_hidden "$v2/explore/communities/muitas_vozes/places/1009"
   [[ $failed == 0 ]] || fail 'a public route failed'
 }
 
@@ -194,13 +386,19 @@ published_ports() {
   v2="$(published 3001)"
 }
 
-# Every public community of the database, on both sides. $1 is the records file.
+# Every public community of the database, on both sides. $1 is the records
+# file and $2 the summary file ("prove" reads the counts back from it).
 run_compare() {
   [[ -x ../../../node_modules/.bin/tsx ]] || fail 'the comparison needs the Node packages: npm ci'
   # --captured-at: "changed" excuses rows that are newer than the copy. Both
   # sides hold the same rows, so a time after every row excuses nothing.
   # --mapbox-hidden: no community has a public (pk.*) token to expose.
   # No --v1-default-style: this V1 has none configured.
+  # --filter-samples 20 covers every filter value of the fixtures: the
+  # largest category is topic in muitas_vozes, with 13 values in the
+  # edge-cases.sql array, and every other category and community has fewer.
+  # --story opens stories 1200, 1201 and 1202, which no list returns, so their
+  # details are compared too and the coverage gap no longer counts them.
   (cd ../../.. && npm run --silent shadow:compare -- \
     --v1 "$v1" --v2 "$v2" \
     --community rio_verde --community lago_azul \
@@ -208,7 +406,10 @@ run_compare() {
     --mapbox-hidden rio_verde --mapbox-hidden lago_azul \
     --mapbox-hidden muitas_vozes --mapbox-hidden sem_nada \
     --captured-at 9999-01-01T00:00:00Z \
-    --out "$1")
+    --filter-samples 20 \
+    --story muitas_vozes:1200 --story muitas_vozes:1201 \
+    --story muitas_vozes:1202 \
+    --out "$1" --summary "$2")
 }
 
 # What a viewer, member, editor and admin of rio_verde see on both sides. $1 is
@@ -394,26 +595,124 @@ remove_fault() {
   compose exec -T proxy sh -ec 'rm -f /tmp/fault/place.conf && nginx -s reload'
 }
 
+# One count from a --summary JSON file: failures, skipped or unexplained.
+# Prints nothing and returns 1 when the file holds no such count.
+summary_value() {
+  local value
+  value="$(grep -o -m1 "\"$2\":[0-9]*" "$1" | cut -d: -f2)"
+  [[ $value =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$value"
+}
+
+# The revision stamped in the running V2 container at "up".
+running_stamp() {
+  compose exec -T v2 printenv SANDBOX_SOURCE_REVISION 2>/dev/null
+}
+
+# Refuse when the running V2 container was not built from this checkout: its
+# stamp is the revision at "up", this is the revision now.
+check_source() {
+  local stamp revision
+  stamp="$(running_stamp)" || {
+    echo "sandbox: cannot read the source stamp of the V2 container; run: $0 up" >&2
+    return 1
+  }
+  revision="$(source_revision)" || {
+    echo "sandbox: cannot read the revision of this checkout" >&2
+    return 1
+  }
+  if [[ $stamp != "$revision" ]]; then
+    echo "sandbox: the V2 container holds $stamp, this checkout is $revision; run: $0 up" >&2
+    return 1
+  fi
+}
+
+# The running sandbox and the code it was built from: the V1 and V2
+# container ids, this checkout's revision and the revision stamped in the V2
+# container at "up", as "compare" stored them beside the baseline records. A
+# baseline from another sandbox or code is refused.
+current_identity() {
+  local v1_id v2_id revision stamp
+  v1_id="$(compose ps -q v1)"
+  v2_id="$(compose ps -q v2)"
+  revision="$(source_revision)" || return 1
+  stamp="$(running_stamp)" || return 1
+  [[ -n $v1_id && -n $v2_id && -n $revision && -n $stamp ]] || return 1
+  printf 'v1=%s\nv2=%s\ngit=%s\nstamp=%s\n' "$v1_id" "$v2_id" "$revision" "$stamp"
+}
+
 # A second run against the faulty V2 must fail, and differ from the run of
-# "compare" by exactly one record with the expected fingerprint.
+# "compare" by exactly one record with the expected fingerprint. Neither
+# run may have failed requests or skipped communities, the fault run must
+# have finished, and the baseline must belong to the running sandbox and
+# this code.
 prove() {
-  local status=0 added gone
+  local status=0 added gone baseline_failures baseline_skipped visible
+  local fault_failures fault_skipped baseline_identity identity_now
   [[ -f $out/records.jsonl ]] || fail "no records of a normal run in $out; run: $0 compare"
+  baseline_failures="$(summary_value "$out/summary.json" failures)" ||
+    fail "no baseline summary in $out; run: $0 compare again"
+  baseline_skipped="$(summary_value "$out/summary.json" skipped)" ||
+    fail "no baseline summary in $out; run: $0 compare again"
+  if [[ $baseline_failures != 0 || $baseline_skipped != 0 ]]; then
+    echo "sandbox: the baseline run had $baseline_failures request failures and $baseline_skipped skipped communities; run: $0 compare again" >&2
+    return 1
+  fi
+  [[ -s $out/baseline-meta.txt ]] ||
+    fail "no baseline identity in $out; run: $0 compare again"
+  baseline_identity="$(cat "$out/baseline-meta.txt")"
+  identity_now="$(current_identity)" ||
+    fail "cannot read the running sandbox identity; run: $0 compare again"
+  if [[ $baseline_identity != "$identity_now" ]]; then
+    echo "sandbox: the baseline was made by another sandbox or code (container ids, git revision or source stamp differ); run: $0 compare again" >&2
+    return 1
+  fi
+  # Before the fault run: the running container must still be this checkout.
+  check_source || return 1
   trap 'remove_fault' EXIT
   plant_fault
-  # The reload is asynchronous.
+  # The reload is asynchronous. Stop when the planted value never shows: a
+  # run that cannot see it would prove nothing.
+  visible=0
   for _ in $(seq 30); do
-    curl --silent --max-time 10 "$v2$fault_route" | grep -qF planted-fault && break
+    if curl --noproxy '*' --silent --max-time 10 "$v2$fault_route" |
+      grep -qF planted-fault; then
+      visible=1
+      break
+    fi
     sleep 1
   done
-  run_compare "$out/records-fault.jsonl" || status=$?
+  if [[ $visible != 1 ]]; then
+    echo "sandbox: the planted fault never showed on $v2$fault_route" >&2
+    return 1
+  fi
+  # Truncate first: a fault run that does not finish must leave no old
+  # records or counts behind for the comparison below to pass on.
+  : >"$out/records-fault.jsonl"
+  : >"$out/summary-fault.json"
+  run_compare "$out/records-fault.jsonl" "$out/summary-fault.json" || status=$?
   remove_fault
   trap - EXIT
+  # After the fault run: code that changed meanwhile would explain a record.
+  check_source || return 1
+  if [[ $status == 2 || ! -s $out/summary-fault.json ]]; then
+    echo "sandbox: the fault run did not finish (exit $status); run: $0 prove again" >&2
+    return 1
+  fi
+  fault_failures="$(summary_value "$out/summary-fault.json" failures)" ||
+    { echo "sandbox: the fault run left no readable summary; run: $0 prove again" >&2; return 1; }
+  fault_skipped="$(summary_value "$out/summary-fault.json" skipped)" ||
+    { echo "sandbox: the fault run left no readable summary; run: $0 prove again" >&2; return 1; }
+  if [[ $fault_failures != 0 || $fault_skipped != 0 ]]; then
+    echo "sandbox: the fault run had $fault_failures request failures and $fault_skipped skipped communities; run: $0 prove again" >&2
+    return 1
+  fi
   added="$(comm -13 <(sort "$out/records.jsonl") <(sort "$out/records-fault.jsonl"))"
   gone="$(comm -23 <(sort "$out/records.jsonl") <(sort "$out/records-fault.jsonl"))"
   echo "added by the fault: ${added:-nothing}"
   if [[ $status == 1 && -z $gone && $added != *$'\n'* &&
     $added == *"\"fingerprint\":\"$fault_fingerprint\""* &&
+    $added == *"$fault_request"* &&
     $added == *'"verdict":"unexplained"'* ]]; then
     echo "proved: the planted fault is reported as $fault_fingerprint"
   else
@@ -428,7 +727,16 @@ up() {
   # the running containers.
   # SANDBOX_NO_BUILD=1 keeps the images of an earlier "up", which is only right
   # when nothing but scripts/shadow has changed since. For hosts short of disk.
-  [[ ${SANDBOX_NO_BUILD:-} == 1 ]] || build_images
+  # Those images may hold older code, so the container then stays unstamped and
+  # "compare" and "prove" refuse it.
+  if [[ ${SANDBOX_NO_BUILD:-} != 1 ]]; then
+    # The revision this build holds; "compare" and "prove" read it back from
+    # the running V2 container.
+    SANDBOX_SOURCE_REVISION="$(source_revision)" ||
+      fail 'cannot read the revision of this checkout'
+    export SANDBOX_SOURCE_REVISION
+    build_images
+  fi
   compose down --volumes --remove-orphans
   compose up --no-build --detach --wait --wait-timeout "$SANDBOX_WAIT_SECONDS" || fail 'a service did not become ready'
   check
@@ -450,12 +758,25 @@ case "${1:-}" in
     ;;
   check) check ;;
   compare)
-    published_ports
+    # First of all: a run that is refused or does not finish must not leave old
+    # records, counts or identity behind for "prove" to pass on.
     mkdir -p "$out"
-    # A run that does not finish must not leave old records behind.
-    rm -f "$out/records.jsonl"
+    : >"$out/records.jsonl"
+    : >"$out/summary.json"
+    : >"$out/baseline-meta.txt"
+    published_ports
+    # The V2 container must hold this checkout before and after the run: the
+    # baseline records the code its answers came from.
+    check_source || exit 1
     status=0
-    run_compare "$out/records.jsonl" || status=$?
+    run_compare "$out/records.jsonl" "$out/summary.json" || status=$?
+    check_source || exit 1
+    # Only a finished run (its summary was written) becomes the baseline
+    # that "prove" checks the running sandbox and code against.
+    if [[ $status != 2 && -s $out/summary.json ]]; then
+      current_identity >"$out/baseline-meta.txt" ||
+        fail 'cannot read the running sandbox identity'
+    fi
     echo "records: $out/records.jsonl"
     exit "$status"
     ;;

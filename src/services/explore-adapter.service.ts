@@ -29,6 +29,7 @@ import {
 import { PublicCommunitiesRepository } from '../repositories/public-communities.repository.js';
 import { PublicContentRepository } from '../repositories/public-content.repository.js';
 import { isBrowserRenderableMime } from '../shared/schemas/media-v2.js';
+import { exploreDescription } from '../shared/utils/explore-description.js';
 import { MAX_DATABASE_ID } from '../shared/types/public.js';
 import {
   sanitizeMapboxStyleUrl,
@@ -95,6 +96,21 @@ function mediaContentTypes(mimeTypes: string[]): string[] {
 }
 
 /**
+ * What Rails fills in for each empty value of a theme: `set_map_defaults`
+ * (rails/app/models/concerns/map_configurable.rb), where projection 0 is
+ * mercator (theme.rb). Bounds have no default. 3D is false by the column
+ * default (db/schema.rb), and null only where a row holds NULL. Only the Explore answers use these.
+ */
+const RAILS_MAP_DEFAULTS = {
+  centerLat: 15,
+  centerLong: 0,
+  zoom: 2,
+  pitch: 0,
+  bearing: 0,
+  mapProjection: 'mercator',
+} as const;
+
+/**
  * MapConfig shared by the community card and detail (Rails jbuilder shape).
  *
  * Publicly exposes Mapbox style + public `pk.*` token only when
@@ -115,7 +131,7 @@ function baseMapConfig(theme: ExploreThemeRow | null, offlineMode = false) {
     mapboxAccessToken: exposedMapboxStyle !== null ? exposedToken : null,
     mapboxStyle:
       exposedMapboxStyle ?? sanitizePublicStyleUrl(theme?.styleUrl ?? null),
-    mapbox3dEnabled: Boolean(theme?.mapbox3d),
+    mapbox3dEnabled: theme ? theme.mapbox3d : false,
     // Rails parity: origin-restricted public protomaps key + basemap style.
     protomapsApiKey: offlineMode ? null : (theme?.protomapsApiKey ?? null),
     protomapsBasemapStyle: theme?.protomapsBasemapStyle ?? null,
@@ -124,11 +140,14 @@ function baseMapConfig(theme: ExploreThemeRow | null, offlineMode = false) {
     ...(theme?.protomapsBasemapStyle
       ? { pmBasemapStyle: theme.protomapsBasemapStyle }
       : {}),
-    mapProjection: theme?.mapProjection ?? null,
-    center: [theme?.centerLong ?? null, theme?.centerLat ?? null],
-    zoom: theme?.zoom ?? null,
-    pitch: theme?.pitch ?? null,
-    bearing: theme?.bearing ?? null,
+    mapProjection: theme?.mapProjection ?? RAILS_MAP_DEFAULTS.mapProjection,
+    center: [
+      theme?.centerLong ?? RAILS_MAP_DEFAULTS.centerLong,
+      theme?.centerLat ?? RAILS_MAP_DEFAULTS.centerLat,
+    ],
+    zoom: theme?.zoom ?? RAILS_MAP_DEFAULTS.zoom,
+    pitch: theme?.pitch ?? RAILS_MAP_DEFAULTS.pitch,
+    bearing: theme?.bearing ?? RAILS_MAP_DEFAULTS.bearing,
   };
 }
 
@@ -144,8 +163,8 @@ function detailMapConfig(theme: ExploreThemeRow | null, offlineMode = false) {
       : null;
   return {
     ...baseMapConfig(theme, offlineMode),
-    centerLat: theme?.centerLat ?? null,
-    centerLong: theme?.centerLong ?? null,
+    centerLat: theme?.centerLat ?? RAILS_MAP_DEFAULTS.centerLat,
+    centerLong: theme?.centerLong ?? RAILS_MAP_DEFAULTS.centerLong,
     swBoundaryLat: theme?.swBoundaryLat ?? null,
     swBoundaryLong: theme?.swBoundaryLong ?? null,
     neBoundaryLat: theme?.neBoundaryLat ?? null,
@@ -169,7 +188,7 @@ function pointFeature(place: ExplorePlaceRow, media: PlaceMedia) {
     },
     properties: {
       name: place.name,
-      description: place.description,
+      description: exploreDescription(place.description),
       placenameAudio: media.audioUrl,
       photo: media.photoUrl,
       thumbnail: media.photoUrl,
@@ -395,7 +414,7 @@ export class ExploreAdapterService {
       const staticMap = maps.get(community.id)?.staticMapFileId;
       cards.push({
         name: community.name,
-        description: community.description,
+        description: exploreDescription(community.description),
         slug: community.slug,
         createdAt: iso(community.createdAt),
         updatedAt: iso(community.updatedAt),
@@ -487,10 +506,10 @@ export class ExploreAdapterService {
         data: {
           name: community.name,
           slug: community.slug,
-          description: community.description,
+          description: exploreDescription(community.description),
           details: {
             name: community.name,
-            description: community.description,
+            description: exploreDescription(community.description),
             sponsorLogos: branding.sponsorLogos.map((logo) => ({
               url: urlFor(logo.fileId),
               blobId: logo.fileId,
@@ -550,7 +569,7 @@ export class ExploreAdapterService {
               id: story.id,
               title: story.title,
               topic: story.topic,
-              desc: story.description,
+              desc: exploreDescription(story.description),
               language: story.language,
               mediaContentTypes: mediaContentTypes(
                 media.map((item) => item.mimeType)
@@ -621,7 +640,7 @@ export class ExploreAdapterService {
         data: {
           id: story.id,
           title: story.title,
-          desc: story.description,
+          desc: exploreDescription(story.description),
           topic: story.topic,
           language: story.language,
           media: (attachments.get(story.id) ?? []).map((item) => ({
@@ -651,7 +670,7 @@ export class ExploreAdapterService {
           places: places.map((place) => ({
             id: place.id,
             name: place.name,
-            description: place.description,
+            description: exploreDescription(place.description),
             region: place.region,
             placenameAudio: mediaOf(place.id).audioUrl,
             photoUrl: mediaOf(place.id).photoUrl,
@@ -685,7 +704,7 @@ export class ExploreAdapterService {
         data: {
           id: place.id,
           name: place.name,
-          description: place.description,
+          description: exploreDescription(place.description),
           region: place.region,
           placenameAudio: mediaOf(place.id).audioUrl,
           typeOfPlace: place.typeOfPlace,

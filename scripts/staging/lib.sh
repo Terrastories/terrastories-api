@@ -31,6 +31,21 @@ run() {
   if [ "$APPLY" = 1 ]; then "$@"; fi
 }
 
+# use_refresh <YYYYMMDD>: work on the database, bucket and Wrangler config of one
+# refresh (scripts/shadow/REFRESH-CLOUDFLARE.md) instead of the fixed ones.
+WRANGLER_CONFIG="$REPO_ROOT/wrangler.jsonc"
+REFRESH=""
+REFRESH_SUFFIX=""
+VERIFIED=""
+use_refresh() {
+  [[ "$1" =~ ^20[0-9]{6}$ ]] || die "a refresh is named YYYYMMDD (got: '$1')"
+  REFRESH="$1"
+  REFRESH_SUFFIX="-$1"
+  WRANGLER_CONFIG="$REPO_ROOT/wrangler.refresh-$1.jsonc"
+  # Written by load-community.sh when the copy is complete.
+  VERIFIED="$WRANGLER_CONFIG.verified"
+}
+
 need_env() {
   local n
   for n in "$@"; do

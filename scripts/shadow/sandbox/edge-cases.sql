@@ -75,7 +75,7 @@ INSERT INTO stories(id, title, "desc", created_at, updated_at, permission_level,
   (1206, 'Eu & tu', 'Só nós.', '2023-01-04 00:00:00', '2023-01-04 00:00:00', 1, 10);
 
 -- Places are shared by many stories. Some stories have a second place or
--- speaker, listed with the higher id first.
+-- speaker, in mixed order.
 INSERT INTO places_stories(id, story_id, place_id)
 SELECT 1000 + n, 1000 + n, 1000 + n % 6 FROM generate_series(0, 119) AS n;
 INSERT INTO places_stories(id, story_id, place_id)

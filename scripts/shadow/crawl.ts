@@ -67,11 +67,47 @@ export function checkUrl(value: string): URL {
   return url;
 }
 
+/** A story to open by community slug and id, even when no list returns it. */
+export interface StoryRef {
+  slug: string;
+  id: number;
+}
+
+/**
+ * Parses repeated "--story SLUG:ID" values. A slug that is not a --community,
+ * or an id that is not a positive whole number, is refused; a repeated story
+ * is kept once. The message never repeats a value.
+ */
+export function storyRefs(
+  values: string[] = [],
+  communities: string[] = []
+): StoryRef[] {
+  const refs = new Map<string, StoryRef>();
+  for (const value of values) {
+    const match = /^([^:]+):([0-9]+)$/.exec(value);
+    const slug = match?.[1];
+    const id = Number(match?.[2]);
+    if (
+      slug === undefined ||
+      !communities.includes(slug) ||
+      !Number.isSafeInteger(id) ||
+      id < 1
+    )
+      throw new RefusedError(
+        'a --story value must be SLUG:ID of a --community, with a positive whole id'
+      );
+    refs.set(slug + ':' + id, { slug, id });
+  }
+  return [...refs.values()];
+}
+
 export interface CrawlOptions {
   v1: string;
   v2: string;
   communities: string[];
   capturedAt: Date;
+  /** Stories to open by slug and id, even when no list returns them. */
+  stories?: StoryRef[];
   /** Other origins media may be read from (the private V1's file store). */
   mediaOrigins?: string[];
   delayMs?: number;
@@ -282,6 +318,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     query?: string,
     extra: {
       rowCreatedAt?: string;
+      placeHasCoordinates?: boolean;
       /** What only further requests can tell about these two bodies. */
       emptyOptions?: (v1: Body, v2: Body) => Promise<Set<string>>;
       /**
@@ -343,6 +380,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     const differences = compareAnswers(where.route, ...answers, {
       ...context,
       emptyOptions,
+      placeHasCoordinates: extra.placeHasCoordinates,
     });
     record(where, differences);
     // A row written after the copy was taken is expected not to be found.
@@ -464,6 +502,12 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     }
 
     const stories = new Set<number>();
+    // Asked for with --story: opened whether a list returns them or not.
+    const requested = new Set(
+      (options.stories ?? [])
+        .filter((ref) => ref.slug === slug)
+        .map((ref) => ref.id)
+    );
     const listedByV2 = new Set<number>();
     // What V1's story lists say about when each story was created.
     const createdAt = new Map<number, string>();
@@ -477,6 +521,20 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       ))
         places.add(id);
     }
+    // V1 offers every place of a public story as a filter option, and maps all
+    // of them but those without any coordinate (Place.with_valid_coordinates).
+    const mapped = show.v1.data?.points;
+    const unmapped = new Set(
+      Array.isArray(mapped)
+        ? ids(
+            ((show.v1.data?.filters ?? []) as Body[]).filter(
+              (o) => o?.category === 'places'
+            ),
+            'value'
+          )
+        : []
+    );
+    for (const id of ids(mapped)) unmapped.delete(id);
 
     // ---- story list: every sort, a few values of every filter -------------
     const queries: Array<Array<[string, string]>> = [[]];
@@ -591,8 +649,15 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         typeof counted === 'number' &&
         typeof total === 'number' &&
         counted > total
-      )
-        report.unlisted.push({ community, count: counted - total });
+      ) {
+        // A --story that no list returned is compared now, so the gap is
+        // shorter by as many as were opened.
+        const opened = [...requested].filter(
+          (id) => !walked.v1.seen.has(id)
+        ).length;
+        const gap = Math.max(0, counted - total - opened);
+        if (gap > 0) report.unlisted.push({ community, count: gap });
+      }
       // Following the pages must reach every row the total announces.
       for (const side of ['v1', 'v2'] as const)
         if (walked[side].seen.size !== walked[side].total)
@@ -600,7 +665,10 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     }
 
     // ---- details ----------------------------------------------------------
-    for (const id of [...stories].sort((a, b) => a - b)) {
+    // Each story once, whether a list returned it or --story asked for it.
+    for (const id of [...new Set([...stories, ...requested])].sort(
+      (a, b) => a - b
+    )) {
       const bodies = await pair(
         { route: 'story', community, id },
         `${root}/stories/${id}`,
@@ -618,7 +686,9 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       await pair(
         { route: 'place', community, id },
         `${root}/places/${id}`,
-        slug
+        slug,
+        undefined,
+        { placeHasCoordinates: unmapped.has(id) ? false : undefined }
       );
   }
 

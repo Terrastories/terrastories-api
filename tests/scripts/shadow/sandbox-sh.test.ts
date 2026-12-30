@@ -115,6 +115,104 @@ describe('the builder of the images', () => {
   });
 });
 
+describe('a start without a build', () => {
+  it('does not inherit an exported source stamp', () => {
+    const { status, output } = docker().call(
+      'SANDBOX_SOURCE_REVISION=old SANDBOX_NO_BUILD=1; compose() { :; }; check() { :; }; up; echo "stamp=${SANDBOX_SOURCE_REVISION:-unset}"'
+    );
+    expect(status).toBe(0);
+    expect(output).toContain('stamp=unset');
+  });
+});
+
+describe('the records of a writes comparison', () => {
+  it('are copied only for exit 0 and 1', () => {
+    const { output } = docker().call(`
+      for code in 0 1 2 3; do
+        out=$(mktemp -d)
+        n=0
+        compose() { n=$((n + 1)); [ $n -eq 1 ] && return $code; return 0; }
+        compare_writes v2-after >/dev/null || true
+        if [ -f "$out/v2-after.jsonl" ]; then echo "$code copied"; else echo "$code not copied"; fi
+      done
+    `);
+    expect(output).toContain('0 copied');
+    expect(output).toContain('1 copied');
+    expect(output).toContain('2 not copied');
+    expect(output).toContain('3 not copied');
+  });
+});
+
+describe('the proof of the signed-in comparison', () => {
+  const setup = `
+    out=$(mktemp -d)
+    check_source() { :; }
+    current_identity() { echo 'v1=a'; }
+    set_story_audience() { :; }
+  `;
+
+  it('refuses a baseline with failed requests', () => {
+    const { status, output } = docker().call(
+      setup +
+        `
+      echo '{"kind":"x"}' > "$out/signed-in.jsonl"
+      echo '{"failures":2,"unexplained":0}' > "$out/signed-in-summary.json"
+      echo 'v1=a' > "$out/signed-in-meta.txt"
+      run_signed_in() { :; }
+      prove_signed_in
+    `
+    );
+    expect(status).toBe(1);
+    expect(output).toContain('request failures');
+  });
+
+  it('refuses a baseline from another sandbox', () => {
+    const { status, output } = docker().call(
+      setup +
+        `
+      echo '{"kind":"x"}' > "$out/signed-in.jsonl"
+      echo '{"failures":0,"unexplained":0}' > "$out/signed-in-summary.json"
+      echo 'v1=b' > "$out/signed-in-meta.txt"
+      run_signed_in() { :; }
+      prove_signed_in
+    `
+    );
+    expect(status).toBe(1);
+    expect(output).toContain('another sandbox');
+  });
+
+  it('counts a record twice when it appears twice', () => {
+    const record = JSON.stringify({
+      role: 'member',
+      route: 'stories',
+      request: { id: 1206 },
+      path: 'id',
+      kind: 'rows',
+      direction: 'missing',
+      ids: [1206],
+    });
+    const script = (before: number, after: number) =>
+      setup +
+      `
+      for n in $(seq ${before}); do echo '${record}'; done > "$out/signed-in.jsonl"
+      echo '{"failures":0}' > "$out/signed-in-summary.json"
+      echo 'v1=a' > "$out/signed-in-meta.txt"
+      run_signed_in() {
+        for n in $(seq ${after}); do echo '${record}'; done > "$out/signed-in-fault.jsonl"
+        echo '{"failures":0}' > "$out/signed-in-fault-summary.json"
+        return 1
+      }
+      prove_signed_in
+    `;
+    const more = docker().call(script(1, 2));
+    expect(more.status).toBe(0);
+    expect(more.output).toContain('added by the fault');
+    const fewer = docker().call(script(2, 1));
+    expect(fewer.status).toBe(1);
+    expect(fewer.output).toContain('gone with the fault');
+  });
+});
+
 describe('a writes run without differences', () => {
   it('is accepted when its records file is empty', () => {
     const { status, output } = docker().call(

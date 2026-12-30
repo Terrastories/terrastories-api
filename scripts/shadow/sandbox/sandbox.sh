@@ -413,8 +413,9 @@ run_compare() {
 }
 
 # What a viewer, member, editor and admin of rio_verde see on both sides. $1 is
-# the records file. "check" must have run: V2 refuses an admin who has no
-# recovery codes, and sign-in.ts creates them.
+# the records file and $2 the summary file (its counts are read back).
+# "check" must have run: V2 refuses an admin who has no recovery codes, and
+# sign-in.ts creates them.
 run_signed_in() {
   [[ -x ../../../node_modules/.bin/tsx ]] || fail 'the comparison needs the Node packages: npm ci'
   local accounts status=0
@@ -430,7 +431,8 @@ run_signed_in() {
 ]
 JSON
   (cd ../../.. && npm run --silent shadow:signed-in -- \
-    --v1 "$v1" --v2 "$v2" --accounts-file "$accounts" --out "$1") || status=$?
+    --v1 "$v1" --v2 "$v2" --accounts-file "$accounts" \
+    --out "$1" --summary "$2") || status=$?
   rm -f "$accounts"
   return "$status"
 }
@@ -447,16 +449,53 @@ set_story_audience() {
 
 # With story 1206 for editors only, V2 hides it from exactly one role: member.
 # Every record the fault adds must name that role and that story, one of them in
-# the story list, and no other record may change. Lengths are left out: they
-# count rows, so the fault moves them in records that were there before.
+# the story list, and no other record may change. Records are compared with
+# their multiplicity: the same record twice is one more than once. Lengths are
+# left out: they count rows, so the fault moves them in records that were there
+# before. Neither run may have a failed request, and the baseline must belong to
+# the running sandbox and this code.
 prove_signed_in() {
-  local status=0
+  local status=0 baseline_failures fault_failures baseline_identity identity_now
   [[ -f $out/signed-in.jsonl ]] || fail "no records of a normal run in $out; run: $0 signed-in"
+  baseline_failures="$(summary_value "$out/signed-in-summary.json" failures)" ||
+    fail "no baseline summary in $out; run: $0 signed-in again"
+  if [[ $baseline_failures != 0 ]]; then
+    echo "sandbox: the baseline run had $baseline_failures request failures; run: $0 signed-in again" >&2
+    return 1
+  fi
+  [[ -s $out/signed-in-meta.txt ]] ||
+    fail "no baseline identity in $out; run: $0 signed-in again"
+  baseline_identity="$(cat "$out/signed-in-meta.txt")"
+  identity_now="$(current_identity)" ||
+    fail "cannot read the running sandbox identity; run: $0 signed-in again"
+  if [[ $baseline_identity != "$identity_now" ]]; then
+    echo "sandbox: the baseline was made by another sandbox or code (container ids, git revision or source stamp differ); run: $0 signed-in again" >&2
+    return 1
+  fi
+  # Before the fault run: the running container must still be this checkout.
+  check_source || return 1
   trap 'set_story_audience members_only' EXIT
   set_story_audience editors
-  run_signed_in "$out/signed-in-fault.jsonl" >/dev/null || status=$?
+  # Truncate first: a fault run that does not finish must leave no old records
+  # or counts behind for the comparison below to pass on.
+  : >"$out/signed-in-fault.jsonl"
+  : >"$out/signed-in-fault-summary.json"
+  run_signed_in "$out/signed-in-fault.jsonl" "$out/signed-in-fault-summary.json" >/dev/null ||
+    status=$?
   set_story_audience members_only
   trap - EXIT
+  # After the fault run: code that changed meanwhile would explain a record.
+  check_source || return 1
+  if [[ $status == 2 || ! -s $out/signed-in-fault-summary.json ]]; then
+    echo "sandbox: the fault run did not finish (exit $status); run: $0 prove-signed-in again" >&2
+    return 1
+  fi
+  fault_failures="$(summary_value "$out/signed-in-fault-summary.json" failures)" ||
+    { echo "sandbox: the fault run left no readable summary; run: $0 prove-signed-in again" >&2; return 1; }
+  if [[ $fault_failures != 0 ]]; then
+    echo "sandbox: the fault run had $fault_failures request failures; run: $0 prove-signed-in again" >&2
+    return 1
+  fi
   [[ $status == 1 ]] || fail "the signed-in comparison ended with $status, not 1"
   node -e '
     const { readFileSync } = require("node:fs");
@@ -466,8 +505,18 @@ prove_signed_in() {
         return JSON.stringify([r.role, r.route, r.request.id ?? null, r.path,
           r.kind, r.direction ?? null, r.ids]);
       }));
-    const added = after.filter((r) => !before.includes(r)).map((r) => JSON.parse(r));
-    const gone = before.filter((r) => !after.includes(r));
+    const counts = (lines) => {
+      const held = new Map();
+      for (const line of lines) held.set(line, (held.get(line) ?? 0) + 1);
+      return held;
+    };
+    const [was, is] = [counts(before), counts(after)];
+    const added = [];
+    for (const [line, count] of is)
+      for (let n = was.get(line) ?? 0; n < count; n++) added.push(JSON.parse(line));
+    const gone = [];
+    for (const [line, count] of was)
+      for (let n = is.get(line) ?? 0; n < count; n++) gone.push(line);
     for (const r of added) console.log("added by the fault:", ...r.flat());
     for (const r of gone) console.log("gone with the fault:", r);
     const exact = added.every(([role, , , , , , ids]) =>
@@ -519,7 +568,8 @@ snapshot() {
 compare_writes() {
   local status=0
   compose exec -T v2 node_modules/.bin/tsx scripts/shadow/writes.ts "$writes" "$1" || status=$?
-  if [[ $status != 2 ]]; then
+  # 0 and 1 both wrote the records; 2 (and anything unexpected) did not.
+  if [[ $status == 0 || $status == 1 ]]; then
     compose exec -T v2 cat "$writes/$1.jsonl" >"$out/$1.jsonl" ||
       fail 'cannot read the records'
     echo "records: $out/$1.jsonl"
@@ -731,6 +781,10 @@ prove() {
 
 # Start from empty, so that V1 and V2 hold the same data.
 up() {
+  # An exported stamp of an earlier build must not stamp an image that this run
+  # does not build: without a build the container stays unstamped, and
+  # "compare", "prove", "signed-in" and "prove-signed-in" refuse it.
+  unset SANDBOX_SOURCE_REVISION
   # First, so that a refused builder changes nothing. The images do not depend on
   # the running containers.
   # SANDBOX_NO_BUILD=1 keeps the images of an earlier "up", which is only right
@@ -793,11 +847,25 @@ case "${1:-}" in
     prove
     ;;
   signed-in)
-    published_ports
+    # First of all: a run that is refused or does not finish must not leave old
+    # records, counts or identity behind for "prove-signed-in" to pass on.
     mkdir -p "$out"
-    rm -f "$out/signed-in.jsonl"
+    : >"$out/signed-in.jsonl"
+    : >"$out/signed-in-summary.json"
+    : >"$out/signed-in-meta.txt"
+    published_ports
+    # The V2 container must hold this checkout before and after the run: the
+    # baseline records the code its answers came from.
+    check_source || exit 1
     status=0
-    run_signed_in "$out/signed-in.jsonl" || status=$?
+    run_signed_in "$out/signed-in.jsonl" "$out/signed-in-summary.json" || status=$?
+    check_source || exit 1
+    # Only a finished run (its summary was written) becomes the baseline that
+    # "prove-signed-in" checks the running sandbox and code against.
+    if [[ $status != 2 && -s $out/signed-in-summary.json ]]; then
+      current_identity >"$out/signed-in-meta.txt" ||
+        fail 'cannot read the running sandbox identity'
+    fi
     echo "records: $out/signed-in.jsonl"
     exit "$status"
     ;;

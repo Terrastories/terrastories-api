@@ -116,13 +116,18 @@ fingerprint `1300436c242f`. Run `compare` first. Nothing in `src/` changes.
 (27), member (21), editor (22) and admin (23) of `rio_verde`. Run `up` or `check`
 first: V2 refuses an admin without recovery codes, and `check` creates them. The
 accounts file is written with mode 600 and removed after the run. The records are
-in `SANDBOX_OUT`, in `signed-in.jsonl`; they hold ids and counts only. The exit
-codes are those of `compare`. The run covers `rio_verde` only, which has few rows.
+in `SANDBOX_OUT`, in `signed-in.jsonl`; they hold ids and counts only. Besides
+them, `signed-in` writes `signed-in-summary.json` (`failures` and `unexplained`
+counts) and `signed-in-meta.txt` (the identity of the sandbox and code, as
+`compare` writes `baseline-meta.txt`). The exit codes are those of `compare`. The
+run covers `rio_verde` only, which has few rows.
 
 `prove-signed-in` makes story 1206, which is for members, visible to editors only
 in the V2 database, runs the comparison again and restores it. It passes only if
-each record the fault adds names the member and that story, one of them in the
-story list, and no other record changes. Run `signed-in` first.
+neither run had a failed request, the baseline belongs to the running sandbox and
+this code (`signed-in-meta.txt`), each record the fault adds names the member and
+that story, one of them in the story list, and no other record changes. Records
+are compared with their multiplicity. Run `signed-in` first.
 
 Every command refuses to run when `DOCKER_HOST` or the Docker context is not a
 local unix socket. Images are built by that same Docker Engine: a builder chosen
@@ -130,7 +135,8 @@ with `BUILDX_BUILDER` or `docker buildx use` is not used.
 
 On a host short of disk, `SANDBOX_NO_BUILD=1` starts with the images of an
 earlier `up`. That is right only when nothing outside `scripts/shadow` changed.
-The container then has no source stamp, so `compare` and `prove` refuse it.
+The container then has no source stamp, so `compare`, `prove`, `signed-in` and
+`prove-signed-in` refuse it.
 
 ## What runs
 

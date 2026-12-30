@@ -27,6 +27,17 @@ import {
 import { checkUrl, crawl } from '../../scripts/shadow/crawl.js';
 
 /** Everything that must never appear in output holds this marker. */
+/** What Rails puts in every point. */
+const PROPERTIES = {
+  name: 'P',
+  description: null,
+  placenameAudio: null,
+  photo: null,
+  thumbnail: null,
+  region: null,
+  typeOfPlace: null,
+};
+
 const MARK = 'ZZSECRET';
 const UUID = '0b0f6c3e-1111-4222-8333-944445555666';
 const CAPTURED = new Date('2026-06-01T00:00:00.000Z');
@@ -313,7 +324,7 @@ describe('shadow:compare over two servers', () => {
   });
 
   it('learns from V1 which places have no coordinates', async () => {
-    const run = (mapped: boolean, points?: unknown) =>
+    const run = (mapped: boolean, points?: unknown, type?: string) =>
       cli({
         change: (side, path, body) => {
           if (path === '/communities/c') {
@@ -330,9 +341,10 @@ describe('shadow:compare over two servers', () => {
                 ? []
                 : [
                     {
-                      type: 'Feature',
+                      type,
                       id: 50,
                       geometry: { type: 'Point', coordinates: [0, 0] },
+                      properties: PROPERTIES,
                     },
                   ];
           return body;
@@ -340,14 +352,18 @@ describe('shadow:compare over two servers', () => {
       });
     const onPlace = (result: Awaited<ReturnType<typeof cli>>) =>
       result.records.filter((r) => r.route === 'place');
-    expect(onPlace(await run(false))).toMatchObject([
+    expect(onPlace(await run(false, undefined, 'Feature'))).toMatchObject([
       { verdict: 'allowed', reason: 'unmappedPlace' },
     ]);
-    expect(onPlace(await run(true))).toMatchObject([
+    // A point that V1 would not send is not the one V2 leaves out.
+    expect(onPlace(await run(false))).toMatchObject([
+      { verdict: 'unexplained' },
+    ]);
+    expect(onPlace(await run(true, undefined, 'Feature'))).toMatchObject([
       { verdict: 'unexplained' },
     ]);
     // Without a list of points V1 says nothing about the place.
-    expect(onPlace(await run(false, {}))).toMatchObject([
+    expect(onPlace(await run(false, {}, 'Feature'))).toMatchObject([
       { verdict: 'unexplained' },
     ]);
   });
@@ -500,6 +516,7 @@ describe('compareAnswers', () => {
       type: 'Feature',
       id,
       geometry: { type: 'Point', coordinates },
+      properties: PROPERTIES,
     });
     const place = (...points: object[]) => ({ data: { id: 5, points } });
     const zero = place(point([0, 0]));
@@ -524,6 +541,9 @@ describe('compareAnswers', () => {
     expect(count(place(point([0, 0, 0])), place())).toBe(1);
     expect(count(place(point(['0.0', '0.0'])), place())).toBe(1);
     expect(count(place(point([null, null])), place())).toBe(1);
+    // Not the point that Rails sends.
+    for (const properties of [{}, [], null, { name: 'P' }])
+      expect(count(place({ ...point([0, 0]), properties }), place())).toBe(1);
     // Another place's point, a second point, and the reverse.
     expect(count(place(point([0, 0], 6)), place())).toBe(1);
     expect(count(place(point([0, 0]), point([1, 1], 6)), place())).toBe(1);
@@ -1685,6 +1705,51 @@ describe('cleaned descriptions (#428)', () => {
     ['no markup', 'ends <', 'ends &lt;'],
     ['a tag that is not closed', 'a <b', 'a '],
     ['an address in angle brackets', 'ana <ana@example.org>', 'ana '],
+    ['an address that is not closed', 'See <ana@example.org &amp;', 'See '],
+    ['an address named like a tag', 'to <b@example.org> &amp;', 'to  &'],
+    [
+      'an address with an unknown name',
+      'https://e.org/?a=1&copycat;=2',
+      'https://e.org/?a=1©cat;=2',
+    ],
+    [
+      'an address after a short comment',
+      'See <!--> <ana@example.org> -->',
+      'See   -->',
+    ],
+    [
+      'one of two signs changed',
+      '<b>D</b> &copy &amp;copy',
+      '<b>D</b> © &copy',
+    ],
+    [
+      'text after an end tag that is script text',
+      'Intro <script><b title="<!--<script>"></script>Keep this text',
+      'Intro ',
+    ],
+    [
+      'text after a comment that is text',
+      '<textarea><!--<iframe></textarea><style><!--></b>Keep this text',
+      '&lt;!--&lt;iframe>',
+    ],
+    [
+      'text after a quote in the wrong place',
+      '<b title="<a href="https://e.org/"><script>">Keep this text',
+      '<b></b>',
+    ],
+    [
+      'text after an end tag in a text area',
+      'a <video><textarea></video> important',
+      'a ',
+    ],
+    ['text after an open script', 'a <script> important', 'a '],
+    ['a quote that is not closed', 'Keep <p title="> important', 'Keep '],
+    [
+      'a changed address in markup',
+      '<b>a</b> https://e.org/?a=1&copy=2',
+      '<b>a</b> https://e.org/?a=1©=2',
+    ],
+    ['such an address in markup', '<b>a</b> <ana@example.org', '<b>a</b> '],
     ['a word in angle brackets', '<b>a</b> <mata>', '<b>a</b> '],
     ['a script V2 kept', 'a<script>b</script>', 'a<script>b</script>x'],
     ['a text that became empty', '<img src="x">', null],

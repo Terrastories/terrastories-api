@@ -6,7 +6,10 @@
  * check of the two values. No rule may cover a whole route.
  */
 import { exploreDescription } from '../../src/shared/utils/explore-description.js';
-import { sanitizeDescriptionForMigration } from '../../src/shared/utils/safe-description.js';
+import {
+  knownEntities,
+  sanitizeDescriptionForMigration,
+} from '../../src/shared/utils/safe-description.js';
 import { sortByText } from '../../src/shared/utils/text-sort.js';
 import type { Kind, Route } from './compare.js';
 
@@ -257,15 +260,71 @@ const ELEMENTS = new Set(
   ).split(' ')
 );
 
-/** Whether a text really holds markup or a complete entity, and no pseudo-tag. */
+/**
+ * Elements that V2 removes with everything up to their end tag, or whose
+ * content HTML reads as text.
+ */
+const OWN_CONTENT = new Set(
+  (
+    'applet audio canvas frameset head iframe map math noscript object ' +
+    'picture script style svg textarea title video'
+  ).split(' ')
+);
+
+/** Elements without content, which may stand in those. */
+const EMPTY = new Set('area embed img param source track'.split(' '));
+
+/** One piece of a text whose meaning in HTML is beyond doubt. */
+const PIECE = new RegExp(
+  [
+    '[^&<]+',
+    // "<" and "&" that HTML reads as text.
+    '<(?=[\\s\\d=])',
+    '&(?![a-z#])',
+    '(?<comment><!--(?!-?>)(?:(?!--)[^])*-->)',
+    // Whole attributes only: a stray quote hides the end of a tag.
+    '<(?<end>/?)(?<tag>[a-z][a-z0-9]*)' +
+      '(?:\\s+[a-z][a-z0-9:_-]*(?:\\s*=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s"\'<>=`]+))?)*' +
+      '\\s*/?>',
+    '(?<entity>&(?:[a-z][a-z0-9]*|#\\d+|#x[0-9a-f]+);)',
+  ].join('|'),
+  'iy'
+);
+
+/**
+ * Whether a text holds markup or an entity, and nothing that HTML may drop or
+ * change although it is text, such as "<ana@example.org", "<mata>" or
+ * "?a=1&copy=2". It does not guess: every piece of the text must be one of the
+ * whole pieces above, with known names, and an element of OWN_CONTENT must be
+ * closed and hold only text and empty elements. Anything else is reported.
+ */
 const holdsMarkup = (text: string) => {
-  const tags = [...text.matchAll(/<\/?([a-z][^\s/>]*)[^>]*>/gi)];
-  return (
-    tags.every(([, name]) => ELEMENTS.has(name!.toLowerCase())) &&
-    (tags.length > 0 ||
-      /<!--[\s\S]*?-->/.test(text) ||
-      /&(?:[a-z][a-z0-9]*|#\d+|#x[0-9a-f]+);/i.test(text))
-  );
+  const known = knownEntities(text);
+  const open: string[] = [];
+  let found = false;
+  for (let at = 0; at < text.length;) {
+    PIECE.lastIndex = at;
+    const match = PIECE.exec(text);
+    if (!match) return false;
+    at = PIECE.lastIndex;
+    const { comment, end, tag, entity } = match.groups!;
+    // HTML reads tags and comments in "<script>" and others in its own way, so
+    // the end that it sees may be another one.
+    const inside = open.at(-1);
+    const name = tag?.toLowerCase();
+    if (inside && (comment || (name && name !== inside && !EMPTY.has(name))))
+      return false;
+    if (entity && !entity.startsWith('&#') && !known.has(entity)) return false;
+    if (name) {
+      if (!ELEMENTS.has(name)) return false;
+      if (OWN_CONTENT.has(name)) {
+        if (!end) open.push(name);
+        else if (open.pop() !== name) return false;
+      }
+    }
+    found ||= Boolean(comment || tag || entity);
+  }
+  return found && open.length === 0;
 };
 
 /** What V2 sends for a V1 description: cleaned at migration, then Explore's. */
@@ -292,6 +351,21 @@ const onlyUnlisted = (v1: Item[], v2: Item[], context: Context, at: At) => {
     gone.every((key) => context.emptyOptions?.has(key))
   );
 };
+
+const hasKeys = (value: unknown, keys: string) =>
+  typeof value === 'object' &&
+  value !== null &&
+  Object.keys(value).sort().join() === keys;
+
+/** A point as Rails' public_point_feature sends it. */
+const isPointFeature = (point: Item | undefined): point is Item =>
+  hasKeys(point, 'geometry,id,properties,type') &&
+  point!.type === 'Feature' &&
+  hasKeys(point!.geometry, 'coordinates,type') &&
+  hasKeys(
+    point!.properties,
+    'description,name,photo,placenameAudio,region,thumbnail,typeOfPlace'
+  );
 
 export const RULES: readonly Rule[] = [
   {
@@ -592,8 +666,9 @@ export const RULES: readonly Rule[] = [
       return (
         v1.length === 1 &&
         v2.length === 0 &&
-        point?.id === at.siblings.id &&
-        point?.geometry?.type === 'Point' &&
+        isPointFeature(point) &&
+        point.id === at.siblings.id &&
+        point.geometry.type === 'Point' &&
         Array.isArray(coordinates) &&
         coordinates.length === 2 &&
         coordinates.every((value) => value === 0)

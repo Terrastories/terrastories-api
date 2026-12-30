@@ -1,6 +1,7 @@
 /**
- * "&" that does not start a complete entity is text (#428). HTML would read
- * "&copy=2" as "©=2", which breaks addresses in plain text.
+ * In a description without markup, "&" that does not start a complete entity is
+ * text (#428). HTML would read "&copy=2" as "©=2", which breaks addresses.
+ * Beside a tag or a comment, HTML reads it as usual.
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -29,12 +30,25 @@ describe('"&" without a complete entity', () => {
     ['&#x3cscript>x', '&amp;#x3cscript>x'],
     ['&ampltscript', '&amp;ampltscript'],
     ['&amp;lt;script&amp;gt;', '&amp;lt;script&amp;gt;'],
-    ['<b>&lt</b>script', '<b>&amp;lt</b>script'],
+    // A "<" that cannot open a tag is text too.
+    [
+      '1 < 2, A &amp; B: https://e.org/?a=1&copy=2',
+      '1 &lt; 2, A &amp; B: https://e.org/?a=1&amp;copy=2',
+    ],
+    ['a <&ltscript> <3 &gt', 'a &lt;&amp;ltscript> &lt;3 &amp;gt'],
+    // Only names that HTML knows are entities.
+    [
+      'https://e.org/?a=1&copycat;=2&notin;&semi;',
+      'https://e.org/?a=1&amp;copycat;=2∉;',
+    ],
+    // Beside a tag or comment, HTML also reads names and numbers without the ";".
+    ['<b>&lt</b>script', '<b>&lt;</b>script'],
     ['&<script>x</script>lt;b', '&amp;lt;b'],
-    ['<img alt="&copy" src=x onerror=x>&copy', '&amp;copy'],
+    ['<img alt="&copy" src=x onerror=x>&copy', '©'],
     ['<!-- &copy --><style>&lt</style>a', 'a'],
-    // Raw text elements read no entities at all, so nothing is escaped twice.
     ['<xmp>a & b &lt;</xmp>', 'a &amp; b &amp;lt;'],
+    ['<p>A &copy B</p>', '<p>A © B</p>'],
+    ['<p>A &copy B</p><!-- <xmp -->', '<p>A © B</p>'],
   ])('stores %j as %j', (raw, expected) => {
     const { html } = sanitizeDescriptionForMigration(raw);
     expect(html).toBe(expected);
@@ -57,6 +71,14 @@ describe('"&" without a complete entity', () => {
     ).toBe(
       '<a href="https://e.org/?a=1&amp;copy=2&amp;b=3" rel="noopener noreferrer nofollow">x</a>'
     );
+  });
+
+  it('reads "&#47" in a link as HTML does', () => {
+    const raw = '<a href="https://e.org/a&#47b">link</a>';
+    const expected =
+      '<a href="https://e.org/a/b" rel="noopener noreferrer nofollow">link</a>';
+    expect(sanitizeDescriptionForMigration(raw).html).toBe(expected);
+    expect(validateDescriptionForWrite(raw).html).toBe(expected);
   });
 
   it.each([

@@ -107,8 +107,8 @@ fingerprint `1300436c242f`. Run `compare` first. Nothing in `src/` changes.
   (`--allow-manual --include-system-users`) and load into SQLite. Run `up` again
   after a code change: `up` stamps the checkout's revision into the container,
   and `compare` and `prove` refuse when the running stamp is not the checkout's
-  revision. Uncommitted tracked changes are part of the stamp as
-  `HEAD-dirty-<digest>`, a digest of the diff, so two different edits never
+  revision. Uncommitted changes and new files are part of the stamp as
+  `HEAD-dirty-<digest>`, a digest of their content, so two different edits never
   share one stamp.
 - A proxy, the only container with published ports, bound to `127.0.0.1`.
 

@@ -11,16 +11,21 @@ project="shadow-sandbox-$(pwd -P | cksum | cut -d ' ' -f 1)"
 
 compose() { docker compose -p "$project" -f compose.yml "$@"; }
 
-# The revision of this checkout: HEAD, plus "-dirty-DIGEST" when a tracked file
-# has changes, DIGEST being the first 12 characters of the SHA-256 of the binary
-# diff, so that two different edits never share one stamp. The V2 image holds
-# the files copied at "up", not HEAD, so "up" stamps this into the container and
-# "compare"/"prove" read it back from the running one.
+# The revision of this checkout: HEAD, plus "-dirty-DIGEST" when any file that
+# the V2 build could copy differs from HEAD: tracked changes and untracked files
+# that are not ignored. The image holds the files copied at "up", so "up" stamps
+# this into the container and "compare"/"prove" read it back from the running
+# one.
 source_revision() {
-  local revision changes
+  local root revision changes
+  root="$(git rev-parse --show-toplevel)" || return 1
   revision="$(git rev-parse HEAD)" || return 1
-  if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-    changes="$(git diff HEAD --binary | sha256sum | cut -c1-12)" || return 1
+  if [[ -n "$(git -C "$root" status --porcelain -- . ':!node_modules')" ]]; then
+    changes="$(cd "$root" && {
+      git diff HEAD --binary &&
+        git ls-files -z --others --exclude-standard --exclude=node_modules |
+        LC_ALL=C sort -z | xargs -0 -r sha256sum
+    } | sha256sum | cut -c1-12)" || return 1
     revision+="-dirty-$changes"
   fi
   printf '%s' "$revision"
@@ -162,11 +167,15 @@ check_route_absent() {
 # Rows of edge-cases.sql that are not public. The comparison cannot see a leak
 # that both sides share, so each side is checked on its own.
 check_hidden() {
-  local url=$1 status
-  status="$(curl --noproxy '*' --silent --show-error --max-time 60 --output /dev/null --write-out '%{http_code}' "$url")" ||
+  local url=$1 answer status
+  answer="$(curl --noproxy '*' --silent --show-error --max-time 60 --write-out '\n%{http_code}' "$url")" ||
     fail "no answer from $url"
+  status="${answer##*$'\n'}"
   if [[ $status != 404 ]]; then
     echo "not ok: $url answered $status, not 404" >&2
+    failed=1
+  elif grep -qF RESTRICTED-MARKER <<<"$answer"; then
+    echo "not ok: $url answered 404 but holds a restricted row" >&2
     failed=1
   else
     echo "ok: $url is hidden"
@@ -524,16 +533,16 @@ case "${1:-}" in
     ;;
   check) check ;;
   compare)
-    published_ports
+    # First of all: a run that is refused or does not finish must not leave old
+    # records, counts or identity behind for "prove" to pass on.
     mkdir -p "$out"
-    # The V2 container must hold this checkout before and after the run: the
-    # baseline records the code its answers came from.
-    check_source || exit 1
-    # A run that does not finish must not leave old records, counts or
-    # identity behind for "prove" to pass on.
     : >"$out/records.jsonl"
     : >"$out/summary.json"
     : >"$out/baseline-meta.txt"
+    published_ports
+    # The V2 container must hold this checkout before and after the run: the
+    # baseline records the code its answers came from.
+    check_source || exit 1
     status=0
     run_compare "$out/records.jsonl" "$out/summary.json" || status=$?
     check_source || exit 1

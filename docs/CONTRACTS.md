@@ -47,7 +47,34 @@ The run covers these only in part:
 
 `--out` receives one JSON record per difference, without values; the summary counts them by fingerprint. The exit code is 1 for any unexplained difference, failed request or skipped community, and 2 if the run did not happen.
 
-The crawl (`scripts/shadow/crawl.ts`) uses `compareAnswers` from [`scripts/shadow/compare.ts`](../scripts/shadow/compare.ts). A later traffic replay must use the same function.
+The crawl (`scripts/shadow/crawl.ts`) uses `compareAnswers` from [`scripts/shadow/compare.ts`](../scripts/shadow/compare.ts). `npm run shadow:replay` uses the same function and the same requests code on recorded requests; see [its operator guide](../scripts/shadow/REPLAY-REQUESTS.md) (#434). In both, a JSON answer over 32 MiB is a failed request.
+
+### Signed-in reads
+
+`npm run shadow:signed-in` compares what a viewer, member, editor and admin of one community see in the private V1's HTML pages and in the signed-in V2 API (#433, check 2 of #426). It sends `GET` requests and the sign-ins only.
+
+```bash
+npm run shadow:signed-in -- --v1 http://127.0.0.1:3300 --v2 http://127.0.0.1:3301 \
+  --accounts-file accounts.json --out records.jsonl
+```
+
+The accounts file must have mode 600 and hold a JSON list with one `{"role", "login", "password"}` for each role; `communitySlug` is optional. Without the option the same JSON is read from `SHADOW_ACCOUNTS`. All four accounts must belong to the same community on both sides, otherwise the run is refused (exit 2). `--v1` and `--v2` take an origin only, without a path. Use accounts made for the comparison: V2 replaces a migrated password verifier at its first sign-in, and the V2 sessions stay until they expire.
+
+V2 answers a community admin without recovery codes with `403 recovery_codes_required` on every route the run reads, and the run fails with `recovery-codes-required`. The tool does not create them. Do it once after each load, because a load brings accounts without codes:
+
+1. Sign in as the admin account. The first sign-in replaces the migrated verifier with an Argon2id one; a run of the tool that ended with this failure has already done that.
+2. Ask `POST /v2/auth/prelogin` again and derive the current key from its answer. After the first sign-in that is the Argon2id key, not the bcrypt one.
+3. Send it with the session cookie as `{"currentDerivedKey": "…"}` to `POST /v2/auth/recovery-codes`. The answer shows the codes once; they are secrets, so do not log them.
+
+Searching needs a word. The run takes words from real titles and names and sends them in the address, so they stay in the request logs of both private servers. Those logs are private like the databases: agents must not read them, and they are deleted with the copy.
+
+For each role the run compares record ids in the lists, V1's map screen, its story filters and searches. It then requests every story, place and speaker that any role saw on either side, so a record hidden from a role must be refused by both. A record that a role saw in any list, search, filter or relation and that both sides then refuse is a difference with the path `listed`. A role without one story or place that both sides list fails with `nothing-compared`, because V1 states its community by name only. A relation that is repeated on one side only is a difference with `repeated` in its query. Speakers and the interviewer are compared apart, by name and count; birth date and birthplace are compared apart, by value. V1 prints both alike: a lone date fails with `ambiguous-birth` when a birthplace could have that name. Not covered: a birthplace named like a date that V2 also renamed and stored as a birth date.
+
+V1's map screen shows only stories with a speaker and a place that has a latitude or a longitude, and V1's story maps leave out places without either. The run therefore compares the map screen with the V2 stories and points that meet the same rule, and the markers of a story page with the V2 places that have coordinates and with the points of V2's answer. V2 also maps the place of an interview, which V1 does not. What the rule leaves out is printed as `map rule` with its cause, count and first ids, and is not a difference. A story that V1 shows although V2's data does not meet the rule, for example because V2 has no coordinates, is a difference with `rule` in its query.
+
+Files are compared by size and SHA-256 as each role gets them, and each file's address is tried with each role. An SVG or MPEG file that V2 serves converted is `allowed` (`convertedType`) and counted apart as "bytes not proven". It is paired only when it is the one photo or audio of its record on both sides, or when its name is the same and unique in its story. No other difference is allowed by the tool.
+
+A failed sign-in, a login page, a page whose layout [`scripts/shadow/v1-pages.ts`](../scripts/shadow/v1-pages.ts) does not recognise, an incomplete list, or a kind of record that no role saw on both sides fails the run. Records hold route, role, counts and ids only. Exit codes are those of `shadow:compare`.
 
 ## Adding a canonical contract case
 

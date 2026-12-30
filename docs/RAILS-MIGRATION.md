@@ -175,7 +175,7 @@ npm run migrate:rails:transform -- \
   --bundle /trusted/path/terrastories-rails-bundle \
   --output /trusted/path/terrastories-v2-out \
   [--community <id|slug> ...] [--include-system-users] [--allow-manual] \
-  [--require-media-conversion]
+  [--assign-users <file>] [--require-media-conversion]
 ```
 
 **Prerequisites.** Only when the selection holds a `video/mpeg` attachment that will be converted (see Legacy type conversion): `ffmpeg` and `ffprobe` on `PATH`, version 4.4 or newer (Ubuntu 22.04; older releases are not supported), built with the `libvpx-vp9` and `libopus` encoders (Debian/Ubuntu: `apt-get install ffmpeg`). They are looked up before anything is written. SVG conversion needs the installed npm dependencies (`sharp`) and, for drawings with text, fontconfig (`fc-list`) and fonts (Debian/Ubuntu: `apt-get install fontconfig fonts-dejavu`; the production Alpine image has neither); text in an SVG is drawn with the fonts installed on the migration host (install the fonts your drawings use; a different font changes the look without any warning). Text with a character that no installed font has is refused (`svg_missing_font`); where `fc-list` cannot be run, any drawing with text is refused (`svg_fonts_unchecked`).
@@ -193,10 +193,11 @@ The bundle is verified first (manifest, archive size/SHA-256, row and table dige
 
 Every source row gets exactly one status per table: `imported`, `not_selected`, `manual`, `excluded_dependency`, `archived` or `pending_media_slice`. Every pinned Rails column has an entry in `src/migration/v2/dispositions.ts` (a test fails if one is missing). Key rules:
 
-- Roles `0/1/2/3/100` map to member/editor/admin/viewer/super_admin. Contradictory `(role, super_admin)` pairs, an unknown role, a super_admin with a community, or a community role without one are MANUAL.
+- Roles `0/1/2/3/100` map to member/editor/admin/viewer/super_admin. Contradictory `(role, super_admin)` pairs, an unknown role, a super_admin with a community, or a community role without one are MANUAL. The owner can place a user without a community with `--assign-users` (see [Users without a community](#users-without-a-community---assign-users)).
 - Blank `username` becomes NULL (never synthesized); `email` may be NULL (migration `users.email` nullable). Same-community normalized email collisions, username collisions, and a username equal to another user's email are MANUAL.
 - Story `permission_level` 0/1/2 maps to public/members_only/editors; NULL or unknown is MANUAL (never defaults to public). A public story in a private community stays physically `public`; the community's private flag gates it.
 - Defaults recorded as `TRANSFORM_DEFAULT` events plus warnings: community locale NULL to `en`; story title/language and place/speaker name NULL to an empty string.
+- A private community with a NULL or blank slug gets a generated one (Rails only requires a slug for public communities). It follows Rails `Community#slug=` adapted to the V2 slug rules: accents folded, lowercase, spaces and underscores to hyphens, other characters removed, `community-` prefix for short or reserved results, at most 50 characters, then `-1`, `-2`, ... until unique. Uniqueness covers every source community slug, selected or not, so scoped and full runs agree. It is recorded as a `communities.slug:TRANSFORM_DEFAULT` event and a `slug_generated` warning (table and id only); a blank original is archived. A public community without a slug, or a name with no usable ASCII letters or digits, stays MANUAL `slug_missing`. A generated slug cannot be used as a `--community` selector; use the numeric id. The manifest does not show the generated value: read it from the target database, check it, and give it to the community, because it is their login locator. Take it only from the final migration: a rehearsal on an earlier copy may generate a different one.
 - Optional references to a deleted row (`speakers.birthplace_id`, `stories.interview_location_id`, `stories.interviewer_id`): Rails declares them `optional: true` with no foreign key, so the row is imported with that column NULL. The source id is kept in `archived_fields`, with a warning `optional_reference_missing:<column>` (table and row id only). A target in another community (`cross_community_reference`) or an excluded target (`reference_excluded`) still rejects the row.
 - Descriptions are sanitized with the migration sanitizer; changed values keep the raw original in the archive.
 - Media (`media`, `active_storage_*`) is resolved by the media stage (see below): every row ends `imported` or `archived` (or the status the earlier stages gave it); `pending_media_slice` is an intermediate state that is always 0 in the final manifest. Theme Mapbox/Protomaps settings are imported into `community_map_configs` using the same validators as the API (`src/shared/utils/map-config.ts`): only a public `pk.` token and a valid style URL are imported, and only as a pair (if either half is missing or invalid, neither is imported and a warning is recorded); `sk.`/malformed tokens and invalid style URLs stay in the restricted archive (warning codes `mapbox_token_not_public`, `mapbox_style_url_invalid`, `mapbox_pair_incomplete`; values are never logged). `expose_mapbox_credentials` is reset to false for a private community (`expose_mapbox_credentials_reset_private`), matching Rails.
@@ -209,6 +210,48 @@ A valid Rails hash (`$2a$`/`$2b$`/`$2y$`, cost 4-14) becomes `password_algorithm
 ### MANUAL handling
 
 By default any MANUAL item fails the run and the error lists `table#id code` lines (no values). Resolve the source data, or pass `--allow-manual` to exclude those rows (and rows depending on them, status `excluded_dependency`) and list them in `manual-review.json`. Excluded rows are archived. MANUAL never guesses a value.
+
+### Users without a community (`--assign-users`)
+
+In V1 some users have no community: they signed up and never got one, or their community was deleted. By default they are not imported. A full run reports them as MANUAL `null_community_user`; with `--include-system-users` the code is `role_requires_community`; a scoped run marks them `not_selected`. Their account data stays in the restricted archive or in the Stage-1 bundle.
+
+Only a user with an empty `community_id` can be on the list. When V1 deletes a community, Rails empties the `community_id` of its users (`dependent: :nullify`), but the database has no foreign key, so a user can still point to a community that no longer exists. Such a user cannot be on the list and stays MANUAL `community_missing` in a full run (`not_selected` in a scoped run).
+
+The owner can put such a user in a community with a private list:
+
+```text
+user_id,community_id
+123,10
+124,11
+```
+
+(These ids are examples.) The first line must be exactly `user_id,community_id`. Each other line is one V1 user id, a comma and one V1 community id. Ids go from 1 to 2147483646. Do not add names, emails, spaces, quotes, comments or blank lines. Save it as plain text or plain CSV, without a byte-order mark.
+
+**The list is private. Never commit it, and keep it outside the repository, next to the bundle.** The V1 role is kept (viewer, member, editor or admin), so check the role of each user before you add them: a V1 admin becomes an admin of the assigned community.
+
+The whole run fails, and writes nothing, if any entry is wrong. The error shows only line numbers, ids and these codes:
+
+| Code                                                   | Meaning                                                                       |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| `assignment_file_unreadable`                           | the file cannot be read                                                       |
+| `assignment_header_invalid`, `assignment_line_invalid` | the file does not follow the format                                           |
+| `assignment_list_empty`                                | the file has no entries                                                       |
+| `assignment_duplicate_user`                            | the same user is listed twice                                                 |
+| `assignment_unknown_user`                              | no source user has this id                                                    |
+| `assignment_user_has_community`                        | the source user already has a `community_id`, even one of a deleted community |
+| `assignment_super_admin`                               | the user has role 100 or `super_admin` true                                   |
+| `assignment_unknown_community`                         | no source community has this id                                               |
+
+Give `--assign-users` only once; a second one is an error. `--allow-manual` does not skip these errors. After that, an assigned user is handled like any other user of that community:
+
+- Role, password, timestamp and email or username collision checks still apply, now together with the users of the assigned community. A user who fails one is MANUAL with the usual code. A collision can also make an existing user MANUAL: both users when they share a username, an email in the same community, or an email with a super_admin imported by `--include-system-users`; and the existing user alone when their username is the email of the assigned user. So one entry on the list can hold back an account that would otherwise be imported; check `manual-review.json` after you change the list.
+- If the community is not in the `--community` selection, the user is `not_selected`, with the warning `assigned_community_not_selected`. One list can therefore serve several scoped runs.
+- If the community is selected but cannot be imported, the user is `excluded_dependency` (`community_excluded`). This stops the run unless `--allow-manual` is given.
+- The profile photo is stored under the assigned community. A scoped Stage-1 capture does not know the list, so it contains the photo of a user without a community only if the same blob is also reached from a selected community (for example, through another attachment). Otherwise the photo is MANUAL `media_bytes_not_captured`. Use a full capture when you assign users.
+
+The source is never changed. For each imported user on the list, the raw row, with its empty `community_id`, is kept in `archived_rows` with the reason `community_assigned_by_owner`. `manifest.json` gets a `userAssignments` entry with the SHA-256 of the list, the count, and the user id, community id and final status of each entry. The same bundle, list and options give the same output. Without the option there is no such entry. Users who are not on the list are handled as before.
+
+**If an archived person wants their account back**, they must send an email to the instance admins. The instance admins check who the person is. Before the final migration, they add the user to the list. After it, an admin of that community creates a new account in the normal way; instance admins cannot create community users. The API does not send any email for this.
 
 ### Scoped runs (`--community`)
 
@@ -265,7 +308,7 @@ npm run migrate:rails:load -- --transform-output <dir> --target <node-sqlite|pos
 
 Every target first re-verifies the output (files table, manifest ledger, size and SHA-256 of every object) and fails closed. `--dry-run` prints counts only.
 
-- **node-sqlite** (`--data-dir`, `--storage-root`): objects are copied first, each through a `<key>.loading` temporary that is SHA-256 verified and then renamed (an identical existing object is kept, a different one aborts before anything is written), then `v2.sqlite` the same way. A stale `.loading` file from an interrupted run is overwritten; a final path never holds a partial object, and an existing database is never overwritten. The storage root is the directory the Node server uses for media. Point the server at the result with `DATABASE_URL=<data-dir>/v2.sqlite` and `HONO_STORAGE_ROOT=<storage-root>` (it defaults to `./data.db` and `./uploads`, so skipping this serves an old or empty database) (the `.db`, `.sqlite` and `.sqlite3` extensions are accepted).
+- **node-sqlite** (`--data-dir`, `--storage-root`): objects are copied first, each through a `<key>.loading` temporary that is SHA-256 verified and then renamed (an identical existing object is kept, a different one aborts before anything is written), then `v2.sqlite` the same way. A stale `.loading` file from an interrupted run is overwritten; a final path never holds a partial object, and an existing database is never overwritten. The storage root is the directory the Node server uses for media. Point the server at the result with `DATABASE_URL=<data-dir>/v2.sqlite` and `HONO_STORAGE_ROOT=<storage-root>` (it defaults to `./data.db` and `./uploads`, so skipping this serves an old or empty database) (the `.db`, `.sqlite` and `.sqlite3` extensions are accepted). For a weekly copy beside the one in use, see [the shadow refresh guide](../scripts/shadow/REFRESH.md).
 - **postgres** (`--storage-root`, `DATABASE_URL` in the environment only): for the Node + PostgreSQL deployment. Create an empty database, run this release's migrations on it (`npm run db:migrate`), keep the server stopped, then load. The loader refuses a database not migrated by this release (migration hashes are compared) and any database where a table holds a row; tables owned by an extension, such as PostGIS `spatial_ref_sys`, are ignored. It applies the server's TLS policy: `DATABASE_SSL` (`disable`, `require` or `verify-full`), and when unset `require` under the default `NODE_ENV=production`. It does not read `.env` files, so export both variables. TLS parameters in the URL that differ from that policy are refused. It first checks the database, then copies the media into the storage root (same verified copy rules as node-sqlite) with no database connection open and nothing locked. Only then, in one transaction, it locks the tables, checks again that they are empty, inserts in foreign-key order with timestamps (UTC), booleans and JSON converted, verifies every table's row count and canonical-value checksum, and restarts every id sequence above the highest loaded id and the source's `sqlite_sequence` floor. Foreign keys are enforced on each insert. Any failure rolls the database back; media already copied stays and a rerun reuses it. Then point the server at it with the same `DATABASE_URL` and `HONO_STORAGE_ROOT=<storage-root>`. `--dry-run` runs the database checks and writes nothing.
 
   ```bash

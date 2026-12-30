@@ -30,7 +30,7 @@
     "openapi:generate": "tsx scripts/openapi/generate.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "type-check": "tsc --noEmit && tsc --noEmit -p tsconfig.scripts.json",
+    "type-check": "tsc --noEmit && tsc --noEmit -p tsconfig.scripts.json && tsc --noEmit -p scripts/explore-e2e/tsconfig.json",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
     "db:seed": "NODE_ENV=development tsx src/db/seed.ts",
@@ -38,6 +38,9 @@
     "validate": "npm run validate:ci",
     "validate:ci": "npm run format:check && npm run type-check && npm run lint && npm run test:ci && npm run build",
     "shadow:record": "node --import tsx scripts/shadow/record-requests.ts",
+    "e2e:explore": "tsc -p scripts/explore-e2e/tsconfig.json && tsx scripts/explore-e2e/run.ts",
+    "shadow:replay": "tsx scripts/shadow/replay.ts",
+    "shadow:refresh": "tsx scripts/shadow/refresh.ts",
     "compare:api": "node scripts/api-comparison.js",
     "test:compatibility": "vitest run tests/comparison --reporter=dot --silent=true --maxWorkers=4",
     "compatibility:report": "node scripts/api-comparison.js report --output api-comparison-report.html",
@@ -58,7 +61,8 @@
     "perf:load:sqlite": "tsx scripts/perf/load.ts",
     "perf:load:postgres": "tsx scripts/perf/load.ts --backend postgres",
     "scope": "node scripts/scope/scope-guard.mjs",
-    "shadow:compare": "tsx scripts/shadow/cli.ts"
+    "shadow:compare": "tsx scripts/shadow/cli.ts",
+    "shadow:signed-in": "tsx scripts/shadow/signed-in.ts"
   },
   "dependencies": {
     "@fastify/cookie": "^11.1.6",
@@ -111,6 +115,7 @@
     "husky": "^9.1.7",
     "lint-staged": "^16.1.5",
     "miniflare": "5.20261216.0",
+    "playwright-core": "1.56.1",
     "prettier": "^3.10.3",
     "tsx": "^4.23.16",
     "typescript": "^5.9.2",
@@ -144,20 +149,26 @@
   "overrides": {
     "js-yaml": "^4.3.2",
     "cross-spawn": "7.1.2",
+    "@esbuild-kit/core-utils": {
+      "esbuild": "~0.28.0"
+    },
     "@fastify/static": {
-      "glob": "14.0.7"
+      "glob": {
+        ".": "14.0.7",
+        "minimatch": "11.0.25"
+      }
     },
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.25"
     },
     "eslint": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.25"
     },
     "@eslint/config-array": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.25"
     },
     "@eslint/eslintrc": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.25"
     },
     "miniflare": {
       "sharp": "^0.35.5",

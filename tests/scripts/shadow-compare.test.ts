@@ -7,7 +7,15 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { ALLOWED, DOCUMENTED, RULES } from '../../scripts/shadow/allowed.js';
 import { run } from '../../scripts/shadow/cli.js';
 import {
@@ -342,6 +350,29 @@ describe('the live V1 app', () => {
       expect(lines).toEqual(['refusing to run against the live V1 app']);
     }
     expect(seen).toEqual([]);
+  });
+
+  it('sends only to the given servers when a base ends in slashes', async () => {
+    const asked: string[] = [];
+    vi.stubGlobal('fetch', async (url: URL) => {
+      asked.push(url.href);
+      throw new Error('stub');
+    });
+    try {
+      await crawl({
+        v1: origins.v1 + '//',
+        v2: origins.v2 + '//elsewhere//',
+        communities: [],
+        capturedAt: CAPTURED,
+        delayMs: 0,
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(asked).toEqual([
+      `${origins.v1}/api/communities`,
+      `${origins.v2}//elsewhere/explore/communities`,
+    ]);
   });
 
   it('does not repeat bad arguments back', async () => {
@@ -1437,6 +1468,16 @@ describe('repeats, pages and ties (#442 review)', () => {
     });
     expect(found('story', places(1, 1, 2), places(1, 2))).toEqual([]);
     expect(found('story', places(1, 1, 2), places(9, 9))).not.toEqual([]);
+  });
+
+  it('takes a duplicated edge only for V1 rows that are the same', () => {
+    const places = (...names: string[]) => ({
+      data: { places: names.map((name) => ({ id: 1, name })) },
+    });
+    expect(found('story', places('A', 'A'), places('A'))).toEqual([]);
+    expect(found('story', places('A', 'B'), places('A'))).toEqual([
+      'length data.places missing',
+    ]);
   });
 
   it('moves stories only among rows V1 dates alike', () => {

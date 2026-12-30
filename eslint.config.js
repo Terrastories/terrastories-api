@@ -89,6 +89,7 @@ export default [
       'src/routes/public-api.ts',
       'scripts/migrate-rails.ts',
       'scripts/shadow/*.ts',
+      'scripts/explore-e2e/*.ts',
       'scripts/fixtures/gen-rails-fixture.ts',
     ],
     languageOptions: {

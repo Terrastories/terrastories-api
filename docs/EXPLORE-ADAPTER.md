@@ -279,7 +279,9 @@ These descriptions therefore still differ from Rails:
 - `<` before a letter, `/`, `!`, `?` or other sign, or at the end;
 - text that Rails holds with entities: `&amp;` is sent as `&`, `&gt;` as `>`,
   and `&eacute;` or `&nbsp;` as the character HTML reads. Without the `;`, as in
-  `?a=1&copy=2`, it is plain text and stays as typed. V2 stores the same HTML for `&` and `&amp;`, so it cannot tell them apart;
+  `?a=1&copy=2`, it stays as typed only in a text with no `<`; in a text with a
+  `<`, HTML reads it as usual. V2 stores the same HTML for `&` and `&amp;`, so it
+  cannot tell them apart;
 - Windows line ends, which HTML reads as one line break.
 
 Removing unsafe HTML is intended. `shadow:compare` allows a changed description

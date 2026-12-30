@@ -623,17 +623,14 @@ function transformChildren(
   return result;
 }
 
-/** Elements whose content HTML reads without entities. */
-const RAW_TEXT = /<(?:xmp|noembed|noframes|plaintext)/i;
-
 /**
- * Escape each "&" that does not start a complete entity. HTML also reads some
- * names, and every number, without the ";": "?a=1&copy=2" would become
- * "?a=1©=2". Escaping can only turn an entity into text, never text into
- * markup.
+ * In a text without "<", escape each "&" that does not start a complete
+ * entity. HTML also reads some names, and every number, without the ";":
+ * "?a=1&copy=2" would become "?a=1©=2". A text with "<" is markup and is left
+ * to HTML: whether an "&" there is read depends on where it stands.
  */
 function escapeBareAmpersands(input: string): string {
-  if (RAW_TEXT.test(input)) return input;
+  if (input.includes('<')) return input;
   return input.replace(
     /&(?=[a-z#])(?![a-z][a-z0-9]*;|#\d+;|#x[0-9a-f]+;)/gi,
     '&amp;'

@@ -1,6 +1,7 @@
 /**
- * "&" that does not start a complete entity is text (#428). HTML would read
- * "&copy=2" as "©=2", which breaks addresses in plain text.
+ * In a description without "<", "&" that does not start a complete entity is
+ * text (#428). HTML would read "&copy=2" as "©=2", which breaks addresses.
+ * With a "<" the text is markup, and HTML reads it as usual.
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -29,12 +30,14 @@ describe('"&" without a complete entity', () => {
     ['&#x3cscript>x', '&amp;#x3cscript>x'],
     ['&ampltscript', '&amp;ampltscript'],
     ['&amp;lt;script&amp;gt;', '&amp;lt;script&amp;gt;'],
-    ['<b>&lt</b>script', '<b>&amp;lt</b>script'],
+    // With a "<", HTML also reads names and numbers without the ";".
+    ['<b>&lt</b>script', '<b>&lt;</b>script'],
     ['&<script>x</script>lt;b', '&amp;lt;b'],
-    ['<img alt="&copy" src=x onerror=x>&copy', '&amp;copy'],
+    ['<img alt="&copy" src=x onerror=x>&copy', '©'],
     ['<!-- &copy --><style>&lt</style>a', 'a'],
-    // Raw text elements read no entities at all, so nothing is escaped twice.
     ['<xmp>a & b &lt;</xmp>', 'a &amp; b &amp;lt;'],
+    ['<p>A &copy B</p>', '<p>A © B</p>'],
+    ['<p>A &copy B</p><!-- <xmp -->', '<p>A © B</p>'],
   ])('stores %j as %j', (raw, expected) => {
     const { html } = sanitizeDescriptionForMigration(raw);
     expect(html).toBe(expected);
@@ -57,6 +60,14 @@ describe('"&" without a complete entity', () => {
     ).toBe(
       '<a href="https://e.org/?a=1&amp;copy=2&amp;b=3" rel="noopener noreferrer nofollow">x</a>'
     );
+  });
+
+  it('reads "&#47" in a link as HTML does', () => {
+    const raw = '<a href="https://e.org/a&#47b">link</a>';
+    const expected =
+      '<a href="https://e.org/a/b" rel="noopener noreferrer nofollow">link</a>';
+    expect(sanitizeDescriptionForMigration(raw).html).toBe(expected);
+    expect(validateDescriptionForWrite(raw).html).toBe(expected);
   });
 
   it.each([

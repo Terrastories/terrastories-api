@@ -260,13 +260,19 @@ const ELEMENTS = new Set(
   ).split(' ')
 );
 
-/** Elements that V2 removes with everything up to their end tag. */
-const REMOVED_WITH_CONTENT = new Set(
+/**
+ * Elements that V2 removes with everything up to their end tag, or whose
+ * content HTML reads as text.
+ */
+const OWN_CONTENT = new Set(
   (
-    'applet audio canvas frameset head iframe map math object picture script ' +
-    'style svg video'
+    'applet audio canvas frameset head iframe map math noscript object ' +
+    'picture script style svg textarea title video'
   ).split(' ')
 );
+
+/** Elements without content, which may stand in those. */
+const EMPTY = new Set('area embed img param source track'.split(' '));
 
 /** One piece of a text whose meaning in HTML is beyond doubt. */
 const PIECE = new RegExp(
@@ -276,8 +282,10 @@ const PIECE = new RegExp(
     '<(?=[\\s\\d=])',
     '&(?![a-z#])',
     '(?<comment><!--(?!-?>)(?:(?!--)[^])*-->)',
-    // A quote that is not closed hides the end of a tag.
-    '<(?<end>/?)(?<tag>[a-z][a-z0-9]*)(?=[\\s/>])(?:"[^"]*"|\'[^\']*\'|[^"\'<>])*>',
+    // Whole attributes only: a stray quote hides the end of a tag.
+    '<(?<end>/?)(?<tag>[a-z][a-z0-9]*)' +
+      '(?:\\s+[a-z][a-z0-9:_-]*(?:\\s*=\\s*(?:"[^"]*"|\'[^\']*\'|[^\\s"\'<>=`]+))?)*' +
+      '\\s*/?>',
     '(?<entity>&(?:[a-z][a-z0-9]*|#\\d+|#x[0-9a-f]+);)',
   ].join('|'),
   'iy'
@@ -287,8 +295,8 @@ const PIECE = new RegExp(
  * Whether a text holds markup or an entity, and nothing that HTML may drop or
  * change although it is text, such as "<ana@example.org", "<mata>" or
  * "?a=1&copy=2". It does not guess: every piece of the text must be one of the
- * whole pieces above, with known names, and an element that V2 removes with its
- * content must be closed. Anything else is reported.
+ * whole pieces above, with known names, and an element of OWN_CONTENT must be
+ * closed and hold only text and empty elements. Anything else is reported.
  */
 const holdsMarkup = (text: string) => {
   const known = knownEntities(text);
@@ -300,11 +308,16 @@ const holdsMarkup = (text: string) => {
     if (!match) return false;
     at = PIECE.lastIndex;
     const { comment, end, tag, entity } = match.groups!;
+    // HTML reads tags and comments in "<script>" and others in its own way, so
+    // the end that it sees may be another one.
+    const inside = open.at(-1);
+    const name = tag?.toLowerCase();
+    if (inside && (comment || (name && name !== inside && !EMPTY.has(name))))
+      return false;
     if (entity && !entity.startsWith('&#') && !known.has(entity)) return false;
-    if (tag) {
-      const name = tag.toLowerCase();
+    if (name) {
       if (!ELEMENTS.has(name)) return false;
-      if (REMOVED_WITH_CONTENT.has(name)) {
+      if (OWN_CONTENT.has(name)) {
         if (!end) open.push(name);
         else if (open.pop() !== name) return false;
       }

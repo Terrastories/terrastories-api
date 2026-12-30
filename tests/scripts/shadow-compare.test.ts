@@ -1705,6 +1705,26 @@ describe('cleaned descriptions (#428)', () => {
       '<b>D</b> &copy &amp;copy',
       '<b>D</b> © &copy',
     ],
+    [
+      'text after an end tag that is script text',
+      'Intro <script><b title="<!--<script>"></script>Keep this text',
+      'Intro ',
+    ],
+    [
+      'text after a comment that is text',
+      '<textarea><!--<iframe></textarea><style><!--></b>Keep this text',
+      '&lt;!--&lt;iframe>',
+    ],
+    [
+      'text after a quote in the wrong place',
+      '<b title="<a href="https://e.org/"><script>">Keep this text',
+      '<b></b>',
+    ],
+    [
+      'text after an end tag in a text area',
+      'a <video><textarea></video> important',
+      'a ',
+    ],
     ['text after an open script', 'a <script> important', 'a '],
     ['a quote that is not closed', 'Keep <p title="> important', 'Keep '],
     [

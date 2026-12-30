@@ -245,17 +245,20 @@ const descriptions = {
   place: ['data.description', 'data.points[].properties.description'],
 };
 
-/** HTML element names. "<ana@example.org>" and "<mata>" are not markup. */
+/**
+ * HTML element names. "<ana@example.org>" and "<mata>" are not markup. Tables
+ * are left out: HTML moves text that stands between their cells.
+ */
 const ELEMENTS = new Set(
   (
     'a abbr address area article aside audio b base basefont bdi bdo big ' +
-    'blockquote body br button canvas caption center cite code col colgroup ' +
+    'blockquote body br button canvas center cite code ' +
     'data dd del details dfn div dl dt em embed fieldset figcaption figure ' +
     'font footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html i ' +
     'iframe img input ins kbd label legend li link main map mark math menu ' +
     'meta nav noscript object ol optgroup option p param picture pre q s samp ' +
     'script section select small source span strike strong style sub summary ' +
-    'sup svg table tbody td template textarea tfoot th thead time title tr ' +
+    'sup svg template textarea time title ' +
     'track tt u ul var video wbr'
   ).split(' ')
 );

@@ -1711,6 +1711,11 @@ describe('cleaned descriptions (#428)', () => {
       'Intro ',
     ],
     [
+      'text that HTML moved out of a table',
+      'Entry <table>first<tr><td>second</td></tr>third</table>',
+      'Entry firstthird<p>second</p>',
+    ],
+    [
       'text after an image that is script text',
       'Intro <script><img title="<!--<script>"></script>Keep this text',
       'Intro ',

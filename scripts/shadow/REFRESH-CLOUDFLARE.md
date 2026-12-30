@@ -150,7 +150,7 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
 
    It refuses a copy that step 4 did not verify. The list of bindings that Wrangler prints must show the database **and** the bucket of `$DAY`.
 
-   The real deploy also sets `WRANGLER_OUTPUT_FILE_PATH`, so Wrangler writes the address of the Worker to `wrangler.refresh-$DAY.deploy.ndjson`, beside the config. Git ignores it. Step 7 needs it: before a secret or a test run goes to the Worker, the scripts check that `STAGING_URL` is that address and that the Worker serves the database and the bucket of `$DAY`. So deploy with this command, not with `wrangler deploy` by hand. A second run is safe. The address must be the `https://…workers.dev` one: Wrangler reports only those hosts with `https://`, so a custom domain is not accepted. If a check later says that the record holds a broken line, move that file out of the checkout and deploy this copy again.
+   The real deploy also sets `WRANGLER_OUTPUT_FILE_PATH`, so Wrangler writes the address of the Worker to `wrangler.refresh-$DAY.deploy.ndjson`, beside the config. Git ignores it. Steps 6 and 7 need it: before a secret or a test run goes to the Worker, the scripts check that `STAGING_URL` is that address and that the Worker serves the database and the bucket of `$DAY`. So deploy with this command, not with `wrangler deploy` by hand. A second run is safe. The address must be the `https://…workers.dev` one: Wrangler reports only those hosts with `https://`, so a custom domain is not accepted. If a check later says that the record holds a broken line, move that file out of the checkout and deploy this copy again.
 
 6. **Check.** All testers must sign in again, but **nobody signs in before the second command below accepts the copy**.
 
@@ -201,7 +201,7 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
      npx tsx scripts/staging/redeem-super-admin.ts --refresh "$DAY"
    ```
 
-   When the password is set, or may be set, run `unset CODE`. After a refusal, nothing was sent: correct the cause and run the command again.
+   When the password is set, or may be set, run `unset CODE`. After a line that starts with `refused:`, nothing was sent: correct the cause and run the command again.
 
    It prints `password set for the super admin` when the password is set, and otherwise one line on what was missing, refused or failed, never the code or the password. The code works once and expires 72 hours after it was made. `answered 401` means that the code is wrong, already used or expired. If it says that the password may be set, try to sign in with it before you make a new code.
 

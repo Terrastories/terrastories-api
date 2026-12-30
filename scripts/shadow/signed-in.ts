@@ -848,16 +848,16 @@ export async function compareSignedIn(
       return false;
     });
     // A converted file cannot have V1's bytes. It is the same attachment when
-    // the record has one file for this purpose, or when its name says so.
+    // the record has one file for this purpose, or when its name says so. The
+    // name must be unique among all files, also those with equal bytes.
     const only = shownV1.length === 1 && shownV2.length === 1;
     const convertedFrom = (a: (typeof mine)[number]) => {
       if (path !== 'media') return only ? theirs[0] : undefined;
       const stem = v1Stem(a.file);
-      const same = theirs.filter((b) => v2Stem(b) === stem);
       return stem !== undefined &&
-        same.length === 1 &&
-        left.filter((other) => v1Stem(other.file) === stem).length === 1
-        ? same[0]
+        shownV2.filter((b) => v2Stem(b) === stem).length === 1 &&
+        mine.filter((other) => v1Stem(other.file) === stem).length === 1
+        ? theirs.find((b) => v2Stem(b) === stem)
         : undefined;
     };
     left = left.filter((a) => {
@@ -974,7 +974,12 @@ export async function compareSignedIn(
         const markers = [...new Set(page.places)];
         const others = [...markers, ...idsOf(story.places)];
         const interview = interviewPoints(role, [story], points, others);
-        compareRows(where, 'points', markers, without(points, interview));
+        compareRows(
+          where,
+          'points',
+          markers,
+          points.filter((point) => !interview.includes(point))
+        );
         const names = story.speakers.map(({ name }) => name);
         compareNames(where, 'speakers', page.speakers, names);
         compareNames(

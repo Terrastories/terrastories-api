@@ -698,6 +698,22 @@ describe('signed-in comparison', () => {
     expect(brief(await compare())).toEqual(['admin story points missing 10']);
   });
 
+  it('reports a point that V2 repeats', async () => {
+    world = {
+      ...same,
+      json: (role, path, body) =>
+        role === 'admin' && path === '/v2/stories/1'
+          ? {
+              data: {
+                ...body.data,
+                points: [...body.data.points, ...body.data.points],
+              },
+            }
+          : body,
+    };
+    expect(brief(await compare())).toEqual(['admin story points extra 10']);
+  });
+
   it('reports a difference between searches', async () => {
     world = { ...same, searchDiffers: true };
     const found = brief(await compare());
@@ -1085,6 +1101,24 @@ describe('files', () => {
       expect(report.files.converted).toBe(0);
       expect(passed(report)).toBe(false);
     }
+  });
+
+  it('pairs no converted file by a name that an equal file also has', async () => {
+    const convert = converted('drawing');
+    world = {
+      ...convert,
+      extraMedia: ['drawing', 'photo'],
+      json: (_role, path, body) => {
+        if (path === '/v2/stories/3')
+          for (const file of body.data.attachments)
+            if (file.originalName === 'photo.png')
+              file.originalName = 'drawing.png';
+        return body;
+      },
+    };
+    const report = await compare();
+    expect(report.files.converted).toBe(0);
+    expect(passed(report)).toBe(false);
   });
 
   it('reports a file that V2 had to convert and did not', async () => {

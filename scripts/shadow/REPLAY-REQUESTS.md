@@ -25,7 +25,7 @@ The recording holds what visitors typed. The summary and the `--out` file never 
 
 `--out` receives the record format of `shadow:compare`, with `request` as `{route, line}`, `recorded`, the number of times the request was recorded, and `undecided` where [one request cannot decide](#what-it-cannot-prove). The same difference in the same field has the same fingerprint in both tools, with two exceptions:
 
-- A request with several filters, or a filter and a sort order, has a label that the crawl never uses.
+- A request with several filters, a filter and a sort order, or the order `sort=updated_at asc`, has a label that the crawl never uses.
 - In a story list with several pages, a lost, extra or reordered story can have other fingerprints here than in the crawl. The crawl compares the stories of all pages joined, the replay compares one page. Match these by hand.
 
 In the summary, "requests" are recorded requests: a path recorded 40 times counts 40 times.

@@ -13,7 +13,7 @@
  *   (identifier change), POST /v2/community/withdrawal (step-up),
  *   POST /v2/bootstrap and POST /v2/bootstrap/claim.
  *
- * Two failure shapes:
+ * Three failure shapes:
  *
  * 1. **Unreadable** — the table is renamed away. A request that would
  *    succeed answers the content-free `503 { error: 'Service unavailable' }`,
@@ -31,6 +31,14 @@
  *    response is the ordinary success and the failure is logged content-free.
  *    A 503 there would deny a session, password or code change that is
  *    already durable (and, for claim and redeem, swallow a one-time sheet).
+ *
+ * 3. **Write refused** — the table reads normally but a trigger rejects every
+ *    INSERT, UPDATE and DELETE. This is a known gap, not a stance (§8), and
+ *    the third test pins the present behaviour so that closing it is a
+ *    deliberate change. No failure can be stored, so a wrong credential
+ *    answers `503` and is never counted while a correct one still succeeds.
+ *    The success path cannot tell this shape from a refused reset alone
+ *    without one more write, which is why the gap waits for a decision.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Sqlite from 'better-sqlite3';
@@ -49,6 +57,7 @@ import {
 import {
   ARGON2ID_ALGORITHM,
   ARGON2ID_PARAMS,
+  AUTH_THROTTLE_MAX_FAILURES,
   AUTH_UNKNOWN_CLIENT_IP,
   CLAIM_TOKEN_MAX_TTL_MS,
 } from '../../src/shared/auth-policy.js';
@@ -92,6 +101,15 @@ async function withThrottleStoreAway(
       'ALTER TABLE auth_throttle_outage_hold RENAME TO auth_throttle'
     );
   }
+}
+
+/** Leave the throttle store readable, but refuse every write to it. */
+function refuseThrottleWrites(sqlite: Sqlite.Database): void {
+  for (const event of ['insert', 'update', 'delete'])
+    sqlite.exec(
+      `CREATE TRIGGER auth_throttle_write_refused_${event} BEFORE ${event.toUpperCase()} ON auth_throttle
+         BEGIN SELECT RAISE(ABORT, 'throttle store refuses writes'); END`
+    );
 }
 
 const openDbs: Sqlite.Database[] = [];
@@ -301,6 +319,11 @@ async function setup(options: { fresh?: boolean } = {}) {
           c: number;
         }
       ).c,
+    /** Key and failure count of every counter row, to compare. */
+    counters: () =>
+      sqlite
+        .prepare('SELECT key, failures FROM auth_throttle ORDER BY key')
+        .all() as Array<{ key: string; failures: number }>,
   };
 }
 
@@ -477,6 +500,66 @@ const endpoints: Array<Endpoint & { fresh?: boolean }> = [
   },
 ];
 
+/**
+ * The routes whose counter reset is best effort in `HonoAuthService`. Each
+ * re-verifies a password, so each takes the credential that verifies (`hit`)
+ * and one that does not (`miss`) in the same request shape.
+ */
+const passwordRoutes: Array<{
+  /** `METHOD /path`, for the test name. */
+  route: string;
+  /** Status of the miss once the throttle store takes writes. */
+  refusal: number;
+  build: (f: Fixture) => Promise<{
+    miss: () => Promise<Response>;
+    hit: () => Promise<Response>;
+  }>;
+}> = [
+  {
+    route: 'POST /v2/auth/login',
+    refusal: 401,
+    build: async (f) => {
+      const login = (derivedKey: string) => () =>
+        f.request('POST', '/v2/auth/login', {
+          identifier: f.admin.email,
+          derivedKey,
+        });
+      return { miss: login(makeDerivedKey()), hit: login(f.admin.key) };
+    },
+  },
+  {
+    route: 'POST /v2/auth/password',
+    refusal: 401,
+    build: async (f) => {
+      const cookie = await f.session();
+      const material = passwordPayload();
+      const change = (currentDerivedKey: string) => () =>
+        f.request(
+          'POST',
+          '/v2/auth/password',
+          { currentDerivedKey, ...material },
+          { cookie }
+        );
+      return { miss: change(makeDerivedKey()), hit: change(f.admin.key) };
+    },
+  },
+  {
+    route: 'PATCH /v2/auth/me',
+    refusal: 403,
+    build: async (f) => {
+      const cookie = await f.session();
+      const rename = (currentDerivedKey: string) => () =>
+        f.request(
+          'PATCH',
+          '/v2/auth/me',
+          { username: 'outage_renamed', currentDerivedKey },
+          { cookie }
+        );
+      return { miss: rename(makeDerivedKey()), hit: rename(f.admin.key) };
+    },
+  },
+];
+
 describe('Rate-limit store outage at the credential endpoints (#138)', () => {
   afterEach(() => {
     while (openDbs.length > 0) openDbs.pop()?.close();
@@ -543,6 +626,53 @@ describe('Rate-limit store outage at the credential endpoints (#138)', () => {
       expect(f.throttleRows()).toBe(seeded);
       expect(lines).toContain(endpoint.marker);
       for (const value of f.secrets) expect(lines).not.toContain(value);
+    }
+  );
+
+  it.each(passwordRoutes)(
+    'is an uncounted password oracle while the throttle store refuses every write: $route',
+    async (endpoint) => {
+      const f = await setup();
+      const { miss, hit } = await endpoint.build(f);
+      await f.seedThrottle({ account: true });
+
+      // Control: on a store that takes writes the same miss is refused in
+      // the ordinary way and counted on both of the caller's counters.
+      const counted = await miss();
+      expect(counted.status).toBe(endpoint.refusal);
+      const healthy = f.counters();
+      expect(healthy.map((row) => row.failures)).toEqual([2, 2]);
+
+      // The store still reads; it refuses every write.
+      refuseThrottleWrites(f.sqlite);
+      // The hit logs its refused reset; keep it out of the test output.
+      const logged = vi
+        .spyOn(console, 'error')
+        .mockImplementation(() => undefined);
+      const misses: Response[] = [];
+      let res: Response;
+      try {
+        // More misses than it takes to reach the block threshold.
+        for (let i = 0; i < AUTH_THROTTLE_MAX_FAILURES; i++)
+          misses.push(await miss());
+        res = await hit();
+      } finally {
+        logged.mockRestore();
+      }
+
+      // A wrong credential is a 503 rather than the ordinary refusal, and
+      // no session is issued for it.
+      for (const wrong of misses) {
+        expect(wrong.status).toBe(503);
+        expect(await wrong.json()).toEqual(SERVICE_UNAVAILABLE);
+        expect(wrong.headers.get('set-cookie')).toBeNull();
+      }
+      // None of them was stored: no block ever engages.
+      expect(f.counters()).toEqual(healthy);
+      // A correct credential still succeeds, so the two answers differ.
+      expect(res.status).toBe(200);
+      // The refusal reached the store here too: the reset cleared nothing.
+      expect(f.counters()).toEqual(healthy);
     }
   );
 });

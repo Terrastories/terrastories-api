@@ -693,6 +693,22 @@ describe('the comparison of what writes left behind', () => {
     ]);
     expect(seen.changed).toEqual(['users 21']);
     expect(seenChanges(before, before)).toEqual(saw());
+
+    // These two tables have no id column.
+    const settings = (zoom: number) => ({
+      community_map_configs: [
+        { community_id: 1, zoom: 3 },
+        { community_id: 2, zoom },
+      ],
+      community_media: [
+        { file_id: 'a', community_id: 1 },
+        { file_id: 'b', community_id: 1 },
+      ],
+    });
+    expect(seenChanges(settings(4), settings(4))).toEqual(saw());
+    expect(seenChanges(settings(4), settings(5))).toEqual(
+      saw({ changed: ['community_map_configs 2'] })
+    );
   });
 
   it('wants the values that were sent, also in a draft that is edited later', () => {

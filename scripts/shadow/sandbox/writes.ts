@@ -743,15 +743,15 @@ async function writes(): Promise<void> {
     sent: (item: T) => Sent,
     save: (id: number, item: T) => Promise<Result>,
     adds: string[],
-    /** The name before the edit: the links that it replaces still carry it. */
-    was?: string
+    /** What may come with it on one side: see Action. */
+    also?: string[]
   ) =>
     act(
       `edit ${ONE[kind]} ${item.alias}`,
       {
         effect: 'changed',
         rows: [`${kind} new:${item.alias}`, ...adds],
-        ...(was ? { also: [`${kind} new:${was}`] } : {}),
+        ...(also ? { also } : {}),
       },
       sent(item),
       () =>
@@ -978,7 +978,12 @@ async function writes(): Promise<void> {
       'story_speakers (stories new:story-b, speakers new:speaker-b)',
       'attachments (stories new:story-b, story_media, files new:media-of-story-b)',
     ],
-    'story-draft'
+    [
+      // The name before the edit: the links that it replaces still carry it.
+      'stories new:story-draft',
+      // Already linked, and sent again: V2 makes the link anew.
+      'story_speakers (stories new:story-b, speakers 40)',
+    ]
   );
   await act(
     'create story story-without-links',

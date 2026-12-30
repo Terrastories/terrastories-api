@@ -200,6 +200,9 @@ export function readSnapshot(dir: string): Snapshot {
   };
 }
 
+/** community_media is known by its file, community_map_configs by its community. */
+const idOf = (row: Row) => row.id ?? row.file_id ?? row.community_id ?? null;
+
 export const labelOf = (
   table: string,
   row: Row,
@@ -216,7 +219,7 @@ export const labelOf = (
       table +
       (name.startsWith(NAME_PREFIX)
         ? ' new:' + name.slice(NAME_PREFIX.length)
-        : ' ' + row.id)
+        : ' ' + idOf(row))
     );
   }
   const ends = parts.map((part) => {
@@ -249,10 +252,10 @@ export function seenChanges(
     ...Object.keys(before),
     ...Object.keys(after),
   ])) {
-    const was = new Map((before[table] ?? []).map((row) => [row.id, row]));
+    const was = new Map((before[table] ?? []).map((row) => [idOf(row), row]));
     for (const row of after[table] ?? []) {
-      const old = was.get(row.id ?? null);
-      was.delete(row.id ?? null);
+      const old = was.get(idOf(row));
+      was.delete(idOf(row));
       if (!old) {
         seen.added.push(label(table, row, after));
         continue;
@@ -346,10 +349,10 @@ export function keyed(
   const own = new Map<string, string>();
   const list = (table: string) => after.tables[table] ?? [];
   for (const table of [...Object.keys(NAMES), ...PLAIN]) {
-    const old = new Set((before.tables[table] ?? []).map((row) => row.id));
+    const old = new Set((before.tables[table] ?? []).map(idOf));
     for (const row of list(table)) {
-      let key = table + ' ' + row.id;
-      if (!old.has(row.id ?? null)) {
+      let key = table + ' ' + idOf(row);
+      if (!old.has(idOf(row))) {
         const name = String(row[NAMES[table] ?? ''] ?? '');
         const alias =
           table === 'files'
@@ -359,7 +362,7 @@ export function keyed(
               : undefined;
         key = table + ' new:' + (alias ?? '?');
       }
-      own.set(table + ' ' + row.id, add(key, row));
+      own.set(table + ' ' + idOf(row), add(key, row));
     }
   }
   const refTo = (table: string | undefined, id: string | number | null) =>

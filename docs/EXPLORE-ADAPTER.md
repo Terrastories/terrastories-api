@@ -130,7 +130,7 @@ Rails field → V2 source:
 | `mapConfig.pmBasemapStyle`             | `protomapsBasemapStyle` under the name the Explore client reads; omitted when unset                                                                                                         |
 | `mapConfig.mapboxAccessToken`          | `pk.*` token from `community_map_configs` when `exposeMapboxCredentials = true` (online mode); otherwise `null` (§6.6)                                                                      |
 | `mapConfig.mapboxStyle`                | `mapboxStyleUrl` when `exposeMapboxCredentials = true` and valid `pk.*` token is present (online mode), else credential-free `http(s)` `styleUrl` (or legacy active theme URL), else `null` |
-| `mapConfig.mapbox3dEnabled`            | `community_map_configs.mapbox_3d` (defaults `false`)                                                                                                                                        |
+| `mapConfig.mapbox3dEnabled`            | `community_map_configs.mapbox_3d`; `null` when 3D was never set, `false` without settings                                                                                                   |
 | `mapConfig.mapProjection`              | `community_map_configs.projection`; `mercator` when unset, see "Map defaults"                                                                                                               |
 | `mapConfig.center`                     | `[centerLong, centerLat]`, each with its default when unset                                                                                                                                 |
 | `mapConfig.zoom` / `pitch` / `bearing` | `community_map_configs` values, each with its default when unset                                                                                                                            |
@@ -164,8 +164,10 @@ A value that is not set is sent as Rails sends it. `Theme` fills in each empty
 value when it is loaded (`set_map_defaults` in
 `rails/app/models/concerns/map_configurable.rb`): center latitude 15, center
 longitude 0, zoom 2, pitch 0, bearing 0, projection `mercator`. `mapbox_3d` is
-`false` by its column default; where an old Rails row holds NULL, Rails sends
-`null` and V2 `false`. Bounds have no default and stay `null`.
+`false` by its column default. Where a Rails row holds NULL, Rails sends `null`,
+and so does V2: the migration keeps that NULL in `three_dimensional`. Settings
+saved in V2 with 3D off and no `three_dimensional` value are also sent as
+`null`; the client treats `null` as off. Bounds have no default and stay `null`.
 
 Only the `/explore` answers do this. The stored settings and the `/v2` answers
 stay empty.

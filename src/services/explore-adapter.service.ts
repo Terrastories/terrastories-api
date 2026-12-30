@@ -99,7 +99,7 @@ function mediaContentTypes(mimeTypes: string[]): string[] {
  * What Rails fills in for each empty value of a theme: `set_map_defaults`
  * (rails/app/models/concerns/map_configurable.rb), where projection 0 is
  * mercator (theme.rb). Bounds have no default. 3D is false by the column
- * default (db/schema.rb), as in V2. Only the Explore answers use these.
+ * default (db/schema.rb), and null only where a row holds NULL. Only the Explore answers use these.
  */
 const RAILS_MAP_DEFAULTS = {
   centerLat: 15,
@@ -131,7 +131,7 @@ function baseMapConfig(theme: ExploreThemeRow | null, offlineMode = false) {
     mapboxAccessToken: exposedMapboxStyle !== null ? exposedToken : null,
     mapboxStyle:
       exposedMapboxStyle ?? sanitizePublicStyleUrl(theme?.styleUrl ?? null),
-    mapbox3dEnabled: Boolean(theme?.mapbox3d),
+    mapbox3dEnabled: theme ? theme.mapbox3d : false,
     // Rails parity: origin-restricted public protomaps key + basemap style.
     protomapsApiKey: offlineMode ? null : (theme?.protomapsApiKey ?? null),
     protomapsBasemapStyle: theme?.protomapsBasemapStyle ?? null,

@@ -81,7 +81,8 @@ export interface ExploreThemeRow {
   mapboxStyleUrl: string | null;
   mapboxAccessToken: string | null;
   exposeMapboxCredentials: boolean;
-  mapbox3d: boolean;
+  /** null: not set. Rails sends null for that, and false for off. */
+  mapbox3d: boolean | null;
   protomapsApiKey: string | null;
   protomapsBasemapStyle: string | null;
   mapProjection: string | null;
@@ -297,6 +298,7 @@ export class ExploreAdapterRepository {
         mapboxAccessToken: communityMapConfigs.mapboxAccessToken,
         exposeMapboxCredentials: communityMapConfigs.exposeMapboxCredentials,
         mapbox3d: communityMapConfigs.mapbox3d,
+        threeDimensional: communityMapConfigs.threeDimensional,
         protomapsApiKey: communityMapConfigs.protomapsApiKey,
         protomapsBasemapStyle: communityMapConfigs.protomapsBasemapStyle,
         mapProjection: communityMapConfigs.projection,
@@ -325,7 +327,12 @@ export class ExploreAdapterRepository {
         mapboxStyleUrl: row.mapboxStyleUrl,
         mapboxAccessToken: row.mapboxAccessToken,
         exposeMapboxCredentials: Boolean(row.exposeMapboxCredentials),
-        mapbox3d: Boolean(row.mapbox3d),
+        // mapbox_3d cannot be null; the migration keeps a Rails NULL in
+        // three_dimensional.
+        mapbox3d:
+          !row.mapbox3d && row.threeDimensional === null
+            ? null
+            : Boolean(row.mapbox3d),
         protomapsApiKey: row.protomapsApiKey,
         protomapsBasemapStyle: row.protomapsBasemapStyle,
         mapProjection: row.mapProjection,

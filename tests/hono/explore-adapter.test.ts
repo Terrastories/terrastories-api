@@ -888,6 +888,34 @@ it('fills in the Rails map defaults, field by field, on /explore only (#428)', a
   }
 });
 
+it.each([
+  [false, null, null],
+  [false, false, false],
+  [true, null, true],
+  [true, true, true],
+])(
+  'sends 3D %s with three_dimensional %s as %s (#428)',
+  async (mapbox3d, threeDimensional, expected) => {
+    await db.insert(tables.communityMapConfigs).values({
+      communityId: ids.b,
+      mapbox3d,
+      threeDimensional,
+      createdAt: T0,
+      updatedAt: T0,
+    } as never);
+    try {
+      const list = await body('/explore/communities?search=beta');
+      const show = await body('/explore/communities/public-beta');
+      expect(list.json.data[0].mapConfig.mapbox3dEnabled).toBe(expected);
+      expect(show.json.data.mapConfig.mapbox3dEnabled).toBe(expected);
+    } finally {
+      await db
+        .delete(tables.communityMapConfigs)
+        .where(eq(tables.communityMapConfigs.communityId, ids.b!));
+    }
+  }
+);
+
 it('falls back to the legacy theme style when the map-config row has no style', async () => {
   await db.insert(tables.communityMapConfigs).values({
     communityId: ids.a,

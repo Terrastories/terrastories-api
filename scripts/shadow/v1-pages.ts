@@ -26,7 +26,7 @@ export interface Ref {
 
 /** A file V1 shows, as its original and not as the thumbnail in the page. */
 export interface V1File {
-  /** The blob's signed id. It opens the file, so it must not be printed. */
+  /** The blob's signed id. It must not be printed. */
   blob: string;
   /** Path of the original file on V1. */
   path: string;
@@ -40,7 +40,7 @@ interface Tag {
   end: number;
 }
 
-function demand(condition: unknown, message: string): asserts condition {
+export function demand(condition: unknown, message: string): asserts condition {
   if (!condition) throw new LayoutError(message);
 }
 
@@ -109,6 +109,10 @@ export function localPath(href: string): string | undefined {
   );
   return path.replace(/\/$/, '') || '/';
 }
+
+/** The text directly after a tag. */
+const textAfter = (html: string, tags: Tag[], tag: Tag) =>
+  decode(html.slice(tag.end, tags[tags.indexOf(tag) + 1]?.start)).trim();
 
 const refOf = (tag: Tag): Ref | undefined => {
   const match = /^\/member\/(stories|places|speakers)\/(\d{1,15})$/.exec(
@@ -330,7 +334,7 @@ function nestedStories(tags: Tag[]): number[] {
   });
 }
 
-const isId = (value: unknown): value is number =>
+export const isId = (value: unknown): value is number =>
   Number.isSafeInteger(value) && (value as number) > 0;
 
 /** The GeoJSON V1 hands to its map at the end of a record page. */
@@ -350,8 +354,9 @@ function mapMarkers(html: string): Record<string, unknown> {
 export interface StoryPage {
   /** Places on the story's map. V1 leaves out those without coordinates. */
   places: number[];
-  /** Names of the speakers and the interviewer. In memory only. */
-  people: string[];
+  /** Names, in memory only. */
+  speakers: string[];
+  interviewer: string | null;
   /** null: V1 shows the file's name and no address. */
   media: Array<V1File | null>;
 }
@@ -372,15 +377,28 @@ export function storyPage(html: string, id: number): StoryPage {
       return feature.id;
     }
   );
-  const people = tags.flatMap((tag, i) => {
-    if (!opens(tag, 'span', 'card--mini')) return [];
+  const speakers: string[] = [];
+  let interviewer: string | null = null;
+  for (const [i, tag] of tags.entries()) {
+    if (!opens(tag, 'span', 'card--mini')) continue;
     const image = tags[i + 1];
-    demand(
-      image && opens(image, 'img') && image.attrs.title !== undefined,
-      'a person without a name'
+    const name = image && opens(image, 'img') ? image.attrs.title : undefined;
+    demand(name !== undefined, 'a person without a name');
+    const rest = tags.slice(i + 1);
+    const card = rest.slice(
+      0,
+      rest.findIndex((t) => t.close && t.name === 'span')
     );
-    return [image.attrs.title];
-  });
+    const label = card.find((t) => opens(t, 'div', 'small'));
+    // Without a language in the address, V1 answers in English.
+    const part = label && textAfter(html, tags, label);
+    demand(
+      part === 'Speaker' || (part === 'Interviewer' && interviewer === null),
+      'a person without a known part'
+    );
+    if (part === 'Speaker') speakers.push(name);
+    else interviewer = name;
+  }
   const media = tags.flatMap((tag, i) => {
     if (!opens(tag, 'p', 'media')) return [];
     const rest = tags.slice(i + 1);
@@ -394,7 +412,7 @@ export function storyPage(html: string, id: number): StoryPage {
     demand(file, 'an unknown media address');
     return [file];
   });
-  return { places, people, media };
+  return { places, speakers, interviewer, media };
 }
 
 export interface PlacePage {
@@ -415,9 +433,25 @@ export function placePage(html: string, id: number): PlacePage {
 export interface SpeakerPage {
   photo: V1File | null;
   stories: number[];
-  /** How many of birth date and birthplace the page shows. */
-  details: number;
+  /** YYYY-MM-DD */
+  birthDate: string | null;
+  /** Name of the place, in memory only. */
+  birthplace: string | null;
 }
+
+const MONTHS =
+  'January February March April May June July August September October November December'.split(
+    ' '
+  );
+
+/** V1's long English date, "January 01, 1950", as YYYY-MM-DD. */
+const dateOf = (text: string): string | undefined => {
+  const match = /^([A-Z][a-z]+) (\d{2}), (\d{4,})$/.exec(text);
+  const month = MONTHS.indexOf(match?.[1] ?? '') + 1;
+  return match && month > 0
+    ? `${match[3]}-${String(month).padStart(2, '0')}-${match[2]}`
+    : undefined;
+};
 
 export function speakerPage(html: string, id: number): SpeakerPage {
   const { tags } = dashboard(html, '/member/speakers/' + id);
@@ -425,10 +459,19 @@ export function speakerPage(html: string, id: number): SpeakerPage {
   const rest = tags.slice(start + 1);
   const end = rest.findIndex((tag) => tag.close && tag.name === 'div');
   demand(start >= 0 && end >= 0, 'not a speaker page');
+  const shown = rest
+    .slice(0, end)
+    .filter((tag) => opens(tag, 'span'))
+    .map((tag) => textAfter(html, tags, tag));
+  // V1 prints the birth date, then the birthplace, each only when it is known.
+  const birthDate = dateOf(shown[0] ?? '') ?? null;
+  const places = birthDate === null ? shown : shown.slice(1);
+  demand(places.length <= 1, 'unknown details in a speaker page');
   return {
     photo: avatar(tags),
     stories: nestedStories(tags),
-    details: rest.slice(0, end).filter((tag) => opens(tag, 'span')).length,
+    birthDate,
+    birthplace: places[0] ?? null,
   };
 }
 

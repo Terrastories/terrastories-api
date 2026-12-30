@@ -9,7 +9,9 @@
  * For each role it compares the lists, the map screen, searches and filters,
  * then asks both sides for every record that any role saw on either side, so
  * that a record hidden from a role must be refused by both. Files are compared
- * by their bytes, and each file's address is tried with each role.
+ * by their bytes, and each file's address is tried with each role. The searches
+ * leave words from real titles and names in the request logs of both servers
+ * (docs/CONTRACTS.md).
  *
  * Exit 0: no unexplained difference; 1: differences, or something could not be
  * read or compared; 2: the run did not happen or did not finish. Records and
@@ -49,6 +51,15 @@ import {
   type ListPage,
   type V1File,
 } from './v1-pages.js';
+import {
+  v2Community,
+  v2Ids,
+  v2Place,
+  v2Speaker,
+  v2Story,
+  type V2File,
+  type V2Story,
+} from './v2-rows.js';
 
 export type SignedInRoute =
   | 'sign-in'
@@ -84,8 +95,17 @@ export interface SignedInFailure extends Where {
   code: Code;
 }
 
+/** Why V1's maps leave out a record that V2 lists. */
+export type MapCause =
+  | 'story-without-speaker'
+  | 'story-without-mapped-place'
+  | 'place-of-such-a-story'
+  | 'place-without-coordinates';
+
 export interface SignedInReport {
   requests: number;
+  /** Not differences: V2 records that V1's own rule keeps off its maps. */
+  mapRule: Array<{ role: Role; cause: MapCause; ids: number[] }>;
   /** Rows seen on each side, and on both. */
   lists: Array<{
     route: SignedInRoute;
@@ -129,6 +149,29 @@ const without = <T>(a: Iterable<T>, b: Iterable<T>) => {
   const other = new Set(b);
   return [...new Set(a)].filter((x) => !other.has(x));
 };
+/** What a has more of than b, each value as often as it is left over. */
+const surplus = <T>(a: Iterable<T>, b: Iterable<T>) => {
+  const left = [...b];
+  return [...a].filter((x) => {
+    const at = left.indexOf(x);
+    if (at >= 0) left.splice(at, 1);
+    return at < 0;
+  });
+};
+/** Lost and new values, apart from those that are only repeated differently. */
+const changes = <T>(v1: T[], v2: T[]) =>
+  (
+    [
+      ['missing', surplus(v1, v2), v2],
+      ['extra', surplus(v2, v1), v1],
+    ] as const
+  ).flatMap(([direction, all, other]) => {
+    const known = new Set(other);
+    return [
+      { direction, all: all.filter((x) => !known.has(x)) },
+      { direction, all: all.filter((x) => known.has(x)), query: 'repeated' },
+    ].filter((change) => change.all.length > 0);
+  });
 const numeric = (ids: number[]) => ids.sort((a, b) => a - b);
 const plain = (name: string) =>
   name.normalize('NFC').replace(/\s+/g, ' ').trim();
@@ -157,14 +200,38 @@ export function searchWords(texts: string[], samples: number): string[] {
   );
 }
 
-interface V2File {
-  fileId: string;
-}
+/** A file's name without the extension that a conversion changes. */
+const stemOf = (name: string, extension: RegExp) =>
+  // V1 writes these characters as "-" in a file's address.
+  plain(name.replace(extension, '')).replace(/[\u202E%$|:;/<>?*"\\]/g, '-');
+const v1Stem = ({ path }: V1File) => {
+  try {
+    return stemOf(
+      decodeURIComponent(path.slice(path.lastIndexOf('/') + 1)),
+      /\.(svg|svgz|mpg|mpeg|mpe|m2p|vob)$/i
+    );
+  } catch {
+    return undefined;
+  }
+};
+const v2Stem = ({ name }: V2File) =>
+  name === undefined ? undefined : stemOf(name, /\.(png|webm)$/i);
 
 interface Persona {
   role: Role;
   v1: V1Session;
   v2: V2Session;
+  /** Files as this role got them. Never shared between roles. */
+  files: Map<string, FileRead>;
+}
+
+/** What a persona's sign-in and first reads returned. */
+interface Opened {
+  persona: Persona;
+  home: HomePage;
+  first: ListPage;
+  communityId: number;
+  own: ReturnType<typeof v2Community>;
 }
 
 export async function compareSignedIn(
@@ -179,6 +246,7 @@ export async function compareSignedIn(
   } = options;
   const report: SignedInReport = {
     requests: 0,
+    mapRule: [],
     lists: [],
     details: [],
     files: { equal: 0, converted: 0, addresses: 0 },
@@ -245,20 +313,61 @@ export async function compareSignedIn(
   const compareRows = (
     where: Where & { role: Role },
     path: string,
-    v1: Iterable<number>,
-    v2: Iterable<number>,
+    v1: number[],
+    v2: number[],
     query?: string
   ) => {
-    const [a, b] = [new Set(v1), new Set(v2)];
-    recordRows(
-      where,
-      path,
-      without(a, b),
-      without(b, a),
-      [a.size, b.size],
-      query
-    );
-    return { v1: a.size, v2: b.size, both: a.size - without(a, b).length };
+    for (const { direction, all, ...only } of changes(v1, v2))
+      recordRows(
+        where,
+        path,
+        direction === 'missing' ? all : [],
+        direction === 'extra' ? all : [],
+        [v1.length, v2.length],
+        [query, 'query' in only ? only.query : ''].filter(Boolean).join(' ')
+      );
+    return {
+      v1: v1.length,
+      v2: v2.length,
+      both: v1.length - surplus(v1, v2).length,
+    };
+  };
+
+  /** Names are compared by how often each occurs; only counts are recorded. */
+  const compareNames = (
+    where: Where & { role: Role; id: number },
+    path: string,
+    v1: string[],
+    v2: string[]
+  ) => {
+    const [mine, theirs] = [v1.map(plain), v2.map(plain)];
+    for (const { all, ...change } of changes(mine, theirs))
+      record(
+        where,
+        {
+          step: 'value',
+          kind: 'rows',
+          path,
+          v1: { type: 'names', length: mine.length },
+          v2: { type: 'names', length: theirs.length },
+          ...change,
+        },
+        [where.id],
+        all.length
+      );
+  };
+
+  const offMap = new Map<string, Set<number>>();
+  const explain = (role: Role, cause: MapCause, ids: number[]) => {
+    if (ids.length === 0) return;
+    const key = role + ' ' + cause;
+    if (!offMap.has(key)) {
+      offMap.set(key, new Set());
+      report.mapRule.push({ role, cause, ids: [] });
+    }
+    for (const id of ids) offMap.get(key)!.add(id);
+    report.mapRule.find((r) => r.role === role && r.cause === cause)!.ids =
+      numeric([...offMap.get(key)!]);
   };
 
   const compareStatus = (
@@ -347,6 +456,7 @@ export async function compareSignedIn(
       mediaOrigins: options.mediaOrigins,
       ...requested,
     }),
+    files: new Map(),
   }));
 
   /** Every record that any role saw anywhere, to ask for with every role. */
@@ -366,17 +476,15 @@ export async function compareSignedIn(
   };
   const seenOnBoth = new Set<Kind | 'search'>();
 
-  // ---- lists, map screen and filters ---------------------------------------
-  const lists = async ({ role, v1, v2 }: Persona): Promise<boolean> => {
-    const [home, signed] = await both<HomePage, true>(
+  // ---- sign-in ---------------------------------------------------------------
+  const signIn = async (persona: Persona): Promise<Opened | undefined> => {
+    const { role, v1, v2 } = persona;
+    const [home, communityId] = await both(
       { route: 'sign-in', role },
       () => v1.signIn(),
-      async () => {
-        await v2.signIn();
-        return true;
-      }
+      () => v2.signIn()
     );
-    if (!home || !signed) return false;
+    if (!home || !communityId) return undefined;
 
     const [first, own] = await both(
       { route: 'sign-in', role },
@@ -384,38 +492,83 @@ export async function compareSignedIn(
       async () => {
         const read = await v2.json('/v2/community');
         if (read.refused) throw new ReadError('unexpected-status');
-        const { name, filters } = read.body.data;
-        if (typeof name !== 'string' || !Array.isArray(filters))
-          throw new ReadError('layout');
-        return { name, filters: filters as Array<Record<string, unknown>> };
+        return v2Community(read.body.data);
       }
     );
-    if (!first || !own) return false;
-    if (plain(first.community) !== plain(own.name)) {
-      report.failures.push({ route: 'sign-in', role, code: 'wrong-community' });
-      return false;
-    }
+    if (!first || !own) return undefined;
+    return { persona, home, first, communityId, own };
+  };
 
+  // ---- lists, map screen and filters ---------------------------------------
+  const lists = async ({ persona, home, first, own }: Opened) => {
+    const { role, v1, v2 } = persona;
     for (const kind of KINDS) {
       const where = { route: kind, role };
       const [a, b] = await both(
         where,
         async () => (kind === 'stories' ? first : v1List(v1, kind)),
-        () => v2List(v2, kind)
+        async () => {
+          const read = await v2List(v2, kind);
+          return {
+            rows: read.rows,
+            stories: kind === 'stories' ? read.rows.map(v2Story) : [],
+            points: v2Ids(read.points),
+          };
+        }
       );
       if (a) see(kind, idsOf(a.refs));
       if (b) see(kind, idsOf(b.rows as Array<{ id: number }>));
       for (const row of b?.rows ?? [])
         learn(kind + ' ' + String(row.visibility), row.title ?? row.name);
       if (!a || !b) continue;
-      const v2Ids = b.rows.map((row) => row.id as number);
-      const counts = compareRows(where, 'id', idsOf(a.refs), v2Ids);
+      const listed = b.rows.map((row) => row.id as number);
+      const counts = compareRows(where, 'id', idsOf(a.refs), listed);
       report.lists.push({ ...where, path: 'id', ...counts });
       if (counts.both > 0) seenOnBoth.add(kind);
       if (kind !== 'stories') continue;
 
       const map = { route: 'home' as const, role };
       const shown = home.stories;
+      const byId = new Map(b.stories.map((story) => [story.id, story]));
+      // V1 shows only stories with a speaker and a place that has coordinates
+      // (home_controller.rb, place.rb). The same rule on V2's stories:
+      const cause = (story: V2Story): MapCause | undefined =>
+        story.speakers.length === 0
+          ? 'story-without-speaker'
+          : story.places.some((place) => place.mapped)
+            ? undefined
+            : 'story-without-mapped-place';
+      const shownIds = idsOf(shown);
+      const expected = b.stories.filter((story) => !cause(story));
+      const left = b.stories.filter(
+        (story) => cause(story) && !shownIds.includes(story.id)
+      );
+      for (const story of left) explain(role, cause(story)!, [story.id]);
+      // V1 shows it, and V2's data says that it cannot.
+      const unproven = shownIds.filter((id) => {
+        const story = byId.get(id);
+        return story && cause(story);
+      });
+      const mappedOf = (stories: V2Story[]) =>
+        new Set(
+          stories.flatMap((story) =>
+            idsOf(story.places.filter((place) => place.mapped))
+          )
+        );
+      const onMap = mappedOf(
+        b.stories.filter((story) => !left.includes(story))
+      );
+      const v1Points = [...new Set(shown.flatMap((story) => story.places))];
+      const offOnly = without(mappedOf(left), [...onMap, ...v1Points]);
+      explain(role, 'place-of-such-a-story', offOnly);
+      recordRows(
+        map,
+        'stories',
+        unproven,
+        [],
+        [shown.length, expected.length],
+        'rule'
+      );
       see('stories', idsOf(shown));
       see(
         'places',
@@ -428,55 +581,46 @@ export async function compareSignedIn(
       report.lists.push({
         ...map,
         path: 'stories',
-        ...compareRows(map, 'stories', idsOf(shown), v2Ids),
+        ...compareRows(
+          map,
+          'stories',
+          without(shownIds, unproven),
+          idsOf(expected)
+        ),
       });
       report.lists.push({
         ...map,
         path: 'points',
-        ...compareRows(
-          map,
-          'points',
-          shown.flatMap((story) => story.places),
-          b.points.map((point) => point.id as number)
-        ),
+        ...compareRows(map, 'points', v1Points, without(b.points, offOnly)),
       });
-      const byId = new Map(b.rows.map((row) => [row.id as number, row]));
       for (const story of shown) {
         const row = byId.get(story.id);
         if (!row) continue;
         const at = { ...map, id: story.id };
-        for (const [path, mine, theirs] of [
-          ['stories[].speakers', story.speakers, row.speakers],
-          ['stories[].places', story.places, row.places],
-          ['stories[].links', story.links, row.externalMediaLinks],
-        ] as const) {
-          if (Array.isArray(theirs)) compareRows(at, path, mine, idsOf(theirs));
-          else report.failures.push({ ...at, side: 'v2', code: 'layout' });
-        }
+        const speakers = idsOf(row.speakers);
+        compareRows(at, 'stories[].speakers', story.speakers, speakers);
+        compareRows(at, 'stories[].places', story.places, mapped(role, row));
+        compareRows(at, 'stories[].links', story.links, row.links);
       }
     }
 
-    for (const [path, category] of [
-      ['places', 'place'],
-      ['speakers', 'speaker'],
-    ] as const) {
+    for (const path of ['places', 'speakers'] as const) {
       const where = { route: 'filters' as const, role };
       const offered = first.options![path];
       see(path, offered);
       report.lists.push({
         ...where,
         path,
-        ...compareRows(
-          where,
-          path,
-          offered,
-          own.filters
-            .filter((option) => option.category === category)
-            .map((option) => option.value as number)
-        ),
+        ...compareRows(where, path, offered, own[path]),
       });
     }
-    return true;
+  };
+
+  /** The story's places that V1 shows; the others are explained. */
+  const mapped = (role: Role, story: V2Story) => {
+    const off = story.places.filter((place) => !place.mapped);
+    explain(role, 'place-without-coordinates', idsOf(off));
+    return idsOf(story.places.filter((place) => place.mapped));
   };
 
   // ---- searches ------------------------------------------------------------
@@ -540,28 +684,33 @@ export async function compareSignedIn(
   };
 
   // ---- files ---------------------------------------------------------------
-  const cache = {
-    v1: new Map<string, FileRead>(),
-    v2: new Map<string, FileRead>(),
-  };
   /** Files found to be the same one, to try with every role. */
-  const pairs = new Map<string, { where: Where; v1: V1File; v2: string }>();
+  const pairs = new Map<
+    string,
+    { where: Where; v1: V1File; v2: string; bytes: Record<Side, string> }
+  >();
   const nameOf = ({ blob }: V1File) =>
     createHash('sha256').update(blob).digest('hex').slice(0, 12);
   const mediaPath = (fileId: string) =>
     '/v2/media/' + encodeURIComponent(fileId);
+  /** The whole file as this role gets it, read once for each role. */
+  const readFile = async (persona: Persona, side: Side, address: string) => {
+    const key = side + ' ' + address;
+    const known = persona.files.get(key);
+    if (known) return known;
+    await pause();
+    const read = await persona[side].file(address, true);
+    if (read.digest !== undefined) persona.files.set(key, read);
+    return read;
+  };
 
   const compareFiles = async (
-    { v1, v2 }: Persona,
+    persona: Persona,
     where: Where & { role: Role },
     path: string,
     shownV1: Array<V1File | null>,
     shownV2: V2File[]
   ) => {
-    if (shownV2.some((file) => typeof file?.fileId !== 'string')) {
-      report.failures.push({ ...where, side: 'v2', code: 'layout' });
-      return;
-    }
     for (const file of shownV1)
       if (!file)
         report.failures.push({
@@ -569,26 +718,22 @@ export async function compareSignedIn(
           side: 'v1',
           code: 'media-unidentified',
         });
-    const digest = async (side: Side, key: string, address: string) => {
-      const known = cache[side].get(key);
-      if (known) return known;
-      await pause();
+    const digest = async (side: Side, address: string) => {
       const read = await attempt(where, side, () =>
-        (side === 'v1' ? v1 : v2).file(address, true)
+        readFile(persona, side, address)
       );
-      if (read) cache[side].set(key, read);
       if (read && read.status !== 200)
         report.failures.push({ ...where, side, code: 'media-unavailable' });
       return read;
     };
     const mine: Array<{ file: V1File; read?: FileRead }> = [];
     for (const file of shownV1.filter((f) => f !== null))
-      mine.push({ file, read: await digest('v1', file.blob, file.path) });
-    let theirs: Array<{ fileId: string; read?: FileRead }> = [];
-    for (const { fileId } of shownV2)
+      mine.push({ file, read: await digest('v1', file.path) });
+    let theirs: Array<V2File & { read?: FileRead }> = [];
+    for (const file of shownV2)
       theirs.push({
-        fileId,
-        read: await digest('v2', fileId, mediaPath(fileId)),
+        ...file,
+        read: await digest('v2', mediaPath(file.fileId)),
       });
 
     // Already in the failures: a file that was not read differs from nothing.
@@ -599,24 +744,57 @@ export async function compareSignedIn(
       theirs = theirs.filter((other) => other !== b);
       const key = a.file.blob + ' ' + b.fileId;
       const isNew = !pairs.has(key);
-      if (isNew) pairs.set(key, { where, v1: a.file, v2: b.fileId });
+      if (isNew)
+        pairs.set(key, {
+          where,
+          v1: a.file,
+          v2: b.fileId,
+          bytes: { v1: a.read!.digest!, v2: b.read!.digest! },
+        });
       return isNew;
     };
+    /** The type V2 must have converted this file to, if it must. */
+    const target = (a: (typeof mine)[number]) =>
+      convertedTo({ v1: a.file.path, v2: '', path: '' }, a.read!.type);
     let left = mine.filter((a) => {
       const b = theirs.find(
         ({ read }) =>
           read?.digest !== undefined && read.digest === a.read?.digest
       );
-      if (b && pair(a, b)) report.files.equal++;
-      return !b;
-    });
-    // A converted file cannot have V1's bytes; only its type is known.
-    left = left.filter((a) => {
-      const type =
-        a.read &&
-        convertedTo({ v1: a.file.path, v2: '', path: '' }, a.read.type);
-      const b = type && theirs.find(({ read }) => read?.type === type);
       if (!b) return true;
+      const isNew = pair(a, b);
+      if (target(a))
+        record(
+          where,
+          {
+            step: 'content-type',
+            kind: 'content-type',
+            path,
+            v1: { type: a.read!.type },
+            v2: { type: 'unconverted' },
+          },
+          [b.fileId]
+        );
+      else if (isNew) report.files.equal++;
+      return false;
+    });
+    // A converted file cannot have V1's bytes. It is the same attachment when
+    // the record has one file for this purpose, or when its name says so.
+    const only = shownV1.length === 1 && shownV2.length === 1;
+    const convertedFrom = (a: (typeof mine)[number]) => {
+      if (path !== 'media') return only ? theirs[0] : undefined;
+      const stem = v1Stem(a.file);
+      const same = theirs.filter((b) => v2Stem(b) === stem);
+      return stem !== undefined &&
+        same.length === 1 &&
+        left.filter((other) => v1Stem(other.file) === stem).length === 1
+        ? same[0]
+        : undefined;
+    };
+    left = left.filter((a) => {
+      const type = target(a);
+      const b = convertedFrom(a);
+      if (!type || b?.read?.type !== type) return true;
       if (pair(a, b)) report.files.converted++;
       record(
         where,
@@ -660,6 +838,11 @@ export async function compareSignedIn(
   // ---- direct addresses ----------------------------------------------------
   const details = async (persona: Persona, kind: Kind) => {
     const { role, v1, v2 } = persona;
+    const readRow = {
+      stories: (data: unknown) => ({ story: v2Story(data) }),
+      places: (data: unknown) => ({ place: v2Place(data) }),
+      speakers: (data: unknown) => ({ speaker: v2Speaker(data) }),
+    };
     const totals = { role, route: kind, served: 0, refused: 0 };
     report.details.push(totals);
     let samples = filterSamples;
@@ -680,9 +863,9 @@ export async function compareSignedIn(
         },
         async () => {
           const read = await v2.json('/v2/' + kind + '/' + id);
-          if (!read.refused && read.body.data.id !== id)
-            throw new ReadError('layout');
-          return read;
+          if (read.refused) return read;
+          if (read.body.data.id !== id) throw new ReadError('layout');
+          return { ...read, row: readRow[kind](read.body.data) };
         }
       );
       if (!a || !b) continue;
@@ -692,7 +875,6 @@ export async function compareSignedIn(
         continue;
       }
       totals.served++;
-      const { data } = b.body;
       const files = (path: string, one: V1File | null, other: V2File | null) =>
         compareFiles(
           persona,
@@ -701,75 +883,55 @@ export async function compareSignedIn(
           one ? [one] : [],
           other ? [other] : []
         );
-      const lacking = (...fields: string[]) => {
-        const bad = fields.some((field) => !Array.isArray(data[field]));
-        if (bad) report.failures.push({ ...where, side: 'v2', code: 'layout' });
-        return bad;
-      };
-
-      if ('people' in a.page) {
-        if (lacking('places', 'speakers', 'attachments')) continue;
-        compareRows(where, 'places', a.page.places, idsOf(data.places));
-        const names = [
-          ...data.speakers,
-          ...(data.interviewer ? [data.interviewer] : []),
-        ].map((person: { name?: unknown }) => plain(String(person.name)));
-        const shown = a.page.people.map(plain);
-        for (const [direction, count] of [
-          ['missing', without(shown, names).length],
-          ['extra', without(names, shown).length],
-        ] as const)
-          if (count > 0)
-            record(
-              where,
-              {
-                step: 'value',
-                kind: 'rows',
-                path: 'people',
-                v1: { type: 'people', length: new Set(shown).size },
-                v2: { type: 'people', length: new Set(names).size },
-                direction,
-              },
-              [id],
-              count
-            );
-        await compareFiles(
-          persona,
+      const { page } = a;
+      const { row } = b;
+      if ('speakers' in page && 'story' in row) {
+        const { story } = row;
+        compareRows(where, 'places', page.places, mapped(role, story));
+        const names = story.speakers.map(({ name }) => name);
+        compareNames(where, 'speakers', page.speakers, names);
+        compareNames(
           where,
-          'media',
-          a.page.media,
-          data.attachments
+          'interviewer',
+          page.interviewer === null ? [] : [page.interviewer],
+          story.interviewer === null ? [] : [story.interviewer]
         );
+        await compareFiles(persona, where, 'media', page.media, story.files);
         continue;
       }
 
-      if ('audio' in a.page) {
-        if (lacking('photos')) continue;
+      if ('audio' in page && 'place' in row) {
         await compareFiles(
           persona,
           where,
           'photo',
-          a.page.photo ? [a.page.photo] : [],
-          data.photos
+          page.photo ? [page.photo] : [],
+          row.place.photos
         );
-        await files('audio', a.page.audio, data.placenameAudio ?? null);
-      } else {
-        await files('photo', a.page.photo, data.photo ?? null);
-        const known = (data.birthDate ? 1 : 0) + (data.birthplace ? 1 : 0);
-        if (known !== a.page.details)
+        await files('audio', page.audio, row.place.audio);
+      } else if ('birthDate' in page && 'speaker' in row) {
+        await files('photo', page.photo, row.speaker.photo);
+        for (const path of ['birthDate', 'birthplace'] as const) {
+          const [mine, theirs] = [page[path], row.speaker[path]];
+          if (plain(mine ?? '') === plain(theirs ?? '')) continue;
+          const shape = (value: string | null) => ({
+            type: value === null ? 'null' : 'string',
+          });
           record(
             where,
             {
               step: 'value',
-              kind: 'length',
-              path: 'birth',
-              v1: { type: 'fields', length: a.page.details },
-              v2: { type: 'fields', length: known },
-              direction: a.page.details > known ? 'missing' : 'extra',
+              kind: 'value',
+              path,
+              v1: shape(mine),
+              v2: shape(theirs),
+              ...(theirs === null ? { direction: 'missing' } : {}),
+              ...(mine === null ? { direction: 'extra' } : {}),
             },
             [id]
           );
-      }
+        }
+      } else throw new Error('a page and a row of different kinds');
       const filter = { [ROUTE_OF[kind]]: String(id) };
       const sampled = samples-- > 0;
       const [filtered, stories] = await both(
@@ -778,21 +940,30 @@ export async function compareSignedIn(
         () => v2List(v2, 'stories', filter)
       );
       if (!stories) continue;
+      // V2's filtered list holds each story once, so V1's cards count once.
       const theirs = stories.rows.map((row) => row.id as number);
-      compareRows(where, 'stories', a.page.stories, theirs);
+      compareRows(where, 'stories', [...new Set(page.stories)], theirs);
       if (filtered)
-        compareRows(where, 'stories', idsOf(filtered.refs), theirs, 'filter');
+        compareRows(
+          where,
+          'stories',
+          [...new Set(idsOf(filtered.refs))],
+          theirs,
+          'filter'
+        );
     }
   };
 
   // ---- file addresses ------------------------------------------------------
-  const addresses = async ({ role, v1, v2 }: Persona) => {
-    for (const { where: owner, v1: file, v2: fileId } of pairs.values()) {
+  const addresses = async (persona: Persona) => {
+    const { role } = persona;
+    for (const pair of pairs.values()) {
+      const { where: owner, v1: file, v2: fileId, bytes } = pair;
       const where = { route: 'media' as const, role, id: owner.id };
       const [a, b] = await both(
         where,
-        () => v1.file(file.path, false),
-        () => v2.file(mediaPath(fileId), false)
+        () => readFile(persona, 'v1', file.path),
+        () => readFile(persona, 'v2', mediaPath(fileId))
       );
       if (!a || !b) continue;
       const strange = (['v1', 'v2'] as const).filter(
@@ -804,12 +975,44 @@ export async function compareSignedIn(
       report.files.addresses++;
       if ((a.status === 200) !== (b.status === 200))
         compareStatus(where, a.status, b.status, [fileId]);
+      else if (
+        a.status === 200 &&
+        (a.digest !== bytes.v1 || b.digest !== bytes.v2)
+      )
+        record(
+          where,
+          {
+            step: 'value',
+            kind: 'bytes',
+            path: '',
+            v1: { type: a.digest === bytes.v1 ? 'same' : 'other' },
+            v2: { type: b.digest === bytes.v2 ? 'same' : 'other' },
+          },
+          [fileId]
+        );
     }
   };
 
-  let active: Persona[] = [];
-  for (const persona of personas)
-    if (await lists(persona)) active.push(persona);
+  const opened: Opened[] = [];
+  for (const persona of personas) {
+    const one = await signIn(persona);
+    if (one) opened.push(one);
+  }
+  // Records of two communities must never be compared as one.
+  const community = ({ communityId, first, own }: Opened) =>
+    [communityId, plain(first.community), plain(own.name)] as const;
+  const [id, name] = opened[0] ? community(opened[0]) : [];
+  if (
+    opened.some((one) => {
+      const [theirId, v1Name, v2Name] = community(one);
+      return theirId !== id || v1Name !== name || v2Name !== name;
+    })
+  )
+    throw new RefusedError(
+      'the accounts must all belong to one community, the same on both sides'
+    );
+  for (const one of opened) await lists(one);
+  let active = opened.map(({ persona }) => persona);
 
   const terms = [
     ...new Set(
@@ -843,6 +1046,14 @@ export const passed = (report: SignedInReport) =>
   report.failures.length === 0 &&
   report.records.every((r) => r.verdict !== 'unexplained');
 
+const HINTS: Partial<Record<Code, string>> = {
+  'recovery-codes-required':
+    'create the recovery codes of the admin account once after each load: ' +
+    'docs/CONTRACTS.md, "Signed-in reads"',
+};
+/** Ids printed for one cause; the count is always whole. */
+const SHOWN_IDS = 20;
+
 const at = ({ route, role, id }: Where) =>
   [route, role, id !== undefined ? 'id=' + id : ''].filter(Boolean).join(' ');
 
@@ -853,13 +1064,17 @@ export function summarize(report: SignedInReport): string[] {
     `requests: ${report.requests}`,
     `differences: allowed ${records.length - unexplained}, unexplained ${unexplained}`,
     `failures: ${failures.length}`,
-    `files: ${files.equal} with equal bytes, ${files.converted} converted, ${files.addresses} addresses tried`,
+    `files: ${files.equal} with equal bytes, ${files.converted} converted (bytes not proven), ${files.addresses} addresses tried`,
   ];
   for (const { role, route, path, v1, v2, both } of report.lists)
     lines.push(`${role} ${route} ${path}: V1 ${v1}, V2 ${v2}, both ${both}`);
   for (const { role, route, served, refused } of report.details)
     lines.push(
       `${role} ${route} by address: both serve ${served}, both refuse ${refused}`
+    );
+  for (const { role, cause, ids } of report.mapRule)
+    lines.push(
+      `${role} map rule: ${cause} ${ids.length} (ids ${ids.slice(0, SHOWN_IDS).join(',')}${ids.length > SHOWN_IDS ? ',…' : ''})`
     );
   const groups = new Map<string, SignedInRecord[]>();
   for (const r of records) {
@@ -893,6 +1108,8 @@ export function summarize(report: SignedInReport): string[] {
         .filter(Boolean)
         .join(' ')
     );
+  for (const code of new Set(failures.map((failure) => failure.code)))
+    if (HINTS[code]) lines.push(HINTS[code]);
   return lines;
 }
 

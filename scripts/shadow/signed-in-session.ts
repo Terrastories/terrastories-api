@@ -7,11 +7,13 @@
  * (SPEC-V2 7), so use accounts made for this comparison, never a real person's.
  */
 import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { loginMaterial, type PreloginAnswer } from '../walkthrough/kdf.js';
 import { checkUrl, RefusedError } from './crawl.js';
 import {
   homePage,
+  isId,
   isLoginPage,
   LayoutError,
   localPath,
@@ -73,7 +75,8 @@ export async function readAccounts(
   }
   let handle;
   try {
-    handle = await open(path, 'r');
+    // Without O_NONBLOCK, opening a pipe waits for a writer.
+    handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   } catch {
     throw new RefusedError('the accounts file cannot be read');
   }
@@ -99,7 +102,8 @@ export type Code =
   | 'signed-out'
   | 'sign-in'
   | 'wrong-role'
-  | 'wrong-community'
+  | 'recovery-codes-required' // V2 serves this admin nothing before that step
+  | 'wrong-origin' // a request to a server that was not given
   | 'paging'
   | 'media-origin'
   | 'media-unavailable'
@@ -161,6 +165,10 @@ abstract class Client {
     protected readonly options: ClientOptions
   ) {
     this.base = checkUrl(options.base);
+    if (this.base.href !== this.base.origin + '/')
+      throw new RefusedError(
+        'a base URL must be only an origin, such as http://127.0.0.1:3300'
+      );
     if (this.base.protocol !== 'https:' && !isLocal(this.base))
       throw new RefusedError(
         'signing in needs https, or a server on this machine'
@@ -183,12 +191,15 @@ abstract class Client {
     } = {},
     timeoutMs = this.options.timeoutMs
   ): Promise<Response> {
+    // Joined as text: resolved against the base, "//api" would name a host.
     const url =
       typeof address === 'string'
-        ? new URL(this.base.pathname.replace(/\/$/, '') + address, this.base)
+        ? new URL(this.base.origin + address)
         : address;
     checkUrl(url.href);
     const own = url.origin === this.base.origin;
+    if (!own && (init.method || !this.mediaOrigins.includes(url.origin)))
+      throw new ReadError('wrong-origin');
     const cookie = [...this.cookies].map(([k, v]) => k + '=' + v).join('; ');
     this.options.onRequest?.();
     let response: Response;
@@ -278,6 +289,16 @@ abstract class Client {
 }
 
 export class V1Session extends Client {
+  /** Path a redirect goes to, when it stays on V1. */
+  private target(response: Response): string | undefined {
+    const location = response.headers.get('location');
+    return location &&
+      URL.canParse(location, this.base.href) &&
+      new URL(location, this.base).origin === this.base.origin
+      ? localPath(location)
+      : undefined;
+  }
+
   /** Signs in anew: V1 ends a session after 30 minutes. */
   async signIn(): Promise<HomePage> {
     this.forget();
@@ -295,13 +316,9 @@ export class V1Session extends Client {
     });
     await answer.body?.cancel();
     this.check(answer.status);
-    if (
-      answer.status !== 302 ||
-      localPath(answer.headers.get('location') ?? '') !== '/'
-    )
+    if (answer.status !== 302 || this.target(answer) !== '/')
       throw new ReadError('sign-in');
-    // V1 also redirects there for an unknown login, so the page must say who
-    // is signed in (sessions_controller.rb: nil == nil).
+    // The home page says who is signed in.
     const home = await this.page('/home');
     if (home.refused) throw new ReadError('sign-in');
     const read = homePage(home.body);
@@ -321,7 +338,7 @@ export class V1Session extends Client {
       return { status, refused: false, body };
     }
     if (status === 302) {
-      const to = localPath(response.headers.get('location') ?? '');
+      const to = this.target(response);
       // dashboard/base_controller.rb: not found and not authorized.
       if (to === '/member' && path.startsWith('/member/'))
         return { status, refused: true };
@@ -338,7 +355,8 @@ const V2_PAGE = 100;
 const V2_MAX_PAGES = 1000;
 
 export class V2Session extends Client {
-  async signIn(): Promise<void> {
+  /** Returns the id of the account's community. */
+  async signIn(): Promise<number> {
     this.forget();
     const { login, password, communitySlug } = this.account;
     const who = {
@@ -355,6 +373,9 @@ export class V2Session extends Client {
     const answer = await this.post('/v2/auth/login', { ...who, ...material });
     if (answer.user?.role !== this.account.role)
       throw new ReadError('wrong-role');
+    const { communityId } = answer.user;
+    if (!isId(communityId)) throw new ReadError('layout');
+    return communityId;
   }
 
   private async post(path: string, body: unknown): Promise<Json> {
@@ -387,6 +408,8 @@ export class V2Session extends Client {
     const text = await this.text(response);
     this.check(status);
     if (status === 401) throw new ReadError('signed-out');
+    if (status === 403 && text.includes('"recovery_codes_required"'))
+      throw new ReadError('recovery-codes-required');
     if (status === 403 || status === 404) return { status, refused: true };
     if (status !== 200) throw new ReadError('unexpected-status');
     const { data, meta } = this.parse(text);
@@ -402,6 +425,7 @@ export class V2Session extends Client {
   ): Promise<Read<{ rows: Json[]; points: Json[] }>> {
     const rows = new Map<number, Json>();
     let points: Json[] = [];
+    let total: number | undefined;
     for (let page = 0; page < V2_MAX_PAGES; page++) {
       const params = new URLSearchParams({
         ...query,
@@ -414,17 +438,29 @@ export class V2Session extends Client {
       const list: unknown = kind === 'stories' ? data.stories : data;
       if (
         !Array.isArray(list) ||
-        !list.every((row) => Number.isSafeInteger(row?.id)) ||
+        !list.every((row) => isId(row?.id)) ||
         typeof meta?.total !== 'number' ||
         typeof meta.hasNextPage !== 'boolean' ||
         (kind === 'stories' && !Array.isArray(data.points))
       )
         throw new ReadError('layout');
+      const before = rows.size;
       for (const row of list as Json[]) rows.set(row.id, row);
       points = data.points ?? points;
+      total ??= meta.total as number;
+      // Each page must be the one asked for, with new rows only, and the pages
+      // must end exactly at the total that the first one states.
+      if (
+        meta.total !== total ||
+        meta.limit !== V2_PAGE ||
+        meta.offset !== page * V2_PAGE ||
+        rows.size !== before + list.length ||
+        meta.hasNextPage !== rows.size < total ||
+        (list.length === 0 && meta.hasNextPage) ||
+        rows.size > total
+      )
+        throw new ReadError('paging');
       if (meta.hasNextPage) continue;
-      // Following the pages must reach every row the total announces.
-      if (rows.size !== meta.total) throw new ReadError('paging');
       return {
         status: 200,
         refused: false,

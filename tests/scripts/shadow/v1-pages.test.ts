@@ -107,6 +107,7 @@ describe('V1 record pages', () => {
   it('reads a story: map places, people and original files', () => {
     const page = html.story(1, {
       places: [10, 11],
+      interviewer: { id: 21, name: "D'E" },
       people: [
         { id: 20, name: 'A "B" <C>', photo: 'p' },
         { id: 21, name: "D'E" },
@@ -115,9 +116,14 @@ describe('V1 record pages', () => {
     });
     expect(storyPage(page, 1)).toEqual({
       places: [10, 11],
-      people: ['A "B" <C>', "D'E"],
+      interviewer: "D'E",
+      speakers: ['A "B" <C>', "D'E"],
       media: [blob('a'), blob('b', 'v.mp4'), null],
     });
+    expect(storyPage(html.story(1, {}), 1).interviewer).toBeNull();
+    expect(() => storyPage(page.replace('>Speaker<', '>Other<'), 1)).toThrow(
+      LayoutError
+    );
   });
 
   it('reads a place, without the photo of the signed-in account', () => {
@@ -133,16 +139,32 @@ describe('V1 record pages', () => {
   });
 
   it('reads a speaker', () => {
-    const page = html.speaker(
-      { id: 20, name: 'ZZSECRET', photo: 'p' },
-      [1],
-      ['January 1, 1950', 'ZZSECRET']
-    );
-    expect(speakerPage(page, 20)).toEqual({
+    const read = (details: string[]) =>
+      speakerPage(
+        html.speaker(
+          { id: 20, name: 'ZZSECRET', photo: 'p' },
+          [1],
+          details.map(html.escape)
+        ),
+        20
+      );
+    expect(read(['January 01, 1950', 'A & B'])).toEqual({
       photo: blob('p'),
       stories: [1],
-      details: 2,
+      birthDate: '1950-01-01',
+      birthplace: 'A & B',
     });
+    expect(read(['December 31, 0950'])).toMatchObject({
+      birthDate: '0950-12-31',
+      birthplace: null,
+    });
+    expect(read(['A & B'])).toMatchObject({
+      birthDate: null,
+      birthplace: 'A & B',
+    });
+    expect(read([])).toMatchObject({ birthDate: null, birthplace: null });
+    expect(() => read(['A & B', 'January 01, 1950'])).toThrow(LayoutError);
+    expect(() => read(['January 01, 1950', 'A', 'B'])).toThrow(LayoutError);
   });
 
   it('refuses the page of another record or kind, and unknown files', () => {

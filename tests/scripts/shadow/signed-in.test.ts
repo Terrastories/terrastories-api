@@ -2,6 +2,8 @@
  * Signed-in comparison (#433): two local servers with synthetic answers stand
  * in for the private V1 (HTML) and V2 (JSON). By default both show the same.
  */
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmod, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -14,14 +16,17 @@ import {
   passed,
   run,
   searchWords,
+  summarize,
   type SignedInOptions,
 } from '../../../scripts/shadow/signed-in.js';
 import {
   ROLES,
+  readAccounts,
   V1Session,
+  V2Session,
   type Role,
 } from '../../../scripts/shadow/signed-in-session.js';
-import type { Kind } from '../../../scripts/shadow/v1-pages.js';
+import type { HomeStory, Kind } from '../../../scripts/shadow/v1-pages.js';
 import * as html from './v1-templates.js';
 
 /** Everything that must never appear in output holds this marker. */
@@ -41,6 +46,7 @@ interface Row {
   visibility?: string;
   places?: number[];
   speakers?: number[];
+  interviewer?: number;
   media?: string[];
   photo?: string;
   audio?: string;
@@ -92,8 +98,8 @@ interface World {
     kind: Kind,
     id: number
   ) => boolean | undefined;
-  /** The two searches return different records for a role. */
-  openSearch: boolean;
+  /** Makes the search answers of the two sides differ. */
+  searchDiffers: boolean;
   files: (
     side: Side,
     name: string,
@@ -107,15 +113,28 @@ interface World {
     role?: Role
   ) => { status: number; location?: string; body?: string } | undefined;
   extraMedia: string[];
+  extraStories: Row[];
+  /** Places without coordinates. */
+  unmapped: number[];
+  /** The map screen's stories in V1. */
+  home: (stories: HomeStory[]) => HomeStory[];
+  communityId: (role: Role) => number;
+  /** Whether V2's admin has recovery codes. */
+  recoveryCodes: boolean;
 }
 const same: World = {
   shows: () => undefined,
-  openSearch: false,
+  searchDiffers: false,
   files: () => ({}),
   page: (_role, _path, page) => page,
   json: (_role, _path, body) => body,
   v1: () => undefined,
   extraMedia: [],
+  extraStories: [],
+  unmapped: [],
+  home: (stories) => stories,
+  communityId: () => 1,
+  recoveryCodes: true,
 };
 let world = same;
 
@@ -125,14 +144,17 @@ const AUDIENCE: Record<Role, string[]> = {
   editor: ['public', 'community', 'editors'],
   admin: ['public', 'community', 'editors'],
 };
+const rowsOf = (kind: Kind) =>
+  kind === 'stories' ? [...DATA.stories, ...world.extraStories] : DATA[kind];
+const isMapped = (place: number) => !world.unmapped.includes(place);
 const visible = (side: Side, role: Role, kind: Kind): Row[] =>
-  DATA[kind].filter((row) => {
+  rowsOf(kind).filter((row) => {
     const forced = world.shows(side, role, kind, row.id);
     if (forced !== undefined) return forced;
     if (kind === 'stories') return AUDIENCE[role].includes(row.visibility!);
     return (
       ['editor', 'admin'].includes(role) ||
-      DATA.stories.some(
+      rowsOf('stories').some(
         (story) =>
           AUDIENCE[role].includes(story.visibility!) &&
           story[kind]!.includes(row.id)
@@ -143,6 +165,17 @@ const text = (row: Row) => (row.title ?? row.name)!;
 const person = (id: number) => {
   const { name, photo } = DATA.speakers.find((row) => row.id === id)!;
   return { id, name: name!, photo };
+};
+/** V2's id of a file, by its name here. */
+const fileIds = new Map<string, string>();
+const fileId = (name: string) => {
+  const hex = createHash('sha256').update(name).digest('hex');
+  const id = hex.replace(
+    /^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/,
+    '$1-$2-$3-$4-$5'
+  );
+  fileIds.set(id, name);
+  return id;
 };
 const mediaOf = (row: Row) => [
   ...(row.media ?? []),
@@ -185,7 +218,7 @@ function v1(url: URL, method: string, body: string, cookie: string): Reply {
       body: replaced.body,
       type: 'text/html',
       headers: replaced.location
-        ? { Location: origins.v1 + replaced.location }
+        ? { Location: new URL(replaced.location, origins.v1).href }
         : {},
     };
 
@@ -207,8 +240,7 @@ function v1(url: URL, method: string, body: string, cookie: string): Reply {
       ...page(html.login()),
       headers: { 'Set-Cookie': '_app_session=new; path=/; HttpOnly' },
     };
-  // The token belongs to the form's address. V1 answers a post to any other
-  // address like a login that worked, and keeps no session.
+  // The token belongs to the form's address.
   if (path === '/login') return to('');
   if (path === '/en/login') {
     const form = new URLSearchParams(body);
@@ -218,7 +250,6 @@ function v1(url: URL, method: string, body: string, cookie: string): Reply {
     )
       return { status: 422 };
     const account = accounts.find((a) => a.login === form.get('user[login]'));
-    // V1 answers an unknown login like a login that worked.
     if (!account) return to('');
     if (account.password !== form.get('user[password]'))
       return page(html.login());
@@ -236,12 +267,16 @@ function v1(url: URL, method: string, body: string, cookie: string): Reply {
     return show(
       html.home(
         role,
-        visible('v1', role, 'stories').map((row) => ({
-          id: row.id,
-          places: row.places!,
-          speakers: row.speakers!,
-          links: [row.id + 100],
-        }))
+        world.home(
+          visible('v1', role, 'stories')
+            .map((row) => ({
+              id: row.id,
+              places: row.places!.filter(isMapped),
+              speakers: row.speakers!,
+              links: [row.id + 100],
+            }))
+            .filter((row) => row.places.length > 0 && row.speakers.length > 0)
+        )
       )
     );
   const limit = Number(url.searchParams.get('limit'));
@@ -264,7 +299,7 @@ function v1(url: URL, method: string, body: string, cookie: string): Reply {
     return listed(
       'search',
       KINDS.flatMap((kind) =>
-        (world.openSearch ? DATA[kind] : visible('v1', role, kind))
+        visible('v1', role, kind)
           .filter((row) => text(row).toLowerCase().includes(term.toLowerCase()))
           .map((row) => kind + '/' + row.id)
       )
@@ -288,7 +323,8 @@ function v1(url: URL, method: string, body: string, cookie: string): Reply {
   if (kind === 'stories')
     return show(
       html.story(row.id, {
-        places: row.places,
+        places: row.places!.filter(isMapped),
+        interviewer: row.interviewer ? person(row.interviewer) : undefined,
         people: row.speakers!.map(person),
         media: mediaOf(row).map((name) =>
           name === 'film' ? html.video(name) : html.picture(name, name + '.svg')
@@ -302,7 +338,7 @@ function v1(url: URL, method: string, body: string, cookie: string): Reply {
   return show(
     kind === 'places'
       ? html.place(one, nested, row.audio)
-      : html.speaker(one, nested, ['January 1, 1950'])
+      : html.speaker(one, nested, ['January 01, 1950'])
   );
 }
 
@@ -329,7 +365,12 @@ function v2(url: URL, method: string, body: string, cookie: string): Reply {
     )
       return json({ error: 'x' }, 401);
     return {
-      ...json({ user: { role: account.role } }),
+      ...json({
+        user: {
+          role: account.role,
+          communityId: world.communityId(account.role),
+        },
+      }),
       headers: {
         'Set-Cookie': `ts_session=in-${account.role}; Path=/; HttpOnly; Secure`,
       },
@@ -338,20 +379,29 @@ function v2(url: URL, method: string, body: string, cookie: string): Reply {
   const role = /(?:^|; )ts_session=in-(\w+)/.exec(cookie)?.[1] as
     Role | undefined;
   if (!role) return json({ error: 'x' }, 401);
+  if (role === 'admin' && !world.recoveryCodes)
+    return json({ error: 'x', code: 'recovery_codes_required' }, 403);
   const send = (content: unknown) => {
     const changed = world.json(role, path, content);
     return changed ? json(changed) : json({ error: 'x' }, 404);
   };
-  const file = (name: string) => ({ fileId: 'f-' + name });
+  const file = (name: string) => ({
+    fileId: fileId(name),
+    originalName: name === 'film' ? 'v.mp4' : name + '.png',
+  });
   const project = (kind: Kind, row: Row): Record<string, unknown> =>
     kind === 'stories'
       ? {
           id: row.id,
           title: row.title,
           visibility: row.visibility,
-          places: row.places!.map((id) => ({ id })),
+          places: row.places!.map((id) => ({
+            id,
+            latitude: isMapped(id) ? 1 : null,
+            longitude: isMapped(id) ? 2 : null,
+          })),
           speakers: row.speakers!.map(person),
-          interviewer: null,
+          interviewer: row.interviewer ? person(row.interviewer) : null,
           attachments: mediaOf(row).map(file),
           externalMediaLinks: [{ id: row.id + 100 }],
         }
@@ -370,9 +420,9 @@ function v2(url: URL, method: string, body: string, cookie: string): Reply {
               }),
         };
   const stories = visible('v2', role, 'stories');
-  const points = [...new Set(stories.flatMap((s) => s.places!))].map((id) => ({
-    id,
-  }));
+  const points = [...new Set(stories.flatMap((s) => s.places!))]
+    .filter(isMapped)
+    .map((id) => ({ id }));
   if (path === '/v2/community')
     return send({
       data: {
@@ -386,7 +436,7 @@ function v2(url: URL, method: string, body: string, cookie: string): Reply {
         ],
       },
     });
-  const media = /^\/v2\/media\/f-(.+)$/.exec(path)?.[1];
+  const media = fileIds.get(path.replace('/v2/media/', ''));
   if (media) {
     const {
       status = 200,
@@ -406,7 +456,7 @@ function v2(url: URL, method: string, body: string, cookie: string): Reply {
   const search = url.searchParams.get('search')?.toLowerCase();
   const place = Number(url.searchParams.get('place'));
   const speaker = Number(url.searchParams.get('speaker'));
-  const all = rows
+  const all = (search && world.searchDiffers ? rowsOf(kind) : rows)
     .filter((row) => !search || text(row).toLowerCase().includes(search))
     .filter((row) => !place || row.places!.includes(place))
     .filter((row) => !speaker || row.speakers!.includes(speaker));
@@ -415,7 +465,12 @@ function v2(url: URL, method: string, body: string, cookie: string): Reply {
     .map((row) => project(kind, row));
   return send({
     data: kind === 'stories' ? { stories: data, points } : data,
-    meta: { total: all.length, hasNextPage: offset + limit < all.length },
+    meta: {
+      total: all.length,
+      limit,
+      offset,
+      hasNextPage: offset + data.length < all.length,
+    },
   });
 }
 
@@ -498,7 +553,7 @@ describe('signed-in comparison', () => {
       'viewer stories by address: both serve 1, both refuse 2'
     );
     expect(lines).toContain(
-      'files: 5 with equal bytes, 0 converted, 20 addresses tried'
+      'files: 5 with equal bytes, 0 converted (bytes not proven), 20 addresses tried'
     );
     expect(lines.join('\n')).not.toMatch(/ZZSECRET|in-viewer|form-token/);
 
@@ -564,7 +619,7 @@ describe('signed-in comparison', () => {
     expect(found).toContain('viewer story status  3');
   });
 
-  it('reports a record only its direct address opens', async () => {
+  it('reports a record that one side serves and the other refuses', async () => {
     world = {
       ...same,
       json: (role, path, body) =>
@@ -573,11 +628,11 @@ describe('signed-in comparison', () => {
     expect(brief(await compare())).toEqual(['editor place status  13']);
   });
 
-  it('reports two searches that return different records for a role', async () => {
-    world = { ...same, openSearch: true };
+  it('reports a difference between searches', async () => {
+    world = { ...same, searchDiffers: true };
     const found = brief(await compare());
-    expect(found).toContain('viewer search stories missing 2,3');
-    expect(found).toContain('member search stories missing 3');
+    expect(found).toContain('viewer search stories extra 2,3');
+    expect(found).toContain('member search stories extra 3');
     expect(found.some((line) => /^(editor|admin)/.test(line))).toBe(false);
     for (const { url } of seen)
       expect(
@@ -603,9 +658,224 @@ describe('signed-in comparison', () => {
     };
     const found = brief(await compare());
     expect(found).toContain('admin story places missing 10');
-    expect(found).toContain('admin story people missing 1');
+    expect(found).toContain('admin story speakers missing 1');
     expect(found).toContain('admin home stories[].speakers missing 20');
-    expect(found).toContain('admin speaker birth missing 21');
+    expect(found).toContain('admin speaker birthDate missing 21');
+  });
+
+  it('compares birth date and birthplace apart, and their values', async () => {
+    const born = (data: object) => ({
+      ...same,
+      json: (role: Role, path: string, body: any) =>
+        role === 'admin' && path === '/v2/speakers/21'
+          ? { data: { ...body.data, ...data } }
+          : body,
+    });
+    const birthplace = { id: 10, name: MARK };
+    world = born({ birthDate: null, birthplace });
+    expect(brief(await compare())).toEqual([
+      'admin speaker birthDate missing 21',
+      'admin speaker birthplace extra 21',
+    ]);
+    world = born({ birthDate: '1950-01-02' });
+    expect(brief(await compare())).toEqual(['admin speaker birthDate  21']);
+  });
+
+  it('reports a lost interviewer who is also a speaker', async () => {
+    const story = {
+      id: 4,
+      title: MARK,
+      visibility: 'public',
+      places: [10],
+      speakers: [20, 21],
+      interviewer: 20,
+    };
+    world = { ...same, extraStories: [story] };
+    expect(brief(await compare())).toEqual([]);
+    world = {
+      ...world,
+      json: (role, path, body) =>
+        role === 'admin' && path === '/v2/stories/4'
+          ? { data: { ...body.data, interviewer: null } }
+          : body,
+    };
+    expect(brief(await compare())).toEqual([
+      'admin story interviewer missing 4',
+    ]);
+  });
+
+  it('compares how often a relation is repeated', async () => {
+    const story = {
+      id: 4,
+      title: MARK,
+      visibility: 'public',
+      places: [10, 10],
+      speakers: [20, 20],
+    };
+    world = { ...same, extraStories: [story] };
+    expect(brief(await compare())).toEqual([]);
+    world = {
+      ...world,
+      json: (role, path, body) =>
+        role === 'admin' && path === '/v2/stories/4'
+          ? {
+              data: {
+                ...body.data,
+                places: body.data.places.slice(1),
+                speakers: body.data.speakers.slice(1),
+              },
+            }
+          : body,
+    };
+    const { records } = await compare();
+    expect(
+      records.map((r) => [r.path, r.direction, r.query, r.count, r.ids])
+    ).toEqual([
+      ['places', 'missing', 'repeated', 1, [10]],
+      ['speakers', 'missing', 'repeated', 1, [4]],
+    ]);
+  });
+
+  describe('on the map screen', () => {
+    const noSpeaker: Row = {
+      id: 4,
+      title: MARK,
+      visibility: 'public',
+      places: [11],
+      speakers: [],
+    };
+    const noCoordinates: Row = {
+      id: 5,
+      title: MARK,
+      visibility: 'public',
+      places: [13],
+      speakers: [20],
+    };
+    const partly: Row = { ...noCoordinates, id: 6, places: [10, 13] };
+    const rule = {
+      ...same,
+      extraStories: [noSpeaker, noCoordinates, partly],
+      unmapped: [13],
+    };
+
+    it('names the cause when V1 leaves a story or place out', async () => {
+      world = rule;
+      const report = await compare();
+      expect(brief(report)).toEqual([]);
+      expect(passed(report)).toBe(true);
+      expect(report.mapRule.filter(({ role }) => role === 'viewer')).toEqual([
+        { role: 'viewer', cause: 'story-without-speaker', ids: [4] },
+        { role: 'viewer', cause: 'story-without-mapped-place', ids: [5] },
+        { role: 'viewer', cause: 'place-of-such-a-story', ids: [11] },
+        { role: 'viewer', cause: 'place-without-coordinates', ids: [13] },
+      ]);
+      const lines = summarize(report);
+      expect(lines).toContain(
+        'viewer map rule: story-without-speaker 1 (ids 4)'
+      );
+    });
+
+    it('still reports a story that only one side shows', async () => {
+      world = {
+        ...rule,
+        home: (stories) => stories.filter(({ id }) => id !== 1),
+      };
+      expect(brief(await compare())).toContain('viewer home stories extra 1');
+      world = {
+        ...rule,
+        json: (_role, path, body) =>
+          path === '/v2/stories'
+            ? {
+                data: {
+                  ...body.data,
+                  stories: body.data.stories.filter((s: Row) => s.id !== 1),
+                },
+                meta: { ...body.meta, total: body.meta.total - 1 },
+              }
+            : body,
+      };
+      expect(brief(await compare())).toContain('viewer home stories missing 1');
+    });
+
+    it('reports a story V1 shows when V2 has no coordinates for it', async () => {
+      world = {
+        ...rule,
+        home: (stories) => [
+          ...stories,
+          { id: 5, places: [13], speakers: [20], links: [105] },
+        ],
+      };
+      const { records } = await compare();
+      expect(records.find((r) => r.route === 'home')).toMatchObject({
+        path: 'stories',
+        direction: 'missing',
+        query: 'rule',
+        ids: [5],
+      });
+    });
+  });
+
+  it('prints and records nothing private when sides differ', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'signed-in-'));
+    const out = join(dir, 'records.jsonl');
+    const lines: string[] = [];
+    const start = () =>
+      run(
+        [
+          '--v1',
+          origins.v1,
+          '--v2',
+          origins.v2,
+          '--out',
+          out,
+          '--delay-ms',
+          '0',
+        ],
+        (line) => lines.push(line),
+        { SHADOW_ACCOUNTS: JSON.stringify(accounts) }
+      );
+    const secret =
+      /ZZSECRET|https?:|in-(viewer|admin)|form-token|active_storage/;
+    world = {
+      ...same,
+      searchDiffers: true,
+      files: (side, name) =>
+        side === 'v2' && name === 'film' ? { body: MARK } : {},
+      json: (role, path, body) => {
+        if (path === '/v2/speakers/20')
+          return { data: { ...body.data, birthDate: null, photo: null } };
+        if (path === '/v2/stories/1')
+          return { data: { ...body.data, speakers: [], places: [] } };
+        return role === 'viewer' && path === '/v2/places/10' ? undefined : body;
+      },
+    };
+    expect(await start()).toBe(1);
+    const records = await readFile(out, 'utf8');
+    expect(records.split('\n').length).toBeGreaterThan(10);
+    expect(records).not.toMatch(secret);
+    expect(lines.join('\n')).not.toMatch(secret);
+
+    // Values of another format than their field has.
+    const address = 'https://files.test/' + MARK + '?token=form-token';
+    for (const change of [
+      (data: any) => (data.attachments[0].fileId = address),
+      (data: any) => (data.places[0].id = address),
+      (data: any) => (data.externalMediaLinks[0].id = address),
+      (data: any) => (data.speakers[0].name = { address }),
+    ]) {
+      world = {
+        ...same,
+        json: (_role, path, body) => {
+          if (path === '/v2/stories/1') change(body.data);
+          return body;
+        },
+      };
+      lines.length = 0;
+      expect(await start()).toBe(1);
+      expect(lines).toContain('failed v2 layout story viewer id=1');
+      expect(lines.join('\n')).not.toMatch(secret);
+      expect(await readFile(out, 'utf8')).not.toMatch(secret);
+    }
   });
 });
 
@@ -622,30 +892,95 @@ describe('files', () => {
     };
     const report = await compare();
     const bytes = report.records.find((r) => r.kind === 'bytes')!;
-    expect(bytes).toMatchObject({ route: 'story', ids: ['f-film'], count: 1 });
+    expect(bytes).toMatchObject({
+      route: 'story',
+      ids: [fileId('film')],
+      count: 1,
+    });
     const lost = report.records.find((r) => r.path === 'photo')!;
     expect(lost).toMatchObject({ route: 'place', direction: 'missing' });
-    // V1's id of a file opens it, so only its fingerprint is recorded.
+    // Only a fingerprint of V1's file id is recorded.
     expect(lost.ids).toEqual([expect.stringMatching(/^[0-9a-f]{12}$/)]);
   });
 
+  /** V1 has these files as SVG, V2 as PNG. */
+  const converted = (...names: string[]): World => ({
+    ...same,
+    files: (side, name) =>
+      !names.includes(name)
+        ? {}
+        : side === 'v1'
+          ? { type: 'image/svg+xml', body: '<svg/>' }
+          : { type: 'image/png', body: 'png' },
+  });
+
   it('counts a converted file apart from equal ones', async () => {
-    world = {
-      ...same,
-      files: (side, name) =>
-        name !== 'picture'
-          ? {}
-          : side === 'v1'
-            ? { type: 'application/octet-stream', body: '<svg/>' }
-            : { type: 'image/png', body: 'png' },
-    };
+    world = converted('picture', 'ana');
     const report = await compare();
     expect(passed(report)).toBe(true);
-    expect(report.files).toMatchObject({ equal: 4, converted: 1 });
+    expect(report.files).toMatchObject({ equal: 3, converted: 2 });
     expect(report.records[0]).toMatchObject({
       verdict: 'allowed',
       reason: 'convertedType',
     });
+    expect(summarize(report).join('\n')).toContain(
+      '2 converted (bytes not proven)'
+    );
+  });
+
+  it('pairs a converted story file by its name only', async () => {
+    world = {
+      ...converted('picture'),
+      json: (_role, path, body) => {
+        if (path === '/v2/stories/1')
+          body.data.attachments[0].originalName = 'unrelated.png';
+        return body;
+      },
+    };
+    const report = await compare();
+    expect(passed(report)).toBe(false);
+    expect(report.files.converted).toBe(0);
+    expect(report.records[0]).toMatchObject({ route: 'story', kind: 'bytes' });
+  });
+
+  it('reports a file that V2 had to convert and did not', async () => {
+    world = {
+      ...same,
+      files: (_side, name) =>
+        name === 'picture' ? { type: 'image/svg+xml', body: '<svg/>' } : {},
+    };
+    const report = await compare();
+    expect(passed(report)).toBe(false);
+    expect(report.records[0]).toMatchObject({
+      kind: 'content-type',
+      verdict: 'unexplained',
+    });
+  });
+
+  it('compares the bytes that each role gets', async () => {
+    world = {
+      ...same,
+      files: (side, name, role) =>
+        side === 'v2' && name === 'picture' && role === 'member'
+          ? { body: 'placeholder' }
+          : {},
+    };
+    expect(brief(await compare())).toEqual([
+      'member story media  ' + fileId('picture'),
+      'member media bytes  ' + fileId('picture'),
+    ]);
+    // The file of a record that the role may not open, by its address only.
+    world = {
+      ...same,
+      extraMedia: ['later'],
+      files: (side, name, role) =>
+        side === 'v2' && name === 'later' && role === 'viewer'
+          ? { body: 'placeholder' }
+          : {},
+    };
+    expect(brief(await compare())).toEqual([
+      'viewer media bytes  ' + fileId('later'),
+    ]);
   });
 
   it('tries each file address with each role', async () => {
@@ -653,15 +988,15 @@ describe('files', () => {
       ...same,
       extraMedia: ['hidden'],
       files: (side, name, role) =>
-        side === 'v2' &&
+        side === 'v1' &&
         name === 'hidden' &&
         (role === 'viewer' || role === 'member')
           ? { status: 404 }
           : {},
     };
     expect(brief(await compare())).toEqual([
-      'viewer media status  f-hidden',
-      'member media status  f-hidden',
+      'viewer media status  ' + fileId('hidden'),
+      'member media status  ' + fileId('hidden'),
     ]);
   });
 
@@ -693,28 +1028,51 @@ describe('fails closed', () => {
     expect(codes(report)).toEqual([
       'viewer v1 sign-in sign-in',
       'viewer v2 sign-in sign-in',
-      // V1 sends an unknown login to the start page, as if it had worked.
       'member v1 sign-in signed-out',
       'member v2 sign-in sign-in',
     ]);
   });
 
-  it('when an account has another role or community', async () => {
+  it('when an account has another role', async () => {
     world = {
       ...same,
       page: (role, path, page) =>
         role === 'viewer' && path === '/home'
           ? page.replace('role&quot;:&quot;viewer', 'role&quot;:&quot;admin')
           : page,
-      json: (role, path, body) =>
-        role === 'member' && path === '/v2/community'
-          ? { data: { ...body.data, name: 'other' } }
-          : body,
     };
-    expect(codes(await compare())).toEqual([
-      'viewer v1 sign-in wrong-role',
-      'member sign-in wrong-community',
-    ]);
+    expect(codes(await compare())).toEqual(['viewer v1 sign-in wrong-role']);
+  });
+
+  it('when the accounts do not all belong to one community', async () => {
+    const named = (name: string, sides: Side[]): Partial<World> => ({
+      page: (role, _path, page) =>
+        role === 'viewer' && sides.includes('v1')
+          ? page.replace('ZZSECRET &amp; community', name)
+          : page,
+      json: (role, path, body) =>
+        role === 'viewer' && path === '/v2/community' && sides.includes('v2')
+          ? { data: { ...body.data, name } }
+          : body,
+    });
+    for (const change of [
+      named('other', ['v1', 'v2']),
+      named('other', ['v2']),
+      { communityId: (role: Role) => (role === 'viewer' ? 2 : 1) },
+    ]) {
+      world = { ...same, ...change };
+      seen.length = 0;
+      await expect(compare()).rejects.toThrow('one community');
+      expect(seen.some(({ url }) => /places|speakers/.test(url))).toBe(false);
+    }
+  });
+
+  it('when the V2 admin has no recovery codes', async () => {
+    world = { ...same, recoveryCodes: false };
+    const report = await compare();
+    expect(codes(report)).toEqual(['admin v2 sign-in recovery-codes-required']);
+    expect(summarize(report).join('\n')).toContain('docs/CONTRACTS.md');
+    expect(seen.some(({ url }) => url.includes('recovery'))).toBe(false);
   });
 
   it.each([
@@ -726,6 +1084,11 @@ describe('fails closed', () => {
     ],
     ['a missing route', { status: 404 }, 'signed-out'],
     ['another redirect', { status: 302, location: '/en/other' }, 'redirect'],
+    [
+      'a redirect to another server',
+      { status: 302, location: 'http://other.test/en/member' },
+      'redirect',
+    ],
     ['an unknown page', { status: 200, body: '<html></html>' }, 'layout'],
     ['an error', { status: 500 }, 'server-error'],
   ])('when V1 answers with %s', async (_name, answer, code) => {
@@ -783,6 +1146,40 @@ describe('fails closed', () => {
     expect(found).toContain('viewer v1 places paging');
     expect(found).toContain('viewer v2 speakers paging');
   });
+
+  const rows = (from: number, count: number) =>
+    Array.from({ length: count }, (_, i) => ({ id: from + i, name: MARK }));
+  const meta = { total: 150, limit: 100, offset: 100, hasNextPage: false };
+  it.each([
+    ['whole', rows(101, 50), meta, true],
+    ['with a changed total', [], { ...meta, total: 100 }, false],
+    ['empty too early', [], meta, false],
+    ['with the wrong offset', rows(101, 50), { ...meta, offset: 0 }, false],
+    ['with the wrong limit', rows(101, 50), { ...meta, limit: 50 }, false],
+    ['with repeated rows', rows(100, 50), meta, false],
+    ['cut short', rows(101, 49), meta, false],
+  ])('when V2 sends a second page %s', async (_name, data, last, whole) => {
+    world = {
+      ...same,
+      json: (_role, path, body) => {
+        if (path !== '/v2/speakers') return body;
+        return body.meta.offset === 0
+          ? {
+              data: rows(1, 100),
+              meta: { ...meta, offset: 0, hasNextPage: true },
+            }
+          : { data, meta: last };
+      },
+    };
+    const session = new V2Session(accounts[0]!, {
+      base: origins.v2,
+      timeoutMs: 10_000,
+    });
+    await session.signIn();
+    const list = session.list('speakers');
+    if (whole) expect(await list).toMatchObject({ refused: false });
+    else await expect(list).rejects.toThrow('paging');
+  });
 });
 
 describe('accounts and addresses', () => {
@@ -821,6 +1218,48 @@ describe('accounts and addresses', () => {
     expect(typed.code).toBe(2);
     expect(typed.lines.join()).not.toContain(MARK);
     expect(seen).toEqual([]);
+  });
+
+  it('refuse a pipe without waiting for it', async () => {
+    const path = join(await mkdtemp(join(tmpdir(), 'signed-in-')), 'pipe');
+    execFileSync('mkfifo', ['-m', '600', path]);
+    await expect(readAccounts(path, undefined)).rejects.toThrow('mode 600');
+  }, 5_000);
+
+  it('sends nothing outside the origin it was given', async () => {
+    for (const rest of ['//other-host/', '/path', '/?a=b', '/#a', '?', '#']) {
+      const base = origins.v1 + rest;
+      expect(() => new V1Session(accounts[0]!, { base, timeoutMs: 1 })).toThrow(
+        'only an origin'
+      );
+      expect(
+        (
+          await start(['--v1', base], {
+            SHADOW_ACCOUNTS: JSON.stringify(accounts),
+          })
+        ).code
+      ).toBe(2);
+    }
+    expect(seen).toEqual([]);
+    const session = new V1Session(accounts[0]!, {
+      base: origins.v1 + '/',
+      timeoutMs: 5_000,
+      mediaOrigins: [origins.v2],
+    }) as unknown as {
+      send: (address: string | URL, init?: object) => Promise<Response>;
+    };
+    await session.send('//other-host/');
+    expect(seen.map(({ side, url }) => [side, url])).toEqual([
+      ['v1', '//other-host/'],
+    ]);
+    // Files may come from another origin, a sign-in may not.
+    await expect(
+      session.send(new URL(origins.v2), { method: 'POST', body: MARK })
+    ).rejects.toThrow('wrong-origin');
+    await expect(session.send(new URL('http://127.0.0.1:1/'))).rejects.toThrow(
+      'wrong-origin'
+    );
+    expect(seen).toHaveLength(1);
   });
 
   it('never signs in to the live app or without https elsewhere', () => {

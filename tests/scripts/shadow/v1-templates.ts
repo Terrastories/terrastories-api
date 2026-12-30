@@ -141,6 +141,7 @@ export const story = (
   id: number,
   options: {
     places?: number[];
+    interviewer?: Person;
     people?: Person[];
     media?: string[];
   }
@@ -151,14 +152,19 @@ export const story = (
 <div class="two-columns">
   <div class="two-columns-right column-fixed-350">
     <section><div id="static-map"></div></section>
-    <section class="collection">${(options.people ?? [])
+    <section class="collection">${[
+      ...(options.interviewer
+        ? [{ ...options.interviewer, label: 'Interviewer' }]
+        : []),
+      ...(options.people ?? []).map((one) => ({ ...one, label: 'Speaker' })),
+    ]
       .map(
-        ({ name, photo }) =>
+        ({ name, photo, label }) =>
           `<span class="card card--mini card--center">${image(
             photo ? variantUrl(photo) : '/assets/speaker-ab12.png',
             name,
             'img--rounded'
-          )}<div>${escape(name)}</div></span>`
+          )}<div>${escape(name)}</div><div class="small">${label}</div></span>`
       )
       .join('\n')}</section>
   </div>

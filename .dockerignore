@@ -21,11 +21,12 @@ yarn-error.log*
 .env.production
 .env.field-kit
 .env.offline
-.env.*
-!.env.example
+**/.env.*
+!**/.env.example
 
-# Real data and other private local files, which .gitignore also names
-*.dump
+# Real data and other private local files, at any depth
+**/*.dump
+**/d1-backup-*.sql
 dump-analysis
 migration-analysis
 backup-*
@@ -34,7 +35,7 @@ rails-source
 graft
 .ai-bridge
 .wrangler
-*.d1-sql
+**/*.d1-sql
 .dotenv-setup-probe-*
 wrangler.refresh-*
 walkthrough-out

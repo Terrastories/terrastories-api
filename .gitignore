@@ -166,3 +166,11 @@ graft/
 /.marscode/
 /.claude/context/issues/
 /.claude/settings.local.json
+
+# Copies of real data and what the staging scripts write
+*.dump
+d1-backup-*.sql
+*.d1-sql
+wrangler.refresh-*
+walkthrough-out/
+.wrangler/

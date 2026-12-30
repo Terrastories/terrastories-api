@@ -411,7 +411,14 @@ describe('shadow:replay', () => {
           body.data.points =
             side === 'v2'
               ? []
-              : [{ id: 5, geometry: { type: 'Point', coordinates } }];
+              : [
+                  {
+                    type: 'Feature',
+                    id: 5,
+                    geometry: { type: 'Point', coordinates },
+                    properties: {},
+                  },
+                ];
         return undefined;
       };
       const result = await replay([line(COMMUNITY + '/places/5')]);

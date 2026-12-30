@@ -268,7 +268,9 @@ read `fish &amp; water`. The adapter sends the plain character again
 
 Read as HTML, the answer has exactly the markup of the stored HTML:
 `&lt;script&gt;` stays escaped, attributes are not changed, and nothing that was
-removed comes back. `/v2` answers are not changed.
+removed comes back. `/v2` answers are not changed. A plain `&copy` or `&para`
+is sent as typed, byte for byte as Rails does. The client prints it as text; a
+client that read the answer as HTML would show the sign instead.
 
 These descriptions therefore still differ from Rails:
 
@@ -288,7 +290,7 @@ Removing unsafe HTML is intended. `shadow:compare` allows a changed description
 (`sanitizedHtml`) only when Rails' text holds real markup or a complete entity
 and V2 sends exactly what its own code makes of that text. The summary counts
 the changed texts. A change in a text without markup, a cut text, and a word or
-address in angle brackets that was removed stay unexplained. Confirmed by the
+address in angle brackets that was removed, closed or not, stay unexplained. Confirmed by the
 owner on 2026-12-30.
 
 An empty description is `null` in V2 and `""` in Rails. This is intended: the

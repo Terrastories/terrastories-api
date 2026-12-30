@@ -257,14 +257,21 @@ const ELEMENTS = new Set(
   ).split(' ')
 );
 
-/** Whether a text really holds markup or a complete entity, and no pseudo-tag. */
+/**
+ * Whether a text really holds markup or a complete entity, and nothing that
+ * HTML may drop as a tag although it is text: "<ana@example.org" or "<mata>".
+ * So each "<" must start a whole comment or a whole tag of a known element, or
+ * stand before a space, a digit or "=", where HTML reads it as text.
+ */
 const holdsMarkup = (text: string) => {
-  const tags = [...text.matchAll(/<\/?([a-z][^\s/>]*)[^>]*>/gi)];
+  const rest = text
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<\/?([a-z][^\s/<>]*)[^<>]*>/gi, (tag, name: string) =>
+      ELEMENTS.has(name.toLowerCase()) ? '' : tag
+    );
   return (
-    tags.every(([, name]) => ELEMENTS.has(name!.toLowerCase())) &&
-    (tags.length > 0 ||
-      /<!--[\s\S]*?-->/.test(text) ||
-      /&(?:[a-z][a-z0-9]*|#\d+|#x[0-9a-f]+);/i.test(text))
+    !/<(?![\s\d=])/.test(rest) &&
+    (rest !== text || /&(?:[a-z][a-z0-9]*|#\d+|#x[0-9a-f]+);/i.test(text))
   );
 };
 
@@ -292,6 +299,19 @@ const onlyUnlisted = (v1: Item[], v2: Item[], context: Context, at: At) => {
     gone.every((key) => context.emptyOptions?.has(key))
   );
 };
+
+const hasKeys = (value: unknown, keys: string) =>
+  typeof value === 'object' &&
+  value !== null &&
+  Object.keys(value).sort().join() === keys;
+
+/** A point as Rails' public_point_feature sends it. */
+const isPointFeature = (point: Item | undefined): point is Item =>
+  hasKeys(point, 'geometry,id,properties,type') &&
+  point!.type === 'Feature' &&
+  hasKeys(point!.geometry, 'coordinates,type') &&
+  typeof point!.properties === 'object' &&
+  point!.properties !== null;
 
 export const RULES: readonly Rule[] = [
   {
@@ -592,8 +612,9 @@ export const RULES: readonly Rule[] = [
       return (
         v1.length === 1 &&
         v2.length === 0 &&
-        point?.id === at.siblings.id &&
-        point?.geometry?.type === 'Point' &&
+        isPointFeature(point) &&
+        point.id === at.siblings.id &&
+        point.geometry.type === 'Point' &&
         Array.isArray(coordinates) &&
         coordinates.length === 2 &&
         coordinates.every((value) => value === 0)

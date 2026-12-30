@@ -313,7 +313,7 @@ describe('shadow:compare over two servers', () => {
   });
 
   it('learns from V1 which places have no coordinates', async () => {
-    const run = (mapped: boolean, points?: unknown) =>
+    const run = (mapped: boolean, points?: unknown, type?: string) =>
       cli({
         change: (side, path, body) => {
           if (path === '/communities/c') {
@@ -330,9 +330,10 @@ describe('shadow:compare over two servers', () => {
                 ? []
                 : [
                     {
-                      type: 'Feature',
+                      type,
                       id: 50,
                       geometry: { type: 'Point', coordinates: [0, 0] },
+                      properties: {},
                     },
                   ];
           return body;
@@ -340,14 +341,18 @@ describe('shadow:compare over two servers', () => {
       });
     const onPlace = (result: Awaited<ReturnType<typeof cli>>) =>
       result.records.filter((r) => r.route === 'place');
-    expect(onPlace(await run(false))).toMatchObject([
+    expect(onPlace(await run(false, undefined, 'Feature'))).toMatchObject([
       { verdict: 'allowed', reason: 'unmappedPlace' },
     ]);
-    expect(onPlace(await run(true))).toMatchObject([
+    // A point that V1 would not send is not the one V2 leaves out.
+    expect(onPlace(await run(false))).toMatchObject([
+      { verdict: 'unexplained' },
+    ]);
+    expect(onPlace(await run(true, undefined, 'Feature'))).toMatchObject([
       { verdict: 'unexplained' },
     ]);
     // Without a list of points V1 says nothing about the place.
-    expect(onPlace(await run(false, {}))).toMatchObject([
+    expect(onPlace(await run(false, {}, 'Feature'))).toMatchObject([
       { verdict: 'unexplained' },
     ]);
   });
@@ -500,6 +505,7 @@ describe('compareAnswers', () => {
       type: 'Feature',
       id,
       geometry: { type: 'Point', coordinates },
+      properties: {},
     });
     const place = (...points: object[]) => ({ data: { id: 5, points } });
     const zero = place(point([0, 0]));
@@ -1668,6 +1674,8 @@ describe('cleaned descriptions (#428)', () => {
     ['no markup', 'ends <', 'ends &lt;'],
     ['a tag that is not closed', 'a <b', 'a '],
     ['an address in angle brackets', 'ana <ana@example.org>', 'ana '],
+    ['an address that is not closed', 'See <ana@example.org &amp;', 'See '],
+    ['such an address in markup', '<b>a</b> <ana@example.org', '<b>a</b> '],
     ['a word in angle brackets', '<b>a</b> <mata>', '<b>a</b> '],
     ['a script V2 kept', 'a<script>b</script>', 'a<script>b</script>x'],
     ['a text that became empty', '<img src="x">', null],

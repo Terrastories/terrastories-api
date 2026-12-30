@@ -3,7 +3,12 @@
 #
 #   scripts/staging/load-community.sh --transform-output DIR [--sql-out DIR]
 #       [--apply] [--wipe-and-retry] [--allow-over-budget] [--skip-r2]
-#       [--r2-via-wrangler]
+#       [--r2-via-wrangler] [--refresh YYYYMMDD --community SLUG]
+#
+# --refresh loads the new database and bucket of one weekly refresh, made by
+# 'provision.sh --refresh', and not the ones in use. It needs --community, and
+# uploads nothing unless the SQL dump holds that community only
+# (scripts/shadow/REFRESH-CLOUDFLARE.md).
 #
 # Flow (each step resumable; rerun the same command after a failure):
 #   1. migrate:rails:load --target d1 --dry-run   (row budget check)
@@ -42,7 +47,7 @@ set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-TRANSFORM="" SQL_OUT="" WIPE=0 OVER="" SKIP_R2=0 R2_WRANGLER=0
+TRANSFORM="" SQL_OUT="" WIPE=0 OVER="" SKIP_R2=0 R2_WRANGLER=0 COMMUNITY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --apply) APPLY=1 ;;
@@ -52,6 +57,8 @@ while [ $# -gt 0 ]; do
     --allow-over-budget) OVER="--allow-over-budget" ;;
     --skip-r2) SKIP_R2=1 ;;
     --r2-via-wrangler) R2_WRANGLER=1 ;;
+    --refresh) use_refresh "${2:?}"; shift ;;
+    --community) COMMUNITY="${2:?}"; shift ;;
     # Print the whole comment header (line 2 up to the first non-comment line),
     # so growing the header never truncates --help.
     -h|--help) awk 'NR>1 {if (!/^#/) exit; print}' "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -63,11 +70,21 @@ done
 TRANSFORM="$(cd "$TRANSFORM" && pwd)"
 SQL_OUT="${SQL_OUT:-$TRANSFORM.d1-sql}"
 
-# Names are fixed and match wrangler.jsonc env.staging (see provision.sh).
-D1_NAME="terrastories-staging-db"
-BUCKET="terrastories-staging-media"
+if [ -n "$REFRESH" ]; then
+  [ -n "$COMMUNITY" ] || die "--refresh needs --community SLUG"
+  [ "$SKIP_R2" = 0 ] || die "--refresh loads rows and media together: --skip-r2 is not possible"
+  [ -f "$WRANGLER_CONFIG" ] || die "$WRANGLER_CONFIG missing: run provision.sh --refresh $REFRESH --apply first"
+  # It may be in use already, and --wipe-and-retry would empty it.
+  [ ! -e "$VERIFIED" ] || die "refresh $REFRESH is loaded and verified: a verified copy is never loaded again"
+elif [ -n "$COMMUNITY" ]; then
+  die "--community is only for --refresh"
+fi
+
+# Names are fixed and match env.staging of the Wrangler config (see provision.sh).
+D1_NAME="terrastories-staging-db$REFRESH_SUFFIX"
+BUCKET="terrastories-staging-media$REFRESH_SUFFIX"
 guard name "$D1_NAME" "$BUCKET"
-guard config "$REPO_ROOT/wrangler.jsonc"
+guard config "$WRANGLER_CONFIG" free ${REFRESH:+"$REFRESH"}
 check_account
 info "mode: $([ "$APPLY" = 1 ] && echo APPLY || echo DRY-RUN)"
 cd "$REPO_ROOT"
@@ -146,28 +163,32 @@ else
   load --target d1 --sql-out "$SQL_OUT" ${OVER:+"$OVER"}
   printf '%s' "$MANIFEST_SHA" > "$STAMP_FILE"
 fi
+if [ -n "$REFRESH" ]; then
+  info "check: the dump holds $COMMUNITY only"
+  npx --no-install tsx scripts/staging/one-community.ts "$SQL_OUT" "$COMMUNITY" || die "nothing was uploaded"
+fi
 LOG="$SQL_OUT/wrangler.log"; : >> "$LOG"; chmod 600 "$LOG"
 wr() { npx wrangler "$@" >>"$LOG" 2>&1; }
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 if [ ! -f "$SQL_OUT/.backup-done" ]; then
   info "step 3: pre-load backup and Time Travel bookmark (see log)"
-  wr d1 export "$D1_NAME" --remote --env staging --output "$SQL_OUT/d1-backup-$STAMP.sql" || die "d1 export failed; see $LOG"
+  wr d1 export "$D1_NAME" --remote --env staging --config "$WRANGLER_CONFIG" --output "$SQL_OUT/d1-backup-$STAMP.sql" || die "d1 export failed; see $LOG"
   chmod 600 "$SQL_OUT"/d1-backup-*.sql
-  wr d1 time-travel info "$D1_NAME" --env staging || die "time-travel info failed; see $LOG"
+  wr d1 time-travel info "$D1_NAME" --env staging --config "$WRANGLER_CONFIG" || die "time-travel info failed; see $LOG"
   : > "$SQL_OUT/.backup-done"
 fi
 
 info "step 4: apply V2 migrations to remote D1"
-wr d1 migrations apply "$D1_NAME" --remote --env staging || die "migrations failed; see $LOG"
+wr d1 migrations apply "$D1_NAME" --remote --env staging --config "$WRANGLER_CONFIG" || die "migrations failed; see $LOG"
 
 if [ "$WIPE" = 1 ]; then
   info "wipe-and-retry requested: running wipe-and-retry.sql on STAGING"
-  wr d1 execute "$D1_NAME" --remote --env staging --yes --file "$SQL_OUT/wipe-and-retry.sql" || die "wipe failed; see $LOG"
+  wr d1 execute "$D1_NAME" --remote --env staging --config "$WRANGLER_CONFIG" --yes --file "$SQL_OUT/wipe-and-retry.sql" || die "wipe failed; see $LOG"
 fi
 
 applied_files() {
-  npx wrangler d1 execute "$D1_NAME" --remote --env staging --json \
+  npx wrangler d1 execute "$D1_NAME" --remote --env staging --config "$WRANGLER_CONFIG" --json \
     --command "SELECT file FROM _rails_migration_load ORDER BY file" 2>>"$LOG" \
     | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const r=JSON.parse(s);for(const x of r[0].results)console.log(x.file)}catch{}})'
 }
@@ -178,7 +199,7 @@ info "step 5: $total SQL files"
 for f in "${FILES[@]}"; do
   n=$((n+1))
   if printf '%s\n' "$DONE_LIST" | grep -qxF "$f"; then skipped=$((skipped+1)); continue; fi
-  if wr d1 execute "$D1_NAME" --remote --env staging --yes --file "$SQL_OUT/$f"; then
+  if wr d1 execute "$D1_NAME" --remote --env staging --config "$WRANGLER_CONFIG" --yes --file "$SQL_OUT/$f"; then
     echo "applied $n/$total"
   else
     die "file $n/$total failed (see $LOG). It may be partially applied: do not rerun it; rerun this script with --wipe-and-retry"
@@ -201,5 +222,6 @@ else
 fi
 
 info "step 7: verify.sql (fails on any count, sequence or ledger mismatch)"
-wr d1 execute "$D1_NAME" --remote --env staging --yes --file "$SQL_OUT/verify.sql" || die "verify.sql FAILED; see $LOG"
+wr d1 execute "$D1_NAME" --remote --env staging --config "$WRANGLER_CONFIG" --yes --file "$SQL_OUT/verify.sql" || die "verify.sql FAILED; see $LOG"
+[ -z "$REFRESH" ] || printf '%s\n' "$MANIFEST_SHA" > "$VERIFIED"
 info "load complete and verified"

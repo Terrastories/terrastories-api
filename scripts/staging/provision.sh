@@ -3,6 +3,12 @@
 #
 #   scripts/staging/provision.sh            # dry run: prints what it would do
 #   scripts/staging/provision.sh --apply    # creates missing resources
+#   scripts/staging/provision.sh --refresh YYYYMMDD [--apply]
+#       creates a second database and media bucket, with that suffix, and writes
+#       wrangler.refresh-YYYYMMDD.jsonc for them. Does not deploy.
+#   scripts/staging/provision.sh --refresh YYYYMMDD --deploy [--apply]
+#       creates nothing; switches the Worker to that copy, once
+#       load-community.sh has verified it (scripts/shadow/REFRESH-CLOUDFLARE.md)
 #
 # Creates ONLY resources named terrastories-staging-*: a D1 database, an R2
 # bucket, and (once wrangler.jsonc has the real database_id) the Worker.
@@ -33,21 +39,26 @@ set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-for arg in "$@"; do
-  case "$arg" in
+DEPLOY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
     --apply) APPLY=1 ;;
+    --refresh) use_refresh "${2:?}"; shift ;;
+    --deploy) DEPLOY=1 ;;
     # Print the whole comment header (line 2 up to the first non-comment line),
     # so growing the header never truncates --help.
     -h|--help) awk 'NR>1 {if (!/^#/) exit; print}' "${BASH_SOURCE[0]}"; exit 0 ;;
-    *) die "unknown argument: $arg" ;;
+    *) die "unknown argument: $1" ;;
   esac
+  shift
 done
+[ "$DEPLOY" = 0 ] || [ -n "$REFRESH" ] || die "--deploy is only for --refresh"
 
 resolve_workers_plan
 PLAN="$WORKERS_PLAN_RESOLVED"
 
-D1_NAME="terrastories-staging-db"
-BUCKET="terrastories-staging-media"
+D1_NAME="terrastories-staging-db$REFRESH_SUFFIX"
+BUCKET="terrastories-staging-media$REFRESH_SUFFIX"
 ERASURE_BUCKET="terrastories-staging-erasure-records"
 WORKER="terrastories-staging-api"
 # Media-bucket CORS (rendered from the committed template) and lifecycle.
@@ -58,16 +69,16 @@ PART_UPLOAD_HEADER="x-amz-content-sha256"
 LIFECYCLE_RULE="terrastories-staging-abort-incomplete-multipart"
 LIFECYCLE_DAYS=1
 
-WRANGLER_CONFIG="$REPO_ROOT/wrangler.jsonc"
+BASE_CONFIG="$REPO_ROOT/wrangler.jsonc"
 WRANGLER_REDIRECT="$REPO_ROOT/.wrangler/deploy/config.json"
 if [ -e "$WRANGLER_REDIRECT" ] || [ -L "$WRANGLER_REDIRECT" ]; then
   die "Wrangler deploy config redirect exists: $WRANGLER_REDIRECT"
 fi
 
 guard name "$D1_NAME" "$BUCKET" "$ERASURE_BUCKET" "$WORKER" "$LIFECYCLE_RULE"
-guard config "$WRANGLER_CONFIG" "$PLAN"
+guard config "$BASE_CONFIG" "$PLAN"
 check_account
-guard crons "$WRANGLER_CONFIG" staging "${OTHER_CRON_TRIGGERS:-0}" "$PLAN"
+guard crons "$BASE_CONFIG" staging "${OTHER_CRON_TRIGGERS:-0}" "$PLAN"
 need_env STAGING_FRONTEND_ORIGIN
 guard origin "$STAGING_FRONTEND_ORIGIN"
 info "mode: $([ "$APPLY" = 1 ] && echo APPLY || echo DRY-RUN) plan: $PLAN"
@@ -76,22 +87,34 @@ cd "$REPO_ROOT"
 
 # Existing resources (read-only listings; failures mean "unknown", create anyway
 # would fail loudly, so treat as hard errors).
-d1_list="$(npx wrangler d1 list --json --config "$WRANGLER_CONFIG" 2>/dev/null)" || die "wrangler d1 list failed"
+d1_list="$(npx wrangler d1 list --json --config "$BASE_CONFIG" 2>/dev/null)" || die "wrangler d1 list failed"
 r2_list="$(npx wrangler r2 bucket list 2>/dev/null)" || die "wrangler r2 bucket list failed"
+
+# Switch the Worker to the copy of one refresh, or back to an older one.
+if [ "$DEPLOY" = 1 ]; then
+  [ -f "$VERIFIED" ] || die "refresh $REFRESH was not loaded and verified: run load-community.sh --refresh $REFRESH first"
+  guard config "$WRANGLER_CONFIG" "$PLAN" "$REFRESH"
+  printf '%s' "$d1_list" | guard d1-id "$WRANGLER_CONFIG" "$REFRESH"
+  printf '%s' "$r2_list" | has_name "$BUCKET" || die "R2 bucket $BUCKET does not exist"
+  run npx wrangler deploy --env staging --config "$WRANGLER_CONFIG" --dry-run
+  run npx wrangler deploy --env staging --config "$WRANGLER_CONFIG"
+  info "done ($WORKER, refresh $REFRESH)"
+  exit 0
+fi
 
 if printf '%s' "$d1_list" | has_name "$D1_NAME"; then
   info "D1 $D1_NAME exists: skipping create"
   if [ "$APPLY" = 1 ]; then
-    d1_info="$(npx wrangler d1 info "$D1_NAME" --json --config "$WRANGLER_CONFIG" 2>/dev/null)" \
+    d1_info="$(npx wrangler d1 info "$D1_NAME" --json --config "$BASE_CONFIG" 2>/dev/null)" \
       || die "wrangler d1 info failed"
     printf '%s' "$d1_info" | guard d1-size --json "$PLAN"
     info "D1 size verified within $PLAN plan headroom"
   else
-    echo "+ npx wrangler d1 info $D1_NAME --json --config \"$WRANGLER_CONFIG\"   (verify D1 size within $PLAN plan headroom)"
+    echo "+ npx wrangler d1 info $D1_NAME --json --config \"$BASE_CONFIG\"   (verify D1 size within $PLAN plan headroom)"
   fi
 else
   run npx wrangler d1 create "$D1_NAME"
-  info "paste the printed database_id into wrangler.jsonc env.staging.d1_databases[0]"
+  [ -n "$REFRESH" ] || info "paste the printed database_id into wrangler.jsonc env.staging.d1_databases[0]"
 fi
 
 if printf '%s' "$r2_list" | has_name "$BUCKET"; then
@@ -156,6 +179,24 @@ else
   else
     echo "+ npx wrangler r2 bucket lifecycle list $BUCKET   (verify the rule above)"
   fi
+fi
+
+if [ -n "$REFRESH" ]; then
+  if [ "$APPLY" != 1 ]; then
+    echo "+ write $WRANGLER_CONFIG   (wrangler.jsonc env.staging with the new database and bucket)"
+  else
+    d1_list="$(npx wrangler d1 list --json --config "$BASE_CONFIG" 2>/dev/null)" || die "wrangler d1 list failed"
+    if [ ! -e "$WRANGLER_CONFIG" ]; then
+      printf '%s' "$d1_list" | guard refresh-config "$BASE_CONFIG" "$REFRESH" > "$WRANGLER_CONFIG.tmp"
+      mv "$WRANGLER_CONFIG.tmp" "$WRANGLER_CONFIG"
+    fi
+    guard config "$WRANGLER_CONFIG" "$PLAN" "$REFRESH"
+    printf '%s' "$d1_list" | guard d1-id "$WRANGLER_CONFIG" "$REFRESH"
+    info "config: $WRANGLER_CONFIG"
+  fi
+  info "not deployed: the Worker still serves the copy it served before"
+  info "done (refresh $REFRESH)"
+  exit 0
 fi
 
 if grep -q 'REPLACE-WITH-STAGING-D1-ID' "$WRANGLER_CONFIG"; then

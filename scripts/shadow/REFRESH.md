@@ -226,7 +226,7 @@ local_pg() {
 
 ## Not covered
 
-- Cloudflare: a refresh of D1 and R2 needs its own procedure (a new database and bucket, and new bindings).
+- Cloudflare: see [REFRESH-CLOUDFLARE.md](REFRESH-CLOUDFLARE.md).
 - V2 on PostgreSQL. The loader supports it, this command does not.
 - Starting the private V1 on real data. The [sandbox](sandbox/README.md) is for synthetic data only.
 - Backups in Heroku, and copies of the backup file elsewhere: the owner deletes those.

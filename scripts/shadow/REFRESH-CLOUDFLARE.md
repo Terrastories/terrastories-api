@@ -1,0 +1,178 @@
+# Refresh the copy on Cloudflare (operator guide)
+
+After the weekly refresh on the dedicated machine ([REFRESH.md](REFRESH.md)), the same capture goes to the staging Worker, for `barbara` only and on the free plan (owner decisions of 29 December in [issue #427](https://github.com/Terrastories/terrastories-api/issues/427)).
+
+**Everything written on the copy before is lost for testers**: sessions, new passwords, edits, uploads. Tell them before each refresh.
+
+## How it works
+
+Each refresh gets its own D1 database and its own R2 bucket, named after the day of the capture, and its own Wrangler config that binds both:
+
+```
+wrangler.jsonc                     the Worker with the first staging database and bucket
+wrangler.refresh-20270115.jsonc    the same Worker with terrastories-staging-db-20270115
+                                   and terrastories-staging-media-20270115
+wrangler.refresh-20270122.jsonc    the next one
+```
+
+To switch, deploy the config of the new copy. To go back, deploy the config of the old one. The database and the bucket always change together, and the copy in use is not touched by a load. A new database is needed because the loader refuses one that has rows. The bucket is new, not a prefix in the old one, because V2 stores its keys without a prefix, and the hourly cleanup deletes objects that its database does not know.
+
+The Worker, its address, its secrets, its cron triggers and the bucket for erasure records stay the same.
+
+## Who does what
+
+The owner runs every step marked **REQUIRES HUMAN APPROVAL**, with their own Cloudflare login. No credential goes to an agent. An agent may see the output of the commands on this page: it holds names, counts and step results. It may not see `wrangler.log`, the SQL files, the media or anything else in `$WEEK`.
+
+## What may leave the machine
+
+The capture (`$WEEK/bundle`) holds the rows of **every** community, also when it was made with `--community`. Of all files, only the content of these goes to Cloudflare, and only through step 4:
+
+| May be uploaded                                                      | Where to                          |
+| -------------------------------------------------------------------- | --------------------------------- |
+| the numbered `.sql` files listed in `barbara.d1-sql/d1-import.json`  | the new D1 database               |
+| `verify.sql`, and `wipe-and-retry.sql` after a failed load           | the same (table names and counts) |
+| the files in `barbara/v2-media/` listed in `r2-upload-manifest.json` | the new R2 bucket                 |
+
+**Everything else stays**, also in the output for `barbara`:
+
+- `v1.dump`, the V1 database and `bundle/`: every community.
+- `barbara/legacy-archive.sqlite` and `barbara/archive-media/`: the private archive. It can hold rows and files that belong to no community or to another one.
+- `barbara/manifest.json`, `manual-review.json`, `validation-summary.txt`: ids and counts from all communities.
+- `barbara/v2.sqlite`: not needed there, because the SQL files are made from it.
+- `barbara.d1-sql/wrangler.log` and `d1-backup-*.sql`.
+
+Do not copy `$WEEK` or a part of it to another computer: run the upload on the machine itself.
+
+Before the first upload, step 4 runs the SQL files in an empty database in memory and stops unless they hold exactly one community, the one you name, every row belongs to it, and the list of media is exactly the files of those rows. A user without a community, such as a system administrator, also stops it.
+
+It checks to whom rows belong. It cannot see that a text of `barbara` names somebody from another community.
+
+## Before the first refresh
+
+- The staging Worker works, with its secrets ([CUTOVER-RUNBOOK.md, section 3](../../docs/CUTOVER-RUNBOOK.md#3-staging-rehearsal)), and `wrangler.jsonc` in this checkout holds its real database id and address. Never commit those, nor `wrangler.refresh-*`: Git ignores the second, not the first.
+- Keep this checkout and its `wrangler.refresh-*` files between refreshes. Without them you cannot go back.
+- The machine may connect out to Cloudflare. It still accepts nothing from the internet.
+- One person at a time runs these steps.
+- Direct uploads of large files (`/v2/media/uploads`) use an R2 token that is limited to one bucket. After a switch they fail until the owner sets a token for the new bucket. All other media use the binding and need no token.
+- Nobody tests the erasure of `barbara` on Cloudflare. The record of an erasure is kept outside the copy, on purpose, and outlives it.
+
+## Limits of the free plan
+
+Read on 30 December 2026. They count for the whole account, so other projects in it use the same amounts.
+
+| Limit                         | Free                                                   | What it means here                                               |
+| ----------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------- |
+| D1 databases                  | 10 ([limits][d1-limits])                               | one per copy                                                     |
+| D1 size                       | 500 MB per database, 5 GB in all ([limits][d1-limits]) | `provision.sh` refuses above 90% of 500 MB                       |
+| D1 rows written               | 100,000 per UTC day ([pricing][d1-pricing])            | an index entry counts too; the load refuses an estimate above it |
+| D1 rows read                  | 5 million per UTC day ([pricing][d1-pricing])          |                                                                  |
+| D1 Time Travel                | 7 days ([limits][d1-limits])                           | go back with the old database, not with this                     |
+| R2 storage                    | 10 GB-month ([pricing][r2-pricing])                    | all copies together                                              |
+| R2 write operations (Class A) | 1 million per month ([pricing][r2-pricing])            | one per file, or more for a large one                            |
+| R2 read operations (Class B)  | 10 million per month ([pricing][r2-pricing])           | the check of each file, and each view of a file                  |
+
+[d1-limits]: https://developers.cloudflare.com/d1/platform/limits/
+[d1-pricing]: https://developers.cloudflare.com/d1/platform/pricing/
+[r2-pricing]: https://developers.cloudflare.com/r2/pricing/
+
+- Over a daily D1 limit, D1 answers errors until 00:00 UTC, so **the copy in use stops too**. Load at most one copy per UTC day. A repeated load counts again, and so do the deletes of `--wipe-and-retry`.
+- R2 has a price above the free amount, and its pricing page names no stop. So add up the `bytes=` that step 3 prints for each copy that you keep, and stay well under 10 GB. Paid storage needs a new decision of the owner.
+
+## Each refresh
+
+Do steps 1 to 7 of [REFRESH.md](REFRESH.md) first. Go on only when that comparison is good. Then, on the same machine and from the same checkout:
+
+```sh
+umask 077
+WEEK=/srv/captures/2027-01-15
+DAY=20270115                       # the UTC day of the capture
+export CLOUDFLARE_ACCOUNT_ID=...   # the expected account; the scripts refuse another one
+export STAGING_FRONTEND_ORIGIN=... # as in the first staging run
+unset CLOUDFLARE_API_TOKEN         # it could belong to another account
+```
+
+1. **Transform `barbara` alone**, from the capture of this week. Local, nothing is uploaded.
+
+   ```sh
+   npm run --silent migrate:rails:transform -- --bundle "$WEEK/bundle" \
+     --output "$WEEK/barbara" --community barbara >"$WEEK/barbara.log" 2>&1 &&
+     echo "transform: done"
+   ```
+
+   Go on only after `transform: done`. Add `--assign-users` with the list that you used in step 5 of REFRESH.md, if you used one, so that both copies hold the same users. Never add `--include-system-users` here: those accounts belong to no community. If it stops on MANUAL rows, the owner decides, as in REFRESH.md. `barbara.log` is private.
+
+2. **Create the database, the bucket and the config. REQUIRES HUMAN APPROVAL.** The first command only prints the plan.
+
+   ```sh
+   scripts/staging/provision.sh --refresh "$DAY"
+   scripts/staging/provision.sh --refresh "$DAY" --apply
+   ```
+
+   The Worker is not deployed and still serves the old copy.
+
+3. **Check the size.** Nothing is uploaded. It needs the config of step 2.
+
+   ```sh
+   scripts/staging/load-community.sh --refresh "$DAY" --community barbara \
+     --transform-output "$WEEK/barbara" --r2-via-wrangler
+   ```
+
+   Compare `bytes=` and `estimatedRowsWritten=` with the limits above. A warning about the budget means stop.
+
+4. **Upload and verify. REQUIRES HUMAN APPROVAL** (data of `barbara` leaves the machine).
+
+   ```sh
+   scripts/staging/load-community.sh --refresh "$DAY" --community barbara \
+     --transform-output "$WEEK/barbara" --r2-via-wrangler --apply
+   ```
+
+   It must print `one community only` before the first upload, and end with `load complete and verified`. It then has checked the row count of each table in D1, and has downloaded each file again and compared its size and SHA-256. An object over 300 MiB cannot go this way: the command says so before it uploads a file. Then leave out `--r2-via-wrangler` and give R2 credentials in the environment.
+
+   After a failure the Worker still serves the old copy. Read `$WEEK/barbara.d1-sql/wrangler.log`, correct the cause and run the same command again. It skips what is done. If it says that a file may be partially applied, add `--wipe-and-retry`. A copy that was verified is never loaded again: use a new day.
+
+5. **Switch. REQUIRES HUMAN APPROVAL.** The first command only prints the plan.
+
+   ```sh
+   scripts/staging/provision.sh --refresh "$DAY" --deploy
+   scripts/staging/provision.sh --refresh "$DAY" --deploy --apply
+   ```
+
+   It refuses a copy that step 4 did not verify. The list of bindings that Wrangler prints must show the database **and** the bucket of `$DAY`.
+
+6. **Check.** All testers must sign in again.
+
+   ```sh
+   for path in health ready dev/seed; do
+     curl -sS -o /dev/null -w "$path %{http_code}\n" "$STAGING_URL/$path"
+   done
+   ```
+
+   Expected: `health 200`, `ready 200`, `dev/seed 404`. `/ready` proves that the database answers, not which copy it is, and says nothing about the bucket. So a tester also signs in and opens a story with a photo.
+
+7. **Prove it** with check 5 of the owner's decision: the `barbara` user signs in with their existing V1 password, and types it themselves. After that, run the walkthrough (`scripts/staging/smoke.sh`, [CUTOVER-RUNBOOK.md, section 3](../../docs/CUTOVER-RUNBOOK.md#3-staging-rehearsal)); it writes to the copy. It needs a system administrator, and the copy has none: create one on the new database first ([SUPER-ADMIN-SETUP.md](../../docs/SUPER-ADMIN-SETUP.md#cloudflare-d1)), never before step 4 ends, because that step checks the number of users. Add `--skip-r2-probe`: the probe accepts only the first bucket.
+
+   What each role sees (`shadow:signed-in`) is compared on the dedicated machine, not here: its made-up accounts exist only in the private copies.
+
+## Go back
+
+**REQUIRES HUMAN APPROVAL.** Deploy the config of the copy before, then do step 6 again:
+
+```sh
+scripts/staging/provision.sh --refresh 20270115 --deploy --apply
+```
+
+To go back to the very first staging database, run `scripts/staging/provision.sh --apply` without `--refresh`. What testers wrote on the old copy is still there. What they wrote on the new one stays in the new one.
+
+This deploys the code of the checkout with the old data. If the release changed in between, use the checkout of the old release with its `wrangler.refresh-*` files. `wrangler rollback` would bring back old code and old bindings together, but [refuses](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/#bindings) when a bucket is gone, and does not check the copy.
+
+## Delete an old copy
+
+**REQUIRES HUMAN APPROVAL. It cannot be undone.** Keep the copy in use and the one before until the owner signs off. No script here deletes anything. First prove that the Worker does not use it: `npx wrangler deployments status --env staging` names the version in use, and `npx wrangler versions view VERSION --env staging` its bindings. Then the owner deletes the database and the bucket with exactly that day in the name, in the dashboard or with `wrangler d1 delete` and `wrangler r2 bucket delete`. A bucket must be empty first. Never delete `terrastories-staging-erasure-records`.
+
+Delete `$WEEK/barbara` and `$WEEK/barbara.d1-sql` with the rest of `$WEEK` (step 8 of REFRESH.md), and move the `wrangler.refresh-*` files of that day away, so that nobody switches to it.
+
+## Tested, and not
+
+With synthetic data only: a capture with several communities, the check of step 4, and the scripts with a stand-in for Wrangler. With a real Wrangler (4.169.0) in local mode: two copies loaded from the same SQL files, verified and served in turn, and a second load refused.
+
+Not tested: any call to Cloudflare. That includes creating the resources, the upload to R2, the time that a switch needs, the limits, and the commands for deletion.

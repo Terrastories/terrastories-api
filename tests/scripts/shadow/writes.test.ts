@@ -1,0 +1,746 @@
+/** The writes check (#433): synthetic snapshots and pages. */
+import { describe, expect, it } from 'vitest';
+import { LayoutError } from '../../../scripts/shadow/v1-pages.js';
+import { pageToken, V1Form } from '../../../scripts/shadow/v1-forms.js';
+import {
+  attemptOn,
+  compareWrites,
+  isVoid,
+  NAME_PREFIX,
+  notAsSent,
+  seenChanges,
+  summarize,
+  type Action,
+  type Input,
+  type Row,
+  type Seen,
+  type Snapshot,
+} from '../../../scripts/shadow/writes.js';
+
+const START = 1000;
+
+const place = (id: number, more: Row = {}): Row => ({
+  id,
+  name: 'ZZSECRET ' + id,
+  region: 'ZZSECRET',
+  community_id: 10,
+  updated_at: 1,
+  ...more,
+});
+const story = (id: number, more: Row = {}): Row => ({
+  id,
+  title: 'ZZSECRET ' + id,
+  community_id: 10,
+  updated_at: 1,
+  ...more,
+});
+const snapshot = (tables: Record<string, Row[]> = {}): Snapshot => ({
+  tables: {
+    communities: [{ id: 10, name: 'ZZSECRET' }],
+    places: [place(50), place(52)],
+    stories: [story(30)],
+    story_places: [{ id: 1, story_id: 30, place_id: 50, sort_order: 0 }],
+    users: [
+      { id: 21, role: 'member', password_hash: 'ZZSECRET', sign_in_count: 1 },
+    ],
+    sessions: [{ id: 1 }],
+    ...tables,
+  },
+  leftOut: [],
+});
+const added = (id: number, more: Row = {}) =>
+  place(id, {
+    name: NAME_PREFIX + 'a',
+    region: 'Norte',
+    updated_at: START + id,
+    ...more,
+  });
+const saw = (more: Partial<Seen> = {}): Seen => ({
+  added: [],
+  removed: [],
+  changed: [],
+  passwords: [],
+  ...more,
+});
+const onBoth = (more?: Partial<Seen>) => ({ v1: saw(more), v2: saw(more) });
+const create: Action = {
+  name: 'create place a',
+  v1: 'done',
+  v2: 'done',
+  rows: ['places new:a'],
+  effect: 'added',
+  seen: onBoth({ added: ['places new:a'] }),
+};
+
+/** Both sides created place "a", under different ids. */
+const input = (
+  v1: Record<string, Row[]> = {},
+  v2: Record<string, Row[]> = {},
+  actions: Action[] = [create]
+): Input => {
+  const places = (id: number) => ({
+    places: [place(50), place(52), added(id)],
+  });
+  return {
+    plan: { start: START, actions },
+    v1: { before: snapshot(), after: snapshot({ ...places(90), ...v1 }) },
+    v2: { before: snapshot(), after: snapshot({ ...places(77), ...v2 }) },
+  };
+};
+const records = (value: Input) => compareWrites(value).records;
+
+describe('the comparison of what writes left behind', () => {
+  it('matches a new row by its alias, whatever its id and time', () => {
+    const value = input(
+      {
+        story_places: [
+          { id: 1, story_id: 30, place_id: 50, sort_order: 0 },
+          { id: 2, story_id: 30, place_id: 90, sort_order: 1 },
+        ],
+      },
+      {
+        story_places: [
+          { id: 1, story_id: 30, place_id: 50, sort_order: 0 },
+          { id: 9, story_id: 30, place_id: 77, sort_order: 1 },
+        ],
+      }
+    );
+    const report = compareWrites(value);
+    expect(report.records).toEqual([]);
+    expect(report.compared.changed).toEqual({ v1: 2, v2: 2 });
+    expect(isVoid(value, report)).toBe(false);
+  });
+
+  it('reports one wrong field as exactly that', () => {
+    expect(
+      records(
+        input(
+          {},
+          { places: [place(50), place(52), added(77, { region: 'Sul' })] }
+        )
+      )
+    ).toEqual([
+      {
+        kind: 'value',
+        key: 'places new:a',
+        column: 'region',
+        v1: 'text of 5',
+        v2: 'text of 3',
+      },
+    ]);
+  });
+
+  it('reports a changed row that no action is about', () => {
+    const changed = [place(50), place(52, { region: 'Sul' })];
+    expect(
+      records(
+        input(
+          { places: [...changed, added(90)] },
+          { places: [...changed, added(77)] }
+        )
+      )
+    ).toEqual([
+      { kind: 'unplanned', key: 'places 52', column: 'region', side: 'v1' },
+      { kind: 'unplanned', key: 'places 52', column: 'region', side: 'v2' },
+    ]);
+  });
+
+  it('reports a password that changed with nothing else', () => {
+    const users = [
+      { id: 21, role: 'member', password_hash: 'other', sign_in_count: 2 },
+    ];
+    expect(records(input({}, { users }))).toEqual([
+      {
+        kind: 'unplanned',
+        key: 'users 21',
+        column: 'password_hash',
+        side: 'v2',
+      },
+    ]);
+  });
+
+  it('does not believe an answer that the database does not confirm', () => {
+    const without = { places: [place(50), place(52)] };
+    expect(records(input(without, without))).toEqual([
+      { kind: 'no-effect', key: 'create place a', side: 'v1' },
+      { kind: 'no-effect', key: 'create place a', side: 'v2' },
+    ]);
+  });
+
+  it.each(['failed', 'invalid', 'refused'] as const)(
+    'reports an action that ended as "%s" on both sides',
+    (outcome) => {
+      const action: Action = {
+        ...create,
+        name: 'other',
+        v1: outcome,
+        v2: outcome,
+        rows: ['places new:b'],
+        seen: onBoth(),
+      };
+      expect(records(input({}, {}, [create, action]))).toEqual([
+        { kind: 'outcome', key: 'other', v1: outcome, v2: outcome },
+      ]);
+    }
+  );
+
+  const gone = (seen: Partial<Seen>): Action => ({
+    ...create,
+    name: 'delete b',
+    rows: ['places new:b'],
+    effect: 'removed',
+    seen: onBoth(seen),
+  });
+  const passing: Action = {
+    ...create,
+    name: 'create b',
+    rows: ['places new:b'],
+    later: true,
+    seen: onBoth({ added: ['places new:b'] }),
+  };
+
+  it('does not believe a create and a delete that never happened', () => {
+    expect(
+      records(
+        input({}, {}, [create, passing, gone({ removed: ['places new:b'] })])
+      )
+    ).toEqual([]);
+    const never = [{ ...passing, seen: onBoth() }, gone({})];
+    expect(records(input({}, {}, [create, ...never]))).toEqual([
+      { kind: 'no-effect', key: 'create b', side: 'v1' },
+      { kind: 'no-effect', key: 'delete b', side: 'v1' },
+      { kind: 'no-effect', key: 'create b', side: 'v2' },
+      { kind: 'no-effect', key: 'delete b', side: 'v2' },
+    ]);
+  });
+
+  it('wants every row and link that a create plans', () => {
+    const link = 'story_places (stories 30, places new:a)';
+    const action = (added: string[]): Action => ({
+      ...create,
+      rows: ['places new:a', link],
+      seen: onBoth({ added }),
+    });
+    const linked = (id: number) => ({
+      story_places: [
+        { id: 1, story_id: 30, place_id: 50, sort_order: 0 },
+        { id: 2, story_id: 30, place_id: id, sort_order: 1 },
+      ],
+    });
+    const both = [linked(90), linked(77)] as const;
+    expect(records(input(...both, [action(['places new:a', link])]))).toEqual(
+      []
+    );
+    // Missing right after the action, and missing only at the end.
+    for (const value of [
+      input(...both, [action(['places new:a'])]),
+      input({}, {}, [action(['places new:a', link])]),
+    ])
+      expect(records(value)).toEqual([
+        { kind: 'no-effect', key: 'create place a', side: 'v1' },
+        { kind: 'no-effect', key: 'create place a', side: 'v2' },
+      ]);
+  });
+
+  it('accepts a role that must be refused only when both sides refuse it', () => {
+    const denied = (
+      v1: Action['v1'],
+      v2: Action['v2'],
+      seen: Partial<Seen> = {}
+    ): Action => ({
+      ...create,
+      name: 'member: edit',
+      v1,
+      v2,
+      rows: ['places 52'],
+      effect: 'changed',
+      mustRefuse: true,
+      seen: onBoth(seen),
+    });
+    const outcomes = (action: Action) =>
+      records(input({}, {}, [create, action]));
+    expect(outcomes(denied('refused', 'refused'))).toEqual([]);
+    for (const [v1, v2] of [
+      ['done', 'refused'],
+      ['refused', 'invalid'],
+    ] as const)
+      expect(
+        outcomes(denied(v1, v2)).filter((r) => r.kind === 'outcome')
+      ).toEqual([{ kind: 'outcome', key: 'member: edit' }]);
+  });
+
+  it('sees what a refused attempt changed, behind an edit of the same row', () => {
+    const changed = [place(50), place(52, { region: 'Sul' })];
+    const edit: Action = {
+      ...create,
+      name: 'edit',
+      rows: ['places 52'],
+      effect: 'changed',
+      seen: onBoth({ changed: ['places 52'] }),
+    };
+    const refused = (seen: Partial<Seen>): Action => ({
+      ...edit,
+      name: 'member: edit',
+      v1: 'refused',
+      v2: 'refused',
+      mustRefuse: true,
+      seen: onBoth(seen),
+    });
+    const run = (seen: Partial<Seen>) =>
+      records(
+        input(
+          { places: [...changed, added(90)] },
+          { places: [...changed, added(77)] },
+          [create, edit, refused(seen)]
+        )
+      );
+    expect(run({})).toEqual([]);
+    expect(run({ changed: ['places 52'] })).toEqual([
+      { kind: 'changed-anyway', key: 'member: edit' },
+    ]);
+  });
+
+  it('reports a changed password of a user whose role changed', () => {
+    const users = (hash: string) => [
+      { id: 21, role: 'editor', password_hash: hash, sign_in_count: 1 },
+    ];
+    const role: Action = {
+      ...create,
+      name: 'role',
+      rows: ['users 21'],
+      effect: 'changed',
+      seen: onBoth({ changed: ['users 21'] }),
+    };
+    const run = (v1: string, v2: string) =>
+      records(
+        input({ users: users(v1) }, { users: users(v2) }, [create, role])
+      );
+    expect(run('ZZSECRET', 'ZZSECRET')).toEqual([]);
+    expect(run('other', 'other')).toEqual([
+      {
+        kind: 'unplanned',
+        key: 'users 21',
+        column: 'password_hash',
+        side: 'v1',
+      },
+      {
+        kind: 'unplanned',
+        key: 'users 21',
+        column: 'password_hash',
+        side: 'v2',
+      },
+    ]);
+  });
+
+  it('never takes missing or wrong bytes as equal', () => {
+    const files = (stored: string | null) => ({
+      files: [{ id: 'f', checksum: 'abc', stored }],
+    });
+    const run = (stored: string | null) => {
+      const value = input(files(stored), files(stored));
+      for (const side of [value.v1, value.v2])
+        side.before = snapshot(files('abc'));
+      return records(value);
+    };
+    expect(run('abc')).toEqual([]);
+    for (const stored of [null, 'def'])
+      expect(run(stored)).toEqual([
+        { kind: 'bytes', key: 'files f', side: 'v1' },
+        { kind: 'bytes', key: 'files f', side: 'v2' },
+      ]);
+    const broken = input();
+    broken.v1.before = snapshot(files(null));
+    broken.v2.before = snapshot(files(null));
+    expect(isVoid(broken, compareWrites(broken))).toBe(true);
+  });
+
+  it('names what changed around an action', () => {
+    const before = snapshot().tables;
+    const after = snapshot({
+      places: [place(50, { updated_at: 9 }), added(90)],
+      users: [
+        { id: 21, role: 'editor', password_hash: 'ZZSECRET', sign_in_count: 5 },
+      ],
+      story_places: [{ id: 2, story_id: 30, place_id: 90, sort_order: 0 }],
+      attachments: [
+        {
+          id: 1,
+          owner_type: 'place',
+          owner_id: 90,
+          role: 'place_photo',
+          file_id: 'f',
+          checksum: 'abc',
+        },
+      ],
+    }).tables;
+    const seen = seenChanges(before, after, { abc: 'photo' });
+    expect(seen.added.sort()).toEqual([
+      'attachments (places new:a, place_photo, files new:photo)',
+      'places new:a',
+      'story_places (stories 30, places new:a)',
+    ]);
+    expect(seen.removed.sort()).toEqual([
+      'places 52',
+      'story_places (stories 30, places 50)',
+    ]);
+    expect(seen.changed).toEqual(['users 21']);
+    expect(seenChanges(before, before)).toEqual(saw());
+  });
+
+  it('wants the values that were sent, also in a draft that is edited later', () => {
+    const { tables } = snapshot({
+      places: [place(50), added(90)],
+      stories: [story(31, { title: NAME_PREFIX + 's', topic: 'rio' })],
+      story_places: [
+        { id: 1, story_id: 31, place_id: 90, sort_order: 0 },
+        { id: 2, story_id: 31, place_id: 50, sort_order: 1 },
+      ],
+    });
+    const sent = { topic: 'rio', place_ids: '50,90', speaker_ids: '' };
+    expect(notAsSent(tables, 'stories new:s', sent)).toEqual([]);
+    expect(
+      notAsSent(tables, 'stories new:s', {
+        topic: 'mata',
+        place_ids: '50',
+        speaker_ids: '40',
+      })
+    ).toEqual(['place_ids', 'speaker_ids', 'topic']);
+    expect(notAsSent(tables, 'stories new:other', sent)).toEqual(['*']);
+
+    const action: Action = {
+      ...passing,
+      seen: {
+        v1: passing.seen.v1,
+        v2: { ...passing.seen.v2, notAsSent: ['region'] },
+      },
+    };
+    expect(
+      records(
+        input({}, {}, [create, action, gone({ removed: ['places new:b'] })])
+      )
+    ).toEqual([
+      { kind: 'not-as-sent', key: 'create b', column: 'region', side: 'v2' },
+    ]);
+  });
+
+  it('finds two uploads that were swapped on both sides', () => {
+    const swapped = (id: number) => {
+      const file = (alias: string) => ({
+        id: alias,
+        checksum: alias,
+        stored: alias,
+      });
+      const photo = (n: number, owner: number, alias: string) => ({
+        id: n,
+        owner_type: 'place',
+        owner_id: owner,
+        role: 'place_photo',
+        file_id: alias,
+        checksum: alias,
+      });
+      return {
+        places: [
+          place(50),
+          place(52),
+          added(id),
+          added(id + 1, { name: NAME_PREFIX + 'b' }),
+        ],
+        files: [file('fa'), file('fb')],
+        attachments: [photo(1, id, 'fb'), photo(2, id + 1, 'fa')],
+      };
+    };
+    const files = { fa: 'a', fb: 'b' };
+    const [v1, v2] = [swapped(90), swapped(77)];
+    const side = (tables: Record<string, Row[]>) =>
+      seenChanges(snapshot().tables, snapshot(tables).tables, files);
+    const make = (alias: string): Action => ({
+      ...create,
+      name: 'create ' + alias,
+      rows: [
+        'places new:' + alias,
+        `attachments (places new:${alias}, place_photo, files new:${alias})`,
+      ],
+      seen: { v1: side(v1), v2: side(v2) },
+    });
+    const value = input(v1, v2, [make('a'), make('b')]);
+    value.plan.files = files;
+    value.plan.files = { fa: 'b', fb: 'a' };
+    for (const action of value.plan.actions)
+      action.seen = onBoth({ added: action.rows });
+    expect(records(value)).toEqual([]);
+    value.plan.files = files;
+    for (const action of value.plan.actions)
+      action.seen = { v1: side(v1), v2: side(v2) };
+    for (const later of [undefined, true] as const) {
+      if (later) for (const action of value.plan.actions) action.later = later;
+      expect(records(value)).toEqual([
+        { kind: 'no-effect', key: 'create a', side: 'v1' },
+        { kind: 'no-effect', key: 'create b', side: 'v1' },
+        { kind: 'no-effect', key: 'create a', side: 'v2' },
+        { kind: 'no-effect', key: 'create b', side: 'v2' },
+      ]);
+    }
+  });
+
+  it('reports a password that an action changed and a later one put back', () => {
+    const { tables } = snapshot();
+    const other = snapshot({
+      users: [{ ...tables.users![0]!, password_hash: 'other' }],
+    }).tables;
+    const seen = seenChanges(tables, other);
+    expect(seen.passwords).toEqual(['password_hash']);
+    const back = seenChanges(other, tables);
+    const role = (name: string, v2: Seen): Action => ({
+      ...create,
+      name,
+      rows: ['users 21'],
+      effect: 'changed',
+      seen: { v1: saw({ changed: ['users 21'] }), v2 },
+    });
+    const found = records(
+      input({}, {}, [create, role('role', seen), role('role back', back)])
+    );
+    const record = { kind: 'unplanned', column: 'password_hash', side: 'v2' };
+    expect(found).toEqual([
+      { ...record, key: 'role' },
+      { ...record, key: 'role back' },
+    ]);
+    expect(JSON.stringify([seen, found])).not.toMatch(/ZZSECRET|other/);
+  });
+
+  it('never says which side did what in an attempt that must be refused', () => {
+    expect(attemptOn('places new:b')).toEqual({
+      effect: 'added',
+      rows: ['places new:b'],
+      mustRefuse: true,
+    });
+    expect(attemptOn('places 52').effect).toBe('changed');
+
+    const made = added(95, { name: NAME_PREFIX + 'b' });
+    const users = [
+      { id: 21, role: 'editor', password_hash: 'other', sign_in_count: 1 },
+    ];
+    const run = (outcome: Action['v1'], row: string, seen: Seen, end = {}) => {
+      const both = (side: 'v1' | 'v2'): Input => {
+        const other = side === 'v1' ? 'v2' : 'v1';
+        const action = {
+          ...create,
+          ...attemptOn(row),
+          name: 'member: try',
+          [side]: outcome,
+          [other]: 'refused',
+          seen: { [side]: seen, [other]: saw() },
+        } as unknown as Action;
+        return side === 'v1'
+          ? input(end, {}, [create, action])
+          : input({}, end, [create, action]);
+      };
+      const value = both('v1');
+      const lines = (from: Input) =>
+        summarize(from.plan, compareWrites(from)).filter(
+          (line) => !line.startsWith('rows compared')
+        );
+      expect(lines(value)).toEqual(lines(both('v2')));
+      return records(value);
+    };
+    const key = 'member: try';
+    const ends = (places: Row[]) => ({
+      places: [place(50), place(52), added(90), ...places],
+    });
+    // Done, with and without an effect; refused, but the row is there.
+    expect(run('done', 'places new:b', saw())).toEqual([
+      { kind: 'outcome', key },
+    ]);
+    expect(
+      run(
+        'done',
+        'places new:b',
+        saw({ added: ['places new:b'] }),
+        ends([made])
+      )
+    ).toEqual([{ kind: 'outcome', key }]);
+    for (const seen of [saw(), saw({ added: ['places new:b'] })])
+      expect(run('refused', 'places new:b', seen, ends([made]))).toEqual([
+        { kind: 'changed-anyway', key },
+      ]);
+    expect(
+      run(
+        'refused',
+        'users 21',
+        saw({ changed: ['users 21'], passwords: ['password_hash'] }),
+        { users }
+      )
+    ).toEqual([
+      { kind: 'changed-anyway', key },
+      { kind: 'unplanned', key, column: 'password_hash' },
+      { kind: 'unplanned', key: 'users 21', column: 'password_hash' },
+      { kind: 'unplanned', key: 'users 21', column: 'role' },
+      { kind: 'value', key: 'users 21', column: 'role' },
+    ]);
+    // An existing row that is gone, with a link.
+    const removed = ['places 50', 'story_places (stories 30, places 50)'];
+    const lost = run('done', 'places 50', saw({ removed }), {
+      places: [place(52), added(90)],
+      story_places: [],
+    });
+    expect(lost).toEqual([
+      { kind: 'outcome', key },
+      { kind: 'only-one-side', key: 'places 50' },
+      { kind: 'only-one-side', key: removed[1] },
+    ]);
+  });
+
+  it('keeps what an edit left wrong in the row of a later bad attempt', () => {
+    const link = 'story_places (stories 30, places 52)';
+    const edit: Action = {
+      ...create,
+      name: 'edit place 52',
+      rows: ['places 52'],
+      effect: 'changed',
+      seen: onBoth({ changed: ['places 52'] }),
+    };
+    const row = (id: number, region: string) => ({
+      places: [place(50), place(52, { region }), added(id)],
+    });
+    const run = (seen: Partial<Seen>) => {
+      const attempt: Action = {
+        ...create,
+        ...attemptOn('places 52'),
+        name: 'member: edit places 52',
+        v1: 'refused',
+        v2: 'invalid',
+        seen: { v1: saw(), v2: saw(seen) },
+      };
+      const value = input(row(90, 'Sul'), row(77, 'Leste'), [
+        create,
+        edit,
+        attempt,
+      ]);
+      const links = [
+        { id: 1, story_id: 30, place_id: 50, sort_order: 0 },
+        { id: 2, story_id: 30, place_id: 52, sort_order: 1 },
+      ];
+      for (const side of [value.v1, value.v2])
+        side.before.tables.story_places = links;
+      value.v1.after.tables.story_places = links;
+      return records(value);
+    };
+    const outcome = { kind: 'outcome', key: 'member: edit places 52' };
+    const field = { kind: 'value', key: 'places 52', column: 'region' };
+    // The attempt changed nothing, so these are not about it.
+    expect(run({})).toEqual([
+      outcome,
+      { ...field, v1: 'text of 3', v2: 'text of 5' },
+      { kind: 'only-v1', key: link },
+    ]);
+    // It changed the row too: still reported, but without a side.
+    expect(run({ changed: ['places 52'] })).toEqual([
+      outcome,
+      field,
+      { kind: 'only-one-side', key: link },
+    ]);
+  });
+
+  it('proves nothing without an equal start, a common action and a change', () => {
+    const other = input();
+    other.v2.before.tables.places = [place(50), place(52, { region: 'Sul' })];
+    expect(isVoid(other, compareWrites(other))).toBe(true);
+    const apart = input({}, {}, [{ ...create, v2: 'refused' }]);
+    expect(isVoid(apart, compareWrites(apart))).toBe(true);
+    const same = input();
+    same.v1.after = snapshot();
+    expect(isVoid(same, compareWrites(same))).toBe(true);
+  });
+
+  it('stops at a table that it does not know', () => {
+    expect(() => records(input({ songs: [] }))).toThrow();
+  });
+
+  it('prints no value', () => {
+    const value = input({}, { places: [place(52), added(77)], stories: [] });
+    const report = compareWrites(value);
+    expect(report.records.length).toBeGreaterThan(0);
+    expect(summarize(value.plan, report).join('\n')).not.toMatch(
+      /ZZSECRET|Norte/
+    );
+  });
+});
+
+describe('V1 forms', () => {
+  const page = `<html><meta name="csrf-token" content="t&amp;1">
+    <form class="search" action="/en/member/search"><input name="q"></form>
+    <form action="/en/member/places/5" method="post"><input type="hidden" name="_method" value="patch">
+      <input type="text" name="place[name]" value="Rio &quot;A&quot;">
+      <textarea name="place[description]">
+one
+two &lt;b&gt;</textarea>
+      <input type="file" name="place[photo]"><input type="hidden" name="place[story_ids][]" value="">
+      <input type="checkbox" name="place[story_ids][]" value="7" checked="checked">
+      <input type="checkbox" name="place[story_ids][]" value="8">
+      <select name="place[kind]"><option value="">x</option><option selected="selected" value="b">y</option></select>
+      <input type="submit" name="commit" value="Save"></form></html>`;
+  const sent = (form: V1Form) => {
+    const { headers, rawBody } = form.body();
+    const boundary = headers['content-type'].split('boundary=')[1]!;
+    return new TextDecoder()
+      .decode(rawBody)
+      .split('--' + boundary)
+      .slice(1, -1)
+      .map((part) => part.replace('\r\nContent-Disposition: form-data; ', ''));
+  };
+
+  it('sends what a browser sends when nothing is touched', () => {
+    const form = V1Form.read(page, 'place[name]');
+    expect(form.action).toBe('/en/member/places/5');
+    expect(sent(form)).toEqual([
+      'name="_method"\r\n\r\npatch\r\n',
+      'name="place[name]"\r\n\r\nRio "A"\r\n',
+      'name="place[description]"\r\n\r\none\r\ntwo <b>\r\n',
+      // Without the empty filename V1 deletes the photo that is there.
+      'name="place[photo]"; filename=""\r\nContent-Type: application/octet-stream\r\n\r\n\r\n',
+      'name="place[story_ids][]"\r\n\r\n\r\n',
+      'name="place[story_ids][]"\r\n\r\n7\r\n',
+      'name="place[kind]"\r\n\r\nb\r\n',
+    ]);
+  });
+
+  it('sends the text, the boxes and the file that were chosen', () => {
+    const form = V1Form.read(page, 'place[name]')
+      .fill('place[name]', 'B')
+      .tick('place[story_ids][]', ['8'])
+      .attach('place[photo]', {
+        name: 'a.png',
+        type: 'image/png',
+        bytes: new Uint8Array([65]),
+      });
+    const parts = sent(form);
+    expect(parts).toContain('name="place[name]"\r\n\r\nB\r\n');
+    expect(parts).toContain(
+      'name="place[photo]"; filename="a.png"\r\nContent-Type: image/png\r\n\r\nA\r\n'
+    );
+    expect(parts.filter((p) => p.includes('story_ids'))).toEqual([
+      'name="place[story_ids][]"\r\n\r\n\r\n',
+      'name="place[story_ids][]"\r\n\r\n8\r\n',
+    ]);
+  });
+
+  it('refuses what the page does not offer', () => {
+    const form = V1Form.read(page, 'place[name]');
+    expect(() => form.fill('place[owner]', 'x')).toThrow(LayoutError);
+    expect(() => form.fill('place[kind]', 'z')).toThrow(LayoutError);
+    expect(() => form.tick('place[story_ids][]', ['9'])).toThrow(LayoutError);
+    expect(() =>
+      form.attach('place[name]', {
+        name: '',
+        type: '',
+        bytes: new Uint8Array(),
+      })
+    ).toThrow(LayoutError);
+    expect(() => V1Form.read(page, 'story[title]')).toThrow(LayoutError);
+  });
+
+  it('reads the token of the page', () => {
+    expect(pageToken(page)).toBe('t&1');
+    expect(() => pageToken('<html></html>')).toThrow(LayoutError);
+  });
+});

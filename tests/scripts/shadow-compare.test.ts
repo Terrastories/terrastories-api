@@ -1711,6 +1711,11 @@ describe('cleaned descriptions (#428)', () => {
       'Intro ',
     ],
     [
+      'text after an image that is script text',
+      'Intro <script><img title="<!--<script>"></script>Keep this text',
+      'Intro ',
+    ],
+    [
       'text after an end tag with another space',
       'Intro <style>example</style\u00a0>Keep this text',
       'Intro ',

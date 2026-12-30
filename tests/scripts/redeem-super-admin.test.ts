@@ -6,13 +6,14 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import {
   createServer,
   type IncomingMessage,
   type Server,
   type ServerResponse,
 } from 'node:http';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import Sqlite from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -33,9 +34,18 @@ import {
   setSuperAdminPassword,
   type FetchLike,
 } from '../../scripts/staging/redeem-super-admin.js';
+import {
+  ADDRESS as DEPLOYED,
+  statusAnswer,
+  viewAnswer,
+  writeCopy,
+} from './staging-served-copy.fixtures.js';
 
 const ROOT = resolve(__dirname, '../..');
-const BASE = 'https://terrastories-staging-api.x.workers.dev';
+const BASE = DEPLOYED;
+const DAY = '20270115';
+const ACCOUNT = 'a'.repeat(32);
+const REFRESH = ['--refresh', DAY];
 const REDEEM = '/v2/auth/recovery/redeem';
 const LOGOUT = '/v2/auth/logout';
 /** The shape of a code, and values that must never be printed. */
@@ -46,7 +56,10 @@ const ENV = {
   STAGING_URL: BASE,
   WT_SUPER_PASSWORD: PASSWORD,
   WT_SUPER_CODE: CODE,
+  CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
 };
+const MAY_BE_SET =
+  'the password may be set; try to sign in before you make a new code';
 const DONE =
   '-- password set for the super admin; the session of the code is ended\n';
 
@@ -134,12 +147,16 @@ describe('setSuperAdminPassword', () => {
     expect(logout.body).toBeUndefined();
   });
 
-  it('stops at a refused code, with the status and the error, and ends nothing', async () => {
+  it('stops at a refused code, with the status only, and ends nothing', async () => {
     for (const status of [400, 401, 503]) {
       const { calls, impl } = world(status);
       await expect(
         setSuperAdminPassword(impl, BASE, PASSWORD, CODE)
-      ).rejects.toThrow(`POST ${REDEEM} answered ${status} Unauthorized`);
+      ).rejects.toThrow(
+        new RegExp(
+          `^POST ${REDEEM} answered ${status}${status >= 500 ? `; ${MAY_BE_SET}` : ''}$`
+        )
+      );
       expect(callsOf(calls)).toEqual(REDEEMED);
     }
   });
@@ -283,14 +300,22 @@ describe('the real fetch, against a local server', () => {
 describe('redeem-super-admin CLI', () => {
   afterEach(() => {
     vi.restoreAllMocks();
-    vi.unstubAllGlobals();
   });
   /** Runs the CLI as it runs for an operator, on a stubbed fetch: its exit code and everything it printed. */
   const cli = async (
     argv: string[],
     env: Record<string, string | undefined>,
-    impl: FetchLike = world().impl
+    impl: FetchLike = world().impl,
+    served = DAY
   ) => {
+    const root = mkdtempSync(join(tmpdir(), 'redeem-'));
+    writeCopy(root, DAY);
+    const wrangler = (args: string[]) =>
+      args[0] === 'whoami'
+        ? `Account ${ACCOUNT}`
+        : args[0] === 'deployments'
+          ? statusAnswer()
+          : viewAnswer(served);
     const printed: string[] = [];
     vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
       printed.push(String(chunk));
@@ -300,8 +325,7 @@ describe('redeem-super-admin CLI', () => {
       printed.push(String(chunk));
       return true;
     });
-    vi.stubGlobal('fetch', impl);
-    const code = await main(argv, env);
+    const code = await main(argv, env, impl, { root, wrangler });
     return { code, text: printed.join('') };
   };
   const mustNotFetch = () =>
@@ -309,28 +333,72 @@ describe('redeem-super-admin CLI', () => {
       throw new Error('must not fetch');
     });
 
-  it('reads everything from the environment, and takes no argument', async () => {
+  it('takes the day as its only argument, and the rest from the environment', async () => {
     const { calls, impl } = world();
-    expect(await cli([], ENV, impl)).toEqual({ code: 0, text: DONE });
+    expect(await cli(REFRESH, ENV, impl)).toEqual({ code: 0, text: DONE });
     expect(calls).toHaveLength(2);
 
     const fetchSpy = mustNotFetch();
     const argument = await cli(['--code', CODE], ENV, fetchSpy);
     expect(argument.code).toBe(1);
-    expect(argument.text).toMatch(/^this script takes no argument/);
+    expect(argument.text).toMatch(/^usage: /);
     for (const env of [
       { ...ENV, STAGING_URL: '' },
       { ...ENV, WT_SUPER_PASSWORD: '' },
       { ...ENV, WT_SUPER_CODE: undefined },
       {},
     ]) {
-      const missing = await cli([], env, fetchSpy);
+      const missing = await cli(REFRESH, env, fetchSpy);
       expect(missing.code, JSON.stringify(env)).toBe(1);
       expect(missing.text).toBe(
         'STAGING_URL, WT_SUPER_PASSWORD and WT_SUPER_CODE are required (environment only)\n'
       );
     }
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('takes the day from STAGING_REFRESH_DAY too', async () => {
+    const { calls, impl } = world();
+    expect(await cli([], { ...ENV, STAGING_REFRESH_DAY: DAY }, impl)).toEqual({
+      code: 0,
+      text: DONE,
+    });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('sends nothing when the Worker serves another copy', async () => {
+    const fetchSpy = mustNotFetch();
+    const r = await cli(REFRESH, ENV, fetchSpy, '20270122');
+    expect(r.code).toBe(1);
+    expect(r.text).toBe(
+      `refused: the Worker does not serve the copy of refresh ${DAY}\n`
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing to a staging-like host that is not our deployed Worker', async () => {
+    const fetchSpy = mustNotFetch();
+    const r = await cli(
+      REFRESH,
+      { ...ENV, STAGING_URL: 'https://terrastories-staging-api.x.workers.dev' },
+      fetchSpy
+    );
+    expect(r.code).toBe(1);
+    expect(r.text).toMatch(/^refused: STAGING_URL /);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('without a day, sends only to a rehearsal on this machine', async () => {
+    const fetchSpy = mustNotFetch();
+    const refused = await cli([], ENV, fetchSpy);
+    expect(refused.code).toBe(1);
+    expect(refused.text).toMatch(/^refused: without --refresh YYYYMMDD/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    const { calls, impl } = world();
+    expect(
+      await cli([], { ...ENV, STAGING_URL: 'http://127.0.0.1:9' }, impl)
+    ).toEqual({ code: 0, text: DONE });
+    expect(calls).toHaveLength(2);
   });
 
   it('refuses a URL that is not a staging one before any request', async () => {
@@ -342,7 +410,7 @@ describe('redeem-super-admin CLI', () => {
       'not a url',
     ]) {
       const fetchSpy = mustNotFetch();
-      const r = await cli([], { ...ENV, STAGING_URL: url }, fetchSpy);
+      const r = await cli(REFRESH, { ...ENV, STAGING_URL: url }, fetchSpy);
       expect(r.code, url).toBe(1);
       expect(r.text, url).toMatch(/^refused: STAGING_URL /);
       expect(r.text, url).not.toContain(url);
@@ -350,44 +418,38 @@ describe('redeem-super-admin CLI', () => {
     }
   });
 
-  it('lets STAGING_ALLOW_HOST name a custom staging host, as smoke.sh does', async () => {
-    const CUSTOM = 'https://staging-api.example.org';
+  it('does not send to a custom host that the deploy does not name', async () => {
     const fetchSpy = mustNotFetch();
-    expect(
-      (await cli([], { ...ENV, STAGING_URL: CUSTOM }, fetchSpy)).code
-    ).toBe(1);
+    const r = await cli(
+      REFRESH,
+      {
+        ...ENV,
+        STAGING_URL: 'https://staging-api.example.org',
+        STAGING_ALLOW_HOST: 'staging-api.example.org',
+      },
+      fetchSpy
+    );
+    expect(r.code).toBe(1);
+    expect(r.text).toMatch(/^refused: STAGING_URL /);
     expect(fetchSpy).not.toHaveBeenCalled();
-    const { calls, impl } = world();
-    expect(
-      await cli(
-        [],
-        {
-          ...ENV,
-          STAGING_URL: CUSTOM + '/',
-          STAGING_ALLOW_HOST: 'staging-api.example.org',
-        },
-        impl
-      )
-    ).toEqual({ code: 0, text: DONE });
-    expect(callsOf(calls)).toEqual([
-      `POST ${CUSTOM}${REDEEM}`,
-      `POST ${CUSTOM}${LOGOUT}`,
-    ]);
   });
 
   it('exits 1 when the server refuses the code, or does not answer', async () => {
     for (const status of [400, 401, 503]) {
-      const r = await cli([], ENV, world(status).impl);
+      const r = await cli(REFRESH, ENV, world(status).impl);
       expect(r.code).toBe(1);
-      expect(r.text).toBe(`POST ${REDEEM} answered ${status} Unauthorized\n`);
+      // After a 5xx the password may have been stored; after a 4xx it was not.
+      expect(r.text).toBe(
+        `POST ${REDEEM} answered ${status}${status >= 500 ? `; ${MAY_BE_SET}` : ''}\n`
+      );
     }
     // The text of a network error may hold anything: none of it is printed.
-    const down = await cli([], ENV, async () => {
+    const down = await cli(REFRESH, ENV, async () => {
       throw new TypeError(`fetch failed; ${PASSWORD}; ${COOKIE}`);
     });
     expect(down.code).toBe(1);
     expect(down.text).toBe(
-      `POST ${REDEEM}: no answer (a redirect, a network error or a timeout)\n`
+      `POST ${REDEEM}: no answer (a redirect, a network error or a timeout); ${MAY_BE_SET}\n`
     );
   });
 
@@ -401,7 +463,7 @@ describe('redeem-super-admin CLI', () => {
     ];
     const codes: number[] = [];
     for (const { calls, impl } of runs) {
-      const { code, text } = await cli([], ENV, impl);
+      const { code, text } = await cli(REFRESH, ENV, impl);
       codes.push(code);
       for (const call of calls) {
         if (!call.body) continue;
@@ -421,7 +483,7 @@ describe('redeem-super-admin CLI', () => {
     const run = (env: Record<string, string>) =>
       spawnSync(
         join(ROOT, 'node_modules/.bin/tsx'),
-        ['scripts/staging/redeem-super-admin.ts'],
+        ['scripts/staging/redeem-super-admin.ts', ...REFRESH],
         {
           cwd: ROOT,
           encoding: 'utf8',
@@ -536,7 +598,7 @@ describe('step 7 of the guide, on the real routes', () => {
           PASSWORD,
           CODE
         )
-      ).rejects.toThrow(`POST ${REDEEM} answered 401 Invalid credentials`);
+      ).rejects.toThrow(`POST ${REDEEM} answered 401`);
     } finally {
       sqlite.close();
     }

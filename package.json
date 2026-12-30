@@ -152,19 +152,22 @@
       "esbuild": "~0.28.0"
     },
     "@fastify/static": {
-      "glob": "14.0.7"
+      "glob": {
+        ".": "14.0.7",
+        "minimatch": "11.0.25"
+      }
     },
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.25"
     },
     "eslint": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.25"
     },
     "@eslint/config-array": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.25"
     },
     "@eslint/eslintrc": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.25"
     },
     "miniflare": {
       "sharp": "^0.35.5",

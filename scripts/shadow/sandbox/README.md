@@ -39,9 +39,13 @@ installs the V2 packages: allow several minutes and several GB of free disk.
 - Restricted rows stay hidden on each side. The community list, community
   `muitas_vozes` and its 100 newest stories do not hold `RESTRICTED-MARKER`;
   stories 1203 and 1204 and the private community `so_membros` answer 404.
+  On V2, place 1009 also answers 404: its only stories are 1203 and 1204.
+- `muitas_vozes` counts 123 public stories, its story list totals 120, and
+  pages of 50 hold exactly the ids 1000 to 1119, on each side separately.
 
-It also prints the rows that are not in V2. It does **not** compare V1 answers
-with V2 answers, sign in, write, or fetch media.
+It also prints the rows that are not in V2, and fails if one has an id of
+1000 or more and is not named as expected in `sandbox.sh`. It does **not**
+compare V1 answers with V2 answers, sign in, write, or fetch media.
 
 ## Compare V1 and V2
 
@@ -54,6 +58,13 @@ against the two published ports, for every public community: `rio_verde`,
   rows, so this time after every row excuses nothing.
 - `--mapbox-hidden` for each: none has a public (`pk.*`) Mapbox token.
 - No `--v1-default-style`: this V1 has no default map style configured.
+- `--filter-samples 20`: every filter value of the fixtures is queried.
+  The largest category is `topic` in `muitas_vozes`, with 13 values in
+  `edge-cases.sql`; every other category and community has fewer.
+
+Beside the records, `compare` writes `summary.json` (`failures`, `skipped`
+and `unexplained` counts) and `baseline-meta.txt` (the V1 and V2 container
+ids and the `git rev-parse HEAD` the baseline was made with).
 
 The summary has one line per fingerprint: the fingerprint, the verdict, the
 count, the step and kind of the difference, the field path, the types or status
@@ -65,8 +76,12 @@ finish. **A difference is a finding.** Fix V2, or have the difference decided;
 do not add an allowed rule or change a fixture to hide it.
 
 `prove` makes the sandbox proxy change `typeOfPlace` of place 50 in the V2
-answer, runs the comparison again and removes the change. It passes only if that
-run fails and its records differ from those of `compare` by one record,
+answer, runs the comparison again and removes the change. It truncates the
+fault records and counts before that run, and passes only if the fault run
+finished, neither run had request failures or skipped communities (the
+counts are in `summary.json` and `summary-fault.json`), the baseline belongs
+to the running sandbox and this code (`baseline-meta.txt`), and the fault
+run fails with its records differing from those of `compare` by one record,
 fingerprint `1300436c242f`. Run `compare` first. Nothing in `src/` changes.
 
 ## What runs
@@ -92,8 +107,9 @@ its port is not published and the data is synthetic.
 `edge-cases.sql` holds rows that only the sandbox loads, with ids from 1000. They
 are literals or functions of the row number, so each load is the same.
 
-- `muitas_vozes`: 120 public stories, three pages of the comparison's 50.
-  Titles repeat, 7 stories share each `created_at` and 9 each `updated_at`.
+- `muitas_vozes`: 123 public stories counted, 120 of them listed on three
+  pages of the comparison's 50 (ids 1000 to 1119). Titles repeat, 7 stories
+  share each `created_at` and 9 each `updated_at`.
 - Titles and names with accents, both cases, digits, punctuation, leading
   spaces, emoji and non-Latin letters. `NULL` and empty optional fields, long
   text, HTML, quotes and line breaks.
@@ -109,6 +125,9 @@ Rails accepts these rows, with one exception. Stories 1200, 1201 and 1202 have n
 place, no speaker or only a place without coordinates. Rails refuses to create
 them, but deleting the last place or speaker, or clearing coordinates, leaves a
 story like this.
+
+Stories 1200, 1201 and 1202 are not opened one by one because no list returns
+them.
 
 The sandbox database is PostgreSQL on Alpine, whose text order differs from a
 glibc server. A title order difference here may not be the same in production.
@@ -144,9 +163,15 @@ ids. Match them by content.
   `HONO_PUBLIC_ORIGIN` does for V2 media URLs. All are fixed at `up`.
 - No Node packages or asset build: HTML pages do not render. Signed-in reads and
   writes need the pages, so add the asset build first.
-- The media of `edge-cases.sql` reuse fixture images; no new files.
-- Every fixture blob labelled `image/png` is replaced by one 32 by 32 PNG, on both
-  sides (`media.sh`, `media.sql`). The shared fixtures do not change.
+- The media of `edge-cases.sql` reuse fixture blobs; no new files.
+- Every fixture blob labelled `image/png` is replaced by its own 32 by 32 PNG,
+  on both sides (`media.sh`): a different solid colour per blob id, with a
+  `tEXt` chunk naming the id, and the size and base64 MD5 of each PNG in
+  `media.sql`, by blob id. The shared fixtures do not change. The four media
+  of story 1002 therefore differ in bytes. The comparison samples media per
+  field (10 by default, as `run_compare` passes no `--media-samples`) and
+  compares the bytes of sampled files; a wrong order of those four shows up
+  there as a bytes difference.
 - V2 runs in `development` mode.
 - V2 trusts the proxy's `X-Forwarded-For`. All requests from this host can still
   reach it from one address, and then they share one sign-in throttle.

@@ -165,13 +165,14 @@ function dump(dir: string, second = false) {
       ],
     })
   );
-  writeFileSync(
-    join(sql, '.transform-manifest.sha256'),
-    createHash('sha256').update('{}').digest('hex')
-  );
+  writeFileSync(join(sql, '.transform-manifest.sha256'), MANIFEST_SHA);
   return ['--transform-output', transform, '--sql-out', sql];
 }
 const HASH = 'c'.repeat(64);
+/** The SHA-256 of the transform output's manifest.json. */
+const MANIFEST_SHA = createHash('sha256').update('{}').digest('hex');
+/** What --apply leaves beside a transform output: the day of its first load. */
+const dayFile = (files: string[]) => files[1] + '.refresh-day';
 const FLAGS = ['--refresh', DAY];
 const COMMUNITY = ['--community', 'barbara'];
 /** Already the 15th in UTC, still the 14th where it was written. */
@@ -251,6 +252,17 @@ describe('provision, load and switch', () => {
     expect(
       objects.filter((call) => call.includes('r2 object put '))
     ).toHaveLength(1);
+    // The put is followed by a get of the same object: that verifies it.
+    const put = objects.findIndex((call) => call.includes('r2 object put '));
+    expect(
+      objects[put + 1]?.startsWith(
+        `wrangler r2 object get ${BUCKET}/${MEDIA_KEY} --remote --file `
+      )
+    ).toBe(true);
+    // What the load leaves when it ended well: the hash of the manifest.
+    expect(readFileSync(`${config}.verified`, 'utf8')).toBe(
+      MANIFEST_SHA + '\n'
+    );
 
     const again = run(
       'load-community.sh',
@@ -290,9 +302,10 @@ describe('provision, load and switch', () => {
   it('uploads nothing when the dump holds another community', () => {
     const { dir, config, run } = kit();
     expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    const files = dump(dir, true);
     const { status, output, calls } = run(
       'load-community.sh',
-      ...dump(dir, true),
+      ...files,
       ...LOAD
     );
     expect(status).toBe(1);
@@ -300,6 +313,8 @@ describe('provision, load and switch', () => {
     expect(output).not.toContain('ZZSECRET');
     expect(calls).not.toMatch(WRITES);
     expect(existsSync(config + '.verified')).toBe(false);
+    // No upload was about to happen, so the day is not written either.
+    expect(existsSync(dayFile(files))).toBe(false);
   }, 180_000);
 
   it('writes nothing to a database that is not the one of the config', () => {
@@ -320,7 +335,7 @@ describe('provision, load and switch', () => {
   }, 180_000);
 
   it('resumes only the dump that the database holds', () => {
-    const { dir, run } = kit();
+    const { dir, config, run } = kit();
     expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
     const files = dump(dir);
     const ledger = (answer: string) =>
@@ -342,6 +357,9 @@ describe('provision, load and switch', () => {
       expect(other.output).toContain(reason);
       expect(other.calls).not.toMatch(/migrations|--file|object/);
     }
+    // Those loads stopped before a write, and the folder stays to its day.
+    expect(existsSync(`${config}.verified`)).toBe(false);
+    expect(readFileSync(dayFile(files), 'utf8')).toBe(DAY + '\n');
     ledger(of(HASH));
     const same = run('load-community.sh', ...files, ...LOAD);
     expect(same.status, same.output).toBe(0);
@@ -395,33 +413,89 @@ describe('provision, load and switch', () => {
     expect(load('barbara', ...CAPTURED).status).toBe(0);
   }, 180_000);
 
-  it('refuses a transform output that another day already loaded', () => {
+  it('refuses a transform output that was used for another day, finished or not', () => {
     const { dir, run } = kit();
     expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
     const files = dump(dir);
     const OTHER_DAY = '20270122';
-    const stamp = join(dir, `wrangler.refresh-${OTHER_DAY}.jsonc.verified`);
-    // What load-community.sh leaves: the hash of the manifest, on one line.
-    const same = createHash('sha256').update('{}').digest('hex');
-    for (const [held, refused] of [
-      [same, true],
-      ['f'.repeat(64), false],
-    ] as const) {
-      writeFileSync(stamp, held + '\n');
+    // What load-community.sh leaves: the day, on one line.
+    writeFileSync(dayFile(files), OTHER_DAY + '\n');
+    // That load never ended, and then also when its copy is verified.
+    for (const ended of [false, true]) {
+      if (ended)
+        writeFileSync(
+          join(dir, `wrangler.refresh-${OTHER_DAY}.jsonc.verified`),
+          MANIFEST_SHA + '\n'
+        );
       for (const args of [CHECK, LOAD]) {
         const { status, output, calls } = run(
           'load-community.sh',
           ...files,
           ...args
         );
-        expect(status, output).toBe(refused ? 1 : 0);
-        expect(output.includes('already loaded as refresh')).toBe(refused);
-        if (refused) {
-          expect(output).toContain(`already loaded as refresh ${OTHER_DAY}`);
-          expect(output).toContain('--transform-output');
-          expect(calls).toBe('');
-        }
+        expect(status, output).toBe(1);
+        expect(output).toContain(
+          `this folder was used for refresh ${OTHER_DAY}: check the --transform-output path`
+        );
+        expect(calls).toBe('');
       }
+    }
+  }, 180_000);
+
+  it('refuses a file that holds no day, and continues the same day', () => {
+    const { dir, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    const files = dump(dir);
+    // An empty or malformed file is refused, not ignored.
+    for (const held of ['', 'latest\n', '2027-01-15\n', `${DAY}\n20270122\n`]) {
+      writeFileSync(dayFile(files), held);
+      for (const args of [CHECK, LOAD]) {
+        const { status, output, calls } = run(
+          'load-community.sh',
+          ...files,
+          ...args
+        );
+        expect(status, JSON.stringify(held)).toBe(1);
+        expect(output).toContain(
+          'is not one refresh day (YYYYMMDD): check the --transform-output path'
+        );
+        expect(calls).toBe('');
+      }
+    }
+    // The same day continues.
+    writeFileSync(dayFile(files), DAY + '\n');
+    expect(run('load-community.sh', ...files, ...CHECK).status).toBe(0);
+    const same = run('load-community.sh', ...files, ...LOAD);
+    expect(same.status, same.output).toBe(0);
+    expect(readFileSync(dayFile(files), 'utf8')).toBe(DAY + '\n');
+  }, 180_000);
+
+  it('loads the same content from a new output, and says so', () => {
+    const OTHER_DAY = '20270122';
+    const LINE = `-- same content as refresh ${OTHER_DAY}, which is right only when nothing changed in V1 since then`;
+    // Captures and transforms are deterministic: a week without a change in V1
+    // gives the same hash. Another content gives nothing to say.
+    for (const [held, same] of [
+      ['f'.repeat(64), false],
+      [MANIFEST_SHA, true],
+    ] as const) {
+      const { dir, run } = kit();
+      expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+      const files = dump(dir);
+      writeFileSync(
+        join(dir, `wrangler.refresh-${OTHER_DAY}.jsonc.verified`),
+        held + '\n'
+      );
+      const dry = run('load-community.sh', ...files, ...CHECK);
+      expect(dry.status, dry.output).toBe(0);
+      expect(dry.output.includes(LINE)).toBe(same);
+      // A dry run writes nothing.
+      expect(existsSync(dayFile(files))).toBe(false);
+      const real = run('load-community.sh', ...files, ...LOAD);
+      expect(real.status, real.output).toBe(0);
+      // One line, not more.
+      expect(real.output.split(LINE)).toHaveLength(same ? 2 : 1);
+      expect(readFileSync(dayFile(files), 'utf8')).toBe(DAY + '\n');
     }
   }, 180_000);
 

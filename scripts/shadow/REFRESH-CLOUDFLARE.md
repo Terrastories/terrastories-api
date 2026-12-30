@@ -139,7 +139,7 @@ unset CLOUDFLARE_API_TOKEN         # it could belong to another account
 
    An object over 300 MiB cannot go with `--r2-via-wrangler`: the command says so before it uploads a file. Then leave out `--r2-via-wrangler` and give R2 credentials for the new bucket in the environment; `R2_ACCOUNT_ID` must be the same as `CLOUDFLARE_ACCOUNT_ID`.
 
-   After a failure the Worker still serves the old copy. Read `$WEEK/barbara.d1-sql/wrangler.log`, correct the cause and run the same command again. It skips what is done. If it says that a file may be partially applied, add `--wipe-and-retry`. It continues only with the same transform output: **after a new transform, use a new day**, which means a new capture. A copy that was verified is never loaded again either.
+   After a failure the Worker still serves the old copy. Read `$WEEK/barbara.d1-sql/wrangler.log`, correct the cause and run the same command again. It skips what is done. If it says that a file may be partially applied, add `--wipe-and-retry`. It continues only with the same transform output: **after a new transform, use a new day**, which means a new capture. A copy that was verified is never loaded again either. The command with `--apply` writes the day beside the output, in `$WEEK/barbara.refresh-day`, and an output that was used for another day is refused from then on, also when that load never finished. When an earlier copy holds the same content, the command says so, which is right only when nothing changed in V1 since then.
 
 5. **Switch. REQUIRES HUMAN APPROVAL.** The first command only prints the plan.
 

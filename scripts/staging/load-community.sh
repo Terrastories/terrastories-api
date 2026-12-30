@@ -40,6 +40,10 @@
 # Resume safety: the SQL dump directory records the SHA-256 of the transform
 # output's manifest.json (.transform-manifest.sha256); a directory made from a
 # different transform output is refused, never reused.
+# With --refresh --apply the day is written beside the transform output
+# (DIR.refresh-day): a folder used for another day is refused, also when that
+# load never finished, and the same day continues. The same content as an
+# earlier refresh is said, not refused: right only when nothing changed in V1.
 # Env: CLOUDFLARE_ACCOUNT_ID (resource names are fixed); for r2 (S3 path):
 #   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (environment only).
 #   A CLOUDFLARE_API_TOKEN exported for another account breaks wrangler: run
@@ -91,13 +95,22 @@ if [ -n "$REFRESH" ]; then
   [ -f "$WRANGLER_CONFIG" ] || die "$WRANGLER_CONFIG missing: run provision.sh --refresh $REFRESH --apply first"
   # It may be in use already, and --wipe-and-retry would empty it.
   [ ! -e "$VERIFIED" ] || die "refresh $REFRESH is loaded and verified: a verified copy is never loaded again"
-  # A transform output that another copy was made from is not this week's.
   manifest_sha
+  # The folder belongs to the first refresh that loaded it, also when that load
+  # never finished: the capture of an old week must not go in as a new one.
+  DAY_FILE="$TRANSFORM.refresh-day"
+  if [ -e "$DAY_FILE" ]; then
+    used="$(cat "$DAY_FILE" 2>/dev/null)" || used=""
+    [[ "$used" =~ ^20[0-9]{6}$ ]] || die "$DAY_FILE is not one refresh day (YYYYMMDD): check the --transform-output path"
+    [ "$used" = "$REFRESH" ] || die "this folder was used for refresh $used: check the --transform-output path"
+  fi
+  # Captures and transforms are deterministic, so a new capture can be the same
+  # as an earlier one. That is right only when nothing changed in V1 since.
   for stamp in "$REPO_ROOT"/wrangler.refresh-*.jsonc.verified; do
     [ -e "$stamp" ] || continue
     [ "$(cat "$stamp")" = "$MANIFEST_SHA" ] || continue
     loaded="${stamp##*wrangler.refresh-}"
-    die "this transform output was already loaded as refresh ${loaded%.jsonc.verified}: check the --transform-output path"
+    info "same content as refresh ${loaded%.jsonc.verified}, which is right only when nothing changed in V1 since then"
   done
 elif [ -n "$COMMUNITY$CAPTURED_AT" ]; then
   die "--community and --captured-at are only for --refresh"
@@ -202,6 +215,8 @@ if [ -n "$REFRESH" ]; then
   checked="$(npx --no-install tsx scripts/staging/one-community.ts "$SQL_OUT" "$COMMUNITY")" || die "nothing was uploaded"
   info "${checked%%$'\n'*}"
   DUMP_SHA="${checked##*dump }"
+  # Nothing was uploaded before this point; from here the folder is for that day.
+  [ -e "$DAY_FILE" ] || printf '%s\n' "$REFRESH" > "$DAY_FILE"
 fi
 LOG="$SQL_OUT/wrangler.log"; : >> "$LOG"; chmod 600 "$LOG"
 wr() { npx wrangler "$@" >>"$LOG" 2>&1; }

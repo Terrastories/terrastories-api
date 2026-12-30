@@ -245,17 +245,20 @@ const descriptions = {
   place: ['data.description', 'data.points[].properties.description'],
 };
 
-/** HTML element names. "<ana@example.org>" and "<mata>" are not markup. */
+/**
+ * HTML element names. "<ana@example.org>" and "<mata>" are not markup. Tables
+ * are left out: HTML moves text that stands between their cells.
+ */
 const ELEMENTS = new Set(
   (
     'a abbr address area article aside audio b base basefont bdi bdo big ' +
-    'blockquote body br button canvas caption center cite code col colgroup ' +
+    'blockquote body br button canvas center cite code ' +
     'data dd del details dfn div dl dt em embed fieldset figcaption figure ' +
     'font footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html i ' +
     'iframe img input ins kbd label legend li link main map mark math menu ' +
     'meta nav noscript object ol optgroup option p param picture pre q s samp ' +
     'script section select small source span strike strong style sub summary ' +
-    'sup svg table tbody td template textarea tfoot th thead time title tr ' +
+    'sup svg template textarea time title ' +
     'track tt u ul var video wbr'
   ).split(' ')
 );
@@ -270,9 +273,6 @@ const OWN_CONTENT = new Set(
     'picture script style svg textarea title video'
   ).split(' ')
 );
-
-/** Elements without content, which may stand in those. */
-const EMPTY = new Set('area embed img param source track'.split(' '));
 
 /**
  * One piece of a text whose meaning in HTML is beyond doubt. HTML knows five
@@ -299,11 +299,11 @@ const PIECE = new RegExp(
  * change although it is text, such as "<ana@example.org", "<mata>" or
  * "?a=1&copy=2". It does not guess: every piece of the text must be one of the
  * whole pieces above, with known names, and an element of OWN_CONTENT must be
- * closed and hold only text and empty elements. Anything else is reported.
+ * closed and hold only text. Anything else is reported.
  */
 const holdsMarkup = (text: string) => {
   const known = knownEntities(text);
-  const open: string[] = [];
+  let inside = '';
   let found = false;
   for (let at = 0; at < text.length;) {
     PIECE.lastIndex = at;
@@ -313,21 +313,20 @@ const holdsMarkup = (text: string) => {
     const { comment, end, tag, entity } = match.groups!;
     // HTML reads tags and comments in "<script>" and others in its own way, so
     // the end that it sees may be another one.
-    const inside = open.at(-1);
     const name = tag?.toLowerCase();
-    if (inside && (comment || (name && name !== inside && !EMPTY.has(name))))
+    if (inside && (comment || (name && !(end && name === inside))))
       return false;
     if (entity && !entity.startsWith('&#') && !known.has(entity)) return false;
     if (name) {
       if (!ELEMENTS.has(name)) return false;
       if (OWN_CONTENT.has(name)) {
-        if (!end) open.push(name);
-        else if (open.pop() !== name) return false;
+        if (end && !inside) return false;
+        inside = end ? '' : name;
       }
     }
     found ||= Boolean(comment || tag || entity);
   }
-  return found && open.length === 0;
+  return found && !inside;
 };
 
 /** What V2 sends for a V1 description: cleaned at migration, then Explore's. */

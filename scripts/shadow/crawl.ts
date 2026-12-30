@@ -509,6 +509,9 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         .map((ref) => ref.id)
     );
     const listedByV2 = new Set<number>();
+    // Public stories that V1 counts and does not list, and what it does list.
+    let gap = 0;
+    const listedByV1 = new Set<number>();
     // What V1's story lists say about when each story was created.
     const createdAt = new Map<number, string>();
     const places = new Set<number>();
@@ -650,13 +653,8 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         typeof total === 'number' &&
         counted > total
       ) {
-        // A --story that no list returned is compared now, so the gap is
-        // shorter by as many as were opened.
-        const opened = [...requested].filter(
-          (id) => !walked.v1.seen.has(id)
-        ).length;
-        const gap = Math.max(0, counted - total - opened);
-        if (gap > 0) report.unlisted.push({ community, count: gap });
+        gap = counted - total;
+        for (const id of walked.v1.seen) listedByV1.add(id);
       }
       // Following the pages must reach every row the total announces.
       for (const side of ['v1', 'v2'] as const)
@@ -681,7 +679,11 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       );
       for (const body of [bodies?.v1, bodies?.v2])
         for (const place of ids(body?.data?.places)) places.add(place);
+      // A --story that no list returned is compared now: one story less in the
+      // gap. One that did not open leaves the gap as it was.
+      if (requested.has(id) && !listedByV1.has(id) && bodies?.v1?.data) gap--;
     }
+    if (gap > 0) report.unlisted.push({ community, count: gap });
     for (const id of [...places].sort((a, b) => a - b))
       await pair(
         { route: 'place', community, id },

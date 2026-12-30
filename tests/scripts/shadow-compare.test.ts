@@ -2078,6 +2078,15 @@ describe('stories opened by --story (#433)', () => {
     expect((await cli(more, ['c'], ['--story', 'c:4'])).lines).toContain(
       'coverage gap: 1 stories not listed, community#1'
     );
+    // A story that did not open was not compared, so the gap stays.
+    const missing: Partial<World> = {
+      ...more,
+      status: (_side, path) =>
+        path === '/communities/c/stories/99' ? 404 : undefined,
+    };
+    expect((await cli(missing, ['c'], ['--story', 'c:99'])).lines).toContain(
+      'coverage gap: 2 stories not listed, community#1'
+    );
     const none = await cli(more, ['c'], ['--story', 'c:4', '--story', 'c:5']);
     expect(none.lines.join('\n')).not.toContain('coverage gap');
   });

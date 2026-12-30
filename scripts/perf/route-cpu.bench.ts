@@ -295,6 +295,8 @@ export async function runRouteCpuBench(
   options: RouteCpuBenchOptions = {}
 ): Promise<{ samples: CpuSample[]; note: string }> {
   const iterations = options.iterations ?? 500;
+  if (!Number.isSafeInteger(iterations) || iterations < 1)
+    throw new RangeError('iterations must be a positive whole number');
   const few = Math.max(1, Math.round(iterations / 10));
 
   const sqlite = new Sqlite(':memory:');

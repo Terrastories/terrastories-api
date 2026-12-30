@@ -5,7 +5,10 @@
  * (`npx tsx scripts/perf/route-cpu.bench.ts`).
  */
 import { describe, expect, it } from 'vitest';
-import { runRouteCpuBench } from '../../../scripts/perf/route-cpu.bench.js';
+import {
+  profileWorkloads,
+  runRouteCpuBench,
+} from '../../../scripts/perf/route-cpu.bench.js';
 
 describe('perf route-cpu bench smoke', () => {
   it('reports a finite non-negative CPU number and attributed shares per sample', async () => {
@@ -55,4 +58,32 @@ describe('perf route-cpu bench smoke', () => {
       samples.find((sample) => sample.label === 'GET /v2/auth/me')!.statements
     ).toBeGreaterThan(0);
   }, 120_000);
+
+  it('attributes the samples of a workload to the file that ran', async () => {
+    const burn = () => {
+      const until = performance.now() + 20;
+      let x = 0;
+      while (performance.now() < until) x += Math.sqrt(x + 1);
+      return x;
+    };
+    const [sample] = await profileWorkloads(
+      [{ label: 'burn', iterations: 10, work: burn }],
+      { sampleIntervalUs: 100, top: 4 }
+    );
+    expect(sample!.buckets.some((bucket) => bucket.self > 0)).toBe(true);
+    expect(
+      sample!.packages.some((entry) =>
+        entry.where.endsWith('route-cpu-bench.test.ts')
+      )
+    ).toBe(true);
+  }, 60_000);
+
+  it.each([0, -1, 1.5, Number.NaN])(
+    'refuses %s iterations',
+    async (iterations) => {
+      await expect(runRouteCpuBench({ iterations })).rejects.toThrow(
+        'iterations must be a positive whole number'
+      );
+    }
+  );
 });

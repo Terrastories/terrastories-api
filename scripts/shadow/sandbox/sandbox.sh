@@ -35,6 +35,13 @@ source_revision() {
 out="${SANDBOX_OUT:-${TMPDIR:-/tmp}/$project}"
 # A relative path means: from where the command was started.
 [[ $out == /* ]] || out="$started_in/$out"
+# Files in the checkout are part of the source stamp below.
+case "$(realpath -m "$out")/" in
+  "$(realpath "$(git rev-parse --show-toplevel)")"/*)
+    echo 'sandbox: SANDBOX_OUT must be a folder outside the checkout' >&2
+    exit 2
+    ;;
+esac
 # The one difference that the planted fault must add: route "place", field
 # data.typeOfPlace, a changed string.
 fault_fingerprint=1300436c242f

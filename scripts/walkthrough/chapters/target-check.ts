@@ -99,7 +99,8 @@ export async function targetCheckChapter(ctx: Ctx): Promise<void> {
       show: (r) =>
         r.status === 200
           ? [
-              field('community', val(r, 'data', 'name')),
+              // Real data: the transcript says that a value is there, not which.
+              field('name present', val(r, 'data', 'name') ? 'yes' : 'no'),
               field('public stories', val(r, 'data', 'storiesCount')),
               field(
                 'map settings present',
@@ -159,7 +160,9 @@ export async function targetCheckChapter(ctx: Ctx): Promise<void> {
           method: 'GET',
           path: `/v2/public/communities/${slug}/stories/${firstStory.id}`,
           expect: 200,
-          show: (r) => [field('title', val(r, 'data', 'title'))],
+          show: (r) => [
+            field('title present', val(r, 'data', 'title') ? 'yes' : 'no'),
+          ],
         });
         const attachments = dig(story, 'data', 'attachments') as
           unknown[] | undefined;

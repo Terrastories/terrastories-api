@@ -40,9 +40,10 @@
 # Resume safety: the SQL dump directory records the SHA-256 of the transform
 # output's manifest.json (.transform-manifest.sha256); a directory made from a
 # different transform output is refused, never reused.
-# With --refresh --apply the day is written beside the transform output
-# (DIR.refresh-day): a folder used for another day is refused, also when that
-# load never finished, and the same day continues. The same content as an
+# With --refresh --apply the day is written in the transform output
+# (DIR/refresh-day): a folder used for another day is refused, also when that
+# load never finished, and the same day continues. A folder with the marker of
+# an earlier version of this script, DIR.refresh-day, is refused. The same content as an
 # earlier refresh is said, not refused: right only when nothing changed in V1.
 # Env: CLOUDFLARE_ACCOUNT_ID (resource names are fixed); for r2 (S3 path):
 #   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (environment only).
@@ -98,7 +99,10 @@ if [ -n "$REFRESH" ]; then
   manifest_sha
   # The folder belongs to the first refresh that loaded it, also when that load
   # never finished: the capture of an old week must not go in as a new one.
-  DAY_FILE="$TRANSFORM.refresh-day"
+  # It lies in the folder, so it moves and is deleted with it. The loader reads
+  # only the files that it names, and transform refuses a folder with files.
+  [ ! -e "$TRANSFORM.refresh-day" ] || die "$TRANSFORM.refresh-day is the marker of an earlier version of this script: transform into a new folder"
+  DAY_FILE="$TRANSFORM/refresh-day"
   if [ -e "$DAY_FILE" ]; then
     used="$(cat "$DAY_FILE" 2>/dev/null)" || used=""
     [[ "$used" =~ ^20[0-9]{6}$ ]] || die "$DAY_FILE is not one refresh day (YYYYMMDD): check the --transform-output path"

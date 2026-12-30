@@ -99,7 +99,13 @@ if [ "$DEPLOY" = 1 ]; then
   d1_info="$(npx wrangler d1 info "$D1_NAME" --json --config "$WRANGLER_CONFIG" 2>/dev/null)" \
     || die "wrangler d1 info failed"
   printf '%s' "$d1_info" | guard d1-size --json "$PLAN"
+  # Only the real deploy writes the record that served-copy.ts reads: the
+  # address of the Worker, as wrangler reports it.
+  unset WRANGLER_OUTPUT_FILE_PATH
   run npx wrangler deploy --env staging --config "$WRANGLER_CONFIG" --dry-run
+  record="${WRANGLER_CONFIG%.jsonc}.deploy.ndjson"
+  info "record of the deploy: $record"
+  if [ "$APPLY" = 1 ]; then export WRANGLER_OUTPUT_FILE_PATH="$record"; fi
   run npx wrangler deploy --env staging --config "$WRANGLER_CONFIG"
   info "done ($WORKER, refresh $REFRESH)"
   exit 0

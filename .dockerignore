@@ -34,7 +34,8 @@ yarn-error.log*
 **/super-admin.sql
 **/accounts.json
 **/cpu-tail*.json
-**/terrastories_backup_*
+**/*terrastories_backup_*
+**/*fieldkit_backup_*
 **/*.db
 **/*.db-*
 **/*.sqlite

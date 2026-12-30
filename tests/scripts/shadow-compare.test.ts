@@ -1015,6 +1015,23 @@ describe('second review findings', () => {
     expect(Object.keys(result.unexplained[0].v1)).toEqual(['type']);
   });
 
+  it('notices a swapped media order when the files differ in bytes', async () => {
+    // V2 serves the two files in the opposite positions. Each URL pair at a
+    // position is sampled, so their different bytes are a difference; with
+    // one shared PNG for every blob the hashes would have matched.
+    const swapped = stories({
+      1: [
+        ['a', 'b'],
+        ['b', 'a'],
+      ],
+    });
+    const result = await cli({
+      ...swapped,
+      mediaBody: (_side, name) => MARK + name,
+    });
+    expect(kinds(result)).toContain('bytes');
+  });
+
   it('counts the files whose identity it cannot prove', async () => {
     const variant = stories(
       { 1: [['a', 'a']] },

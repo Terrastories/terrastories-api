@@ -115,6 +115,50 @@ describe('the builder of the images', () => {
   });
 });
 
+describe('a writes run without differences', () => {
+  it('is accepted when its records file is empty', () => {
+    const { status, output } = docker().call(
+      'out=$(mktemp -d); : >"$out/v2-after.jsonl"; prove_fault() { :; }; prove_writes'
+    );
+    expect(status).toBe(0);
+    expect(output).toContain('proved:');
+  });
+
+  it('is still refused when there is no records file', () => {
+    const { status, output } = docker().call(
+      'out=$(mktemp -d); prove_fault() { :; }; prove_writes'
+    );
+    expect(status).toBe(1);
+    expect(output).toContain('no records of a normal run');
+  });
+});
+
+describe('the proof of a planted fault', () => {
+  // A comparison that ends with `status` and writes no record.
+  const equal = (status: number) => `
+    out=$(mktemp -d)
+    : >"$out/v2-after.jsonl"
+    settle() { :; }
+    snapshot() { :; }
+    compose() { :; }
+    compare_writes() { : >"$out/v2-fault.jsonl"; return ${status}; }
+  `;
+
+  it('accepts an equal comparison for "none"', () => {
+    const { status, output } = docker().call(
+      equal(0) + "prove_fault none ''; echo went-on"
+    );
+    expect(status).toBe(0);
+    expect(output).toContain('went-on');
+  });
+
+  it('still wants exit 1 for a planted fault', () => {
+    const { status, output } = docker().call(equal(0) + "prove_fault field ''");
+    expect(status).toBe(1);
+    expect(output).toContain('not 1');
+  });
+});
+
 describe('a copy that fails', () => {
   it.each([
     ['v1', 'tar -C /media'],

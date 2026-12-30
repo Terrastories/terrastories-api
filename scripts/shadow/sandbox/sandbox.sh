@@ -551,7 +551,13 @@ prove_fault() {
   settle
   snapshot v2 fault
   compare_writes v2-fault >/dev/null || status=$?
-  [[ $status == 1 ]] || fail "the comparison ended with $status, not 1"
+  # An equal comparison writes no record and ends with 0. "none" plants nothing,
+  # so it may end that way; every planted fault must still end with 1.
+  if [[ $1 == none && $status == 0 && ! -s $out/v2-fault.jsonl ]]; then
+    :
+  else
+    [[ $status == 1 ]] || fail "the comparison ended with $status, not 1"
+  fi
   added="$(comm -13 <(sort "$out/v2-after.jsonl") <(sort "$out/v2-fault.jsonl"))"
   gone="$(comm -23 <(sort "$out/v2-after.jsonl") <(sort "$out/v2-fault.jsonl"))"
   echo "fault \"$1\" adds: ${added:-nothing}"
@@ -563,7 +569,9 @@ prove_fault() {
 
 # Without a fault nothing may change; that also shows that the start is right.
 prove_writes() {
-  [[ -s $out/v2-after.jsonl ]] || fail "no records of a normal run in $out; run: $0 writes"
+  # "writes" removes it first and only a finished comparison writes it, so an
+  # empty file is a run without differences, not a missing run.
+  [[ -f $out/v2-after.jsonl ]] || fail "no records of a normal run in $out; run: $0 writes"
   prove_fault none ''
   prove_fault field \
     '{"kind":"value","key":"places new:place-a","column":"region","v1":"text of 5","v2":"text of 13"}'

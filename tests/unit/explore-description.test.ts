@@ -2,10 +2,10 @@
  * Descriptions in the Explore answers (#428): "&" and a lone "<" are sent as
  * V1 sends them, and no escaped text ever becomes markup.
  */
+import { fromHtml } from 'hast-util-from-html';
 import { describe, expect, it } from 'vitest';
 import { exploreDescription } from '../../src/shared/utils/explore-description.js';
 import {
-  descriptionPlainText,
   runSanitiser,
   sanitizeDescriptionForMigration,
 } from '../../src/shared/utils/safe-description.js';
@@ -14,14 +14,24 @@ import {
 const stored = (raw: string) => sanitizeDescriptionForMigration(raw).html;
 const served = (raw: string) => exploreDescription(stored(raw))!;
 
-/** The served text, read as HTML, must mean what the stored HTML means. */
+/** Elements and attributes, and how many "<" the text holds, as HTML reads it. */
+const structure = (html: string) =>
+  JSON.stringify(fromHtml(html, { fragment: true }), (key, value) =>
+    key === 'position' || key === 'data'
+      ? undefined
+      : key === 'value'
+        ? String(value).split('<').length
+        : value
+  );
+
+/** The served text, read as HTML, must have the markup of the stored HTML. */
 function expectSameMeaning(raw: string) {
   const html = stored(raw);
   const out = exploreDescription(html)!;
   const again = runSanitiser(out, 'migration', false);
   expect(again.html, raw).toBe(html);
   expect(again.removedNodes, raw).toBe(0);
-  expect(descriptionPlainText(out), raw).toBe(descriptionPlainText(html));
+  expect(structure(out), raw).toBe(structure(html));
 }
 
 describe('exploreDescription', () => {
@@ -37,6 +47,8 @@ describe('exploreDescription', () => {
     '&',
     'ends with &',
     '&&&',
+    'https://example.org/?a=1&copy=2&reg=3&para=4',
+    'Norte&para, &copy',
     'Água & Terra — 河流 & 🌊',
   ])('sends %j as V1 does', (raw) => {
     expect(served(raw)).toBe(raw);
@@ -84,7 +96,9 @@ describe('exploreDescription', () => {
     ['&#60;script&#62;', '&lt;script>'],
     ['&amp;#60;script&amp;#x3e;', '&amp;#60;script&amp;#x3e;'],
     ['&#38;lt;script', '&amp;lt;script'],
-    ['&ampltscript', '&amp;ltscript'],
+    ['&ampltscript', '&amp;ampltscript'],
+    ['?a=1&lt=2&quot=3', '?a=1&amp;lt=2&amp;quot=3'],
+    ['&#60script&#62', '&amp;#60script&amp;#62'],
     ['&amp;LTscript&amp;GT', '&amp;LTscript&amp;GT'],
     ['&lt;/p&gt;', '&lt;/p>'],
     ['&lt;!-- x --&gt;', '&lt;!-- x -->'],

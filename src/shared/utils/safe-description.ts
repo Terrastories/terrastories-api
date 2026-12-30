@@ -623,13 +623,30 @@ function transformChildren(
   return result;
 }
 
+/** Elements whose content HTML reads without entities. */
+const RAW_TEXT = /<(?:xmp|noembed|noframes|plaintext)/i;
+
+/**
+ * Escape each "&" that does not start a complete entity. HTML also reads some
+ * names, and every number, without the ";": "?a=1&copy=2" would become
+ * "?a=1©=2". Escaping can only turn an entity into text, never text into
+ * markup.
+ */
+function escapeBareAmpersands(input: string): string {
+  if (RAW_TEXT.test(input)) return input;
+  return input.replace(
+    /&(?=[a-z#])(?![a-z][a-z0-9]*;|#\d+;|#x[0-9a-f]+;)/gi,
+    '&amp;'
+  );
+}
+
 function runSinglePass(
   input: string,
   mode: 'runtime' | 'migration'
 ): { html: string; droppedHrefs: number; removedNodes: number } {
   let parsed: HastRoot;
   try {
-    parsed = fromHtml(input, { fragment: true });
+    parsed = fromHtml(escapeBareAmpersands(input), { fragment: true });
     assertMaxDepth(parsed, MAX_NESTING_DEPTH);
 
     parsed.children = normalizePreSanitize(

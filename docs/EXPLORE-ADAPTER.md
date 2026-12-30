@@ -261,11 +261,12 @@ read `fish &amp; water`. The adapter sends the plain character again
 (`src/shared/utils/explore-description.ts`):
 
 - `&`, unless the text after it could make it an entity (`&amp;lt;`,
-  `&amp;#60;`, `&amp;copy` stay as they are);
+  `&amp;#60;`, `&amp;copy;`) or a markup sign (`&amp;lt`, `&amp;gt`, `&amp;amp`,
+  `&amp;quot`, also without `;`), which stay as they are;
 - `<`, only before a space, a line break, a digit or `=`, where HTML cannot
   read it as a tag.
 
-Read as HTML, the answer still means exactly what the stored HTML means:
+Read as HTML, the answer has exactly the markup of the stored HTML:
 `&lt;script&gt;` stays escaped, attributes are not changed, and nothing that was
 removed comes back. `/v2` answers are not changed.
 
@@ -273,12 +274,12 @@ These descriptions therefore still differ from Rails:
 
 - removed or rewritten markup: scripts, images, headings, attributes, unsafe
   links, unclosed tags, and links, which get a `rel`;
-- `&` before `#` or before a word that ends in `;` (`&#x`, `&foo;`), which
-  stays `&amp;` because it looks like an entity;
+- `&` before `#` or before a word that ends in `;` (`&#x`, `&foo;`), and
+  before `lt`, `gt`, `amp` or `quot`, which stays `&amp;`;
 - `<` before a letter, `/`, `!`, `?` or other sign, or at the end;
 - text that Rails holds with entities: `&amp;` is sent as `&`, `&gt;` as `>`,
-  and `&eacute;`, `&nbsp;` or a bare `&copy=1` as the character HTML reads.
-  V2 stores the same HTML for `&` and `&amp;`, so it cannot tell them apart;
+  and `&eacute;` or `&nbsp;` as the character HTML reads. Without the `;`, as in
+  `?a=1&copy=2`, it is plain text and stays as typed. V2 stores the same HTML for `&` and `&amp;`, so it cannot tell them apart;
 - Windows line ends, which HTML reads as one line break.
 
 Removing unsafe HTML is intended. `shadow:compare` allows a changed description

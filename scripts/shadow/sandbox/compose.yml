@@ -116,6 +116,10 @@ services:
       HONO_PUBLIC_ORIGIN: http://127.0.0.1:${SANDBOX_V2_PORT:-3301}
       # The client address is the last X-Forwarded-For entry, set by the proxy.
       TRUSTED_PROXY: 'true'
+      # The checkout revision "up" built this container from (#433).
+      # sandbox.sh reads it back from the running container and refuses
+      # compare/prove when it is not the checkout's revision.
+      SANDBOX_SOURCE_REVISION: ${SANDBOX_SOURCE_REVISION:-unstamped}
     volumes:
       - ../../../tests/fixtures/rails/blobs:/fixtures:ro
       - ./media.sh:/sandbox/media.sh:ro

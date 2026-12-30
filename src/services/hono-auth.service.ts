@@ -203,11 +203,7 @@ export class HonoAuthService {
       return forbidden;
     }
     if (throttled)
-      await this.repository.assertThrottleWritable(
-        account,
-        now.getTime(),
-        secret
-      );
+      await this.repository.assertThrottleWritable(account, secret);
     const identity = deriveUserIdentityColumns({
       ...(input.email !== undefined ? { email: input.email } : {}),
       ...(input.username !== undefined ? { username: input.username } : {}),
@@ -533,11 +529,7 @@ export class HonoAuthService {
     const verification = await this.verifierFor(account, input);
     if (!verification.ok)
       return this.reject(account, clientIp, userAgent, now, secret);
-    await this.repository.assertThrottleWritable(
-      account,
-      now.getTime(),
-      secret
-    );
+    await this.repository.assertThrottleWritable(account, secret);
     const kind: SessionKind =
       input.deviceSession === true ? 'device' : 'standard';
     const user = HonoAuthService.userOf(account);
@@ -839,11 +831,7 @@ export class HonoAuthService {
     if (!isCanonicalArgon2idParams(input.params)) return rejectChange();
     if (!isCanonicalVerifierSalt(input.salt)) return rejectChange();
     if (secret !== undefined && secret !== '')
-      await this.repository.assertThrottleWritable(
-        account,
-        now.getTime(),
-        secret
-      );
+      await this.repository.assertThrottleWritable(account, secret);
     const { memoryKiB, iterations, parallelism } = input.params;
     const write: VerifierWrite = {
       passwordHash: account.passwordHash,

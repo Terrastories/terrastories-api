@@ -787,12 +787,12 @@ export class HonoAuthRepository {
    * while no guess is counted (SPEC-V2 §6.2, §7 step 6).
    *
    * It is the insert and update of `incrementStatement` without its effect: an
-   * existing counter keeps every value, and a new row holds zero failures until
-   * the reset clears it.
+   * existing counter keeps every value. A new row holds zero failures in a
+   * window that is already over, so that the first real failure starts its own
+   * window when the reset did not clear the row.
    */
   async assertThrottleWritable(
     account: { id: number; communityId: number | null },
-    now: number,
     secret: string
   ): Promise<void> {
     const throttle = this.tables.authThrottle;
@@ -803,7 +803,7 @@ export class HonoAuthRepository {
         kind: 'account',
         communityId: account.communityId,
         failures: 0,
-        windowStartedAt: now,
+        windowStartedAt: 0,
         blockedUntil: null,
       })
       .onConflictDoUpdate({

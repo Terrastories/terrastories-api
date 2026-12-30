@@ -685,4 +685,25 @@ describe('Rate-limit store outage at the credential endpoints (#138)', () => {
       expect(f.counters()).toEqual([]);
     }
   );
+
+  it('does not start the failure window of a password that verified', async () => {
+    const f = await setup();
+    const authRepo = new HonoAuthRepository(f.db);
+    const account = { id: f.admin.id, communityId: f.admin.communityId };
+    // A verified request whose counters were not reset, as after a conflict.
+    await authRepo.assertThrottleWritable(account, f.secret);
+    const minute = 60_000;
+    const fail = (at: number) =>
+      authRepo.recordLoginFailure(
+        { account, clientIp: CLIENT_IP, now: NOW.getTime() + at * minute },
+        f.secret
+      );
+    // The window is 15 minutes from the first failure, not from the request.
+    await fail(14);
+    await fail(16);
+    expect(f.counters().map((row) => row.failures)).toEqual([2, 2]);
+    // The write check leaves a counter that is there as it is.
+    await authRepo.assertThrottleWritable(account, f.secret);
+    expect(f.counters().map((row) => row.failures)).toEqual([2, 2]);
+  });
 });

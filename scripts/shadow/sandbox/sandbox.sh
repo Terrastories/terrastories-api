@@ -236,13 +236,17 @@ published_ports() {
   v2="$(published 3001)"
 }
 
-# Every public community of the database, on both sides. $1 is the records file.
+# Every public community of the database, on both sides. $1 is the records
+# file and $2 the summary file ("prove" reads the counts back from it).
 run_compare() {
   [[ -x ../../../node_modules/.bin/tsx ]] || fail 'the comparison needs the Node packages: npm ci'
   # --captured-at: "changed" excuses rows that are newer than the copy. Both
   # sides hold the same rows, so a time after every row excuses nothing.
   # --mapbox-hidden: no community has a public (pk.*) token to expose.
   # No --v1-default-style: this V1 has none configured.
+  # --filter-samples 20 covers every filter value of the fixtures: the
+  # largest category is topic in muitas_vozes, with 13 values in the
+  # edge-cases.sql array, and every other category and community has fewer.
   (cd ../../.. && npm run --silent shadow:compare -- \
     --v1 "$v1" --v2 "$v2" \
     --community rio_verde --community lago_azul \
@@ -250,7 +254,8 @@ run_compare() {
     --mapbox-hidden rio_verde --mapbox-hidden lago_azul \
     --mapbox-hidden muitas_vozes --mapbox-hidden sem_nada \
     --captured-at 9999-01-01T00:00:00Z \
-    --out "$1")
+    --filter-samples 20 \
+    --out "$1" --summary "$2")
 }
 
 # Makes the proxy alter one field of one V2 answer. Only the proxy of this
@@ -273,21 +278,79 @@ remove_fault() {
   compose exec -T proxy sh -ec 'rm -f /tmp/fault/place.conf && nginx -s reload'
 }
 
+# One count from a --summary JSON file: failures, skipped or unexplained.
+# Prints nothing and returns 1 when the file holds no such count.
+summary_value() {
+  local value
+  value="$(grep -o -m1 "\"$2\":[0-9]*" "$1" | cut -d: -f2)"
+  [[ $value =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$value"
+}
+
+# The running sandbox and the code it was built from: the V1 and V2
+# container ids and this checkout's HEAD, as "compare" stored them beside
+# the baseline records. A baseline from another sandbox or code is refused.
+current_identity() {
+  local v1_id v2_id head
+  v1_id="$(compose ps -q v1)"
+  v2_id="$(compose ps -q v2)"
+  head="$(git rev-parse HEAD)"
+  [[ -n $v1_id && -n $v2_id && -n $head ]] || return 1
+  printf 'v1=%s\nv2=%s\ngit=%s\n' "$v1_id" "$v2_id" "$head"
+}
+
 # A second run against the faulty V2 must fail, and differ from the run of
-# "compare" by exactly one record with the expected fingerprint.
+# "compare" by exactly one record with the expected fingerprint. Neither
+# run may have failed requests or skipped communities, the fault run must
+# have finished, and the baseline must belong to the running sandbox and
+# this code.
 prove() {
-  local status=0 added gone
+  local status=0 added gone baseline_failures baseline_skipped
+  local fault_failures fault_skipped baseline_identity identity_now
   [[ -f $out/records.jsonl ]] || fail "no records of a normal run in $out; run: $0 compare"
+  baseline_failures="$(summary_value "$out/summary.json" failures)" ||
+    fail "no baseline summary in $out; run: $0 compare again"
+  baseline_skipped="$(summary_value "$out/summary.json" skipped)" ||
+    fail "no baseline summary in $out; run: $0 compare again"
+  if [[ $baseline_failures != 0 || $baseline_skipped != 0 ]]; then
+    echo "sandbox: the baseline run had $baseline_failures request failures and $baseline_skipped skipped communities; run: $0 compare again" >&2
+    return 1
+  fi
+  [[ -s $out/baseline-meta.txt ]] ||
+    fail "no baseline identity in $out; run: $0 compare again"
+  baseline_identity="$(cat "$out/baseline-meta.txt")"
+  identity_now="$(current_identity)" ||
+    fail "cannot read the running sandbox identity; run: $0 compare again"
+  if [[ $baseline_identity != "$identity_now" ]]; then
+    echo "sandbox: the baseline was made by another sandbox or code (container ids or git HEAD differ); run: $0 compare again" >&2
+    return 1
+  fi
   trap 'remove_fault' EXIT
   plant_fault
   # The reload is asynchronous.
   for _ in $(seq 30); do
-    curl --silent --max-time 10 "$v2$fault_route" | grep -qF planted-fault && break
+    curl --noproxy '*' --silent --max-time 10 "$v2$fault_route" | grep -qF planted-fault && break
     sleep 1
   done
-  run_compare "$out/records-fault.jsonl" || status=$?
+  # Truncate first: a fault run that does not finish must leave no old
+  # records or counts behind for the comparison below to pass on.
+  : >"$out/records-fault.jsonl"
+  : >"$out/summary-fault.json"
+  run_compare "$out/records-fault.jsonl" "$out/summary-fault.json" || status=$?
   remove_fault
   trap - EXIT
+  if [[ $status == 2 || ! -s $out/summary-fault.json ]]; then
+    echo "sandbox: the fault run did not finish (exit $status); run: $0 prove again" >&2
+    return 1
+  fi
+  fault_failures="$(summary_value "$out/summary-fault.json" failures)" ||
+    { echo "sandbox: the fault run left no readable summary; run: $0 prove again" >&2; return 1; }
+  fault_skipped="$(summary_value "$out/summary-fault.json" skipped)" ||
+    { echo "sandbox: the fault run left no readable summary; run: $0 prove again" >&2; return 1; }
+  if [[ $fault_failures != 0 || $fault_skipped != 0 ]]; then
+    echo "sandbox: the fault run had $fault_failures request failures and $fault_skipped skipped communities; run: $0 prove again" >&2
+    return 1
+  fi
   added="$(comm -13 <(sort "$out/records.jsonl") <(sort "$out/records-fault.jsonl"))"
   gone="$(comm -23 <(sort "$out/records.jsonl") <(sort "$out/records-fault.jsonl"))"
   echo "added by the fault: ${added:-nothing}"
@@ -314,10 +377,19 @@ case "${1:-}" in
   compare)
     published_ports
     mkdir -p "$out"
-    # A run that does not finish must not leave old records behind.
-    rm -f "$out/records.jsonl"
+    # A run that does not finish must not leave old records, counts or
+    # identity behind for "prove" to pass on.
+    : >"$out/records.jsonl"
+    : >"$out/summary.json"
+    : >"$out/baseline-meta.txt"
     status=0
-    run_compare "$out/records.jsonl" || status=$?
+    run_compare "$out/records.jsonl" "$out/summary.json" || status=$?
+    # Only a finished run (its summary was written) becomes the baseline
+    # that "prove" checks the running sandbox and code against.
+    if [[ $status != 2 && -s $out/summary.json ]]; then
+      current_identity >"$out/baseline-meta.txt" ||
+        fail 'cannot read the running sandbox identity'
+    fi
     echo "records: $out/records.jsonl"
     exit "$status"
     ;;

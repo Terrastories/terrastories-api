@@ -94,9 +94,13 @@ function codeOf(error: unknown): string {
 /** Whole seconds with a time zone, so that the name states the exact time. */
 export function copyName(capturedAt: string): string {
   const time = new Date(capturedAt);
+  // Date turns February 31 into March 3. The day must exist as written.
+  const day = new Date(`${capturedAt.slice(0, 10)}T00:00:00Z`);
   if (
     !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)$/.test(capturedAt) ||
     Number.isNaN(time.getTime()) ||
+    Number.isNaN(day.getTime()) ||
+    day.toISOString().slice(0, 10) !== capturedAt.slice(0, 10) ||
     time.getTime() > Date.now()
   )
     throw new RefusedError(

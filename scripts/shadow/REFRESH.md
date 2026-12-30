@@ -34,6 +34,9 @@ The command never deletes a copy. It lists the copies, and a person deletes the 
 
   V2 starts from the built code in `dist/`, but `shadow:refresh` runs the source. Without a new build, V2 runs old code on a copy made by the new source.
 
+- **Only the owner may reach the private V1.** Bind it to `127.0.0.1` and never give a tester its address or a tunnel to it. Its database holds the rows of every community, also of those that do not take part, and its public pages show them without a sign-in. `--community` limits V2 only. Testers use V2; the comparison tools read the private V1 on the machine itself.
+- One person at a time runs the steps of this guide. Nothing locks `ROOT`: a `use`, a `load` or a start of V2 must never run during step 8.
+
 - Make V2 start with these commands. They read the link once, at each start, so that a start during a switch cannot take the database of one copy and the media of another:
 
   ```sh
@@ -139,15 +142,16 @@ local_pg() {
 
    ```sh
    mkdir "$WEEK/v1-media"
-   (for f in "$WEEK"/bundle/blobs/*; do
-     k=$(basename "$f"); a=$(printf %.2s "$k"); b=$(printf %.4s "$k"); b=${b#??}
-     mkdir -p "$WEEK/v1-media/$a/$b" && ln "$f" "$WEEK/v1-media/$a/$b/$k" || exit 1
+   ([ -d "$WEEK/bundle/blobs" ] || exit 0   # a capture without media
+   cd "$WEEK/bundle/blobs" && find . -type f | sed 's|^\./||' | while IFS= read -r k; do
+     a=$(printf %.2s "$k"); b=$(printf %.4s "$k"); b=${b#??}
+     mkdir -p "$WEEK/v1-media/$a/$b" && ln "$k" "$WEEK/v1-media/$a/$b/$k" || exit 1
    done) && local_pg psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --dbname="${V1_DB:?}" \
      --command="UPDATE active_storage_blobs SET service_name = 'local'" &&
      echo "media: done"
    ```
 
-   Go on only after `media: done`. The `UPDATE` is needed: the rows name the production bucket, and the private V1 must never read or write it.
+   Go on only after `media: done`. A capture without any media file is valid: the directory then stays empty. After a failure, correct the cause, move the unfinished directory aside (`mv "$WEEK/v1-media" "$WEEK/v1-media.failed"`) and repeat the whole step. The `UPDATE` is needed: the rows name the production bucket, and the private V1 must never read or write it.
 
 5. **Load the copy into V2.** The running V2 is not disturbed.
 
@@ -191,7 +195,14 @@ local_pg() {
    ls "$ROOT/copies/OLD/v2.sqlite" && sudo fuser -v "$ROOT/copies/OLD/v2.sqlite"
    ```
 
-   It must print the name of the file and nothing else. If it lists a process, stop: that is a V2 on the old copy. Rename a copy before you delete it, so that `use` can never take a half-deleted one: `mv "$ROOT/copies/OLD" "$ROOT/copies/OLD.deleting"`. For an old copy these belong together: `ROOT/copies/<time>`, its `$WEEK` directory and its V1 database. `local_pg dropdb NAME` refuses a database that the private V1 still uses; never add `--force`. Directories with `.unverified-` in their name can go at any time when no `load` is running.
+   It must print the name of the file and nothing else. If it lists a process, stop: that is a V2 on the old copy. Rename a copy before you delete it, so that `use` can never take a half-deleted one, and check again after the rename:
+
+   ```sh
+   mv "$ROOT/copies/OLD" "$ROOT/copies/OLD.deleting"
+   readlink -e "$ROOT/current" && sudo fuser -v "$ROOT/copies/OLD.deleting/v2.sqlite"
+   ```
+
+   It must print the path of the copy that V2 should serve, and nothing else. If it prints no path, somebody switched to `OLD` meanwhile; if it lists a process, a V2 uses it. In both cases rename it back and stop. Only then delete. For an old copy these belong together: `ROOT/copies/<time>`, its `$WEEK` directory and its V1 database. `local_pg dropdb NAME` refuses a database that the private V1 still uses; never add `--force`. Directories with `.unverified-` in their name can go at any time when no `load` is running.
 
 ## If something goes wrong
 

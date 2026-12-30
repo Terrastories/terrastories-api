@@ -119,9 +119,14 @@ describe('the capture time', () => {
     expect(copyName('2026-12-01T00:02:11-03:00')).toBe(A);
   });
 
-  it.each(['', '2026-12-01', '2026-12-01T03:02:11', '2999-01-01T00:00:00Z'])(
-    'refuses %j',
-    (time) => expect(() => copyName(time)).toThrow(/--captured-at/)
+  it.each([
+    '',
+    '2026-12-01',
+    '2026-12-01T03:02:11',
+    '2999-01-01T00:00:00Z',
+    '2026-02-31T00:00:00Z',
+  ])('refuses %j', (time) =>
+    expect(() => copyName(time)).toThrow(/--captured-at/)
   );
 });
 

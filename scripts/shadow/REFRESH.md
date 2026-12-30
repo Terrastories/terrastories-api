@@ -2,7 +2,7 @@
 
 Once a week, V2 and the private V1 get a new copy of V1, both from the same database backup ([issue #429](https://github.com/Terrastories/terrastories-api/issues/429); terms and safety rules: [issue #426](https://github.com/Terrastories/terrastories-api/issues/426)). This guide is for V2 on Node with SQLite, on the dedicated machine. The migration steps themselves are described in [RAILS-MIGRATION.md](../../docs/RAILS-MIGRATION.md).
 
-**Everything written on the shadow is lost at each refresh**: sessions, new passwords, edits, uploads. The same is true of the private V1. Tell every tester before each refresh. Testers sign in again afterwards, on V2 because sessions are in its database, and on the private V1 because it gets a new key (step 6).
+**Everything written on the shadow is lost at each refresh**: sessions, new passwords, edits, uploads. The same is true of the private V1. Tell every tester before each refresh. Testers sign in again on V2 afterwards, because sessions are in its database. The private V1, which only the owner reaches, gets a new key (step 6).
 
 ## How it works
 
@@ -142,11 +142,17 @@ local_pg() {
 
    ```sh
    mkdir "$WEEK/v1-media"
-   ([ -d "$WEEK/bundle/blobs" ] || exit 0   # a capture without media
-   cd "$WEEK/bundle/blobs" && find . -type f | sed 's|^\./||' | while IFS= read -r k; do
-     a=$(printf %.2s "$k"); b=$(printf %.4s "$k"); b=${b#??}
-     mkdir -p "$WEEK/v1-media/$a/$b" && ln "$k" "$WEEK/v1-media/$a/$b/$k" || exit 1
-   done) && local_pg psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --dbname="${V1_DB:?}" \
+   link_media() {
+     [ -f "$WEEK/bundle/manifest.json" ] || return 1   # no complete capture
+     [ -d "$WEEK/bundle/blobs" ] || return 0           # a capture without media
+     (cd "$WEEK/bundle/blobs" && find . -type f -exec sh -c '
+       to=$1; shift
+       for f do
+         k=${f##*/}; a=$(printf %.2s "$k"); b=$(printf %.4s "$k"); b=${b#??}
+         mkdir -p "$to/$a/$b" && ln "$f" "$to/$a/$b/$k" || exit 1
+       done' sh "$WEEK/v1-media" {} +)
+   }
+   link_media && local_pg psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --dbname="${V1_DB:?}" \
      --command="UPDATE active_storage_blobs SET service_name = 'local'" &&
      echo "media: done"
    ```

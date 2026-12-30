@@ -17,6 +17,7 @@ import {
   realpath,
   rm,
   rmdir,
+  stat,
   truncate,
   writeFile,
 } from 'node:fs/promises';
@@ -52,6 +53,10 @@ const TIME_B = '2026-12-08T03:02:11Z';
 const A = '20261201T030211Z';
 const B = '20261208T030211Z';
 const NEW_PHOTO = Buffer.from('synthetic replacement photo');
+// Has a script, so the converter refuses it.
+const BAD_SVG = Buffer.from(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><script>1</script></svg>'
+);
 
 /** What happens in V1 between the two captures, as Rails leaves the rows. */
 const WEEK_OF_CHANGES = `
@@ -79,6 +84,19 @@ const WEEK_OF_CHANGES = `
   INSERT INTO stories(id, title, "desc", created_at, updated_at, permission_level, community_id)
     VALUES (37, 'Added story', '<p>Added</p>', '2026-12-05', '2026-12-05', 0, 10);
   INSERT INTO places_stories(id, story_id, place_id) VALUES (20, 37, 50);
+`;
+
+/** Two users without a community, and an SVG photo that cannot be converted. */
+const FOR_OPTIONS = `
+  INSERT INTO users(id, email, encrypted_password, sign_in_count, created_at, updated_at, role, community_id, super_admin, username, name)
+    SELECT id, 'orphan' || id || '@example.org', (SELECT encrypted_password FROM users WHERE username = 'member_rio'),
+      0, '2021-01-01', '2021-01-01', 1, NULL, false, 'orphan' || id, 'Orphan'
+    FROM unnest(ARRAY[300, 301]) AS id;
+  INSERT INTO active_storage_blobs(id, key, filename, content_type, metadata, byte_size, checksum, created_at, service_name)
+    VALUES (130, 'badsvgphoto1', 'bad.svg', 'image/svg+xml', '{"identified":true}', ${BAD_SVG.length},
+      '${createHash('md5').update(BAD_SVG).digest('base64')}', '2026-12-05', 'local');
+  INSERT INTO active_storage_attachments(id, name, record_type, record_id, blob_id, created_at)
+    VALUES (130, 'photo', 'Place', 54, 130, '2026-12-05');
 `;
 
 const RIO = '/explore/communities/rio_verde';
@@ -157,6 +175,18 @@ describeWithPostgres('shadow refresh', () => {
     const response = await get(path, session);
     await response.arrayBuffer();
     return response.status;
+  };
+
+  /** Does a process have the database of this copy open? As `fuser` sees it. */
+  const isOpen = async (copy: string) => {
+    const file = await realpath(join(root, 'copies', copy, 'v2.sqlite'));
+    for (const pid of (await readdir('/proc')).filter((n) => /^\d+$/.test(n))) {
+      const fds = await readdir(`/proc/${pid}/fd`).catch(() => []);
+      for (const fd of fds)
+        if ((await readlink(`/proc/${pid}/fd/${fd}`).catch(() => '')) === file)
+          return true;
+    }
+    return false;
   };
 
   const stop = async () => {
@@ -253,6 +283,9 @@ describeWithPostgres('shadow refresh', () => {
       await pool.query(WEEK_OF_CHANGES);
       await writeFile(join(blobRoot, 'placephoto02'), NEW_PHOTO);
       await capture(B);
+      await pool.query(FOR_OPTIONS);
+      await writeFile(join(blobRoot, 'badsvgphoto1'), BAD_SVG);
+      await capture('options');
     });
     await load(A);
     await restart();
@@ -414,7 +447,7 @@ describeWithPostgres('shadow refresh', () => {
       (line) => lines.push(line)
     );
     expect(code, lines.join('\n')).toBe(0);
-    expect(lines).toContain(`copy ${A}: not in use`);
+    expect(lines).toContain(`copy ${A}: not current`);
     expect(lines).toContain(`copy ${B}: current`);
     expect(lines.join('\n')).not.toMatch(/rio_verde|lago|communities\//i);
     expect(await current()).toBe(`copies/${B}`);
@@ -425,8 +458,12 @@ describeWithPostgres('shadow refresh', () => {
     // The running V2 keeps the whole of A, rows and files, until its restart.
     expect(await status(`${RIO}/stories/30`)).toBe(200);
     expect(await status(media(fileOf(A, 101)))).toBe(200);
+    // The guide proves with this that no V2 is left on an old copy.
+    expect(await isOpen(A)).toBe(true);
 
     await restart();
+    expect(await isOpen(A)).toBe(false);
+    expect(await isOpen(B)).toBe(true);
 
     // Added, edited and replaced.
     const answers: string[] = [];
@@ -542,11 +579,32 @@ describeWithPostgres('shadow refresh', () => {
       (copy) => truncate(firstFile(copy), 3),
       /^refresh: 1 media files .* wrong size/,
     ],
+    [
+      'a media file has other contents of the same size',
+      async (copy) => {
+        const bytes = await readFile(firstFile(copy));
+        bytes[0]! ^= 0xff;
+        await writeFile(firstFile(copy), bytes);
+      },
+      /^refresh: 1 media files .* other contents/,
+    ],
+    [
+      'load did not publish it',
+      (copy) => rm(join(copy, 'verified')),
+      /not a verified copy/,
+    ],
+    [
+      'it is another copy under a new name',
+      (copy) => writeFile(join(copy, 'verified'), `${B}\n`),
+      /not a verified copy/,
+    ],
   ])('use refuses a copy when %s', async (_name, damage, reason) => {
     const damaged = '20261209T000000Z';
     const directory = join(root, 'copies', damaged);
     await cp(join(root, 'copies', B), directory, { recursive: true });
     try {
+      // Only the damage below may be the reason.
+      await writeFile(join(directory, 'verified'), `${damaged}\n`);
       await damage(directory);
       const lines: string[] = [];
       expect(await use(damaged, (line) => lines.push(line))).toBe(1);
@@ -617,6 +675,198 @@ describeWithPostgres('shadow refresh', () => {
     },
     120_000
   );
+
+  it('says that the switch happened when only the sync after it fails', async () => {
+    const other = join(work, 'unsynced');
+    // Writable but not readable, so fsync cannot open it.
+    await mkdir(other, { mode: 0o300 });
+    const lines: string[] = [];
+    const print = (line: string) => lines.push(line);
+    const code = await run(
+      [
+        ...['load', '--root', other, '--bundle', bundle(B)],
+        ...['--captured-at', TIME_B, '--allow-manual'],
+      ],
+      print
+    );
+    const loaded = lines.splice(0);
+    const back = await run(['use', '--root', other, '--copy', B], print);
+    await chmod(other, 0o700);
+    for (const [status, output] of [
+      [code, loaded],
+      [back, lines],
+    ] as const) {
+      expect(status, output.join('\n')).toBe(0);
+      expect(output.join('\n')).toMatch(
+        /^switched: current is now 20261208T030211Z\..*\nwarning: the switch happened, .* \(EACCES\)/m
+      );
+      expect(output).toContain(`copy ${B}: current`);
+    }
+    expect(await readlink(join(other, 'current'))).toBe(`copies/${B}`);
+  }, 120_000);
+
+  it('says that the switch happened when the copies cannot be listed', async () => {
+    const copies = join(root, 'copies');
+    const lines: string[] = [];
+    await chmod(copies, 0o300);
+    const code = await use(A, (line) => lines.push(line));
+    await chmod(copies, 0o700);
+    expect(code).toBe(0);
+    expect(lines[0]).toMatch(/^switched: /);
+    expect(lines[1]).toMatch(/cannot be listed \(EACCES\)/);
+  });
+
+  it('prints the error code when it fails outside the stages', async () => {
+    const other = join(work, 'read-only');
+    await mkdir(other, { mode: 0o500 });
+    for (const [args, code] of [
+      [['status', '--root', join(work, 'missing')], 'ENOENT'],
+      [
+        [
+          ...['load', '--root', other, '--bundle', bundle(B)],
+          ...['--captured-at', TIME_B],
+        ],
+        'EACCES',
+      ],
+    ] as const) {
+      const lines: string[] = [];
+      expect(await run([...args], (line) => lines.push(line))).toBe(1);
+      expect(lines).toEqual([`refresh: did not finish (${code})`]);
+    }
+  });
+
+  it('keeps every file private under umask 022', async () => {
+    const other = join(work, 'umask');
+    const child = spawn(
+      'bash',
+      [
+        '-c',
+        'umask 022; exec "$@"',
+        'bash',
+        ...[process.execPath, 'node_modules/tsx/dist/cli.mjs'],
+        ...['scripts/shadow/refresh.ts', 'load', '--allow-manual'],
+        ...['--root', other, '--bundle', bundle(B), '--captured-at', TIME_B],
+      ],
+      { stdio: 'ignore' }
+    );
+    const ended = once(child, 'exit');
+    // Look all the time: a killed run leaves what is there at that moment.
+    const open = new Set<string>();
+    const look = async () => {
+      const entries = await readdir(other, {
+        recursive: true,
+        withFileTypes: true,
+      }).catch(() => []);
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const found = await stat(join(entry.parentPath, entry.name)).catch(
+          () => undefined
+        );
+        if (found && (found.mode & 0o077) !== 0)
+          open.add(`${entry.name} ${(found.mode & 0o777).toString(8)}`);
+      }
+    };
+    while (child.exitCode === null && child.signalCode === null) {
+      await look();
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    await ended;
+    await look();
+    expect(child.exitCode).toBe(0);
+    expect([...open]).toEqual([]);
+  }, 120_000);
+
+  describe('the options of load', () => {
+    const loadWith = async (name: string, ...options: string[]) => {
+      const lines: string[] = [];
+      const code = await run(
+        [
+          ...['load', '--root', join(work, name), '--allow-manual'],
+          ...['--bundle', bundle('options'), '--captured-at', TIME_B],
+          ...options,
+        ],
+        (line) => lines.push(line)
+      );
+      return { code, output: lines.join('\n') };
+    };
+    const list = async (name: string, entries: string) => {
+      const path = join(work, name);
+      await writeFile(path, `user_id,community_id\n${entries}\n`);
+      return path;
+    };
+    const select = (name: string, sql: string) =>
+      query<string>(join('..', '..', name, 'copies', B), sql);
+    const USERS = 'SELECT username FROM users ORDER BY id';
+    const COMMUNITIES = 'SELECT slug FROM communities ORDER BY id';
+
+    it('takes everything but system users and users without a community by default', async () => {
+      const { code, output } = await loadWith('plain');
+      expect(code, output).toBe(0);
+      expect(select('plain', COMMUNITIES)).toEqual(
+        expect.arrayContaining(['rio_verde', 'lago_azul'])
+      );
+      const users = select('plain', USERS);
+      expect(users).toContain('member_rio');
+      expect(users).not.toContain('orphan300');
+      expect(
+        select('plain', "SELECT id FROM users WHERE role = 'super_admin'")
+      ).toEqual([]);
+    }, 120_000);
+
+    it('applies --community, --include-system-users and --assign-users', async () => {
+      const { code, output } = await loadWith(
+        'chosen',
+        ...['--community', 'rio_verde', '--include-system-users'],
+        ...['--assign-users', await list('list.csv', '300,10')]
+      );
+      expect(code, output).toBe(0);
+      expect(select('chosen', COMMUNITIES)).toEqual(['rio_verde']);
+      expect(
+        select(
+          'chosen',
+          "SELECT count(*) FROM users WHERE role = 'super_admin'"
+        )
+      ).not.toEqual([0]);
+      expect(
+        select(
+          'chosen',
+          "SELECT community_id FROM users WHERE username = 'orphan300'"
+        )
+      ).toEqual([10]);
+      expect(select('chosen', USERS)).not.toContain('orphan301');
+    }, 120_000);
+
+    it('applies --require-media-conversion', async () => {
+      const { code, output } = await loadWith(
+        'converted',
+        '--require-media-conversion'
+      );
+      expect(code).toBe(1);
+      expect(output).toMatch(/^refresh: stopped at transform$/m);
+      expect(output).not.toContain('130');
+      const copies = join(work, 'converted', 'copies');
+      const [left] = await readdir(copies);
+      expect(await readFile(join(copies, left!, 'error.txt'), 'utf8')).toMatch(
+        /active_storage_blobs#130 svg_script/
+      );
+    }, 120_000);
+
+    it('refuses a wrong or a second assignment list, and prints no ids', async () => {
+      const wrong = await list('wrong.csv', '987654,10');
+      const failed = await loadWith('wrong', '--assign-users', wrong);
+      expect(failed.code).toBe(1);
+      expect(failed.output).toMatch(/^refresh: stopped at transform$/m);
+      expect(failed.output).not.toMatch(/987654|wrong\.csv/);
+      const twice = await loadWith(
+        'twice',
+        ...['--assign-users', wrong, '--assign-users', wrong]
+      );
+      expect(twice.code).toBe(1);
+      expect(twice.output).toBe(
+        'refresh: --assign-users can be given only once; put every user in one list'
+      );
+    }, 120_000);
+  });
 
   it('gives the name to one of two loads with the same capture time', async () => {
     const copy = '20261211T000000Z';

@@ -5,13 +5,15 @@
  *   ROOT/copies/<capture time>/   v2.sqlite, media/ and transform/ of one copy
  *   ROOT/current                  symbolic link to the copy that V2 serves
  *
- * A copy gets its final name only after it is verified. Nothing here deletes a
- * copy. The output holds counts and capture times only.
+ * A copy gets its final name, and the file `verified`, only after it is verified.
+ * Nothing here deletes a copy. The output holds counts, capture times and error
+ * codes only.
  */
 import { randomUUID } from 'node:crypto';
 import {
   mkdir,
   mkdtemp,
+  readFile,
   readdir,
   readlink,
   rename,
@@ -45,11 +47,13 @@ import { RefusedError } from './crawl.js';
 const USAGE = `usage:
   shadow:refresh load --root DIR --bundle DIR --captured-at 2026-12-01T03:02:11Z
     [--community ID_OR_SLUG ...] [--include-system-users] [--allow-manual]
-    [--require-media-conversion]
+    [--assign-users FILE] [--require-media-conversion]
   shadow:refresh use --root DIR --copy 20261201T030211Z
   shadow:refresh status --root DIR`;
 
 const COPY_NAME = /^\d{8}T\d{6}Z$/;
+/** Written at the end of verification; holds the name of the copy. */
+const VERIFIED = 'verified';
 type Stage = 'transform' | 'load' | 'verify' | 'switch';
 
 export interface LoadCopyOptions extends Omit<
@@ -68,6 +72,24 @@ const exists = (name: string) =>
     () => true,
     () => false
   );
+
+/** `load` verified this directory, under this name. */
+const isVerified = async (directory: string, copy: string) =>
+  COPY_NAME.test(copy) &&
+  (await readFile(path.join(directory, VERIFIED), 'utf8').catch(() => '')) ===
+    `${copy}\n`;
+
+/** The error code only: a message can name rows, files or communities. */
+function codeOf(error: unknown): string {
+  const { code, cause } = error as {
+    code?: unknown;
+    cause?: { code?: unknown };
+  };
+  const found = code ?? cause?.code;
+  return typeof found === 'string' && /^[A-Z0-9_]+$/.test(found)
+    ? ` (${found})`
+    : '';
+}
 
 /** Whole seconds with a time zone, so that the name states the exact time. */
 export function copyName(capturedAt: string): string {
@@ -145,8 +167,16 @@ async function verifyCopy(directory: string) {
   };
 }
 
-/** Atomic: ROOT/current is always the old link or the new one. */
-async function switchTo(root: string, copy: string): Promise<void> {
+interface Switched {
+  /** Set when the link changed but the disk did not confirm it. */
+  unsynced?: { code: string };
+}
+
+/**
+ * Atomic: ROOT/current is always the old link or the new one. Throws only when
+ * the link did not change.
+ */
+async function switchTo(root: string, copy: string): Promise<Switched> {
   const temporary = path.join(root, `.current-${randomUUID()}`);
   await symlink(path.join('copies', copy), temporary);
   try {
@@ -155,7 +185,12 @@ async function switchTo(root: string, copy: string): Promise<void> {
     await unlink(temporary);
     throw error;
   }
-  await fsyncPath(root);
+  try {
+    await fsyncPath(root);
+  } catch (error) {
+    return { unsynced: { code: codeOf(error) } };
+  }
+  return {};
 }
 
 /** A failed stage. The message is safe to print; the cause may not be. */
@@ -164,15 +199,11 @@ class StageError extends Error {
     readonly stage: Stage,
     cause: unknown
   ) {
-    const error = cause as { code?: unknown; cause?: { code?: unknown } };
-    const code = error.code ?? error.cause?.code;
     super(
       `stopped at ${stage}` +
         (cause instanceof ManualReviewRequiredError
           ? `: ${cause.items.length} MANUAL rows; correct them in V1 or pass --allow-manual to leave them out`
-          : typeof code === 'string' && /^[A-Z0-9_]+$/.test(code)
-            ? ` (${code})`
-            : ''),
+          : codeOf(cause)),
       { cause }
     );
   }
@@ -236,13 +267,16 @@ export async function loadCopy(options: LoadCopyOptions) {
     });
     await begin('verify');
     const counts = await verifyCopy(directory);
+    const verified = path.join(directory, VERIFIED);
+    await writeFile(verified, `${copy}\n`, { mode: 0o600 });
+    await fsyncPath(verified);
+    await fsyncPath(directory);
     // Fails if another load took the name meanwhile: that copy is not empty.
     await rename(directory, target);
     directory = target;
     await begin('switch');
     await fsyncPath(copies);
-    await switchTo(root, copy);
-    return counts;
+    return { ...counts, ...(await switchTo(root, copy)) };
   } catch (error) {
     // Messages of the migration steps can name rows, files or communities.
     await writeFile(
@@ -254,39 +288,44 @@ export async function loadCopy(options: LoadCopyOptions) {
   }
 }
 
-/** A deletion that was interrupted, or a lost file. No hashing: it is quick. */
+/** Each file is there, with the size and SHA-256 of its row. */
 async function checkFiles(directory: string): Promise<void> {
   const database = new Database(path.join(directory, V2_DATABASE_FILENAME), {
     readonly: true,
     fileMustExist: true,
   });
-  let files: Array<{ key: string; size: number }>;
+  let files: Array<{ key: string; size: number; checksum: string | null }>;
   try {
     files = database
       .prepare(
-        'SELECT coalesce(storage_key, path) AS key, coalesce(byte_size, size) AS size FROM files WHERE is_active = 1'
+        'SELECT coalesce(storage_key, path) AS key, coalesce(byte_size, size) AS size, checksum FROM files WHERE is_active = 1'
       )
       .all() as typeof files;
   } finally {
     database.close();
   }
   let bad = 0;
-  for (const { key, size } of files) {
-    const found = await stat(path.join(directory, 'media', key)).catch(
+  for (const { key, size, checksum } of files) {
+    const found = await sha256OfFile(path.join(directory, 'media', key)).catch(
       () => undefined
     );
-    if (!found?.isFile() || found.size !== size) bad += 1;
+    // Every loaded file has a checksum. One uploaded to the copy later may not.
+    if (
+      found?.size !== size ||
+      (checksum !== null && found.sha256 !== checksum)
+    )
+      bad += 1;
   }
   if (bad > 0)
     throw new RefusedError(
-      `${bad} media files of this copy are missing or have the wrong size`
+      `${bad} media files of this copy are missing, have the wrong size or have other contents`
     );
 }
 
 /** Switch to a copy that was loaded and verified before. */
-export async function useCopy(root: string, copy: string): Promise<void> {
+export async function useCopy(root: string, copy: string): Promise<Switched> {
   const directory = path.join(root, 'copies', copy);
-  if (!COPY_NAME.test(copy) || !(await exists(directory)))
+  if (!(await isVerified(directory, copy)))
     throw new RefusedError('--copy is not a verified copy; see status');
   if (!(await exists(path.join(directory, 'media'))))
     throw new RefusedError('this copy has no media directory');
@@ -298,21 +337,26 @@ export async function useCopy(root: string, copy: string): Promise<void> {
     );
   }
   await checkFiles(directory);
-  await switchTo(root, copy);
+  return switchTo(root, copy);
 }
 
+/** Knows what `current` selects, not what a running V2 serves. */
 export async function listCopies(root: string) {
-  const names = (await readdir(path.join(root, 'copies'))).sort();
+  const copies = path.join(root, 'copies');
+  const names = (await readdir(copies)).sort();
   const link = await readlink(path.join(root, 'current')).catch(() => '');
   const current = path.basename(link);
-  return names.map((name) => ({
-    name,
-    state: !COPY_NAME.test(name)
-      ? 'not usable'
-      : name === current
-        ? 'current'
-        : 'not in use',
-  }));
+  return Promise.all(
+    names.map(async (name) => ({
+      name,
+      state:
+        name === current
+          ? 'current'
+          : (await isVerified(path.join(copies, name), name))
+            ? 'not current'
+            : 'not usable',
+    }))
+  );
 }
 
 export async function run(
@@ -331,6 +375,7 @@ export async function run(
         community: { type: 'string', multiple: true },
         'include-system-users': { type: 'boolean' },
         'allow-manual': { type: 'boolean' },
+        'assign-users': { type: 'string', multiple: true },
         'require-media-conversion': { type: 'boolean' },
       },
     });
@@ -340,29 +385,54 @@ export async function run(
     const file = (name: string) =>
       path.resolve(process.env.INIT_CWD ?? process.cwd(), name);
     const root = file(values.root);
+    const assignUsers = values['assign-users'];
+    if (assignUsers && assignUsers.length > 1)
+      throw new RefusedError(
+        '--assign-users can be given only once; put every user in one list'
+      );
+    let switched: (Switched & { copy: string }) | undefined;
     if (command === 'load' && values.bundle && values['captured-at']) {
+      const copy = copyName(values['captured-at']);
       const counts = await loadCopy({
         root,
-        copy: copyName(values['captured-at']),
+        copy,
         bundleDir: file(values.bundle),
         communities: values.community,
         includeSystemUsers: values['include-system-users'],
         allowManual: values['allow-manual'],
+        ...(assignUsers ? { assignUsersFile: file(assignUsers[0]!) } : {}),
         requireMediaConversion: values['require-media-conversion'],
       });
       print(
         `verified: ${counts.rows} rows, ${counts.files} files; ` +
           `${counts.manual} MANUAL rows left out, ${counts.warnings} warnings`
       );
+      switched = { copy, unsynced: counts.unsynced };
     } else if (command === 'use' && values.copy) {
-      await useCopy(root, values.copy);
+      switched = { copy: values.copy, ...(await useCopy(root, values.copy)) };
     } else if (command !== 'status') {
       throw new RefusedError(USAGE);
     }
-    for (const { name, state } of await listCopies(root))
-      print(`copy ${name}: ${state}`);
-    if (command !== 'status')
-      print('switched. Restart V2: until then it serves the copy before.');
+    // First of all: nothing after this may hide that the link changed.
+    if (switched)
+      print(
+        `switched: current is now ${switched.copy}. Restart V2: until then it serves the copy before.`
+      );
+    if (switched?.unsynced)
+      print(
+        `warning: the switch happened, but the disk did not confirm it${switched.unsynced.code}. After a power failure current can be the copy before: run status.`
+      );
+    try {
+      for (const { name, state } of await listCopies(root))
+        print(`copy ${name}: ${state}`);
+    } catch (error) {
+      if (!switched) throw error;
+      print(`warning: the copies cannot be listed${codeOf(error)}`);
+    }
+    if (!switched)
+      print(
+        'current is the copy that V2 takes when it starts. A V2 that is running can still serve another one.'
+      );
     return 0;
   } catch (error) {
     print(
@@ -370,12 +440,12 @@ export async function run(
         ? `refresh: ${error.message}`
         : (error as { code?: string }).code?.startsWith('ERR_PARSE_ARGS')
           ? USAGE
-          : 'refresh: did not finish'
+          : `refresh: did not finish${codeOf(error)}`
     );
     if (error instanceof StageError)
       print(
         error.stage === 'switch'
-          ? 'The new copy is verified and has its final name. Run status to see which copy is current; use can switch to the new one. The reason is in error.txt of the new copy; it can name community data.'
+          ? 'current was not changed. The new copy is verified and has its final name; use can switch to it. The reason is in error.txt of the new copy; it can name community data.'
           : 'The copy in use was not changed. The reason is in error.txt of the unverified copy; it can name community data.'
       );
     return 1;
@@ -385,5 +455,8 @@ export async function run(
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
-)
+) {
+  // Also for what a killed run leaves: the databases get their mode at the end.
+  process.umask(0o077);
   process.exitCode = await run(process.argv.slice(2));
+}

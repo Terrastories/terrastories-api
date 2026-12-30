@@ -46,6 +46,7 @@ Some rules of `shadow:compare` need several requests. The replay does not guess:
 - `undecided=option-may-have-no-story-in-v1`: V2 does not offer a filter option. That is allowed only when V1's list for it is empty.
 - `undecided=row-may-be-on-another-page`: the two pages hold different stories. Stories that V1 dates alike, or the title order, can move a story to another page. A page is marked only when the list has another page, V2's page is in its documented order and no story is repeated. Under a date sort, both pages must also show the same dates in the same places, and each story that differs must have the date of the first story when there is an earlier page, or of the last story when there is a next page.
 - `undecided=story-may-be-newer-than-copy` and `undecided=place-may-have-no-public-story`: V1 answers 200 and V2 answers 404.
+- `undecided=place-may-have-no-coordinates`: V1 has a point at 0,0 and V2 has none. That is allowed only when V1's community answer shows that the place has no coordinates.
 
 It does not request media files, only compares their URLs, and it cannot replay signed-in pages or writes. It covers only what was recorded: see [what the counters cannot show](RECORD-REQUESTS.md#what-the-counters-cannot-show).
 

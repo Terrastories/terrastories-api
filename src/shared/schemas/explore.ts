@@ -13,7 +13,8 @@ const databaseId = z.number().int().positive().max(MAX_DATABASE_ID);
 const ExploreBaseMapConfigSchema = z.object({
   mapboxAccessToken: z.string().nullable(),
   mapboxStyle: z.string().nullable(),
-  mapbox3dEnabled: z.boolean(),
+  // Null when 3D was never set, as Rails sends it.
+  mapbox3dEnabled: z.boolean().nullable(),
   protomapsApiKey: z.string().nullable(),
   protomapsBasemapStyle: z.string().nullable(),
   pmBasemapStyle: z.string().optional(),

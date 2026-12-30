@@ -499,8 +499,11 @@ function aboutAction(action: Action, side: 'v1' | 'v2'): Set<string> {
     const parts = label.slice(label.indexOf('(') + 1, -1).split(', ');
     let planned: boolean;
     if (table === 'attachments')
-      // An attachment follows its owner row, added, changed or removed.
-      planned = own.has(parts[0]!) || removed.has(parts[0]!);
+      // A new one only when the action names it. One that goes or changes
+      // follows its owner row: an edit replaces its own.
+      planned = seen.added.includes(label)
+        ? own.has(label)
+        : own.has(parts[0]!) || removed.has(parts[0]!);
     else if (seen.added.includes(label))
       // A new link: named by the action, or between two of its rows.
       planned = named.has(label) || parts.every((part) => own.has(part));

@@ -24,7 +24,7 @@ export const V1_TABLES: Record<string, string> = {
   speakers: 'SELECT * FROM speakers',
   users: 'SELECT *, encrypted_password AS password_hash FROM users',
   files:
-    'SELECT id, checksum, key AS storage_key, filename FROM active_storage_blobs',
+    'SELECT id, checksum, key AS storage_key, filename, content_type, byte_size FROM active_storage_blobs',
   story_places: 'SELECT * FROM places_stories',
   story_speakers: 'SELECT * FROM speaker_stories',
   attachments: `

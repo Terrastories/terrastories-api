@@ -118,10 +118,10 @@ describe('the builder of the images', () => {
 describe('a start without a build', () => {
   it('does not inherit an exported source stamp', () => {
     const { status, output } = docker().call(
-      'SANDBOX_SOURCE_REVISION=old SANDBOX_NO_BUILD=1; compose() { :; }; check() { :; }; up; echo "stamp=${SANDBOX_SOURCE_REVISION:-unset}"'
+      'SANDBOX_SOURCE_REVISION=old SANDBOX_NO_BUILD=1; compose() { :; }; check() { :; }; up; printenv SANDBOX_SOURCE_REVISION'
     );
     expect(status).toBe(0);
-    expect(output).toContain('stamp=unset');
+    expect(output).toContain('unstamped');
   });
 });
 

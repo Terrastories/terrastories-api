@@ -241,7 +241,20 @@ describe('the comparison of what writes left behind', () => {
         ],
       }),
     };
-    expect(records(input({}, {}, [action]))).toEqual([]);
+    const photo = 'attachments (places new:a, place_photo, files new:photo)';
+    const named = { ...action, also: [...action.also!, photo] };
+    expect(records(input({}, {}, [named]))).toEqual([]);
+    // Without its name in the action, a new upload is not planned.
+    expect(records(input({}, {}, [action]))).toEqual(
+      (['v1', 'v2'] as const).flatMap((side) =>
+        [photo, 'files new:photo'].map((column) => ({
+          kind: 'unplanned',
+          key: 'import place',
+          column,
+          side,
+        }))
+      )
+    );
   });
 
   it('reads every compared table around an action, and no bookkeeping one', () => {
@@ -391,7 +404,7 @@ describe('the comparison of what writes left behind', () => {
     ).toEqual([]);
   });
 
-  it('lets an attachment and its file follow the owner row', () => {
+  it('lets an attachment that goes follow the owner row, with its file', () => {
     const photo = 'attachments (places new:a, place_photo, files new:p)';
     expect(
       records(
@@ -400,8 +413,12 @@ describe('the comparison of what writes left behind', () => {
           {
             ...create,
             name: 'photo',
+            effect: 'changed',
             rows: ['places new:a'],
-            seen: onBoth({ added: ['places new:a', photo, 'files new:p'] }),
+            seen: onBoth({
+              changed: ['places new:a'],
+              removed: [photo, 'files new:p'],
+            }),
           },
         ])
       )
@@ -825,7 +842,12 @@ describe('the comparison of what writes left behind', () => {
     };
     for (const later of [undefined, true] as const) {
       if (later) for (const action of value.plan.actions) action.later = later;
-      expect(records(value)).toEqual([
+      const found = records(value);
+      // Beside these, each swapped upload is a row that no action named.
+      expect(
+        found.filter((r) => r.kind !== 'no-effect' && r.kind !== 'unplanned')
+      ).toEqual([]);
+      expect(found.filter((r) => r.kind === 'no-effect')).toEqual([
         { kind: 'no-effect', key: 'create a', side: 'v1' },
         { kind: 'no-effect', key: 'create b', side: 'v1' },
         { kind: 'no-effect', key: 'create a', side: 'v2' },

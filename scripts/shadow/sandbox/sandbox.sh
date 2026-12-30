@@ -784,7 +784,8 @@ up() {
   # An exported stamp of an earlier build must not stamp an image that this run
   # does not build: without a build the container stays unstamped, and
   # "compare", "prove", "signed-in" and "prove-signed-in" refuse it.
-  unset SANDBOX_SOURCE_REVISION
+  # Set, not unset: Compose would then read it from an .env file.
+  export SANDBOX_SOURCE_REVISION=unstamped
   # First, so that a refused builder changes nothing. The images do not depend on
   # the running containers.
   # SANDBOX_NO_BUILD=1 keeps the images of an earlier "up", which is only right

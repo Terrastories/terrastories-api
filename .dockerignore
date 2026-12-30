@@ -21,6 +21,23 @@ yarn-error.log*
 .env.production
 .env.field-kit
 .env.offline
+.env.*
+!.env.example
+
+# Real data and other private local files, which .gitignore also names
+*.dump
+dump-analysis
+migration-analysis
+backup-*
+rails-source
+.worktrees
+graft
+.ai-bridge
+.wrangler
+*.d1-sql
+.dotenv-setup-probe-*
+wrangler.refresh-*
+walkthrough-out
 
 # IDE and editor files
 .vscode

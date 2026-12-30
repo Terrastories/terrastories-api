@@ -13,13 +13,14 @@ ROOT/current -> copies/20261201T030211Z
 ROOT/copies/20261201T030211Z/v2.sqlite    the database
                              media/       the files that V2 serves
                              transform/   the converted capture, with the private archive
+                             verified     written by `load` when the copy is verified
 ```
 
 `shadow:refresh load` converts a capture, loads it into a new directory and verifies the result: row count of each table, every file by SHA-256, no other file, database integrity and schema. Only then does the directory get its final name and the link change, in one step. If anything fails before that, the link and the copy in use are not touched, and the new directory keeps a name with `.unverified-`, which can never be served.
 
 A new directory is used because the loader only fills an empty target, and because rows and files of the old copy then cannot stay behind. SQLite is used because one link then switches the database and the media together, and a copy is one directory. With PostgreSQL the database and the media directory would have to be switched separately.
 
-The command never deletes a copy. It lists the copies that are not in use, and a person deletes them.
+The command never deletes a copy. It lists the copies, and a person deletes the old ones. It knows only which copy `current` selects, not which one a running V2 serves.
 
 ## Before the first refresh
 
@@ -57,14 +58,22 @@ The command never deletes a copy. It lists the copies that are not in use, and a
 
 ## Each refresh
 
-Run everything on the dedicated machine, from the checkout of the release that V2 runs. Use one new directory per week, on the same disk as `ROOT`:
+Run everything on the dedicated machine, from the checkout of the release that V2 runs. Use one new directory per week, on the same disk as `ROOT` and outside the repository. `mkdir` must not say that it exists already:
 
 ```sh
 umask 077
 ROOT=/srv/shadow
-WEEK=/srv/captures/2026-12-01     # new and empty
-mkdir -p "$WEEK"
+WEEK=/srv/captures/2026-12-01
+mkdir -p /srv/captures && mkdir "$WEEK"
+
+# PostgreSQL tools for the server on this machine only.
+local_pg() {
+  tool=$1; shift
+  env -i PATH="$PATH" "$tool" --host=/var/run/postgresql --port=5432 "$@"
+}
 ```
+
+`env -i` matters: settings such as `PGHOST`, `PGHOSTADDR` or `PGSERVICE` in your shell could otherwise send the restore, or the `UPDATE` of step 4, to another server. Use `local_pg` for every PostgreSQL command below. If the socket directory or the port is different on this machine, change it here and in step 3. In a new terminal, set all of this again, without the `mkdir` line.
 
 1. **Back up V1. REQUIRES HUMAN APPROVAL** (reads production data, and **can delete the oldest manual backup in Heroku**). Owner only.
 
@@ -93,45 +102,64 @@ mkdir -p "$WEEK"
 
    Use the end of the backup, not its start and not the time of step 3. Every row in the copy is older than the end. The comparison excuses a difference in a row that is newer than `--captured-at`, so a time that is too early could hide a real difference.
 
-2. **Restore that backup into a new database for the private V1.** Do not start the private V1 on it yet: a running Rails writes new thumbnails.
+2. **Restore that backup into a new, empty database for the private V1.** Do not start the private V1 on it yet: a running Rails writes new thumbnails.
 
    ```sh
    V1_DB=v1_20261201
-   createdb "$V1_DB"
-   pg_restore --no-owner --no-privileges --schema=public --exit-on-error --dbname="$V1_DB" "$WEEK/v1.dump"
+   if [ ! -e "$WEEK/restored" ] &&
+     local_pg createdb --template=template0 "$V1_DB" >>"$WEEK/restore.log" 2>&1 &&
+     local_pg pg_restore --no-owner --no-privileges --schema=public --single-transaction \
+       --exit-on-error --dbname="$V1_DB" "$WEEK/v1.dump" >>"$WEEK/restore.log" 2>&1 &&
+     echo "$V1_DB" >"$WEEK/restored"
+   then echo "restore: done"
+   else echo "restore: FAILED, do not go on"
+   fi
    ```
+
+   **Go on only after `restore: done`.** `createdb` stops the step when the database exists already, and `--single-transaction` keeps nothing of a restore that fails. Step 3 takes the name of the database from `$WEEK/restored`, which only a complete restore writes. After a failure, never use that database again: correct the cause and repeat this step with another name, such as `v1_20261201_2`. Delete the failed one in step 8. The reason is in `restore.log`, which can hold rows of V1: do not show it to an agent.
 
 3. **Capture from the restored database**, never from live V1, so that both sides hold the same rows. The media come from the V1 bucket. **REQUIRES HUMAN APPROVAL** (reads production files). Owner only, with read-only credentials in the environment, soon after step 1: a file that V1 deletes in between stops the capture, and then you start again at step 1, with a new `$WEEK` directory and a new `V1_DB` name. Never restore a second backup into the same database.
 
    ```sh
-   npm run migrate:rails:capture -- --source "postgresql:///$V1_DB?host=/var/run/postgresql" \
-     --blob-source s3 --s3-bucket BUCKET --s3-region us-east-2 \
-     --output "$WEEK/bundle"
+   if V1_DB=$(cat "$WEEK/restored") && [ -n "$V1_DB" ] &&
+     npm run migrate:rails:capture -- \
+       --source "postgresql:///$V1_DB?host=/var/run/postgresql&port=5432" \
+       --blob-source s3 --s3-bucket BUCKET --s3-region us-east-2 \
+       --output "$WEEK/bundle" >"$WEEK/capture.log" 2>&1
+   then echo "capture: done"
+   else echo "capture: FAILED, do not go on"
+   fi
    ```
 
-   Add `--community SLUG` for each community that takes part when not all do. Only their media is then copied. The database still holds the rows of every community.
+   The output goes to `capture.log` because an error can name a community or a media file. The file is private: only the owner reads it. Go on only after `capture: done`.
+
+   Add `--community SLUG` for each community that takes part when not all do. Only their media is then copied. The database still holds the rows of every community. **Do not add it when you use a list of assigned users (step 5)**: only a full capture surely holds the photos of those users.
 
 4. **Give the private V1 the same files.** Rails expects them in subdirectories. These are links to the captured files and use no space:
 
    ```sh
    mkdir "$WEEK/v1-media"
-   for f in "$WEEK"/bundle/blobs/*; do
+   (for f in "$WEEK"/bundle/blobs/*; do
      k=$(basename "$f"); a=$(printf %.2s "$k"); b=$(printf %.4s "$k"); b=${b#??}
-     mkdir -p "$WEEK/v1-media/$a/$b" && ln "$f" "$WEEK/v1-media/$a/$b/$k"
-   done
-   psql --quiet --dbname="$V1_DB" --command="UPDATE active_storage_blobs SET service_name = 'local'"
+     mkdir -p "$WEEK/v1-media/$a/$b" && ln "$f" "$WEEK/v1-media/$a/$b/$k" || exit 1
+   done) && local_pg psql --no-psqlrc --quiet --set=ON_ERROR_STOP=1 --dbname="${V1_DB:?}" \
+     --command="UPDATE active_storage_blobs SET service_name = 'local'" &&
+     echo "media: done"
    ```
 
-   The `UPDATE` is needed: the rows name the production bucket, and the private V1 must never read or write it.
+   Go on only after `media: done`. The `UPDATE` is needed: the rows name the production bucket, and the private V1 must never read or write it.
 
 5. **Load the copy into V2.** The running V2 is not disturbed.
 
    ```sh
    npm run --silent shadow:refresh -- load --root "$ROOT" --bundle "$WEEK/bundle" \
-     --captured-at "$CAPTURED_AT" --include-system-users
+     --captured-at "$CAPTURED_AT" --include-system-users \
+     --assign-users /srv/captures/assigned-users.csv
    ```
 
-   Pass the same `--community` options as in step 3. If it stops on MANUAL rows, the owner decides what happens to each. `--allow-manual` leaves them out of V2, and the comparison then shows them as missing.
+   `--assign-users` puts V1 users without a community in one, as the owner decided ([format and rules](../../docs/RAILS-MIGRATION.md#users-without-a-community---assign-users)). Leave it out when there is no such list. The list is private: keep it outside the repository, readable by the owner only, and never commit it. Use the same file every week; without it those users are missing from the new copy. It needs a full capture (step 3). A wrong entry stops `load`, and `error.txt` says which one.
+
+   Pass the same `--community` options as in step 3. With a full capture and a list, pass them here only. If it stops on MANUAL rows, the owner decides what happens to each. `--allow-manual` leaves them out of V2, and the comparison then shows them as missing.
 
    The output holds counts and capture times, and may be shown to an agent. Everything inside `$WEEK` and `ROOT` is private, also `error.txt` and `transform/`.
 
@@ -143,7 +171,13 @@ mkdir -p "$WEEK"
 
    V1 keeps a session in an encrypted cookie, not in the database, so without a new key a session from before the refresh stays valid until 30 minutes after its last use. Never use the key of the live V1: a live session would then open the private copy, and the reverse. The signed Active Storage (media) links also depend on the key: links from before stop working, and pages and API answers contain new ones.
 
-   Stop V2 and start it with the commands [above](#before-the-first-refresh). Until its restart V2 serves the old copy, rows and files. Then check that V2 answers 200 on `/ready`, and that `status` shows the new copy as `current`:
+   Stop V2. Until it stops, it serves the old copy, rows and files. Before you start it again, prove that no old process is left (`fuser` is in the package `psmisc`; `sudo` lets it see the processes of all users):
+
+   ```sh
+   sudo fuser -v "$ROOT"/copies/*/v2.sqlite
+   ```
+
+   It must print nothing. A running V2 keeps its database open, so it would be listed here. Then start V2 with the commands [above](#before-the-first-refresh), and check that V2 answers 200 on `/ready`, and that `status` shows the new copy as `current`:
 
    ```sh
    npm run --silent shadow:refresh -- status --root "$ROOT"
@@ -151,18 +185,25 @@ mkdir -p "$WEEK"
 
 7. **Compare** with `--captured-at "$CAPTURED_AT"` in [`shadow:compare`](../../docs/CONTRACTS.md#comparing-a-running-v1-with-v2) and [`shadow:replay`](REPLAY-REQUESTS.md). Both sides come from one backup, so the number of `changed` differences must be 0. If it is not, the two sides are not from the same backup, the time is wrong, or somebody wrote on one of them: do not use the result.
 
-8. **Delete what is old. REQUIRES HUMAN APPROVAL.** Only after step 7, and only what `status` does not call `current`. Rename a copy before you delete it, so that `use` can never take a half-deleted one: `mv "$ROOT/copies/OLD" "$ROOT/copies/OLD.deleting"`. For an old copy these belong together: `ROOT/copies/<time>`, its `$WEEK` directory and its V1 database. Directories with `.unverified-` in their name can go at any time when no `load` is running.
+8. **Delete what is old. REQUIRES HUMAN APPROVAL.** Only after step 7, and only what `status` does not call `current`. That is not enough: a V2 that was not restarted still serves an old copy, and neither `status` nor `/ready` shows it. So first prove, for each copy to delete, that no process uses it:
+
+   ```sh
+   ls "$ROOT/copies/OLD/v2.sqlite" && sudo fuser -v "$ROOT/copies/OLD/v2.sqlite"
+   ```
+
+   It must print the name of the file and nothing else. If it lists a process, stop: that is a V2 on the old copy. Rename a copy before you delete it, so that `use` can never take a half-deleted one: `mv "$ROOT/copies/OLD" "$ROOT/copies/OLD.deleting"`. For an old copy these belong together: `ROOT/copies/<time>`, its `$WEEK` directory and its V1 database. `local_pg dropdb NAME` refuses a database that the private V1 still uses; never add `--force`. Directories with `.unverified-` in their name can go at any time when no `load` is running.
 
 ## If something goes wrong
 
-- **`load` stops.** V2 still serves the copy before. The command prints the stage, and the reason is in `error.txt` of the `.unverified-` directory. Correct the cause and run `load` again with the same capture. If it stops at `switch`, the new copy is already verified and has its final name, with `error.txt` in it, which harms nothing: run `status`, and `use` if the new copy is not `current`. Do the same if `load` was killed and a second `load` says that the copy exists already. After a full disk (`ENOSPC` or `SQLITE_FULL`), a person first makes room: the failed attempt also takes space.
+- **`load` stops.** V2 still serves the copy before. The command prints the stage, and the reason is in `error.txt` of the `.unverified-` directory. Correct the cause and run `load` again with the same capture. If it stops at `switch`, `current` did not change, but the new copy is already verified and has its final name, with `error.txt` in it, which harms nothing: switch to it with `use`. Run `status`, and `use` if the new copy is not `current`, if `load` was killed and a second `load` says that the copy exists already. After a full disk (`ENOSPC` or `SQLITE_FULL`), a person first makes room: the failed attempt also takes space.
+- **`load` or `use` prints `switched` and then a warning.** The switch happened, and the next start of V2 takes the new copy. If the warning says that the disk did not confirm the switch, a power failure can bring the old link back: check the disk, and run `status` before you restart V2.
 - **The new copy is not good.** Go back to the copy before, on both sides, then restart both:
 
   ```sh
   npm run --silent shadow:refresh -- use --root "$ROOT" --copy 20261124T030211Z
   ```
 
-  `use` refuses a copy with a damaged database, or with a media file that is missing or has the wrong size. Point the private V1 at the database and the media directory of that same week, with a new `SECRET_KEY_BASE`, and use the `--captured-at` of that copy: its name is that time. What testers wrote on that copy before the refresh is still in it.
+  `use` takes only a copy that `load` verified, under the name that `load` gave it; `status` calls the others `not usable`. It refuses a copy with a damaged database, or with a media file that is missing or altered. It reads every file for that, so it takes some time. Point the private V1 at the database and the media directory of that same week, with a new `SECRET_KEY_BASE`, and use the `--captured-at` of that copy: its name is that time. What testers wrote on that copy before the refresh is still in it.
 
 - **V2 does not start after `use`.** The command refuses a copy whose database this release cannot serve. Check that it starts with the commands above.
 

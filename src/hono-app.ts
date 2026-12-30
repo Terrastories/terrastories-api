@@ -301,6 +301,9 @@ export function createHonoApp(options: FoundationOptions) {
         'x-amz-checksum-sha256',
         'x-amz-content-sha256',
         'x-request-id',
+        // The Explore client sends "Axios: application/json" on every
+        // request, so a browser asks for it in the preflight (#430).
+        'Axios',
       ],
       exposeHeaders: [
         'ETag',

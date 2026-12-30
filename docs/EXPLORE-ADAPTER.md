@@ -16,6 +16,76 @@ API**; it is not a second canonical namespace.
 - Legacy evidence: `rails/config/routes.rb` namespace `:api`,
   `rails/app/controllers/api/*`, `rails/app/views/api/**/*.jbuilder`.
 
+## Browser test with the real client
+
+```bash
+npm ci
+npm run e2e:explore
+```
+
+The command builds
+[explore-terrastories](https://github.com/Terrastories/explore-terrastories)
+at the commit pinned in `scripts/explore-e2e/client.json`, with
+`VITE_API_BASE` set to `{V2 origin}/explore`. It runs V2 on SQLite with
+synthetic data and drives the client in headless Google Chrome. The client
+source is not edited.
+
+It needs Node 22, Google Chrome (or `EXPLORE_E2E_BROWSER` set to a Chromium
+binary), and access to GitHub and npm to fetch the client and its packages.
+Ports 4600 (API) and 4601 (client) must be free; `EXPLORE_E2E_API_PORT` and
+`EXPLORE_E2E_CLIENT_PORT` change them. Each run fetches the client into a new
+temporary directory and deletes it at the end; set `EXPLORE_E2E_CLIENT_DIR` to
+keep and reuse one. A failed check saves a screenshot, and the command prints
+where.
+
+The client sends an `Axios: application/json` header on every request, so a
+browser on another origin sends a CORS preflight even for a plain read. V2
+allows that header; `tests/hono/explore-adapter-cors.test.ts` covers it.
+
+The two servers use different host names, so the browser treats them as two
+sites. The test runs the client twice:
+
+1. A short pass without request interception. The browser sends real preflights
+   to V2 and enforces CORS and `Cross-Origin-Resource-Policy` on the answers. It
+   opens the community list, the story list and one story with image and audio.
+2. The full pass, with interception. It answers map tile, map font and media
+   player CDN requests with stubs, and any other address fails the run.
+   Playwright answers preflights itself here, so this pass says nothing about
+   CORS.
+
+In both passes no outside host name resolves. No map token is used. The Node
+server reads `HONO_CORS_ORIGINS`; a Workers deployment reads `CORS_ORIGINS`.
+The API server runs in the test's temporary directory, so it reads no `.env`
+file of the checkout.
+
+It checks:
+
+- the community list and search;
+- the community page: branding, map and map points (each on the right side of
+  the others), the point popup with photo and audio;
+- the story list, all four sort orders and all seven filter categories;
+- a story with image, audio and video that play, and its speaker details;
+- the place page;
+- that private, disabled and restricted rows do not appear in a list, on a
+  page or in an `/explore` answer;
+- that the client page of a private or disabled community is "not found", and
+  that the API answers 404 for hidden communities, stories, places and media by
+  direct address (the client has no address of its own for a story or place);
+- that there are no console errors or failed requests, except the expected 404
+  answers for those community pages.
+
+It does not check:
+
+- the look of the map, because the tiles are empty stubs;
+- Mapbox maps, 3D terrain, mobile layouts, other browsers and other languages
+  than English;
+- data that went through the Rails migration (see the
+  [sandbox](../scripts/shadow/sandbox/README.md)) or a Workers deployment;
+- a side-by-side comparison with the V1-backed public client.
+
+The client loads its media player icons from `cdn.plyr.io`. That happens with
+any server, so it is not a V2 difference.
+
 ## Rules enforced on every route
 
 | Rule                             | Enforcement                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |

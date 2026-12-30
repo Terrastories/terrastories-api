@@ -40,10 +40,11 @@
 # --refresh YYYYMMDD: the walkthrough runs on the copy of that refresh
 # (scripts/shadow/REFRESH-CLOUDFLARE.md). Each copy has its own daily import,
 # so the marker then ends in -YYYYMMDD: another copy at the same address is
-# walked on the same day, the same copy is not. smoke cannot see which copy the
-# Worker serves: it takes the one named, and prints that. It needs
-# --skip-destructive, --skip-r2-probe (the probe accepts only the first
-# bucket), a copy that load-community.sh verified, and never --local.
+# walked on the same day, the same copy is not. With --apply, served-copy.ts
+# first proves that the Worker at STAGING_URL serves that copy, before the
+# marker is trusted and before the walkthrough (needs CLOUDFLARE_ACCOUNT_ID).
+# --refresh needs --skip-destructive, --skip-r2-probe (the probe accepts only
+# the first bucket), a copy that load-community.sh verified, and never --local.
 # Env (names only, values never printed):
 #   WORKERS_PLAN                                free (default) or paid; selects
 #     the CPU pass rule and passes --workers-plan to the walkthrough (anything
@@ -180,7 +181,6 @@ need_env STAGING_URL
 if [ "$LOCAL" = 1 ]; then guard url "$STAGING_URL" --local; else guard url "$STAGING_URL"; fi
 BASE="${STAGING_URL%/}"
 info "mode: $([ "$APPLY" = 1 ] && echo APPLY || echo DRY-RUN) target host checked"
-[ -z "$REFRESH" ] || info "refresh $REFRESH: taken as the copy at this address. smoke cannot see which copy the Worker serves"
 
 # code <curl args>: print the HTTP status; a curl failure is the function's
 # exit status, so callers must check it before comparing the code.
@@ -244,6 +244,17 @@ only_destructive_missing() {
       [...r.uncovered].sort().join() === "V04,V05,V06" ? 0 : 1);
   ' "$1" 2>/dev/null
 }
+
+# All copies are one Worker at one address: before the marker of a refresh is
+# trusted and before the walkthrough, the Worker must serve that copy.
+if [ -n "$REFRESH" ]; then
+  if [ "$APPLY" = 1 ]; then
+    (cd "$REPO_ROOT" && npx --no-install tsx scripts/staging/served-copy.ts --refresh "$REFRESH") \
+      || die "nothing was walked"
+  else
+    echo "+ npx tsx scripts/staging/served-copy.ts --refresh $REFRESH   (the Worker must serve this copy)"
+  fi
+fi
 
 # STAGING_MARKER_DIR overrides where the marker and walkthrough output live (tests).
 MARK_DIR="${STAGING_MARKER_DIR:-$REPO_ROOT/walkthrough-out}"

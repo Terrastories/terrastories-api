@@ -26,12 +26,15 @@ export const ORIGIN = 'http://localhost';
 
 export interface Target {
   request(path: string, init?: RequestInit): Promise<Response>;
+  /** Rows of a read-only statement, straight from the loaded database. */
+  query(statement: string): Promise<Array<Record<string, unknown>>>;
   close(): Promise<void>;
 }
 
 async function nodeTarget(
   database: unknown,
   storageRoot: string,
+  query: Target['query'],
   close: () => Promise<void>
 ): Promise<Target> {
   const app = createHonoApp({
@@ -43,6 +46,7 @@ async function nodeTarget(
   });
   return {
     request: async (path, init) => app.request(ORIGIN + path, init),
+    query,
     close,
   };
 }
@@ -61,9 +65,15 @@ export async function sqliteTarget(
   });
   const sqlite = new Database(join(dataDir, 'v2.sqlite'));
   sqlite.pragma('foreign_keys = ON');
-  return nodeTarget(drizzleSqlite(sqlite), storageRoot, async () => {
-    sqlite.close();
-  });
+  return nodeTarget(
+    drizzleSqlite(sqlite),
+    storageRoot,
+    async (statement) =>
+      sqlite.prepare(statement).all() as Array<Record<string, unknown>>,
+    async () => {
+      sqlite.close();
+    }
+  );
 }
 
 export async function postgresTarget(
@@ -110,7 +120,13 @@ export async function postgresTarget(
       storageRoot,
       env: { DATABASE_URL: dbUrl, DATABASE_SSL: 'disable' },
     });
-    return await nodeTarget(drizzlePostgres(sql), storageRoot, close);
+    const client = sql;
+    return await nodeTarget(
+      drizzlePostgres(client),
+      storageRoot,
+      async (statement) => [...(await client.unsafe(statement))],
+      close
+    );
   } catch (error) {
     await close().catch(() => undefined);
     throw error;
@@ -149,6 +165,8 @@ export async function d1Target(outDir: string, work: string): Promise<Target> {
           ORIGIN + path,
           init as never
         )) as unknown as Response,
+      query: async (statement) =>
+        (await db.prepare(statement).all<Record<string, unknown>>()).results,
       close: () => worker.dispose(),
     };
   } catch (error) {

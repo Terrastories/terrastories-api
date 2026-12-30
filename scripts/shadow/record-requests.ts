@@ -99,6 +99,35 @@ function queryAllowed(route: string, query: string): boolean {
   });
 }
 
+/**
+ * Why a path with its query may not be stored, or undefined when it may. The
+ * replay asks again before it sends a path.
+ */
+export function pathProblem(
+  target: string
+):
+  | 'malformed'
+  | 'redactedByHeroku'
+  | 'badCommunityPath'
+  | 'otherApiPath'
+  | 'otherPath'
+  | 'queryNotAllowed'
+  | undefined {
+  if (/[\x00-\x20\x7f\\#\u{fffd}]/u.test(target)) return 'malformed';
+  // Set by the Heroku feature http-router-no-log-query.
+  if (target.endsWith('?REDACTED')) return 'redactedByHeroku';
+  const route = target.split('?', 1)[0];
+  const found = PUBLIC_ROUTE.exec(route);
+  if (!found || (found[1] !== undefined && !slugAllowed(found[1]))) {
+    if (route.startsWith('/api/communities/')) return 'badCommunityPath';
+    return route.startsWith('/api/') ? 'otherApiPath' : 'otherPath';
+  }
+  if (!queryAllowed(route, target.slice(route.length + 1))) {
+    return 'queryNotAllowed';
+  }
+  return undefined;
+}
+
 /** A refusal whose message is safe to print: it never holds input. */
 export class RecorderError extends Error {}
 
@@ -153,24 +182,10 @@ export function parseLine(raw: string): LineResult {
   if (!method || !target || !/^[1-5]\d\d$/.test(status ?? '')) {
     return { kind: 'unparseable' };
   }
-  if (/[\x00-\x20\x7f\\#\u{fffd}]/u.test(target)) {
-    return { kind: 'unparseable' };
-  }
+  const problem = pathProblem(target);
+  if (problem === 'malformed') return { kind: 'unparseable' };
   if (method !== 'GET') return ignored('methodNotGet');
-  // Set by the Heroku feature http-router-no-log-query.
-  if (target.endsWith('?REDACTED')) return ignored('redactedByHeroku');
-
-  const route = target.split('?', 1)[0];
-  const found = PUBLIC_ROUTE.exec(route);
-  if (!found || (found[1] !== undefined && !slugAllowed(found[1]))) {
-    if (route.startsWith('/api/communities/')) {
-      return ignored('badCommunityPath');
-    }
-    return ignored(route.startsWith('/api/') ? 'otherApiPath' : 'otherPath');
-  }
-  if (!queryAllowed(route, target.slice(route.length + 1))) {
-    return ignored('queryNotAllowed');
-  }
+  if (problem) return ignored(problem);
   return { kind: 'kept', time, path: target, status: Number(status) };
 }
 

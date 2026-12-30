@@ -229,6 +229,7 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
       expect(codes['users#29']).toBe('identifier_cross_kind_collision');
       expect(codes['users#203']).toBe('password_hash_malformed');
       expect(codes['stories#33']).toBe('permission_missing');
+      // private, but its Cyrillic name gives no usable slug
       expect(codes['communities#12']).toBe('slug_missing');
       expect(codes['media_links#81']).toBe('url_missing');
       const db = open(run);
@@ -802,6 +803,52 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
       dump(b, 'legacy-archive.sqlite', ['archived_rows', 'archived_fields'])
     );
   });
+
+  it('writes a generated slug to the target and keeps its value out of the manifest', async () => {
+    const slugBundle = join(workDir, 'bundle-generated-slug');
+    await withIsolatedRailsDatabase(sourceUrl!, async (dbUrl, pool) => {
+      await loadFixtureSql(pool, '2024');
+      await pool.query(
+        'INSERT INTO communities (id, name, slug, public, created_at, updated_at) ' +
+          "VALUES (13, 'Nova Aldeia', '  ', false, now(), now())"
+      );
+      await captureRailsToBundle({
+        sourceUrl: dbUrl,
+        outputDir: slugBundle,
+        blobRoot: join(fixtureDir, 'blobs'),
+      });
+    });
+    const dir = nextOutput();
+    const manifest = await transformRailsBundle({
+      bundleDir: slugBundle,
+      outputDir: dir,
+      allowManual: true,
+    });
+    const run: Run = { dir, manifest };
+
+    const db = open(run);
+    expect(
+      db
+        .prepare('SELECT slug, public_stories FROM communities WHERE id = 13')
+        .get()
+    ).toEqual({ slug: 'nova-aldeia', public_stories: 0 });
+    db.close();
+
+    const archive = open(run, 'legacy-archive.sqlite');
+    expect(
+      archive
+        .prepare(
+          "SELECT value FROM archived_fields WHERE table_name = 'communities' AND source_id = '13' AND column_name = 'slug'"
+        )
+        .get()
+    ).toEqual({ value: '  ' });
+    archive.close();
+
+    const manifestText = await readFile(join(dir, 'manifest.json'), 'utf8');
+    expect(manifestText).toContain('slug_generated');
+    expect(manifestText).not.toContain('nova-aldeia');
+    expect(manifestText).not.toContain('Nova Aldeia');
+  }, 120_000);
 
   it('refuses to overwrite an existing output path', async () => {
     const out = nextOutput();

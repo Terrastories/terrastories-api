@@ -9,7 +9,8 @@
  * run fails unless the operator passes allow-manual); nothing is dropped
  * silently (every source row has exactly one status); display text defaults
  * are recorded (TRANSFORM_DEFAULT) with a warning, identifiers are never
- * invented.
+ * invented. One exception (owner decision 2026-12-24): a private community
+ * without a slug gets one derived from its name.
  */
 import { createHash } from 'node:crypto';
 import {
@@ -37,7 +38,12 @@ import {
 import { normalizeSearchText } from '../../shared/utils/search-normalize.js';
 import { storySlugBase } from '../../shared/utils/story-slug.js';
 import { isSafeExternalMediaUrl } from '../../shared/schemas/public-content.js';
+import { createCommunitySchema } from '../../shared/schemas/communities.js';
 import type { SourceRow, VerifiedBundle } from './bundle-reader.js';
+import {
+  UserAssignmentError,
+  type UserAssignment,
+} from './user-assignments.js';
 import {
   COLUMN_DISPOSITIONS,
   KNOWN_FLIPPER_KEYS,
@@ -110,6 +116,8 @@ export interface ArchivedField {
 export interface TransformOptions {
   communities?: readonly string[];
   includeSystemUsers?: boolean;
+  /** Owner decisions for users whose source community_id is NULL. */
+  userAssignments?: readonly UserAssignment[];
 }
 
 export interface PendingAttachment {
@@ -162,6 +170,8 @@ export interface TransformPlan {
    * canonical set), so new rows never reuse a legacy id.
    */
   sequenceFloors: Record<string, number>;
+  /** Owner assignments and the resulting user status; only when given. */
+  userAssignments?: Array<UserAssignment & { status: RowStatus }>;
 }
 
 const ROLE_MAP: Record<string, string> = {
@@ -245,6 +255,64 @@ function parseDecimal(
 function storySlug(title: string, id: number): string {
   const base = storySlugBase(title);
   return base.length > 0 ? base + '-' + id : 'story-' + id;
+}
+
+const runtimeSlug = createCommunitySchema.shape.slug.unwrap();
+
+/**
+ * Rails `Community#slug=` (downcase, strip, spaces to a separator), adapted to
+ * the runtime slug rules: accents are folded, the separator is a hyphen, and
+ * other characters are removed. Null when the name gives no usable slug.
+ */
+function slugBase(name: string): string | null {
+  let base = name
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .trim()
+    .replace(/[\s_-]+/g, '-')
+    .replace(/[^a-z0-9-]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+  if (base === '') return null;
+  // Same prefix as the runtime generator for short or reserved names.
+  // The bare word is included because a collision suffix would make it reserved.
+  if (base.length < 3 || /^deprovisioned(-|$)/.test(base)) {
+    base = 'community-' + base;
+  }
+  base = base.slice(0, runtimeSlug.maxLength ?? undefined).replace(/-$/, '');
+  return runtimeSlug.safeParse(base).success ? base : null;
+}
+
+/**
+ * Slugs for private communities without one, assigned in source id order. A
+ * generated slug never takes one that any source community already has.
+ */
+function generateMissingSlugs(
+  communityRows: readonly SourceRow[]
+): Map<SourceRow, string> {
+  const taken = new Set(
+    communityRows.map((row) => row.slug?.trim().toLowerCase() ?? '')
+  );
+  const generated = new Map<SourceRow, string>();
+  for (const row of communityRows) {
+    if ((row.slug?.trim() ?? '') !== '' || parseBool(row.public) !== false) {
+      continue;
+    }
+    const base = slugBase(row.name ?? '');
+    if (base === null) continue;
+    let slug = base;
+    for (let n = 1; taken.has(slug); n++) {
+      const suffix = '-' + n;
+      slug =
+        base
+          .slice(0, (runtimeSlug.maxLength ?? Infinity) - suffix.length)
+          .replace(/-$/, '') + suffix;
+    }
+    taken.add(slug);
+    generated.set(row, slug);
+  }
+  return generated;
 }
 
 function descriptionCode(outcome: 'manual' | 'too_long'): string {
@@ -481,6 +549,9 @@ export function planTransform(
   };
 
   // communities
+  // Slugs for private communities that lack one. Computed over every source
+  // community, selected or not, so a scoped run matches a full run.
+  const generatedSlugs = generateMissingSlugs(communityRows);
   {
     interface Candidate {
       row: SourceRow;
@@ -505,7 +576,7 @@ export function planTransform(
         reject('communities', row, 'manual', 'name_missing');
         continue;
       }
-      const slug = row.slug === null ? '' : row.slug.trim();
+      const slug = generatedSlugs.get(row) ?? row.slug?.trim() ?? '';
       if (slug === '') {
         reject('communities', row, 'manual', 'slug_missing');
         continue;
@@ -576,6 +647,11 @@ export function planTransform(
       if (info) info.accepted = true;
       setStatus('communities', candidate.row.id ?? '', 'imported');
       canonical.communities.push(candidate.out);
+      if (generatedSlugs.has(candidate.row)) {
+        event('communities.slug:TRANSFORM_DEFAULT');
+        warn('slug_generated', 'communities', candidate.row.id ?? null);
+        archiveField('communities', candidate.row, 'slug', 'ARCHIVE');
+      }
       // The raw Rails beta flag is also archived as historical state (§3.1).
       archiveField('communities', candidate.row, 'beta', 'ARCHIVE');
     }
@@ -619,6 +695,33 @@ export function planTransform(
 
   // ---- users -----------------------------------------------------------
   const userRows = rows('users');
+  // Owner assignments: any entry that does not fit the source fails the run.
+  const assignedCommunity = new Map<string, string>();
+  if (options.userAssignments) {
+    const sourceUsers = new Map(userRows.map((row) => [row.id ?? '', row]));
+    const problems: string[] = [];
+    for (const { userId, communityId } of options.userAssignments) {
+      const row = sourceUsers.get(userId);
+      const problem = (code: string): void => {
+        problems.push('users#' + userId + ' ' + code);
+      };
+      if (assignedCommunity.has(userId)) problem('assignment_duplicate_user');
+      if (!row) problem('assignment_unknown_user');
+      else {
+        if (row.community_id !== null) problem('assignment_user_has_community');
+        if (row.role === '100' || parseBool(row.super_admin) === true) {
+          problem('assignment_super_admin');
+        }
+      }
+      if (!communityInfo.has(toId(communityId) ?? -1)) {
+        problem('assignment_unknown_community communities#' + communityId);
+      }
+      assignedCommunity.set(userId, communityId);
+    }
+    if (problems.length > 0) throw new UserAssignmentError(problems);
+  }
+  // The community every later step uses for a user: the source value, or the
+  // owner's assignment. Nothing below may read users.community_id directly.
   const userCommunity = new Map<string, string | null>();
   {
     interface UserCandidate {
@@ -631,14 +734,16 @@ export function planTransform(
     const candidates: UserCandidate[] = [];
     for (const row of userRows) {
       const idText = row.id ?? '';
-      userCommunity.set(idText, row.community_id);
+      const assigned = assignedCommunity.get(idText);
+      const communityText = assigned ?? row.community_id;
+      userCommunity.set(idText, communityText);
       const id = toId(row.id);
       if (id === null) {
         reject('users', row, 'manual', 'invalid_id');
         continue;
       }
       let communityId: number | null = null;
-      if (row.community_id === null) {
+      if (communityText === null) {
         if (!includeSystemUsers) {
           if (!allMode) {
             setStatus('users', idText, 'not_selected');
@@ -662,9 +767,14 @@ export function planTransform(
           continue;
         }
       } else {
-        const result = scope(row.community_id);
+        const result = scope(communityText);
         if (result.kind === 'skip') {
-          skipRow('users', row, result);
+          if (assigned !== undefined && result.status === 'not_selected') {
+            setStatus('users', idText, 'not_selected');
+            warn('assigned_community_not_selected', 'users', idText);
+          } else {
+            skipRow('users', row, result);
+          }
           continue;
         }
         communityId = result.id;
@@ -842,6 +952,15 @@ export function planTransform(
       }
       setStatus('users', idText, 'imported');
       canonical.users.push(candidate.out);
+      if (assignedCommunity.has(idText)) {
+        // Keep the raw row: the archive must show the source had no community.
+        archivedRows.push({
+          table: 'users',
+          id: idText,
+          reason: 'community_assigned_by_owner',
+          row: candidate.row,
+        });
+      }
       for (const [column, disposition] of [
         ['encrypted_password', 'ARCHIVE_RESTRICTED'],
         ['reset_password_token', 'ARCHIVE_RESTRICTED'],
@@ -1940,5 +2059,16 @@ export function planTransform(
     curriculumUseDetected,
     idRemaps: Object.fromEntries(CANONICAL_TABLES.map((t) => [t, []])),
     sequenceFloors,
+    ...(options.userAssignments
+      ? {
+          userAssignments: options.userAssignments
+            .map(({ userId, communityId }) => ({
+              userId,
+              communityId,
+              status: rowStatus.get('users')?.get(userId) as RowStatus,
+            }))
+            .sort((a, b) => numericCompare(a.userId, b.userId)),
+        }
+      : {}),
   };
 }

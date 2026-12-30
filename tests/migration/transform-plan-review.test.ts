@@ -4,6 +4,7 @@ import type {
   VerifiedBundle,
 } from '../../src/migration/v2/bundle-reader.js';
 import { planTransform } from '../../src/migration/v2/plan.js';
+import { createCommunitySchema } from '../../src/shared/schemas/communities.js';
 
 const BCRYPT = '$2b$10$' + 'abcdefghijklmnopqrstuu' + 'A'.repeat(31);
 const STAMP = '2024-01-02 03:04:05';
@@ -629,6 +630,155 @@ describe('sequence floors', () => {
     expect(plan.sequenceFloors.communities).toBe(7);
     expect(plan.sequenceFloors.stories).toBe(60);
     expect(plan.sequenceFloors.users).toBe(10);
+  });
+});
+
+describe('slugless private communities', () => {
+  const slugless = (
+    id: string,
+    name: string | null,
+    extra: Partial<SourceRow> = {}
+  ): SourceRow => ({
+    ...community(id, ''),
+    name,
+    slug: null,
+    public: 'false',
+    ...extra,
+  });
+  type Plan = ReturnType<typeof planTransform>;
+  const slugs = (plan: Plan): Record<string, unknown> =>
+    Object.fromEntries(
+      plan.canonical.communities.map((c) => [String(c.id), c.slug])
+    );
+  const run = (
+    communities: SourceRow[],
+    options?: Parameters<typeof planTransform>[1]
+  ): Plan => planTransform(bundleOf({ communities }), options);
+  const missing = (id: string) => ({
+    table: 'communities',
+    id,
+    code: 'slug_missing',
+  });
+
+  it('generates a slug from the name and records it without values', () => {
+    const plan = run([slugless('1', '  Río Verde_do  Norte! ')]);
+    expect(slugs(plan)).toEqual({ '1': 'rio-verde-do-norte' });
+    expect(plan.manual).toEqual([]);
+    expect(plan.warnings).toContainEqual({
+      code: 'slug_generated',
+      table: 'communities',
+      id: '1',
+    });
+    expect(plan.events['communities.slug:TRANSFORM_DEFAULT']).toBe(1);
+    expect(JSON.stringify([plan.warnings, plan.events])).not.toMatch(/verde/i);
+  });
+
+  it('treats a blank slug like NULL and archives the original value', () => {
+    const plan = run([slugless('1', 'Rio Verde', { slug: '  ' })]);
+    expect(slugs(plan)).toEqual({ '1': 'rio-verde' });
+    expect(plan.archivedFields).toContainEqual({
+      table: 'communities',
+      id: '1',
+      column: 'slug',
+      disposition: 'ARCHIVE',
+      value: '  ',
+    });
+  });
+
+  it('never displaces a real slug, even one listed later or rejected', () => {
+    const plan = run([
+      slugless('1', 'Rio Verde'),
+      community('2', 'rio-verde'),
+      { ...community('3', 'rio-verde-1'), name: null },
+    ]);
+    expect(slugs(plan)).toEqual({ '1': 'rio-verde-2', '2': 'rio-verde' });
+  });
+
+  it('suffixes same-named slugless communities in id order', () => {
+    const plan = run([slugless('2', 'Rio Verde'), slugless('1', 'Rio Verde')]);
+    expect(slugs(plan)).toEqual({ '1': 'rio-verde', '2': 'rio-verde-1' });
+  });
+
+  it('never generates a reserved slug through a collision suffix', () => {
+    const plan = run([
+      slugless('1', 'Deprovisioned'),
+      slugless('2', 'Deprovisioned'),
+    ]);
+    expect(slugs(plan)).toEqual({
+      '1': 'community-deprovisioned',
+      '2': 'community-deprovisioned-1',
+    });
+  });
+
+  it('gives a scoped run the same slug as a full run', () => {
+    const communities = [
+      slugless('1', 'Rio Verde'),
+      slugless('2', 'Rio Verde'),
+      community('3', 'rio-verde-1'),
+    ];
+    const full = run(communities);
+    const scoped = run(communities, { communities: ['2'] });
+    expect(slugs(scoped)).toEqual({ '2': 'rio-verde-2' });
+    expect(scoped.canonical.communities[0]).toEqual(
+      full.canonical.communities.find((c) => c.id === 2)
+    );
+  });
+
+  it.each([
+    ['public', slugless('1', 'Rio Verde', { public: 'true' })],
+    ['unknown visibility', slugless('1', 'Rio Verde', { public: null })],
+    ['name without ASCII letters', slugless('1', 'Северная Река')],
+    ['punctuation-only name', slugless('1', '!!!')],
+  ])('keeps slug_missing: %s', (_label, row) => {
+    const plan = run([row]);
+    expect(plan.canonical.communities).toEqual([]);
+    expect(plan.manual).toEqual([missing('1')]);
+    expect(plan.warnings.map((w) => w.code)).not.toContain('slug_generated');
+  });
+
+  it('satisfies the runtime slug rules for short, reserved and long names', () => {
+    const long = 'a'.repeat(49) + ' bcd';
+    const plan = run([
+      slugless('1', 'Ab'),
+      slugless('2', 'Deprovisioned 7'),
+      slugless('3', long),
+      slugless('4', long),
+    ]);
+    expect(slugs(plan)).toEqual({
+      '1': 'community-ab',
+      '2': 'community-deprovisioned-7',
+      '3': 'a'.repeat(49),
+      '4': 'a'.repeat(48) + '-1',
+    });
+    for (const slug of Object.values(slugs(plan))) {
+      expect(createCommunitySchema.shape.slug.safeParse(slug).success).toBe(
+        true
+      );
+    }
+  });
+
+  it('keeps the community child rows', () => {
+    const child = {
+      id: '5',
+      community_id: '1',
+      created_at: STAMP,
+      updated_at: STAMP,
+    };
+    const plan = planTransform(
+      bundleOf({
+        communities: [slugless('1', 'Rio Verde')],
+        users: [user('10', '1')],
+        stories: [story('50', '1')],
+        places: [{ ...child, name: 'P' }],
+        speakers: [
+          { ...child, name: 'S', birthdate: null, birthplace_id: null },
+        ],
+      })
+    );
+    expect(plan.manual).toEqual([]);
+    for (const table of ['users', 'stories', 'places', 'speakers'] as const) {
+      expect(plan.canonical[table]).toHaveLength(1);
+    }
   });
 });
 

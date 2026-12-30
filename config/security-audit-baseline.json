@@ -1,17 +1,6 @@
 {
   "trackingIssue": 141,
-  "expires": "2026-12-31",
-  "capturedOn": "2026-12-01",
-  "advisories": [
-    {
-      "source": "1102341",
-      "package": "esbuild",
-      "severity": "moderate",
-      "url": "https://github.com/advisories/GHSA-67mh-4wv8-2f99",
-      "nodes": ["node_modules/@esbuild-kit/core-utils/node_modules/esbuild"],
-      "nodeScopes": {
-        "node_modules/@esbuild-kit/core-utils/node_modules/esbuild": "dev"
-      }
-    }
-  ]
+  "expires": "2027-01-31",
+  "capturedOn": "2026-12-23",
+  "advisories": []
 }

@@ -248,22 +248,20 @@ describe('the comparison of what writes left behind', () => {
     expect([...Object.keys(V1_TABLES), ...V2_ONLY_TABLES].sort()).toEqual(
       [...COMPARED_TABLES].sort()
     );
-    // V1 has no such table; Active Storage holds the files and attachments.
+    // V2's themes and community media have no V1 table; Active Storage holds
+    // the files and attachments, and V1's themes hold the map configuration.
     expect(V2_ONLY_TABLES).toEqual(
-      expect.arrayContaining([
-        'community_map_configs',
-        'community_media',
-        'external_media_links',
-      ])
+      expect.arrayContaining(['community_media', 'themes'])
     );
     expect(Object.keys(V1_TABLES)).toEqual(
       expect.arrayContaining([
         'attachments',
         'communities',
+        'community_map_configs',
+        'external_media_links',
         'files',
         'story_places',
         'story_speakers',
-        'themes',
       ])
     );
   });

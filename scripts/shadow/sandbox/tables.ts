@@ -10,12 +10,15 @@ import { COMPARED_TABLES } from '../writes.js';
  * Active Storage holds what V2 calls files and attachments: a blob is a file
  * (its key under V2's storage_key, its checksum under the same name), and an
  * attachment is a row of active_storage_attachments, with a media row as the
- * story attachment of V1. V1 has no community_map_configs, community_media or
- * external_media_links; those are read on V2 only (V2_ONLY_TABLES).
+ * story attachment of V1. V1's themes are V2's community_map_configs (with
+ * other column names), and V1's media_links are V2's external_media_links.
+ * V2's themes and community_media have no V1 table: they are read on V2 only
+ * (V2_ONLY_TABLES).
  */
 export const V1_TABLES: Record<string, string> = {
   communities: 'SELECT * FROM communities',
-  themes: 'SELECT * FROM themes',
+  community_map_configs: 'SELECT * FROM themes',
+  external_media_links: 'SELECT * FROM media_links',
   stories: 'SELECT * FROM stories',
   places: 'SELECT * FROM places',
   speakers: 'SELECT * FROM speakers',

@@ -279,6 +279,13 @@ These descriptions therefore still differ from Rails:
   V2 stores the same HTML for `&` and `&amp;`, so it cannot tell them apart;
 - Windows line ends, which HTML reads as one line break.
 
+Removing unsafe HTML is intended. `shadow:compare` allows a changed description
+(`sanitizedHtml`) only when Rails' text holds real markup or a complete entity
+and V2 sends exactly what its own code makes of that text. The summary counts
+the changed texts. A change in a text without markup, a cut text, and a word or
+address in angle brackets that was removed stay unexplained. Confirmed by the
+owner on 2026-12-30.
+
 An empty description is `null` in V2 and `""` in Rails. This is intended: the
 migration stores a blank description as no description, and the client shows
 nothing for either. `shadow:compare` allows `""` against `null` in description

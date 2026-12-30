@@ -1630,6 +1630,75 @@ describe('repeats, pages and ties (#442 review)', () => {
   });
 });
 
+describe('cleaned descriptions (#428)', () => {
+  const verdict = (v1: unknown, v2: unknown, field = 'desc') =>
+    compareAnswers(
+      'story',
+      json({ data: { id: 1, [field]: v1 } }),
+      json({ data: { id: 1, [field]: v2 } })
+    ).map((d) => d.reason ?? d.verdict);
+  const allowed = ['sanitizedHtml'];
+  const LINK =
+    '<a href="https://example.org/" rel="noopener noreferrer nofollow">x</a>';
+
+  it.each([
+    ['<p>a</p><script>alert(1)</script>', '<p>a</p>'],
+    ['<h1>Title</h1><img src="x">', '<p>Title</p>'],
+    ['<a href="https://example.org/">x</a>', LINK],
+    ['a<!-- note -->b', 'ab'],
+    ['fish &amp; water', 'fish & water'],
+    ['caf&eacute;', 'café'],
+    ['caf&#233; &#xe9;', 'café é'],
+  ])('allows %j as %j', (v1, v2) => {
+    expect(verdict(v1, v2)).toEqual(allowed);
+    // Any other text, a cut one included, and any other field.
+    expect(verdict(v1, v2 + ' ')).toEqual(['unexplained']);
+    expect(verdict(v1, v2.slice(0, -1))).toEqual(['unexplained']);
+    expect(verdict(v1, v2, 'title')).toEqual(['unexplained']);
+    expect(verdict(v2 + '!', v1)).toEqual(['unexplained']);
+  });
+
+  it.each([
+    [
+      'no markup',
+      'https://example.org/?a=1&copy=2',
+      'https://example.org/?a=1©=2',
+    ],
+    ['no markup', 'a\r\nb', 'a\nb'],
+    ['no markup', 'ends <', 'ends &lt;'],
+    ['a tag that is not closed', 'a <b', 'a '],
+    ['an address in angle brackets', 'ana <ana@example.org>', 'ana '],
+    ['a word in angle brackets', '<b>a</b> <mata>', '<b>a</b> '],
+    ['a script V2 kept', 'a<script>b</script>', 'a<script>b</script>x'],
+    ['a text that became empty', '<img src="x">', null],
+  ])('reports %s: %j', (_name, v1, v2) => {
+    expect(verdict(v1, v2)).toEqual(['unexplained']);
+  });
+
+  it('names the rule and counts the texts', async () => {
+    const result = await cli({
+      change: (side, path, body) => {
+        const text =
+          side === 'v1'
+            ? '<p>' + MARK + '</p><script></script>'
+            : `<p>${MARK}</p>`;
+        if (path === '/communities/c/stories')
+          for (const row of body.data.stories) row.desc = text;
+        if (/\/stories\/[12]$/.test(path)) body.data.desc = text;
+        if (path === '/communities/c/places/50') body.data.description = text;
+        return body;
+      },
+    });
+    expect(result.unexplained).toEqual([]);
+    const found = result.records.filter((r) => r.reason === 'sanitizedHtml');
+    expect(found.length).toBeGreaterThan(3);
+    expect(result.lines).toContain(
+      `rule sanitizedHtml: ${found.length} differences, in the descriptions of 2 stories, 1 places, 0 communities`
+    );
+    expect(result.lines.join('\n')).toContain('rule=sanitizedHtml');
+  });
+});
+
 describe('empty descriptions (#428)', () => {
   const unexplained = (
     route: Parameters<typeof compareAnswers>[0],

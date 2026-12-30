@@ -43,6 +43,32 @@ describe('exploreDescription', () => {
     expectSameMeaning(raw);
   });
 
+  // shadow:compare trusts this code (rule sanitizedHtml), so its results are
+  // written out here and not computed.
+  it.each([
+    [
+      'Plain text, "quoted", it\'s 100% #1.',
+      'Plain text, "quoted", it\'s 100% #1.',
+    ],
+    ['https://example.org/a?b=1&c=2#d', 'https://example.org/a?b=1&c=2#d'],
+    ['Line one\n\n  Line two  ', 'Line one\n\n  Line two  '],
+    ['<p>a <em>b</em><br>c</p>', '<p>a <em>b</em><br>c</p>'],
+    ['<ul><li>one</li></ul>', '<ul><li>one</li></ul>'],
+    ['<p>a</p><script>alert(1)</script>', '<p>a</p>'],
+    ['a<style>p{}</style><!-- c -->b', 'ab'],
+    ['<h1>T</h1><img src="x" onerror="alert(1)">', '<p>T</p>'],
+    ['<p style="color:red" onclick="x()">a</p>', '<p>a</p>'],
+    ['<a href="javascript:alert(1)">a</a>', 'a'],
+    [
+      '<a href="https://example.org/?a=1&b=2" target="_blank">a</a>',
+      '<a href="https://example.org/?a=1&amp;b=2" rel="noopener noreferrer nofollow">a</a>',
+    ],
+    ['<b>a', '<b>a</b>'],
+    ['caf&eacute; &amp; &lt;b&gt;', 'café & &lt;b>'],
+  ])('turns %j into %j', (raw, expected) => {
+    expect(served(raw)).toBe(expected);
+  });
+
   it('keeps null and empty', () => {
     expect(exploreDescription(null)).toBeNull();
     expect(exploreDescription('')).toBe('');

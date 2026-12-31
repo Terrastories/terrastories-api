@@ -84,6 +84,9 @@ scripts/staging/.r2-cors.json*
 # Wrangler config of one refresh, with real ids (provision.sh --refresh)
 wrangler.refresh-*
 
+# Walkthrough transcripts and markers of the staging kit: private output
+walkthrough-out/
+
 # Test files and uploads (generated during development)
 test_media.txt
 uploads/
@@ -169,3 +172,28 @@ graft/
 /.marscode/
 /.claude/context/issues/
 /.claude/settings.local.json
+
+# Copies of real data, credentials and what the staging scripts write
+*.dump
+*.d1-sql
+d1-backup-*.sql
+d1-export*.sql
+super-admin.sql
+accounts.json
+cpu-tail*.json
+*terrastories_backup_*
+*fieldkit_backup_*
+config/ssl/
+*.db-*
+*.sqlite-*
+*.sqlite3
+.dev.vars*
+.wrangler/
+wrangler.refresh-*
+walkthrough-out/
+.env.*
+!.env.example
+!.env.development
+!.env.field-kit
+!.env.offline
+!.env.production.template

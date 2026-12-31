@@ -50,6 +50,18 @@ not_before=$(stamp $((now - 86400)))
 
 host=${origin#*://}
 host=${host%%/*}
+# The port clients use; the :80 redirect must keep it. 443 stays implicit.
+case $host in
+  \[*\]:*) port=${host##*\]:} ;;
+  \[*) port='' ;;
+  *:*) port=${host##*:} ;;
+  *) port='' ;;
+esac
+case $port in
+  *[!0-9]*) fail 'HONO_PUBLIC_ORIGIN holds an invalid port' ;;
+  '' | 443) port='' ;;
+  *) port=":$port" ;;
+esac
 case $host in
   \[*) host=${host#\[} && host=${host%%\]*} ;;
   *) host=${host%%:*} ;;
@@ -181,7 +193,7 @@ if [ "$plain" = 'true' ]; then
   echo 'field-kit-tls: WARNING: plain HTTP is enabled (HONO_ALLOW_PLAIN_HTTP=true)'
 else
   echo '# HTTPS only.' >"$TLS_DIR/http-listen.conf"
-  cat >"$TLS_DIR/http-redirect.conf" <<'EOF'
+  cat >"$TLS_DIR/http-redirect.conf" <<EOF
 server {
     listen 80;
     server_name _;
@@ -191,7 +203,7 @@ server {
         default_type application/x-x509-ca-cert;
     }
     location / {
-        return 301 https://$host$request_uri;
+        return 301 https://\$host${port}\$request_uri;
     }
 }
 EOF

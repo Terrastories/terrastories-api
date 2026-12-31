@@ -1035,6 +1035,23 @@ describe('second review findings', () => {
     expect(Object.keys(result.unexplained[0].v1)).toEqual(['type']);
   });
 
+  it('notices a swapped media order when the files differ in bytes', async () => {
+    // V2 serves the two files in the opposite positions. Each URL pair at a
+    // position is sampled, so their different bytes are a difference; with
+    // one shared PNG for every blob the hashes would have matched.
+    const swapped = stories({
+      1: [
+        ['a', 'b'],
+        ['b', 'a'],
+      ],
+    });
+    const result = await cli({
+      ...swapped,
+      mediaBody: (_side, name) => MARK + name,
+    });
+    expect(kinds(result)).toContain('bytes');
+  });
+
   it('counts the files whose identity it cannot prove', async () => {
     const variant = stories(
       { 1: [['a', 'a']] },
@@ -1836,4 +1853,397 @@ describe('empty descriptions (#428)', () => {
         expect(count('', null, field)).toBe(1);
     }
   );
+});
+
+describe('--summary and --filter-samples', () => {
+  const runWithSummary = async (
+    changes: Partial<World> = {},
+    slugs = ['c']
+  ) => {
+    world = { ...same, ...changes };
+    const dir = await mkdtemp(join(tmpdir(), 'shadow-'));
+    const out = join(dir, 'records.jsonl');
+    const summary = join(dir, 'summary.json');
+    const lines: string[] = [];
+    const code = await run(
+      [
+        ...['--v1', origins.v1, '--v2', origins.v2, '--out', out],
+        ...['--captured-at', CAPTURED.toISOString()],
+        ...['--delay-ms', '0', '--page-size', '2', '--summary', summary],
+        ...slugs.flatMap((slug) => ['--community', slug]),
+      ],
+      (line) => lines.push(line)
+    );
+    const records = (await readFile(out, 'utf8'))
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    return {
+      code,
+      lines,
+      records,
+      summary: JSON.parse(await readFile(summary, 'utf8')),
+    };
+  };
+
+  it('writes the counts of a finished run', async () => {
+    const clean = await runWithSummary();
+    expect(clean.code).toBe(0);
+    expect(clean.summary).toEqual({ failures: 0, skipped: 0, unexplained: 0 });
+
+    const broken = await runWithSummary(
+      onV2('/communities/c', (b) => (b.data.name = 1))
+    );
+    expect(broken.code).toBe(1);
+    expect(broken.summary).toEqual({
+      failures: 0,
+      skipped: 0,
+      unexplained: broken.records.filter((r) => r.verdict === 'unexplained')
+        .length,
+    });
+    expect(broken.summary.unexplained).toBeGreaterThan(0);
+
+    const skipped = await runWithSummary({}, ['c', MARK]);
+    expect(skipped.code).toBe(1);
+    expect(skipped.summary.skipped).toBe(1);
+  });
+
+  it('writes no summary when the run is refused', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'shadow-'));
+    const summary = join(dir, 'summary.json');
+    const lines: string[] = [];
+    const code = await run(
+      [
+        '--v1',
+        'https://our.terrastories.app',
+        '--v2',
+        origins.v2,
+        '--community',
+        'c',
+        '--captured-at',
+        CAPTURED.toISOString(),
+        '--out',
+        join(dir, 'records.jsonl'),
+        '--summary',
+        summary,
+      ],
+      (line) => lines.push(line)
+    );
+    expect(code).toBe(2);
+    expect(lines).toEqual(['refusing to run against the live V1 app']);
+    await expect(readFile(summary, 'utf8')).rejects.toThrow();
+  });
+
+  /** V2 breaks only the story list of the third topic filter value. */
+  const thirdTopicBroken: Partial<World> = {
+    change: (side, path, body, query) => {
+      if (path === '/communities/c')
+        body.data.filters = ['one', 'two', 'three'].map((value) => ({
+          category: 'topic',
+          value,
+          label: value,
+        }));
+      if (
+        side === 'v2' &&
+        path === '/communities/c/stories' &&
+        query.getAll('topic[]').includes('three')
+      )
+        body.meta.total += 0.5;
+      return body;
+    },
+  };
+
+  it('keeps two filter values a category by default', async () => {
+    const result = await cli(thirdTopicBroken);
+    expect(result.code).toBe(0);
+    expect(result.unexplained).toEqual([]);
+  });
+
+  it('samples as many filter values as --filter-samples gives', async () => {
+    const none = await cli(thirdTopicBroken, ['c'], ['--filter-samples', '0']);
+    expect(none.unexplained).toEqual([]);
+
+    const sampled = await cli(
+      thirdTopicBroken,
+      ['c'],
+      ['--filter-samples', '3']
+    );
+    expect(sampled.code).toBe(1);
+    expect(
+      sampled.unexplained.some(
+        (r) => r.path === 'meta.total' && r.query === 'filter=topic'
+      )
+    ).toBe(true);
+  });
+});
+
+describe('topics that V2 joins (#433)', () => {
+  const spelled = ['Water', 'water', 'water '];
+  /** V1 matches a topic exactly; V2 joins capitals and outer spaces. */
+  const world = (
+    topics: string[],
+    fault: (body: Json) => void = () => {},
+    key = (topic: string) => topic.trim().toLowerCase()
+  ): Partial<World> => ({
+    change: (side, path, body, query) => {
+      if (path === '/communities/c')
+        body.data.filters = topics.map((value) => ({
+          category: 'topic',
+          value,
+          label: value,
+        }));
+      const asked = query.getAll('topic[]');
+      if (path !== '/communities/c/stories' || !asked.length) return body;
+      const all = topics.map((topic, i) => ({ ...story(i + 1), topic }));
+      const found = all.filter(({ topic }) =>
+        side === 'v1'
+          ? asked.includes(topic)
+          : asked.map(key).includes(key(topic))
+      );
+      body.data.stories = found;
+      body.meta = {
+        ...body.meta,
+        total: found.length,
+        hasNextPage: false,
+        nextPageMeta: { ...body.meta.nextPageMeta, topic: asked },
+      };
+      if (side === 'v2') fault(body);
+      return body;
+    },
+  });
+  const sampled = (changes: Partial<World>) =>
+    cli(changes, ['c'], ['--filter-samples', '3']);
+
+  it('wants every spelling to list what V1 lists for all of them', async () => {
+    const result = await sampled(world(spelled));
+    expect(result.unexplained).toEqual([]);
+    expect(
+      result.records.filter((r) => r.reason === 'joinedTopic')
+    ).toHaveLength(3);
+  });
+
+  it('reports a lost, a foreign or a miscounted story', async () => {
+    const faults: Array<[string, (body: Json) => void]> = [
+      ['data.stories', (body) => body.data.stories.pop()],
+      ['data.stories', (body) => body.data.stories.push(story(9))],
+      ['meta.total', (body) => (body.meta.total += 1)],
+      ['data.points', (body) => body.data.points.pop()],
+      ['meta.nextPageMeta.topic', (b) => (b.meta.nextPageMeta.topic = ['x'])],
+      // V1 was asked for these three and V2 was not.
+      [
+        'meta.nextPageMeta.topic',
+        (body) => (body.meta.nextPageMeta.topic = [...spelled]),
+      ],
+    ];
+    for (const [path, fault] of faults)
+      expect(
+        (await sampled(world(spelled, fault))).unexplained.map((r) => r.path)
+      ).toContain(path);
+  });
+
+  it('reports a V2 that joins less than its own code, or a new spelling', async () => {
+    // The same word: one letter with its accent, and letter plus accent.
+    const forms = ['\u00e1gua', 'a\u0301gua'];
+    const nfc = (topic: string) => topic.normalize('NFC');
+    // V2 as it should be lists both. The owner allowed no such pair, so only
+    // the echo is reported.
+    const right = await sampled(world(forms, undefined, nfc));
+    expect(new Set(right.unexplained.map((r) => r.path))).toEqual(
+      new Set(['meta.nextPageMeta.topic'])
+    );
+    const wrong = await sampled(world(forms));
+    expect(wrong.unexplained.map((r) => r.path)).toContain('data.stories');
+
+    const base = world(spelled);
+    const added = await sampled({
+      change: (side, path, body, query) => {
+        const sent = base.change!(side, path, body, query);
+        if (side === 'v2' && path === '/communities/c')
+          sent.data.filters.push({
+            category: 'topic',
+            value: 'WATER',
+            label: 'WATER',
+          });
+        return sent;
+      },
+    });
+    expect(added.unexplained.map((r) => r.path)).toContain('data.filters');
+  });
+
+  it('joins no other topics', async () => {
+    // V2 would be wrong to join these: an accent, an inner space, a word.
+    const other = ['agua', 'água', 'a gua'];
+    expect((await sampled(world(other))).unexplained).toEqual([]);
+    const joined = await sampled(
+      world(other, (body) => {
+        body.data.stories = other.map((topic, i) => ({
+          ...story(i + 1),
+          topic,
+        }));
+      })
+    );
+    expect(joined.unexplained.map((r) => r.path)).toContain('data.stories');
+  });
+
+  it('allows the shorter echo only when the caller asked for them all', () => {
+    const unexplained = (
+      route: Parameters<typeof compareAnswers>[0],
+      a: unknown,
+      b: unknown,
+      options: Parameters<typeof compareAnswers>[3]
+    ) =>
+      compareAnswers(route, json(a), json(b), options).filter(
+        (d) => d.verdict === 'unexplained'
+      );
+    const echo = (topic: string[]) => ({
+      meta: { nextPageMeta: { topic } },
+    });
+    const left = (
+      spellings?: string[],
+      v1 = spelled,
+      v2 = ['water'],
+      topicAsked = 'water'
+    ) =>
+      unexplained('stories', echo(v1), echo(v2), {
+        topicSpellings: spellings,
+        topicAsked,
+      }).length;
+    expect(left(spelled)).toBe(0);
+    expect(left()).toBe(1);
+    // Omega and the ohm sign: one letter in Unicode, both lowercase to omega.
+    const ohm = ['\u03a9', '\u2126'];
+    expect(left(ohm, ohm, [ohm[0]!], ohm[0])).toBe(1);
+    const tabbed = ['Water', 'Water\t'];
+    expect(left(tabbed, tabbed, ['Water'], 'Water')).toBe(1);
+    const padded = ['\u2126', '\u2126 '];
+    expect(left(padded, padded, [padded[0]!], padded[0])).toBe(1);
+    // One capital, two small forms.
+    const greek = ['\u039f\u03a3', '\u03bf\u03c3', '\u03bf\u03c2'];
+    expect(left(greek, greek, [greek[1]!], greek[1])).toBe(0);
+    expect(left(['Water', 'fire'], ['Water', 'fire'], ['Water'], 'Water')).toBe(
+      1
+    );
+    expect(left(spelled, spelled, ['WATER'], 'WATER')).toBe(1);
+    // Another spelling of the group than the one sent, or two of them.
+    expect(left(spelled, spelled, ['Water'])).toBe(1);
+    expect(left(spelled, spelled, ['water', 'Water'])).toBe(1);
+    expect(left(spelled, ['Water', 'water', 'fire'])).toBe(1);
+    expect(left(['water', 'water'], ['water', 'water'])).toBe(1);
+    expect(left(spelled, ['Water', 'water'])).toBe(1);
+  });
+});
+
+describe('stories opened by --story (#433)', () => {
+  // Story 4 is served by both sides but returned by no list (1-3 are).
+  const otherTitle = onV2('/communities/c/stories/4', (body) => {
+    body.data.title = 'other';
+  });
+  const onStory = (result: Awaited<ReturnType<typeof cli>>, id: number) =>
+    result.records.filter((r) => r.route === 'story' && r.request.id === id);
+
+  it('compares a story that no list returns', async () => {
+    expect(onStory(await cli(otherTitle), 4)).toEqual([]);
+    const opened = await cli(otherTitle, ['c'], ['--story', 'c:4']);
+    expect(opened.unexplained).toContainEqual(
+      expect.objectContaining({
+        route: 'story',
+        path: 'data.title',
+        request: expect.objectContaining({ id: 4 }),
+      })
+    );
+  });
+
+  it('opens a story that a list returned only once', async () => {
+    const changed: Partial<World> = {
+      change: (side, path, body) => {
+        if (side === 'v2' && /\/stories\/\d+$/.test(path))
+          body.data.title = 'other';
+        return body;
+      },
+    };
+    const plain = await cli(changed);
+    const again = await cli(changed, ['c'], ['--story', 'c:1']);
+    expect(onStory(plain, 1)).toHaveLength(1);
+    expect(onStory(again, 1)).toHaveLength(1);
+  });
+
+  const refuse = async (story: string) => {
+    const lines: string[] = [];
+    const code = await run(
+      [
+        ...['--v1', origins.v1, '--v2', origins.v2, '--community', 'c'],
+        ...['--captured-at', CAPTURED.toISOString(), '--out', 'unused'],
+        ...['--story', story],
+      ],
+      (line) => lines.push(line)
+    );
+    return { code, lines };
+  };
+
+  it('refuses an unknown slug or a bad id', async () => {
+    for (const value of ['d:1', 'c:x', 'c:-1', 'c:0', 'c:1.5', 'c', 'c:1:2'])
+      expect((await refuse(value)).code).toBe(2);
+    const bad = await refuse('d:' + MARK);
+    expect(bad.code).toBe(2);
+    expect(bad.lines.join()).not.toContain(MARK);
+  });
+
+  it('counts a 404 on both sides as a failure, not a pass', async () => {
+    const result = await cli(
+      {
+        status: (_side, path) =>
+          path === '/communities/c/stories/4' ? 404 : undefined,
+      },
+      ['c'],
+      ['--story', 'c:4']
+    );
+    expect(result.code).toBe(1);
+    const failed = result.lines.filter(
+      (line) => line.startsWith('failed') && line.endsWith('id=4')
+    );
+    expect(failed.join('\n')).toContain('failed v1 unexpected-status');
+    expect(failed.join('\n')).toContain('failed v2 unexpected-status');
+  });
+
+  it('reports a 404 on one side as an unexplained difference', async () => {
+    const result = await cli(
+      {
+        status: (side, path) =>
+          side === 'v2' && path === '/communities/c/stories/4'
+            ? 404
+            : undefined,
+      },
+      ['c'],
+      ['--story', 'c:4']
+    );
+    expect(onStory(result, 4)).toMatchObject([
+      { kind: 'status', verdict: 'unexplained' },
+    ]);
+  });
+
+  it('no longer counts an opened story in the coverage gap', async () => {
+    const more: Partial<World> = {
+      change: (_side, path, body) => {
+        if (path === '/communities/c') body.data.storiesCount = 5;
+        return body;
+      },
+    };
+    expect((await cli(more)).lines).toContain(
+      'coverage gap: 2 stories not listed, community#1'
+    );
+    expect((await cli(more, ['c'], ['--story', 'c:4'])).lines).toContain(
+      'coverage gap: 1 stories not listed, community#1'
+    );
+    // A story that did not open was not compared, so the gap stays.
+    const missing: Partial<World> = {
+      ...more,
+      status: (_side, path) =>
+        path === '/communities/c/stories/99' ? 404 : undefined,
+    };
+    expect((await cli(missing, ['c'], ['--story', 'c:99'])).lines).toContain(
+      'coverage gap: 2 stories not listed, community#1'
+    );
+    const none = await cli(more, ['c'], ['--story', 'c:4', '--story', 'c:5']);
+    expect(none.lines.join('\n')).not.toContain('coverage gap');
+  });
 });

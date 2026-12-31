@@ -1,0 +1,100 @@
+# Filter options of the many-voices community, one per line, as TAB-separated
+# side, category and the JSON value of the option (#433). sandbox.sh reads them
+# as a set: Rails returns rows in database order and V2 sorts by text.
+#
+# V1 lists an option for any row that has a public story
+# (rails/app/models/community.rb:40-49, which skips blank values). V2 lists
+# only options that imply at least one listable story
+# (docs/EXPLORE-ADAPTER.md). So place 1006 (no coordinates), its region and
+# type, and the topics and languages of stories 1200-1202 (no place, no
+# speaker, or only an unmapped place) are in the V1 list only. Both sides list
+# the same speakers and speaker communities.
+
+v1	places	1000
+v1	places	1001
+v1	places	1002
+v1	places	1003
+v1	places	1004
+v1	places	1005
+v1	places	1006
+v1	region	"Alto Rio #1"
+v1	region	"alto rio #1"
+v1	region	"a+b"
+v1	region	"Región Ñ"
+v1	region	"Sem mapa"
+v1	type_of_place	"river & stream"
+v1	type_of_place	"Aldeia"
+v1	type_of_place	"aldeia"
+v1	type_of_place	"aldeia/village?"
+v1	type_of_place	"no-coordinates"
+v1	topic	"fish & water"
+v1	topic	"a+b=c"
+v1	topic	"100% #1"
+v1	topic	"comma, value"
+v1	topic	"semi;colon"
+v1	topic	"slash/and?question"
+v1	topic	"Água e Terra"
+v1	topic	"Water"
+v1	topic	"water "
+v1	topic	"water"
+v1	topic	"only-without-place"
+v1	topic	"only-without-speaker"
+v1	topic	"only-without-coordinates"
+v1	language	"Português"
+v1	language	"português"
+v1	language	"Tupi-Guarani (Nheengatu)"
+v1	language	"a&b=c"
+v1	language	"Монгол"
+v1	language	"only-without-place"
+v1	language	"only-without-speaker"
+v1	language	"only-without-coordinates"
+v1	speakers	1000
+v1	speakers	1001
+v1	speakers	1002
+v1	speakers	1003
+v1	speakers	1004
+v1	speakers	1005
+v1	speaker_community	"Gente & Água"
+v1	speaker_community	"gente & água"
+v1	speaker_community	"a+b=c"
+v1	speaker_community	"Região 100% #1"
+
+v2	places	1000
+v2	places	1001
+v2	places	1002
+v2	places	1003
+v2	places	1004
+v2	places	1005
+v2	region	"Alto Rio #1"
+v2	region	"alto rio #1"
+v2	region	"a+b"
+v2	region	"Región Ñ"
+v2	type_of_place	"river & stream"
+v2	type_of_place	"Aldeia"
+v2	type_of_place	"aldeia"
+v2	type_of_place	"aldeia/village?"
+v2	topic	"fish & water"
+v2	topic	"a+b=c"
+v2	topic	"100% #1"
+v2	topic	"comma, value"
+v2	topic	"semi;colon"
+v2	topic	"slash/and?question"
+v2	topic	"Água e Terra"
+v2	topic	"Water"
+v2	topic	"water "
+v2	topic	"water"
+v2	language	"Português"
+v2	language	"português"
+v2	language	"Tupi-Guarani (Nheengatu)"
+v2	language	"a&b=c"
+v2	language	"Монгол"
+v2	speakers	1000
+v2	speakers	1001
+v2	speakers	1002
+v2	speakers	1003
+v2	speakers	1004
+v2	speakers	1005
+v2	speaker_community	"Gente & Água"
+v2	speaker_community	"gente & água"
+v2	speaker_community	"a+b=c"
+v2	speaker_community	"Região 100% #1"

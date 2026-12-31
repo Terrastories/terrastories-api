@@ -2514,6 +2514,21 @@ export async function runHonoFoundationContract(
               },
             }),
           });
+        // A failed login leaves B's rate-limit row. Without one, the login
+        // would insert it before its transaction and wait there for the
+        // community (foreign key), so the session phases might not overlap.
+        const failedB = await send(app, '/v2/auth/login', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-forwarded-for': '198.51.100.235',
+          },
+          body: JSON.stringify({
+            identifier: lockUpgradeAccountB.email,
+            derivedKey: toHex(crypto.getRandomValues(new Uint8Array(32))),
+          }),
+        });
+        assert.equal(failedB.status, 401);
         let pendingRedeem!: Promise<Response>;
         let pendingUpgrade!: Promise<Response>;
         await db.transaction(async (tx: any) => {

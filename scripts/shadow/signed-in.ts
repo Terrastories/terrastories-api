@@ -1249,8 +1249,8 @@ export function summarize(report: SignedInReport): string[] {
 }
 
 const USAGE =
-  'usage: shadow:signed-in --v1 URL --v2 URL --out FILE [--accounts-file FILE] ' +
-  '[--media-origin URL] [--delay-ms N] [--timeout-ms N]; ' +
+  'usage: shadow:signed-in --v1 URL --v2 URL --out FILE [--summary FILE] ' +
+  '[--accounts-file FILE] [--media-origin URL] [--delay-ms N] [--timeout-ms N]; ' +
   'without --accounts-file the accounts are read from SHADOW_ACCOUNTS';
 
 export async function run(
@@ -1266,6 +1266,7 @@ export async function run(
         v1: { type: 'string' },
         v2: { type: 'string' },
         out: { type: 'string' },
+        summary: { type: 'string' },
         'accounts-file': { type: 'string' },
         'media-origin': { type: 'string', multiple: true },
         'delay-ms': { type: 'string' },
@@ -1295,6 +1296,17 @@ export async function run(
       values.out,
       report.records.map((r) => JSON.stringify(r) + '\n').join('')
     );
+    // Only a finished comparison writes a summary; a refused or unfinished
+    // run leaves any path given here untouched for the caller to truncate.
+    if (values.summary)
+      await writeFile(
+        values.summary,
+        JSON.stringify({
+          failures: report.failures.length,
+          unexplained: report.records.filter((r) => r.verdict === 'unexplained')
+            .length,
+        }) + '\n'
+      );
     for (const line of summarize(report)) print(line);
     return passed(report) ? 0 : 1;
   } catch (error) {

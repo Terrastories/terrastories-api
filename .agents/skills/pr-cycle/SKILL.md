@@ -106,7 +106,7 @@ Require a real production image/container startup check that fails if the proces
 
 ## 5. Independent merge-readiness review loops
 
-When the user names a reviewer/model, use it. Otherwise use a strong independent reviewer when available and justified by risk.
+When the user names a reviewer/model, use it. Otherwise use a strong independent reviewer for every change, as "Second review" in `AGENTS.md` requires; match its depth to the risk.
 
 For each review:
 
@@ -231,7 +231,7 @@ Self-improvement must not invalidate the original PR's verified state:
 1. Do not append meta-process edits to a PR merely because it reached `MERGE-READY`.
 2. If the original PR is not authorized to merge, report the durable lesson and leave the verified PR unchanged unless the lesson is directly in scope.
 3. After an authorized merge and cleanup, make durable process improvements in a separate isolated branch/change based on the resulting target branch.
-4. Validate that follow-up proportionally, review it independently when meaningful, and use the normal authorization rules for any separate merge unless the user explicitly included the self-improvement change in their merge instruction.
+4. Validate that follow-up proportionally, review it independently, and use the normal authorization rules for any separate merge unless the user explicitly included the self-improvement change in their merge instruction.
 5. Keep the learning itself concise and general. Do not add session diaries, provider outage notes, or feature-specific history that belongs in an issue/spec/ADR.
 
 For reviewer/tool lessons, preserve evidence without coupling the skill to one provider: bind reviews to exact SHAs, use bounded/quiet execution when verbose traces threaten timeouts, and never count timeout/error/needs-input output as approval.

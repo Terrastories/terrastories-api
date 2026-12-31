@@ -44,7 +44,8 @@
 # first proves that the Worker at STAGING_URL serves that copy, before the
 # marker is trusted and before the walkthrough (needs CLOUDFLARE_ACCOUNT_ID).
 # --refresh needs --skip-destructive, --skip-r2-probe (the probe accepts only
-# the first bucket), a copy that load-community.sh verified, and never --local.
+# the first bucket), a copy that load-community.sh verified, and never --local nor a
+# --community other than barbara: a copy holds no other.
 # Env (names only, values never printed):
 #   WORKERS_PLAN                                free (default) or paid; selects
 #     the CPU pass rule and passes --workers-plan to the walkthrough (anything
@@ -83,6 +84,9 @@ if [ -n "$REFRESH" ]; then
   [ "$LOCAL" = 0 ] || die "--refresh is not for --local"
   [ -z "$DESTRUCTIVE" ] || die "--refresh needs --skip-destructive: the copies share the erasure records"
   [ "$SKIP_R2_PROBE" = 1 ] || die "--refresh needs --skip-r2-probe: the probe accepts only the first bucket"
+  # The walkthrough only reads that community, and takes a 404: under another
+  # name it would pass without reading one row of the migrated data.
+  [ "$COMMUNITY" = barbara ] || die "--refresh is for barbara only, the one community of a copy: leave out --community"
   [ -f "$VERIFIED" ] || die "refresh $REFRESH was not loaded and verified: run load-community.sh --refresh $REFRESH first"
 fi
 
@@ -96,7 +100,7 @@ cpu_procedure() {
     echo "Worker CPU measurement (manual; Workers Free budget is about 10 ms per invocation)"
   fi
   cat <<'EOF'
- 1. Terminal A: npx wrangler tail terrastories-staging-api --format json > cpu-tail.json
+ 1. Terminal A: npx wrangler tail terrastories-staging-api --format json --config wrangler.jsonc > cpu-tail.json
     (no --env: the worker name already includes "staging"; with an exported
     CLOUDFLARE_API_TOKEN for another account use env -u CLOUDFLARE_API_TOKEN.
     The tail output holds no secrets, but keep it out of git.)
@@ -182,6 +186,18 @@ if [ "$LOCAL" = 1 ]; then guard url "$STAGING_URL" --local; else guard url "$STA
 BASE="${STAGING_URL%/}"
 info "mode: $([ "$APPLY" = 1 ] && echo APPLY || echo DRY-RUN) target host checked"
 
+# All copies are one Worker at one address: before the first request, and before
+# the marker of a refresh is trusted or the walkthrough runs, the Worker must
+# serve that copy (served-copy.ts checks the config's account before wrangler).
+if [ -n "$REFRESH" ]; then
+  if [ "$APPLY" = 1 ]; then
+    (cd "$REPO_ROOT" && npx --no-install tsx scripts/staging/served-copy.ts --refresh "$REFRESH") \
+      || die "nothing was walked"
+  else
+    echo "+ npx tsx scripts/staging/served-copy.ts --refresh $REFRESH   (the Worker must serve this copy)"
+  fi
+fi
+
 # code <curl args>: print the HTTP status; a curl failure is the function's
 # exit status, so callers must check it before comparing the code.
 code() { curl -sS -o /dev/null -w '%{http_code}' "$@"; }
@@ -244,17 +260,6 @@ only_destructive_missing() {
       [...r.uncovered].sort().join() === "V04,V05,V06" ? 0 : 1);
   ' "$1" 2>/dev/null
 }
-
-# All copies are one Worker at one address: before the marker of a refresh is
-# trusted and before the walkthrough, the Worker must serve that copy.
-if [ -n "$REFRESH" ]; then
-  if [ "$APPLY" = 1 ]; then
-    (cd "$REPO_ROOT" && npx --no-install tsx scripts/staging/served-copy.ts --refresh "$REFRESH") \
-      || die "nothing was walked"
-  else
-    echo "+ npx tsx scripts/staging/served-copy.ts --refresh $REFRESH   (the Worker must serve this copy)"
-  fi
-fi
 
 # STAGING_MARKER_DIR overrides where the marker and walkthrough output live (tests).
 MARK_DIR="${STAGING_MARKER_DIR:-$REPO_ROOT/walkthrough-out}"

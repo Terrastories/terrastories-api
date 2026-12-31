@@ -1525,23 +1525,6 @@ describe('D1 database_id guard (assertStagingD1Id + CLI)', () => {
     ).not.toThrow();
   });
 
-  it('refuses another binding that wrangler could take for the database', () => {
-    const list = d1List([{ name: 'terrastories-staging-db', uuid: stagingId }]);
-    for (const other of [
-      { binding: 'OLD', database_name: 'terrastories-staging-db' },
-      { binding: 'terrastories-staging-db', database_name: 'other' },
-    ]) {
-      const config = configWithId(stagingId);
-      config.env.staging.d1_databases.unshift({
-        ...other,
-        database_id: prodId,
-      });
-      expect(() => assertStagingD1Id(config, list), other.binding).toThrow(
-        /more than one D1 binding/
-      );
-    }
-  });
-
   it('refuses a mismatched UUID (e.g. production UUID under staging name) without echoing IDs', () => {
     const list = d1List([
       { name: 'terrastories-prod-db', uuid: prodId },

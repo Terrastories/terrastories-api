@@ -393,6 +393,32 @@ describe('provision, load and switch', () => {
     }
   }, 180_000);
 
+  it('makes nothing while env.staging has a second D1 binding', () => {
+    // Wrangler takes the first binding that has the name of the command.
+    const { dir, run } = kit();
+    for (const other of [
+      { binding: 'OLD', database_name: DB },
+      { binding: DB, database_name: 'other' },
+    ]) {
+      const raw = parseJsonc(base()) as {
+        env: { staging: { d1_databases: object[] } };
+      };
+      raw.env.staging.d1_databases.unshift({
+        ...other,
+        database_id: uuid('e'),
+      });
+      writeFileSync(join(dir, 'wrangler.jsonc'), JSON.stringify(raw));
+      const { status, output, calls } = run(
+        'provision.sh',
+        ...FLAGS,
+        '--apply'
+      );
+      expect(status, output).toBe(1);
+      expect(output).toContain('must have one D1 binding only');
+      expect(calls).toBe('');
+    }
+  }, 180_000);
+
   it('writes nothing to a database that is not the one of the config', () => {
     const { dir, config, run } = kit();
     expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);

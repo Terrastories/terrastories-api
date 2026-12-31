@@ -1751,7 +1751,6 @@ describe('cleaned descriptions (#428)', () => {
       'https://example.org/?a=1&copy=2',
       'https://example.org/?a=1©=2',
     ],
-    ['no markup', 'a\r\nb', 'a\nb'],
     ['no markup', 'ends <', 'ends &lt;'],
     ['a tag that is not closed', 'a <b', 'a '],
     ['an address in angle brackets', 'ana <ana@example.org>', 'ana '],
@@ -1903,6 +1902,75 @@ describe('empty descriptions (#428)', () => {
         expect(count('', null, field)).toBe(1);
     }
   );
+});
+
+describe('Windows line ends (#433)', () => {
+  const verdict = (v1: unknown, v2: unknown, field = 'desc') =>
+    compareAnswers(
+      'story',
+      json({ data: { id: 1, [field]: v1 } }),
+      json({ data: { id: 1, [field]: v2 } })
+    ).map((d) => d.reason ?? d.verdict);
+  const point = (fields: object) => ({ id: 5, properties: fields });
+
+  /** One answer per description field, with the field's name. */
+  const fields: Array<
+    [Parameters<typeof compareAnswers>[0], string, (row: object) => object]
+  > = [
+    [
+      'communities',
+      'description',
+      (row) => ({ data: [{ slug: 'c', ...row }] }),
+    ],
+    ['community', 'description', (row) => ({ data: row })],
+    ['community', 'description', (row) => ({ data: { details: row } })],
+    ['community', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['stories', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['stories', 'desc', (row) => ({ data: { stories: [{ id: 1, ...row }] } })],
+    ['story', 'desc', (row) => ({ data: { id: 1, ...row } })],
+    [
+      'story',
+      'description',
+      (row) => ({ data: { places: [{ id: 5, ...row }] } }),
+    ],
+    ['story', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['place', 'description', (row) => ({ data: { id: 5, ...row } })],
+    ['place', 'description', (row) => ({ data: { points: [point(row)] } })],
+  ];
+
+  it('allows Windows line ends to become plain ones', () => {
+    expect(verdict('a\r\nb', 'a\nb')).toEqual(['lineEnds']);
+    expect(verdict('a\r\n\r\nb & c\r\n', 'a\n\nb & c\n')).toEqual(['lineEnds']);
+  });
+
+  it.each(fields)(
+    'allows it in every description field: %s %s',
+    (route, name, wrap) => {
+      expect(
+        compareAnswers(
+          route,
+          json(wrap({ [name]: 'a\r\nb' })),
+          json(wrap({ [name]: 'a\nb' }))
+        )
+      ).toMatchObject([{ reason: 'lineEnds', verdict: 'allowed' }]);
+    }
+  );
+
+  it('reports any other change beside the line ends', () => {
+    // One changed, missing or extra character in V2.
+    for (const v2 of ['a\nc', 'a\n', 'a\nbx'])
+      expect(verdict('a\r\nb', v2)).toEqual(['unexplained']);
+    // A missing line break.
+    expect(verdict('a\r\nb', 'ab')).toEqual(['unexplained']);
+    expect(verdict('a\r\nb', 'a b')).toEqual(['unexplained']);
+    // Only one of two line ends changed.
+    expect(verdict('a\r\nb\r\nc', 'a\nb\r\nc')).toEqual(['unexplained']);
+    // A lone carriage return, and the reverse change.
+    expect(verdict('a\rb', 'a\nb')).toEqual(['unexplained']);
+    expect(verdict('a\nb', 'a\r\nb')).toEqual(['unexplained']);
+    // The same change in a title.
+    expect(verdict('a\r\nb', 'a\nb', 'title')).toEqual(['unexplained']);
+  });
 });
 
 describe('--summary and --filter-samples', () => {

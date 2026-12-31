@@ -58,6 +58,8 @@ export const DOCUMENTED = {
     'unsafe or unsupported HTML is removed from descriptions (docs/EXPLORE-ADAPTER.md, "Descriptions")',
   emptyDescription:
     'an empty description migrates as null (docs/EXPLORE-ADAPTER.md, "Descriptions")',
+  lineEnds:
+    'Windows line ends in a description become plain ones (docs/EXPLORE-ADAPTER.md, "Descriptions")',
   speakerOrder:
     "a story's speakers come in speaker id order (docs/SPEC-V2.md 6.3, stable ID-based tie-breaker)",
   tieOrder:
@@ -413,6 +415,17 @@ export const RULES: readonly Rule[] = [
       typeof v2 === 'string' &&
       holdsMarkup(v1) &&
       v2 === cleaned(v1),
+  },
+  {
+    // Only CRLF to LF, every other character equal; a lone "\r" stays unexplained.
+    reason: 'lineEnds',
+    kind: 'value',
+    paths: descriptions,
+    when: (v1, v2) =>
+      typeof v1 === 'string' &&
+      typeof v2 === 'string' &&
+      v1.includes('\r\n') &&
+      v2 === v1.replace(/\r\n/g, '\n'),
   },
   {
     // Only this way round, and only "": a lost text stays unexplained.

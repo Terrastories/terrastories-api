@@ -318,6 +318,11 @@ nothing for either. `shadow:compare` allows `""` against `null` in description
 fields only (`emptyDescription`), not the reverse. Confirmed by the owner on
 2026-12-30.
 
+Windows line ends arrive in V2 as plain ones. Both are one line break to a
+reader. `shadow:compare` allows it in description fields only (`lineEnds`),
+only when every other character is equal, not the reverse and not a lone
+carriage return. Confirmed by the owner on 2026-12-31.
+
 ### Media
 
 Every media URL in a payload points at the canonical

@@ -137,7 +137,6 @@ const PARAMETER_FIELDS = new Set([
 const REMOVABLE = new Set([
   'pattern',
   'format',
-  'contentEncoding',
   'contentMediaType',
   'multipleOf',
   'uniqueItems',
@@ -804,6 +803,18 @@ type Bound = NonNullable<ReturnType<typeof boundOf>>;
 const showBound = (bound: Bound): string =>
   `${bound.value}${bound.open ? ' (exclusive)' : ''}`;
 
+/** Above 0 and from 1 are the same for an integer. */
+const inclusiveOf = (
+  bound: Bound,
+  schema: Json,
+  edge: 'minimum' | 'maximum'
+) =>
+  bound.open &&
+  Number.isInteger(bound.value) &&
+  equal(typesOf(schema.type), ['integer'])
+    ? { value: bound.value + (edge === 'minimum' ? 1 : -1), open: false }
+    : bound;
+
 function compareBound(
   base: Json,
   cur: Json,
@@ -823,12 +834,14 @@ function compareBound(
       r.breaking(at, `${edge} added: ${showBound(c)}`);
     return;
   }
-  if (b.value === c.value && b.open === c.open) return;
+  const from = inclusiveOf(b, base, edge);
+  const to = inclusiveOf(c, cur, edge);
+  if (equal(from, to)) return;
   // A lower bound loosens downwards and an upper one upwards; at the same
   // value, leaving it out is tighter than including it.
   const looser =
-    (edge === 'minimum' ? c.value < b.value : c.value > b.value) ||
-    (c.value === b.value && b.open && !c.open);
+    (edge === 'minimum' ? to.value < from.value : to.value > from.value) ||
+    (to.value === from.value && from.open && !to.open);
   const detail = `${showBound(b)} -> ${showBound(c)}`;
   if (side === 'request' && looser)
     r.additive(at, `validation widened: ${edge} ${detail}`);
@@ -1079,8 +1092,8 @@ function unionOf(schema: Json): [Branching, unknown[]] | undefined {
 /**
  * Whether two schemas cannot both accept a value, as far as what they say
  * outright shows: other types, other `enum`/`const` values, or a required
- * property that is a different constant in each of two objects. Anything
- * else may meet: `required` says nothing about a null.
+ * property that one of two objects refuses, or that is a different constant
+ * in each. Anything else may meet: `required` says nothing about a null.
  */
 function disjoint(a: unknown, b: unknown): boolean {
   if (!isJson(a) || !isJson(b)) return false;
@@ -1095,13 +1108,22 @@ function disjoint(a: unknown, b: unknown): boolean {
       ? (valuesOf(property) ?? [])
       : [];
   };
+  // A closed object has no room for a property that the other one requires.
+  const refuses = (closed: Json, other: Json) =>
+    closed.additionalProperties === false &&
+    closed.patternProperties === undefined &&
+    requiredOf(other).some(
+      (name) => !Object.hasOwn(propertiesOf(closed), name)
+    );
   return (
     noneShared(kinds(a), kinds(b)) ||
     noneShared(valuesOf(a) ?? [], valuesOf(b) ?? []) ||
     ([a, b].every((schema) => equal(typesOf(schema.type), ['object'])) &&
-      requiredOf(a).some((name) =>
+      (requiredOf(a).some((name) =>
         noneShared(constants(a, name), constants(b, name))
-      ))
+      ) ||
+        refuses(a, b) ||
+        refuses(b, a)))
   );
 }
 
@@ -1132,12 +1154,13 @@ function compareBranches(
   const keptAlternatives = side === 'request' && junction;
   // `oneOf` refuses a value that two alternatives take, so an alternative
   // that is new or changed must be apart from every other one.
-  const meets = (index: number) =>
+  const meetsIn = (union: unknown[], index: number) =>
     key === 'oneOf' &&
-    after.some(
+    union.some(
       (other, candidate) =>
-        candidate !== index && !disjoint(after[index], other)
+        candidate !== index && !disjoint(union[index], other)
     );
+  const meets = (index: number) => meetsIn(after, index);
   const pairs: Array<[number, number]> = [];
   const paired = new Set<number>();
   const taken = new Set<number>();
@@ -1188,7 +1211,12 @@ function compareBranches(
       );
   // Additive edits inside a kept branch are still worth listing.
   for (const [released, current] of pairs) {
-    if (meets(current) && !equal(before[released], after[current]))
+    // Alternatives of a response that could already meet are nothing new.
+    if (
+      meets(current) &&
+      !(side === 'response' && meetsIn(before, released)) &&
+      !equal(before[released], after[current])
+    )
       r.breaking(at, `${key} alternative now meets another`);
     diffSchema(
       before[released],
@@ -1222,7 +1250,10 @@ function compareLeaf(
       after !== undefined
         ? 'breaking'
         : side === 'request' &&
-            (REMOVABLE.has(key) || LOWEST.has(key) || HIGHEST.has(key))
+            // `binary` says that the part is a file; it is no limit on a text.
+            ((REMOVABLE.has(key) && before !== 'binary') ||
+              LOWEST.has(key) ||
+              HIGHEST.has(key))
           ? 'additive'
           : 'breaking';
     r[verdict](at, after !== undefined ? added : removed);

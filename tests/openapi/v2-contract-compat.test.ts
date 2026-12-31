@@ -1240,6 +1240,27 @@ describe('compareOpenApi', () => {
     ]);
   });
 
+  it('request: a file that became a text is breaking, an integer bound is a number', () => {
+    const upload = { type: 'string', format: 'binary' };
+    expect(changes(requests(upload, (s) => delete s.format))).toEqual([
+      'B format removed: "binary"',
+    ]);
+    const coded = { type: 'string', contentEncoding: 'base64' };
+    expect(changes(requests(coded, (s) => delete s.contentEncoding))).toEqual([
+      'B contentEncoding removed: "base64"',
+    ]);
+    const positive = { type: 'integer', exclusiveMinimum: 0 };
+    const from = (minimum: number) =>
+      changes(
+        requests(positive, (s) => {
+          delete s.exclusiveMinimum;
+          s.minimum = minimum;
+        })
+      );
+    expect(from(1)).toEqual([]);
+    expect(from(2)).toEqual([expect.stringMatching(/^B validation narrowed/)]);
+  });
+
   it('oneOf: a null and a changed response alternative can meet another', () => {
     const kind = (value: string) =>
       object(

@@ -1091,9 +1091,9 @@ function unionOf(schema: Json): [Branching, unknown[]] | undefined {
 
 /**
  * Whether two schemas cannot both accept a value, as far as what they say
- * outright shows: other types, other `enum`/`const` values, or a required
- * property that one of two objects refuses, or that is a different constant
- * in each. Anything else may meet: `required` says nothing about a null.
+ * outright shows: other types, other `enum`/`const` values, or two objects
+ * with a required property that the other refuses or gives values that do not
+ * meet. Anything else may meet: `required` says nothing about a null.
  */
 function disjoint(a: unknown, b: unknown): boolean {
   if (!isJson(a) || !isJson(b)) return false;
@@ -1102,12 +1102,11 @@ function disjoint(a: unknown, b: unknown): boolean {
   // An integer is a number.
   const kind = (type: string) => (type === 'integer' ? 'number' : type);
   const kinds = (schema: Json) => (typesOf(schema.type) ?? []).map(kind);
-  const constants = (schema: Json, name: string): unknown[] => {
-    const property = propertiesOf(schema)[name];
-    return requiredOf(schema).includes(name) && isJson(property)
-      ? (valuesOf(property) ?? [])
-      : [];
-  };
+  // Both objects say what this property holds, one of them requires it, and
+  // no value fits both.
+  const apart = (name: string) =>
+    [a, b].every((schema) => Object.hasOwn(propertiesOf(schema), name)) &&
+    disjoint(propertiesOf(a)[name], propertiesOf(b)[name]);
   // A closed object has no room for a property that the other one requires.
   const refuses = (closed: Json, other: Json) =>
     closed.additionalProperties === false &&
@@ -1119,9 +1118,7 @@ function disjoint(a: unknown, b: unknown): boolean {
     noneShared(kinds(a), kinds(b)) ||
     noneShared(valuesOf(a) ?? [], valuesOf(b) ?? []) ||
     ([a, b].every((schema) => equal(typesOf(schema.type), ['object'])) &&
-      (requiredOf(a).some((name) =>
-        noneShared(constants(a, name), constants(b, name))
-      ) ||
+      ([...requiredOf(a), ...requiredOf(b)].some(apart) ||
         refuses(a, b) ||
         refuses(b, a)))
   );
@@ -1154,13 +1151,12 @@ function compareBranches(
   const keptAlternatives = side === 'request' && junction;
   // `oneOf` refuses a value that two alternatives take, so an alternative
   // that is new or changed must be apart from every other one.
-  const meetsIn = (union: unknown[], index: number) =>
+  const meets = (index: number) =>
     key === 'oneOf' &&
-    union.some(
+    after.some(
       (other, candidate) =>
-        candidate !== index && !disjoint(union[index], other)
+        candidate !== index && !disjoint(after[index], other)
     );
-  const meets = (index: number) => meetsIn(after, index);
   const pairs: Array<[number, number]> = [];
   const paired = new Set<number>();
   const taken = new Set<number>();
@@ -1211,12 +1207,7 @@ function compareBranches(
       );
   // Additive edits inside a kept branch are still worth listing.
   for (const [released, current] of pairs) {
-    // Alternatives of a response that could already meet are nothing new.
-    if (
-      meets(current) &&
-      !(side === 'response' && meetsIn(before, released)) &&
-      !equal(before[released], after[current])
-    )
+    if (meets(current) && !equal(before[released], after[current]))
       r.breaking(at, `${key} alternative now meets another`);
     diffSchema(
       before[released],

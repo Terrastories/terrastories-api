@@ -1295,6 +1295,33 @@ describe('compareOpenApi', () => {
     expect(
       changes([answers({ x: text }), answers({ x: text, y: text })])
     ).toContainEqual('B oneOf alternative now meets another');
+
+    // An overlap that was there does not hide a new one.
+    const three = (first: Json) => {
+      const document = answers(first);
+      const media =
+        document.paths['/v2/things'].get.responses['200'].content[
+          'application/json'
+        ];
+      media.schema.oneOf.push(
+        object({ x: text, z: text }, { required: ['x'] })
+      );
+      return document;
+    };
+    expect(
+      changes([three({ x: text }), three({ x: text, y: text })])
+    ).toContainEqual('B oneOf alternative now meets another');
+  });
+
+  it('a field added to the shared error is additive in the real document', () => {
+    const baseline = released();
+    const current = clone(baseline);
+    current.components.schemas.V2Error.properties.requestId = {
+      type: 'string',
+    };
+    const findings = compareOpenApi(baseline, current);
+    expect(findings.length).toBeGreaterThan(0);
+    expect(findings.filter(({ kind }) => kind === 'breaking')).toEqual([]);
   });
 
   it('response: a new field is held to what extra properties were', () => {

@@ -142,10 +142,14 @@ def check(origin, curl_options):
     ]
     urls = [url for tilejson in tilejsons for url in tilejson["tiles"]]
     urls += [style["sprite"] + ".json", style["sprite"] + "@2x.png", style["glyphs"]]
+
+    def is_rendered(url):
+        return url.endswith(".png") and "{z}" in url
+
     fetched = 0
-    for url in urls:
-        rendered = url.endswith(".png") and "{z}" in url
-        if rendered and not raster:
+    # Rendering takes the most memory, so it comes last.
+    for url in sorted(urls, key=is_rendered):
+        if is_rendered(url) and not raster:
             if not url.startswith(prefix):
                 sys.exit(f"tile URL check: {url} is not under {prefix}")
             continue

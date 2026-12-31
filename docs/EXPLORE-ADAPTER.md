@@ -235,6 +235,24 @@ filters plus `sort_by`, `sort_dir`, `limit`, and `offset` (next offset or
 | `places[]`                                 | publishable places with a `story_places` edge: `{ id, name, description, region, placenameAudio, photoUrl, typeOfPlace, center: <GeoJSON feature, properties null> }`            |
 | `points`                                   | point features of those places                                                                                                                                                   |
 
+### Topic filter
+
+Rails matches a topic exactly, so `Water`, `water` and `water ` are three
+filters there. V2 joins topics that differ only in capitals or in spaces at the
+start or end: each of the three lists the stories of all of them (SPEC-V2
+§6.3, `topicNormalized`). The options still show every spelling.
+For each topic it samples, `shadow:compare` therefore asks Rails for all
+spellings that V2 joins, and V2 for one. Stories, totals and points must then
+be equal; only the echoed filter may be shorter (`joinedTopic`). Topics that
+differ in a letter, an accent or an inner space are compared one by one.
+Confirmed by the owner on 2026-12-30.
+
+V2 also joins two topics that look the same but store a letter in different
+Unicode forms. The owner has not been asked about these, so `shadow:compare`
+reports the spellings of a topic when any of them is not in the usual form
+(NFC). It also reports spellings that differ by a tab, line break or other blank
+sign at the start or end, which V2 drops like a space.
+
 ### Place show
 
 `{ id, name, description, region, placenameAudio, typeOfPlace, points: [pointFeature] }`.
@@ -330,6 +348,8 @@ true)` only; V2 adds the lifecycle gate, §4).
   (Rails had no such concepts).
 - Place show requires a §6.4a story association (Rails served every place of a
   public community).
+- Topics that differ only in capitals or outer spaces are one filter
+  ([Topic filter](#topic-filter)); Rails matches the exact text.
 - Points require a valid coordinate pair (Rails only required non-null), and
   unpaged points projections are capped at 2000 deterministic entries.
 - Filter options derive from the same hardened relation as the story list, so

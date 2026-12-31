@@ -26232,7 +26232,7 @@
       "put": {
         "operationId": "put_v2_stories_By_id_places",
         "summary": "Replace/set StoryPlace edges for a story",
-        "description": "Replace/set `StoryPlace` edges for a story (retains multiplicity where supplied, composite `(communityId, placeId)` FK enforced atomically)",
+        "description": "Replace/set `StoryPlace` edges for a story (stored rows keep repeated places, the answer shows each place once, composite `(communityId, placeId)` FK enforced atomically)",
         "tags": ["stories"],
         "security": [
           {

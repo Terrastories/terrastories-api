@@ -1406,6 +1406,24 @@ describe('accounts and addresses', () => {
     expect(seen).toEqual([]);
   });
 
+  it('writes its counts only when the run finished', async () => {
+    const summary = join(await mkdtemp(join(tmpdir(), 'signed-in-')), 's.json');
+    await writeFile(summary, 'old');
+    const env = { SHADOW_ACCOUNTS: JSON.stringify(accounts) };
+    // A refused run leaves the file as it was.
+    expect(
+      (await start(['--summary', summary, '--timeout-ms', '0'], env)).code
+    ).toBe(2);
+    expect(await readFile(summary, 'utf8')).toBe('old');
+    expect(
+      (await start(['--summary', summary, '--delay-ms', '0'], env)).code
+    ).toBe(0);
+    expect(JSON.parse(await readFile(summary, 'utf8'))).toEqual({
+      failures: 0,
+      unexplained: 0,
+    });
+  });
+
   it('refuse a pipe without waiting for it', async () => {
     const path = join(await mkdtemp(join(tmpdir(), 'signed-in-')), 'pipe');
     execFileSync('mkfifo', ['-m', '600', path]);

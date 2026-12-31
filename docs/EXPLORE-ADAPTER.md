@@ -250,8 +250,8 @@ Confirmed by the owner on 2026-12-30.
 V2 also joins two topics that look the same but store a letter in different
 Unicode forms. The owner has not been asked about these, so `shadow:compare`
 reports the spellings of a topic when any of them is not in the usual form
-(NFC). It also reports a tab, line break or other blank sign at the start or
-end, which V2 drops like a space.
+(NFC). It also reports spellings that differ by a tab, line break or other blank
+sign at the start or end, which V2 drops like a space.
 
 ### Place show
 

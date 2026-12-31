@@ -136,7 +136,7 @@ with `BUILDX_BUILDER` or `docker buildx use` is not used.
 On a host short of disk, `SANDBOX_NO_BUILD=1` starts with the images of an
 earlier `up`. That is right only when nothing outside `scripts/shadow` changed.
 The container then has no source stamp, so every comparison and proof refuses it.
-Only `up` and `check` work.
+Only `up`, `check` and `down` work.
 
 ## What runs
 
@@ -150,8 +150,10 @@ Only `up` and `check` work.
 - V2 from this checkout. It copies the same database through capture, transform
   (`--allow-manual --include-system-users`) and load into SQLite. Run `up` again
   after a code change: `up` stamps the checkout's revision into the container,
-  and `compare` and `prove` refuse when the running stamp is not the checkout's
-  revision. Uncommitted changes and new files are part of the stamp as
+  and `compare`, `prove`, `signed-in`, `prove-signed-in` and `prove-writes`
+  refuse when the running stamp is not the checkout's revision (`writes` runs
+  `up` itself first).
+  Uncommitted changes and new files are part of the stamp as
   `HEAD-dirty-<digest>`, a digest of their content, so two different edits never
   share one stamp.
 - A proxy, the only container with published ports, bound to `127.0.0.1`.
@@ -253,7 +255,9 @@ they hold ids, aliases and column names, never a value. `plan.json` in
 `prove-writes` plants three faults in V2, one at a time: a wrong region for a new
 place, a story that lost a place, and a stored file with one other byte. It passes
 only if each adds exactly its own records. It first puts V2 back as the writes left
-it, so it can run again.
+it, so it can run again. After a
+failed or stopped `prove-writes`, a fault can still be in V2: run `up` before
+another comparison.
 
 Not covered:
 

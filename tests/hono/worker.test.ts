@@ -473,6 +473,15 @@ it('serves the foundation through workerd D1/R2 without Node compatibility', asy
     const d1StoryId = createdStoryBody.data.id;
     expect(createdStoryBody.data.places.map((p) => p.id)).toEqual([10]);
     expect(createdStoryBody.data.speakers.map((s) => s.id)).toEqual([20, 20]);
+    const d1StoredPlaceEdges = (
+      await db
+        .prepare(
+          'SELECT place_id FROM story_places WHERE story_id = ? ORDER BY sort_order, id'
+        )
+        .bind(d1StoryId)
+        .all<{ place_id: number }>()
+    ).results;
+    expect(d1StoredPlaceEdges.map((row) => row.place_id)).toEqual([10, 10]);
 
     expect(
       (

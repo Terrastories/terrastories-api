@@ -873,6 +873,12 @@ describe('Slice 6 §6.4a role differentiation and #162 hiding', () => {
       expect(parsed.data.stories.map((s) => s.id)).toEqual(
         check.visibleStories
       );
+      // A doubly linked place shows once in the list answer too.
+      expect(
+        parsed.data.stories
+          .find((s) => s.id === ids.stPublic)
+          ?.places.map((p) => p.id)
+      ).toEqual([ids.plPublic, ids.plNullCoords]);
 
       for (const id of check.visibleStories) {
         const detail = await fetchJson(
@@ -1065,11 +1071,13 @@ describe('Slice 6 search, spatial bbox/near, D1 param bounds & fail-closed check
       cookies.viewer
     );
     expect(sigmaRes.status).toBe(200);
-    expect(
-      CommunityStoriesListResponseSchema.parse(sigmaRes.json).data.stories.map(
-        (s) => s.id
-      )
-    ).toEqual([ids.stPublic]);
+    const sigmaList = CommunityStoriesListResponseSchema.parse(sigmaRes.json);
+    expect(sigmaList.data.stories.map((s) => s.id)).toEqual([ids.stPublic]);
+    // The search answer shows the doubly linked place once too.
+    expect(sigmaList.data.stories[0]?.places.map((p) => p.id)).toEqual([
+      ids.plPublic,
+      ids.plNullCoords,
+    ]);
 
     // NFC query matches NFD descriptionPlain
     const nfcRes = await fetchJson(

@@ -2,8 +2,8 @@
  * Keep the first entry for each key, preserving order.
  *
  * Stored story_places rows keep their edge multiplicity, but an answer shows a
- * place once and counts it once. Callers pass rows in display order, so the
- * first link wins and the other places keep their order.
+ * place once. Callers pass rows in display order, so the first link wins and
+ * the other places keep their order.
  */
 export function dedupeByKey<T>(rows: T[], getKey: (row: T) => number): T[] {
   const seen = new Set<number>();

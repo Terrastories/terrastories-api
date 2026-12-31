@@ -10,7 +10,6 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { eq } from 'drizzle-orm';
 import {
   StoryRepository,
   type Story,
@@ -28,7 +27,6 @@ import {
   placesSqlite,
   speakersSqlite,
   storiesSqlite,
-  storyPlacesSqlite,
 } from '../../src/db/schema/index.js';
 import { storyAccessForPhysicalRole } from '../../src/shared/authorization/sovereignty-policy.js';
 
@@ -51,41 +49,6 @@ describe('StoryRepository', () => {
   afterEach(async () => {
     await cleanupTestDb();
   });
-
-  /**
-   * Two links to the first place with the second place between them, in
-   * (sortOrder, id) order: place A, place B, place A.
-   */
-  async function addDuplicatePlaceEdges(storyId: number): Promise<void> {
-    const now = new Date();
-    const [placeA, placeB] = testData.places;
-    await testDb.insert(storyPlacesSqlite).values([
-      {
-        communityId: testData.community.id,
-        storyId,
-        placeId: placeA.id,
-        sortOrder: 0,
-        createdAt: now,
-        updatedAt: now,
-      },
-      {
-        communityId: testData.community.id,
-        storyId,
-        placeId: placeB.id,
-        sortOrder: 1,
-        createdAt: now,
-        updatedAt: now,
-      },
-      {
-        communityId: testData.community.id,
-        storyId,
-        placeId: placeA.id,
-        sortOrder: 2,
-        createdAt: now,
-        updatedAt: now,
-      },
-    ]);
-  }
 
   describe('create', () => {
     it('should create story with all fields and associations', async () => {
@@ -282,28 +245,6 @@ describe('StoryRepository', () => {
         name: testData.speakers[0].name,
         culturalRole: 'narrator',
       });
-    });
-
-    it('shows a doubly linked place once while the database keeps both rows', async () => {
-      const story = await storyRepository.create({
-        title: 'Doubly linked place detail',
-        slug: 'doubly-linked-place-detail',
-        communityId: testData.community.id,
-        createdBy: testData.users.editor.id,
-      });
-      await addDuplicatePlaceEdges(story.id);
-
-      const result = await storyRepository.findByIdWithRelations(story.id);
-
-      expect(result!.places.map((place) => place.id)).toEqual([
-        testData.places[0].id,
-        testData.places[1].id,
-      ]);
-      const stored = await testDb
-        .select()
-        .from(storyPlacesSqlite)
-        .where(eq(storyPlacesSqlite.storyId, story.id));
-      expect(stored).toHaveLength(3);
     });
 
     it('should return null for non-existent story', async () => {
@@ -581,32 +522,6 @@ describe('StoryRepository', () => {
       result.data.forEach((story) => {
         expect(story.communityId).toBe(testData.community.id);
       });
-    });
-
-    it('shows a doubly linked place once in the list while the database keeps both rows', async () => {
-      const story = await storyRepository.create({
-        title: 'Doubly linked place list',
-        slug: 'doubly-linked-place-list',
-        communityId: testData.community.id,
-        createdBy: testData.users.editor.id,
-      });
-      await addDuplicatePlaceEdges(story.id);
-
-      const result = await storyRepository.findMany(
-        { communityId: testData.community.id },
-        { page: 1, limit: 10 }
-      );
-
-      const listed = result.data.find((item) => item.id === story.id);
-      expect(listed!.places.map((place) => place.id)).toEqual([
-        testData.places[0].id,
-        testData.places[1].id,
-      ]);
-      const stored = await testDb
-        .select()
-        .from(storyPlacesSqlite)
-        .where(eq(storyPlacesSqlite.storyId, story.id));
-      expect(stored).toHaveLength(3);
     });
 
     it('should filter by restriction status', async () => {

@@ -1204,6 +1204,11 @@ describe('second review findings', () => {
     expect(paths(https, card(null, null), true).sort()).toEqual(sorted);
     const bare = card(null, 'https://tiles.example/style.json');
     expect(paths(bare, bare, false)).toEqual([both[0]]);
+    // Without a public token V2 has no pair to send. Spaces around one do not
+    // count: V2 trims it.
+    expect(paths(bare, card(null, null), true)).toEqual([]);
+    const padded = card(' pk.a ', 'mapbox://styles/a/b');
+    expect(paths(padded, card(null, null), true).sort()).toEqual(sorted);
     // The token of this pair decides, not that of the first pair.
     const split = card('pk.a', 'mapbox://styles/a/b', null);
     expect(paths(split, card('pk.a', null, null), true)).toEqual([both[0]]);

@@ -92,6 +92,18 @@ describe('a Docker that is not on this machine', () => {
     }
   });
 
+  it('stays the checked one for the whole run', () => {
+    const { status, output } = docker({
+      contextName: 'rootless',
+      context: 'unix:///run/user/1000/docker.sock',
+    }).call(
+      'export DOCKER_CONTEXT=rootless; require_local_docker; printenv DOCKER_HOST; echo "context ${DOCKER_CONTEXT-unset}"'
+    );
+    expect(status).toBe(0);
+    expect(output).toContain('unix:///run/user/1000/docker.sock');
+    expect(output).toContain('context unset');
+  });
+
   it('is not the local socket', () => {
     const { status, calls } = docker().command('down', {
       DOCKER_HOST: 'unix:///run/docker.sock',
@@ -292,6 +304,19 @@ describe('the proof of the writes', () => {
     expect(status).toBe(1);
     expect(output).toContain('first error');
     expect(output).toContain('writes.ts fault /tmp/writes/plan.json none');
+  });
+
+  it('finishes putting V2 back when a signal comes meanwhile', () => {
+    const { status, output } = docker().call(
+      setup +
+        `
+      prove_fault() { return 7; }
+      compose() { kill -TERM $$; kill -INT $$; echo 'V2 is back'; }
+      prove_writes
+    `
+    );
+    expect(status).toBe(7);
+    expect(output).toContain('V2 is back');
   });
 
   it('says so when V2 cannot be put back', () => {

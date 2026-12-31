@@ -136,7 +136,7 @@ with `BUILDX_BUILDER` or `docker buildx use` is not used.
 On a host short of disk, `SANDBOX_NO_BUILD=1` starts with the images of an
 earlier `up`. That is right only when nothing outside `scripts/shadow` changed.
 The container then has no source stamp, so every comparison and proof refuses it.
-Only `up` and `check` work.
+Only `up`, `check` and `down` work.
 
 ## What runs
 

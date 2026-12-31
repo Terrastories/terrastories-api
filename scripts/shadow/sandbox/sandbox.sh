@@ -57,37 +57,31 @@ fail() {
   exit 1
 }
 
-# The endpoint of the Docker on this machine, a local unix socket. Every command
-# here starts, changes or removes containers, so it must not reach the Docker of
-# another machine.
-local_docker_endpoint() {
+# Every command here starts, changes or removes containers, so it must not reach
+# the Docker of another machine. The checked socket is then fixed for the whole
+# run: a "docker context use" elsewhere must not move the later commands.
+require_local_docker() {
   local host
   host="$(docker context inspect --format '{{.Endpoints.docker.Host}}')" || host=
   if [[ $host != unix://* || ${DOCKER_HOST:-unix://} != unix://* ]]; then
     echo 'sandbox: refused: DOCKER_HOST or the Docker context is not a local unix socket' >&2
-    return 1
+    exit 1
   fi
-  printf '%s' "$host"
-}
-
-require_local_docker() {
-  local_docker_endpoint >/dev/null
+  export DOCKER_HOST="$host"
+  unset DOCKER_CONTEXT
 }
 
 # "compose build" would use the builder of BUILDX_BUILDER or "buildx use", which
 # can be on another machine. Addressed by its socket, Docker has one builder,
-# "default": the checked Docker Engine itself. DOCKER_CONTEXT is cleared so that
-# it cannot choose another one.
+# "default": the checked Docker Engine itself.
 build_images() {
-  local host
-  host="$(local_docker_endpoint)" || exit 1
   # Not "grep -q": it can end the pipe early, which pipefail takes as an error.
-  if ! DOCKER_HOST="$host" DOCKER_CONTEXT='' docker buildx inspect default |
+  if ! docker buildx inspect default |
     grep -E '^Driver: +docker$' >/dev/null; then
     echo 'sandbox: refused: the builder is not the local Docker Engine' >&2
     exit 1
   fi
-  DOCKER_HOST="$host" DOCKER_CONTEXT='' compose build --builder default
+  compose build --builder default
 }
 
 # V1 must reach its database and nothing outside. The database connection is the
@@ -627,6 +621,8 @@ prove_fault() {
 # Puts V2 back as the writes left it. One line when that fails: the error of the
 # run itself stays the first one.
 put_writes_back() {
+  # A second signal must not stop this half-way or change the exit status.
+  trap '' INT TERM
   compose exec -T v2 node_modules/.bin/tsx scripts/shadow/sandbox/writes.ts \
     fault "$writes/plan.json" none ||
     echo 'sandbox: V2 was not put back as the writes left it; run: up' >&2

@@ -94,11 +94,14 @@ const approvalsSchema = z.array(
 
 /**
  * SHA-256 of the current contract around a finding: its operation with every
- * schema in place, its path, or all that is outside the paths. One finding
+ * schema in place, its path, its security scheme, or all outside the paths. One finding
  * can stand for different changes, and this tells them apart.
  */
 export function contractDigest(at: string, current: unknown): string {
   const document = documentSchema.parse(current);
+  // Unparsed: the schema drops the components that the check does not read.
+  const { components } = current as Json;
+  const scheme = 'components.securitySchemes.';
   const [method, path] = at.split(' ');
   const operation = path && document.paths[path]?.[method.toLowerCase()];
   let subject: unknown;
@@ -106,11 +109,16 @@ export function contractDigest(at: string, current: unknown): string {
     try {
       subject = inline(operation, document, new Set());
     } catch {
-      subject = [operation, document.components];
+      subject = [operation, components];
     }
   } else if (path) subject = 'removed';
-  else subject = document.paths[at] ?? { ...(current as Json), paths: null };
-  return createHash('sha256').update(canonical(subject)).digest('hex');
+  else if (document.paths[at]) subject = [document.paths[at], components];
+  else if (at.startsWith(scheme))
+    subject = document.components?.securitySchemes?.[at.slice(scheme.length)];
+  else subject = { ...(current as Json), paths: null };
+  return createHash('sha256')
+    .update(canonical(subject ?? 'removed'))
+    .digest('hex');
 }
 
 /** The highest `v2.<minor>.<patch>` tag; other tags are not V2 releases. */

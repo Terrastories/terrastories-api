@@ -1366,6 +1366,33 @@ describe('openapi:compat --latest-release', () => {
     }
   });
 
+  it('digests a component that it does not read, and one scheme alone', () => {
+    const at = 'GET /v2/things';
+    const using = (response: Json): Json => ({
+      ...one(
+        operation({ responses: { 200: { $ref: '#/components/responses/T' } } })
+      ),
+      components: {
+        responses: { T: response },
+        securitySchemes: { a: { type: 'http' }, b: response },
+      },
+    });
+    const [old, now] = [using({ x: 1 }), using({ x: 2 })];
+    expect(contractDigest('/v2/things', old)).not.toBe(
+      contractDigest('/v2/things', now)
+    );
+    const scheme = (name: string, document: Json) =>
+      contractDigest(`components.securitySchemes.${name}`, document);
+    expect(scheme('a', old)).toBe(scheme('a', now));
+    expect(scheme('b', old)).not.toBe(scheme('b', now));
+    const unresolved = (response: Json) => {
+      const document = using(response);
+      document.paths['/v2/things'].get.x = { $ref: '#/components/responses/T' };
+      return contractDigest(at, document);
+    };
+    expect(unresolved({ x: 1 })).not.toBe(unresolved({ x: 2 }));
+  });
+
   it('exits 2 when the approvals or the tags cannot be trusted', () => {
     expect(check([{ ...entry, approval: 'yes' }]).code).toBe(2);
     expect(check({}).code).toBe(2);

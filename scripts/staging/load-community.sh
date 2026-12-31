@@ -162,7 +162,7 @@ r2_via_wrangler_size() {
     n=$((n+1))
     src="$TRANSFORM/v2-media/$key"
     [ -f "$src" ] || die "r2 object $n: source file missing: $manifest does not describe $TRANSFORM"
-    real="$(stat -c %s "$src")"
+    real="$(stat -L -c %s "$src")"
     [ "$real" = "$size" ] || die "r2 object $n: the size of the source file is not the size in the upload list"
     [ "$real" -le 314572800 ] || die "an object is over 300 MiB: --r2-via-wrangler cannot upload it, and objects it uploads lack the checksum metadata the S3 loader needs; use the S3 path for the whole load"
   done <<< "$listing"
@@ -202,7 +202,7 @@ r2_via_wrangler() {
     # Read before writing: an existing object may carry S3 checksum metadata
     # this path cannot reproduce, so it must never be overwritten blindly.
     log_start="$(stat -c %s "$LOG")"
-    if wr r2 object get "$BUCKET/$key" --remote --file "$tmp"; then
+    if wr r2 object get "$BUCKET/$key" --remote --file "$tmp" --config "$WRANGLER_CONFIG"; then
       got="$(stat -c %s "$tmp")"
       if [ "$got" = "$size" ] && [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$sha" ]; then
         present=$((present+1)); continue
@@ -219,9 +219,9 @@ r2_via_wrangler() {
       rm -f "$tmp"
       die "r2 get $n/$total failed without confirming the key is absent: refusing to upload (an existing object could be overwritten); read $LOG, fix the cause, rerun"
     fi
-    wr r2 object put "$BUCKET/$key" --remote --file "$src" --content-type "$ct" || { rm -f "$tmp"; die "r2 put $n/$total failed; see $LOG"; }
+    wr r2 object put "$BUCKET/$key" --remote --file "$src" --content-type "$ct" --config "$WRANGLER_CONFIG" || { rm -f "$tmp"; die "r2 put $n/$total failed; see $LOG"; }
     : > "$tmp"
-    wr r2 object get "$BUCKET/$key" --remote --file "$tmp" || { rm -f "$tmp"; die "r2 verify get $n/$total failed; see $LOG"; }
+    wr r2 object get "$BUCKET/$key" --remote --file "$tmp" --config "$WRANGLER_CONFIG" || { rm -f "$tmp"; die "r2 verify get $n/$total failed; see $LOG"; }
     got="$(stat -c %s "$tmp")"
     [ "$got" = "$size" ] || { rm -f "$tmp"; die "r2 verify $n/$total: size mismatch (expected $size, got $got)"; }
     [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$sha" ] || { rm -f "$tmp"; die "r2 verify $n/$total: sha256 mismatch"; }
@@ -309,7 +309,7 @@ total="${#FILES[@]}"; n=0; skipped=0
 info "step 5: $total SQL files"
 for f in "${FILES[@]}"; do
   n=$((n+1))
-  if printf '%s\n' "$DONE_LIST" | grep -qxF "$f"; then skipped=$((skipped+1)); continue; fi
+  if grep -qxF "$f" >/dev/null <<<"$DONE_LIST"; then skipped=$((skipped+1)); continue; fi
   if wr d1 execute "$D1_NAME" --remote --env staging --config "$WRANGLER_CONFIG" --yes --file "$SQL_OUT/$f"; then
     echo "applied $n/$total"
   else

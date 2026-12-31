@@ -91,11 +91,16 @@ describe('staging guards', () => {
         ACCOUNT
       )
     ).not.toThrow();
+    // An empty account_id is absent, as Wrangler treats it.
+    for (const config of [
+      { account_id: '' },
+      { env: { staging: { account_id: '' } } },
+    ])
+      expect(() => assertConfigAccount(config, ACCOUNT)).not.toThrow();
     for (const config of [
       { account_id: OTHER },
       { env: { staging: { account_id: OTHER } } },
       { account_id: ACCOUNT, env: { staging: { account_id: OTHER } } },
-      { account_id: '' },
       { account_id: 42 },
     ]) {
       let caught: unknown;
@@ -513,6 +518,11 @@ exit 0
     const source = join(transform, 'v2-media', 'k1');
     const list = JSON.parse(original);
     const before = puts();
+    // A D1 file is waiting: a refusal after the size check would apply it.
+    const importList = join(sqlOut, 'd1-import.json');
+    const originalImport = readFileSync(importList, 'utf8');
+    writeFileSync(importList, JSON.stringify({ files: ['0001-late.sql'] }));
+    writeFileSync(join(sqlOut, '0001-late.sql'), 'SELECT 1;');
     try {
       writeFileSync(
         manifest,
@@ -525,15 +535,23 @@ exit 0
       expect(wrong.status).not.toBe(0);
       expect(wrong.stderr).toMatch(/size of the source file/);
       expect(wrong.stderr).not.toMatch(/over 300 MiB/);
+      expect(
+        existsSync(calls) ? readFileSync(calls, 'utf8') : ''
+      ).not.toContain('0001-late.sql');
 
       writeFileSync(manifest, original);
       unlinkSync(source);
       const missing = run(['--r2-via-wrangler']);
       expect(missing.status).not.toBe(0);
       expect(missing.stderr).toMatch(/source file missing/);
+      expect(
+        existsSync(calls) ? readFileSync(calls, 'utf8') : ''
+      ).not.toContain('0001-late.sql');
     } finally {
       writeFileSync(manifest, original);
       writeFileSync(source, 'hello');
+      writeFileSync(importList, originalImport);
+      unlinkSync(join(sqlOut, '0001-late.sql'));
     }
     expect(puts()).toBe(before);
   });
@@ -879,8 +897,11 @@ exit 0
     );
     expect(r.status, r.stderr + r.stdout).toBe(0);
     expect(r.stdout).toMatch(/uploaded=1 already_present=0/);
-    // the empty contentType stays the last argument; fields did not shift
-    expect(readFileSync(calls, 'utf8')).toMatch(/--content-type\s*$/m);
+    // the empty contentType keeps its place, before the named config; fields
+    // did not shift
+    expect(readFileSync(calls, 'utf8')).toMatch(
+      /--content-type\s+--config \S+$/m
+    );
   });
 });
 

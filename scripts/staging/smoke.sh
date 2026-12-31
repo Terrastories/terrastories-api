@@ -186,6 +186,18 @@ if [ "$LOCAL" = 1 ]; then guard url "$STAGING_URL" --local; else guard url "$STA
 BASE="${STAGING_URL%/}"
 info "mode: $([ "$APPLY" = 1 ] && echo APPLY || echo DRY-RUN) target host checked"
 
+# All copies are one Worker at one address: before the first request, and before
+# the marker of a refresh is trusted or the walkthrough runs, the Worker must
+# serve that copy (served-copy.ts checks the config's account before wrangler).
+if [ -n "$REFRESH" ]; then
+  if [ "$APPLY" = 1 ]; then
+    (cd "$REPO_ROOT" && npx --no-install tsx scripts/staging/served-copy.ts --refresh "$REFRESH") \
+      || die "nothing was walked"
+  else
+    echo "+ npx tsx scripts/staging/served-copy.ts --refresh $REFRESH   (the Worker must serve this copy)"
+  fi
+fi
+
 # code <curl args>: print the HTTP status; a curl failure is the function's
 # exit status, so callers must check it before comparing the code.
 code() { curl -sS -o /dev/null -w '%{http_code}' "$@"; }
@@ -248,17 +260,6 @@ only_destructive_missing() {
       [...r.uncovered].sort().join() === "V04,V05,V06" ? 0 : 1);
   ' "$1" 2>/dev/null
 }
-
-# All copies are one Worker at one address: before the marker of a refresh is
-# trusted and before the walkthrough, the Worker must serve that copy.
-if [ -n "$REFRESH" ]; then
-  if [ "$APPLY" = 1 ]; then
-    (cd "$REPO_ROOT" && npx --no-install tsx scripts/staging/served-copy.ts --refresh "$REFRESH") \
-      || die "nothing was walked"
-  else
-    echo "+ npx tsx scripts/staging/served-copy.ts --refresh $REFRESH   (the Worker must serve this copy)"
-  fi
-fi
 
 # STAGING_MARKER_DIR overrides where the marker and walkthrough output live (tests).
 MARK_DIR="${STAGING_MARKER_DIR:-$REPO_ROOT/walkthrough-out}"

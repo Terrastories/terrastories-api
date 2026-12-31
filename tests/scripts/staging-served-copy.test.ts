@@ -2,7 +2,7 @@
  * scripts/staging/served-copy.ts: proof that the Worker serves the copy of one
  * refresh day, before a secret is sent to it. Wrangler is a stand-in.
  */
-import { mkdtempSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -173,7 +173,7 @@ describe('assertServesCopy', () => {
     expect(check(ADDRESS + '/')).toBe(ADDRESS);
     const config = join(root, `wrangler.refresh-${DAY}.jsonc`);
     expect(calls).toEqual([
-      'whoami',
+      `whoami --config ${config}`,
       `deployments status --env staging --config ${config} --json`,
       `versions view ${VERSION} --env staging --config ${config} --json`,
     ]);
@@ -211,7 +211,21 @@ describe('assertServesCopy', () => {
     const account = world();
     account.answers.whoami = 'Account ' + 'b'.repeat(32);
     expect(() => account.check()).toThrow(/^refused: /);
-    expect(account.calls).toEqual(['whoami']);
+    expect(account.calls).toEqual([
+      `whoami --config ${join(account.root, `wrangler.refresh-${DAY}.jsonc`)}`,
+    ]);
+  });
+
+  it('refuses a config of another account before any wrangler call', () => {
+    const { root, calls, check } = world();
+    const path = join(root, `wrangler.refresh-${DAY}.jsonc`);
+    const config = JSON.parse(readFileSync(path, 'utf8')) as {
+      env: { staging: { account_id?: string } };
+    };
+    config.env.staging.account_id = 'b'.repeat(32);
+    writeFileSync(path, JSON.stringify(config));
+    expect(() => check()).toThrow(/another account/);
+    expect(calls).toEqual([]);
   });
 
   it("refuses a config that does not name the day's copy", () => {

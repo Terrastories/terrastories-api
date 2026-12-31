@@ -21,6 +21,7 @@ import {
   GuardError,
   activeVersionId,
   assertAccountMatches,
+  assertConfigAccount,
   assertVersionBindsCopy,
   lastDeployOrigins,
   parseJsonc,
@@ -56,7 +57,7 @@ export const wranglerIn =
     }
   };
 
-/** The database and the bucket that the config of `day` binds. */
+/** The database and the bucket that the config of `day` binds, and the config. */
 function copyOfDay(path: string, day: string) {
   let text: string;
   try {
@@ -66,7 +67,8 @@ function copyOfDay(path: string, day: string) {
   }
   const names = stagingNames(day);
   try {
-    const staging = (parseJsonc(text) as WranglerConfig).env!.staging!;
+    const config = parseJsonc(text) as WranglerConfig;
+    const staging = config.env!.staging!;
     const db = staging.d1_databases!.find((d) => d.binding === 'DB')!;
     const media = staging.r2_buckets!.find((b) => b.binding === 'MEDIA')!;
     if (
@@ -74,7 +76,10 @@ function copyOfDay(path: string, day: string) {
       db.database_id &&
       media.bucket_name === names.media
     )
-      return { d1: db.database_id, bucket: names.media, day };
+      return {
+        copy: { d1: db.database_id, bucket: names.media, day },
+        config,
+      };
   } catch {
     // Said below, without the text of the file.
   }
@@ -97,8 +102,10 @@ export function assertServesCopy(input: {
   const { root, day, env, wrangler } = input;
   if (!/^20\d{6}$/.test(day))
     throw new GuardError('refused: a refresh is named YYYYMMDD');
-  const config = join(root, `wrangler.refresh-${day}.jsonc`);
-  const copy = copyOfDay(config, day);
+  const configPath = join(root, `wrangler.refresh-${day}.jsonc`);
+  const { copy, config } = copyOfDay(configPath, day);
+  // Before the first wrangler call: its config must name no other account.
+  assertConfigAccount(config, env.CLOUDFLARE_ACCOUNT_ID ?? '', configPath);
   let record: string;
   try {
     record = readFileSync(
@@ -122,8 +129,11 @@ export function assertServesCopy(input: {
     throw new GuardError(
       `refused: STAGING_URL is not the address that the deploy of refresh ${day} named`
     );
-  assertAccountMatches(wrangler(['whoami']), env.CLOUDFLARE_ACCOUNT_ID);
-  const target = ['--env', 'staging', '--config', config, '--json'];
+  assertAccountMatches(
+    wrangler(['whoami', '--config', configPath]),
+    env.CLOUDFLARE_ACCOUNT_ID
+  );
+  const target = ['--env', 'staging', '--config', configPath, '--json'];
   const version = activeVersionId(
     wrangler(['deployments', 'status', ...target])
   );

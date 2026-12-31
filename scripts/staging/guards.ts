@@ -304,14 +304,6 @@ function findPlaceholderValue(value: unknown, path: string): string | null {
   return null;
 }
 
-/** account_id of a config: the top level and env.staging (undefined when absent). */
-function accountIds(config: unknown): unknown[] {
-  const root = (
-    config && typeof config === 'object' ? config : {}
-  ) as WranglerConfig;
-  return [root.account_id, root.env?.staging?.account_id];
-}
-
 /**
  * Wrangler reads `account_id` from its config before CLOUDFLARE_ACCOUNT_ID, so
  * a config naming another account would send every resource and every write
@@ -338,7 +330,8 @@ export function assertConfigAccount(
     ['env.staging.account_id', root.env?.staging?.account_id],
   ];
   for (const [field, value] of fields) {
-    if (value === undefined || value === null) continue;
+    // Wrangler treats an empty account_id as absent.
+    if (value === undefined || value === null || value === '') continue;
     if (typeof value !== 'string' || value.toLowerCase() !== want) {
       throw new GuardError(
         `refused: ${source} sets ${field} to another account than CLOUDFLARE_ACCOUNT_ID`
@@ -711,12 +704,6 @@ export function refreshConfig(
     names.media;
   staging.vars!.R2_BUCKET_NAME = names.media;
   const config = { ...top, env: { staging } };
-  // The refresh config is the base's, so it must name the same account (or
-  // none): a generated config never points at another one.
-  if (JSON.stringify(accountIds(config)) !== JSON.stringify(accountIds(base)))
-    throw new GuardError(
-      'refused: the config of a refresh must keep the account of the base'
-    );
   assertNoPlaceholders(config, 'staging');
   assertStagingConfig(config, 'free', refresh);
   assertStagingD1Id(config, d1ListJson, refresh);

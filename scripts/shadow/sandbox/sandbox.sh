@@ -618,17 +618,6 @@ prove_fault() {
   fi
 }
 
-# Puts V2 back as the writes left it. One line when that fails: the error of the
-# run itself stays the first one.
-put_writes_back() {
-  # A second signal must not change the exit status. It can still stop the docker
-  # command; the line below then says so.
-  trap '' INT TERM
-  compose exec -T v2 node_modules/.bin/tsx scripts/shadow/sandbox/writes.ts \
-    fault "$writes/plan.json" none ||
-    echo 'sandbox: V2 was not put back as the writes left it; run: up' >&2
-}
-
 # Without a fault nothing may change; that also shows that the start is right.
 prove_writes() {
   # "writes" removes it first and only a finished comparison writes it, so an
@@ -642,11 +631,6 @@ prove_writes() {
     echo "sandbox: the records were made by another sandbox or code; run: $0 writes again" >&2
     return 1
   fi
-  # A planted fault stays in V2 when a step fails or the run is interrupted.
-  # The EXIT trap puts it back; bash keeps the status of the run.
-  trap 'put_writes_back' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
   prove_fault none ''
   prove_fault field \
     '{"kind":"value","key":"places new:place-a","column":"region","v1":"text of 5","v2":"text of 13"}'
@@ -655,7 +639,6 @@ prove_writes() {
 {"kind":"only-v1","key":"story_places (stories new:story-a, places new:place-a)"}'
   prove_fault file '{"kind":"bytes","key":"files new:photo-of-place-a","side":"v2"}'
   prove_fault none ''
-  trap - EXIT INT TERM
   check_source || return 1
   echo 'proved: a wrong field, a lost link and a changed file are reported, and only that'
 }

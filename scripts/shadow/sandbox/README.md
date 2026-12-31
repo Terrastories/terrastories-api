@@ -255,7 +255,9 @@ they hold ids, aliases and column names, never a value. `plan.json` in
 `prove-writes` plants three faults in V2, one at a time: a wrong region for a new
 place, a story that lost a place, and a stored file with one other byte. It passes
 only if each adds exactly its own records. It first puts V2 back as the writes left
-it, so it can run again.
+it, so it can run again. After a
+failed or stopped `prove-writes`, a fault can still be in V2: run `up` before
+another comparison.
 
 Not covered:
 

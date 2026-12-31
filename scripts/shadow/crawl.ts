@@ -3,7 +3,7 @@
  * GET only, without cookies or credentials, one request at a time per server.
  */
 import { createHash } from 'node:crypto';
-import { CONVERTED, type Context, optionKey } from './allowed.js';
+import { CONVERTED, type Context, optionKey, topicKey } from './allowed.js';
 import {
   checkV2,
   compareAnswers,
@@ -326,11 +326,22 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
        * add the whole answers here for the caller to compare their rows.
        */
       pages?: Array<[Answer, Answer]>;
+      /** Spellings of one topic: V1 gets them all, V2 the one in the path. */
+      topicSpellings?: string[];
     } = {}
   ): Promise<{ v1?: Body; v2?: Body } | null> => {
     await pause();
+    const { topicSpellings } = extra;
+    let v1Path = path;
+    if (topicSpellings) {
+      const [route, query_] = path.split('?');
+      const params = new URLSearchParams(query_);
+      params.delete('topic[]');
+      for (const topic of topicSpellings) params.append('topic[]', topic);
+      v1Path = route + '?' + params;
+    }
     const [v1, v2] = await Promise.all([
-      get('v1', '/api' + path),
+      get('v1', '/api' + v1Path),
       get('v2', '/explore' + path),
     ]);
     if ('code' in v1)
@@ -381,6 +392,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       ...context,
       emptyOptions,
       placeHasCoordinates: extra.placeHasCoordinates,
+      topicSpellings,
     });
     record(where, differences);
     // A row written after the copy was taken is expected not to be found.
@@ -560,6 +572,17 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       queries.push([[category + '[]', String(option.value)]]);
     }
 
+    // V2 joins topics that differ only in capitals or outer spaces, and V1
+    // does not. So V2's list of one spelling must equal V1's list of them all.
+    const topics = ((show.v1.data?.filters ?? []) as Body[])
+      .filter((o) => o?.category === 'topic' && typeof o.value === 'string')
+      .map((o) => o.value as string);
+    const spellings = ([first]: Array<[string, string]>) => {
+      if (first?.[0] !== 'topic[]') return undefined;
+      const all = topics.filter((t) => topicKey(t) === topicKey(first[1]));
+      return all.length > 1 ? all : undefined;
+    };
+
     for (const query of queries) {
       const where: Where = { route: 'stories', community };
       const walked = {
@@ -587,7 +610,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
           root + '/stories?' + params,
           slug,
           label(query),
-          { pages }
+          { pages, topicSpellings: spellings(query) }
         );
         if (!bodies?.v1 || !bodies.v2) {
           complete = false;

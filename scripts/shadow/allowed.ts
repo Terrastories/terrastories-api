@@ -62,6 +62,8 @@ export const DOCUMENTED = {
     "a story's speakers come in speaker id order (docs/SPEC-V2.md 6.3, stable ID-based tie-breaker)",
   tieOrder:
     'date sorts break ties by id (docs/EXPLORE-ADAPTER.md, "Stories index" and "Communities index")',
+  joinedTopic:
+    'topics that differ only in capitals or outer spaces are one filter in V2 (docs/EXPLORE-ADAPTER.md, "Topic filter")',
   unlistedOption:
     'filter options come from the listed stories only, so an option V1 lists no story for is gone (docs/EXPLORE-ADAPTER.md, "Intentional divergences from Rails")',
 } as const;
@@ -101,7 +103,15 @@ export interface Context {
    * and found empty. Unknown never allows a missing option.
    */
   emptyOptions?: ReadonlySet<string>;
+  /**
+   * Set only when the caller asked V1 for all these spellings of one topic,
+   * and V2 for one of them.
+   */
+  topicSpellings?: readonly string[];
 }
+
+/** Topics with the same key are one filter in V2. Nothing else is joined. */
+export const topicKey = (topic: string) => topic.trim().toLowerCase();
 
 export const optionKey = (option: { category?: unknown; value?: unknown }) =>
   JSON.stringify([option.category, option.value]);
@@ -596,6 +606,25 @@ export const RULES: readonly Rule[] = [
     },
     when: (v1, v2) =>
       typeof v1 === 'string' && /^\d+$/.test(v1) && Number(v1) === v2,
+  },
+  {
+    // Only the echo of the filter: rows, totals and points must be equal.
+    reason: 'joinedTopic',
+    kind: 'length',
+    paths: { stories: ['meta.nextPageMeta.topic'] },
+    when: (v1, v2, context) => {
+      const asked = context.topicSpellings ?? [];
+      return (
+        asked.length > 1 &&
+        new Set(asked.map(topicKey)).size === 1 &&
+        Array.isArray(v1) &&
+        Array.isArray(v2) &&
+        v1.length === asked.length &&
+        same(v1, [...asked]) &&
+        v2.length === 1 &&
+        asked.includes(v2[0])
+      );
+    },
   },
   {
     reason: 'convertedType',

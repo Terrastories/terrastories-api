@@ -235,6 +235,18 @@ filters plus `sort_by`, `sort_dir`, `limit`, and `offset` (next offset or
 | `places[]`                                 | publishable places with a `story_places` edge: `{ id, name, description, region, placenameAudio, photoUrl, typeOfPlace, center: <GeoJSON feature, properties null> }`            |
 | `points`                                   | point features of those places                                                                                                                                                   |
 
+### Topic filter
+
+Rails matches a topic exactly, so `Water`, `water` and `water ` are three
+filters there. V2 joins topics that differ only in capitals or in spaces at the
+start or end: each of the three lists the stories of all of them (SPEC-V2
+§6.3, `topicNormalized`). The options still show every spelling.
+`shadow:compare` therefore asks Rails for all spellings of a topic at once and
+V2 for one of them. Stories, totals and points must then be equal; only the
+echoed filter may be shorter (`joinedTopic`). Topics that differ in anything
+else, such as an accent or an inner space, are compared one by one. Confirmed
+by the owner on 2026-12-30.
+
 ### Place show
 
 `{ id, name, description, region, placenameAudio, typeOfPlace, points: [pointFeature] }`.

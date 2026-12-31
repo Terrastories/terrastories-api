@@ -202,6 +202,8 @@ export class HonoAuthService {
       });
       return forbidden;
     }
+    if (throttled)
+      await this.repository.assertThrottleWritable(account, secret);
     const identity = deriveUserIdentityColumns({
       ...(input.email !== undefined ? { email: input.email } : {}),
       ...(input.username !== undefined ? { username: input.username } : {}),
@@ -251,10 +253,11 @@ export class HonoAuthService {
     if (outcome === 'stale') return forbidden;
     if (outcome === 'identity_conflict') return conflict();
     if (throttled)
-      await this.repository.resetAccountThrottle(
+      await this.resetThrottleBestEffort(
         account.id,
         clientIp ?? '',
-        secret
+        secret,
+        'auth.identifier.change'
       );
     return {
       status: 'updated',
@@ -410,6 +413,32 @@ export class HonoAuthService {
   }
 
   /**
+   * Clear the per-account and per-IP failure counters after a successful
+   * verification (SPEC-V2 §6.10: counters reset on success). The session,
+   * verifier or identity write has already committed when this runs, so a
+   * failed reset is housekeeping: logged content-free, never a 503 that
+   * denies a change that is already durable — the non-fatal reset recovery,
+   * claim and the sovereignty step-ups already apply. A counter left behind
+   * can only block sooner, never later.
+   */
+  private async resetThrottleBestEffort(
+    accountId: number,
+    clientIp: string,
+    secret: string,
+    action: 'auth.login' | 'auth.password.change' | 'auth.identifier.change'
+  ): Promise<void> {
+    try {
+      await this.repository.resetAccountThrottle(accountId, clientIp, secret);
+    } catch {
+      // eslint-disable-next-line no-console -- the auth service has no logging seam; this is the content-free fallback
+      console.error('auth throttle reset failed', {
+        action: `${action}.throttle_reset`,
+        outcome: 'failure',
+      });
+    }
+  }
+
+  /**
    * Authenticate one login attempt (§7 steps 3–4, step 6).
    *
    * Every rejection raises {@link AuthLoginRejected} — the same failure for an
@@ -500,6 +529,7 @@ export class HonoAuthService {
     const verification = await this.verifierFor(account, input);
     if (!verification.ok)
       return this.reject(account, clientIp, userAgent, now, secret);
+    await this.repository.assertThrottleWritable(account, secret);
     const kind: SessionKind =
       input.deviceSession === true ? 'device' : 'standard';
     const user = HonoAuthService.userOf(account);
@@ -516,7 +546,12 @@ export class HonoAuthService {
     // row between the read and the write): a uniform failure and no session.
     if (!established)
       return this.reject(account, clientIp, userAgent, now, secret);
-    await this.repository.resetAccountThrottle(account.id, clientIp, secret);
+    await this.resetThrottleBestEffort(
+      account.id,
+      clientIp,
+      secret,
+      'auth.login'
+    );
     await this.auditAuthEvent({
       communityId: account.communityId,
       actorId: account.id,
@@ -795,6 +830,8 @@ export class HonoAuthService {
     // other shape — is refused without revealing the policy.
     if (!isCanonicalArgon2idParams(input.params)) return rejectChange();
     if (!isCanonicalVerifierSalt(input.salt)) return rejectChange();
+    if (secret !== undefined && secret !== '')
+      await this.repository.assertThrottleWritable(account, secret);
     const { memoryKiB, iterations, parallelism } = input.params;
     const write: VerifierWrite = {
       passwordHash: account.passwordHash,
@@ -847,7 +884,12 @@ export class HonoAuthService {
       return null;
     }
     if (secret !== undefined && secret !== '')
-      await this.repository.resetAccountThrottle(account.id, clientIp, secret);
+      await this.resetThrottleBestEffort(
+        account.id,
+        clientIp,
+        secret,
+        'auth.password.change'
+      );
     await this.auditAuthEvent({
       communityId: account.communityId,
       actorId: account.id,

@@ -5,8 +5,8 @@
 # The start and clock-recovery commands are read from the operator docs and run
 # as written, so the docs and this check cannot drift apart. Needs ports 80 and
 # 8080 free. HTTPS is published on a free port, not 443: CI runners have had 443
-# taken ("address already in use"). Only the Compose project created here is torn down, volumes
-# included.
+# taken ("address already in use"). Only the Compose project created here is
+# torn down, volumes included.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -63,7 +63,8 @@ fail() {
 
 # Evidence for the next port clash: what already listens before the start.
 echo "HTTPS port ${HTTPS_PORT}; listeners on 80 and 443 before the start:"
-ss -ltn 'sport = :80 or sport = :443'
+sudo -n ss -ltnp 'sport = :80 or sport = :443' ||
+  ss -ltn 'sport = :80 or sport = :443'
 
 # Fetched up front only to bound the time; on a kit these are loaded or pulled
 # once.

@@ -8,6 +8,10 @@ scripts/shadow/sandbox/sandbox.sh up     # build, start from empty, check
 scripts/shadow/sandbox/sandbox.sh check  # repeat the checks
 scripts/shadow/sandbox/sandbox.sh compare  # compare every public answer (needs npm ci)
 scripts/shadow/sandbox/sandbox.sh prove    # after compare: a planted fault is reported
+scripts/shadow/sandbox/sandbox.sh signed-in        # compare what each role sees (needs npm ci)
+scripts/shadow/sandbox/sandbox.sh prove-signed-in  # after signed-in: the same proof
+scripts/shadow/sandbox/sandbox.sh writes           # do the same writes on both sides
+scripts/shadow/sandbox/sandbox.sh prove-writes     # after writes: a wrong field is reported
 scripts/shadow/sandbox/sandbox.sh down   # stop and delete the data
 ```
 
@@ -16,8 +20,10 @@ scripts/shadow/sandbox/sandbox.sh down   # stop and delete the data
 | V1   | `http://127.0.0.1:3300` | `/api/communities`     |
 | V2   | `http://127.0.0.1:3301` | `/explore/communities` |
 
-It needs Docker with Compose and `curl`. The first build compiles the V1 gems and
-installs the V2 packages: allow several minutes and several GB of free disk.
+It needs Docker with Compose and `curl`. The first build compiles the V1 gems,
+builds the V1 stylesheets and scripts, and installs the V2 packages: allow several
+minutes and several GB of free disk. The build needs the internet. The running V1
+and V2 have no route to it.
 
 - Each worktree has its own Compose project, so `up` and `down` do not touch the
   stack of another worktree. Two stacks at once need different ports:
@@ -49,10 +55,20 @@ installs the V2 packages: allow several minutes and several GB of free disk.
   the V1 list only.
 - The detail route of stories 1200, 1201 and 1202 answers 200 on both sides,
   and story 1202 holds no place 1006: its only place has no coordinates.
+- Users 21, 22, 23, 24 and 25 sign in on both sides (`sign-in.ts`) and read one
+  signed-in address: `/en/member/stories` on V1 and `/v2/stories` on V2, or
+  `/en/admin` and `/v2/admin/communities` for the super admin. V1 must show the
+  account as signed in, and each stylesheet, script and image that its page takes
+  from the asset build must answer 200. Without a session the same addresses
+  must not answer 200. User 23, a community admin, first creates recovery codes
+  on V2: until then V2 answers 403 to every other request of a migrated admin.
+- User 27 has no email. The check prints which side accepts it, and does not
+  depend on it.
 
 It also prints the rows that are not in V2, and fails if one has an id of
 1000 or more and is not named as expected in `sandbox.sh`. It does **not**
-compare V1 answers with V2 answers, sign in, write, or fetch media.
+compare V1 answers with V2 answers, compare what an account sees, write, or
+fetch media.
 
 ## Compare V1 and V2
 
@@ -94,6 +110,34 @@ to the running sandbox and this code (`baseline-meta.txt`), and the fault
 run fails with its records differing from those of `compare` by one record,
 fingerprint `1300436c242f`. Run `compare` first. Nothing in `src/` changes.
 
+## Compare what each role sees
+
+`signed-in` runs `npm run shadow:signed-in` (`docs/CONTRACTS.md`) with a viewer
+(27), member (21), editor (22) and admin (23) of `rio_verde`. Run `up` or `check`
+first: V2 refuses an admin without recovery codes, and `check` creates them. The
+accounts file is written with mode 600 and removed after the run. The records are
+in `SANDBOX_OUT`, in `signed-in.jsonl`; they hold ids and counts only. Besides
+them, `signed-in` writes `signed-in-summary.json` (`failures` and `unexplained`
+counts) and `signed-in-meta.txt` (the identity of the sandbox and code, as
+`compare` writes `baseline-meta.txt`). The exit codes are those of `compare`. The
+run covers `rio_verde` only, which has few rows.
+
+`prove-signed-in` makes story 1206, which is for members, visible to editors only
+in the V2 database, runs the comparison again and restores it. It passes only if
+neither run had a failed request, the baseline belongs to the running sandbox and
+this code (`signed-in-meta.txt`), each record the fault adds names the member and
+that story, one of them in the story list, and no other record changes. Records
+are compared with their multiplicity. Run `signed-in` first.
+
+Every command refuses to run when `DOCKER_HOST` or the Docker context is not a
+local unix socket. Images are built by that same Docker Engine: a builder chosen
+with `BUILDX_BUILDER` or `docker buildx use` is not used.
+
+On a host short of disk, `SANDBOX_NO_BUILD=1` starts with the images of an
+earlier `up`. That is right only when nothing outside `scripts/shadow` changed.
+The container then has no source stamp, so every comparison and proof refuses it.
+Only `up` and `check` work.
+
 ## What runs
 
 - PostgreSQL 13, loaded from `tests/fixtures/rails` (schema version
@@ -133,6 +177,7 @@ are literals or functions of the row number, so each load is the same.
   speakers or media, in mixed order.
 - Several values for every filter, most of which need URL encoding.
 - Restricted stories and a private community, marked `RESTRICTED-MARKER`.
+- Story 1206 of `rio_verde`, for members, which both sides show alike.
 - `sem_nada`: a public community with no rows and a theme of `NULL`s.
 
 Rails accepts these rows, with one exception. Stories 1200, 1201 and 1202 have no
@@ -164,12 +209,60 @@ V2 does not. Expect differences that come from them.
 Accounts present on both sides, with the passwords in
 `tests/fixtures/rails/README.md`: users 21 (`member_rio`), 22 (`editor_rio`),
 23 (`admin_rio`), 24 (`superadmin`), 25 (`member_sierra`) and 27
-(`nullemail_user`). No sign-in has been tried here.
+(`nullemail_user`). The first sign-in on V2 replaces the stored Rails key with an
+Argon2id key, as in production.
 
-## For the writes slice
+## Compare what writes leave behind
 
-Do not compare the ids of new rows directly: V1 and V2 give new rows different
-ids. Match them by content.
+`writes` always starts from a fresh stack. It then does the same actions in V1,
+through its pages and forms, and in V2, through its signed-in API: create, edit
+and delete stories, places and speakers, with files; import CSV files; change a
+role; and try each of these as a member. The list is in `writes.ts`, with fixed
+addresses that exist only on the sandbox's own network, so it cannot write to
+another V1 or V2.
+
+Before and after, V1 goes through capture, transform and load, so both sides are
+V2 databases with one schema. `../writes.ts` compares all four:
+
+- Before the writes both sides must be equal, or the run proves nothing (exit 2).
+- New rows are matched by an alias in their name, links by their two ends, new
+  files by their bytes. Ids, new times and the last part of a new slug are not
+  compared.
+- Both live databases are also read around each action. An action counts only when
+  the database of that side shows its rows and links right after it, and they are
+  still there at the end. An action that a side did not do must change nothing.
+- Right after a create, an edit or an import, the row must hold what the action
+  sent, on each side and also in a draft that is edited or deleted later. V1's rows
+  first go through the transform. A field that differs is `not-as-sent`. A blank
+  audience in an import asks for nothing, so only the end compares it.
+- An attachment is named with its file, so two swapped uploads are found.
+- Only an action that both sides did, or an attempt that both refused, gives no
+  record. The outcomes that differ today are records too.
+- A changed password is reported, for each action and at the end, by the name of its
+  column only. So is a file whose stored bytes are
+  missing or are not the ones that its row names.
+- A changed row that no action is about is reported as `unplanned`, also when it
+  changed on both sides. Sessions, audits and other bookkeeping of V2 are listed
+  in `../writes.ts`; a table that it does not know stops the comparison.
+
+Exit 1 means differences. `writes-meta.txt` names the sandbox and code of the run;
+`prove-writes` refuses another one. The records are in `SANDBOX_OUT`, in `v2-after.jsonl`;
+they hold ids, aliases and column names, never a value. `plan.json` in
+`/tmp/writes` of the V2 container says what each side answered.
+
+`prove-writes` plants three faults in V2, one at a time: a wrong region for a new
+place, a story that lost a place, and a stored file with one other byte. It passes
+only if each adds exactly its own records. It first puts V2 back as the writes left
+it, so it can run again.
+
+Not covered:
+
+- files that are replaced or removed on their own, and files in a CSV import;
+- stored files that no row names any more after a delete;
+- rows that only V1 has, such as curriculums;
+- new users, and the settings of a community;
+- the order of a story's places and speakers as a choice of a person: V1 stores
+  none, so `sort_order` is compared with the order of V1's link rows.
 
 ## Differences from production V1, and limits
 
@@ -177,8 +270,8 @@ ids. Match them by content.
 - V1 builds story preview URLs from `HOST_HOSTNAME` and the protocol in
   `v1-sandbox.rb`, not from the request. Both point at the published V1 port, as
   `HONO_PUBLIC_ORIGIN` does for V2 media URLs. All are fixed at `up`.
-- No Node packages or asset build: HTML pages do not render. Signed-in reads and
-  writes need the pages, so add the asset build first.
+- V1 serves its own stylesheets and scripts (`RAILS_SERVE_STATIC_FILES`). They
+  come from the `yarn.lock` of the pinned commit, built on Alpine.
 - The media of `edge-cases.sql` reuse fixture blobs; no new files.
 - Every fixture blob labelled `image/png` is replaced by its own 32 by 32 PNG,
   on both sides (`media.sh`): a different solid colour per blob id, with a

@@ -2,7 +2,7 @@
 # Start, check and stop the V1/V2 sandbox. See README.md.
 set -euo pipefail
 started_in=$PWD
-cd "$(dirname "$0")"
+cd "$(dirname "${BASH_SOURCE[0]}")"
 
 export SANDBOX_WAIT_SECONDS="${SANDBOX_WAIT_SECONDS:-600}"
 # One Compose project per worktree, so that "down" never removes another one.
@@ -55,6 +55,32 @@ fail() {
   compose ps -a >&2 || true
   compose logs --tail 100 >&2 || true
   exit 1
+}
+
+# Every command here starts, changes or removes containers, so it must not reach
+# the Docker of another machine.
+require_local_docker() {
+  local host
+  host="$(docker context inspect --format '{{.Endpoints.docker.Host}}')" || host=
+  if [[ $host != unix://* || ${DOCKER_HOST:-unix://} != unix://* ]]; then
+    echo 'sandbox: refused: DOCKER_HOST or the Docker context is not a local unix socket' >&2
+    exit 1
+  fi
+}
+
+# "compose build" would use the builder of BUILDX_BUILDER or "buildx use", which
+# can be on another machine. The builder named like the context, with the driver
+# "docker", is the checked Docker Engine itself.
+build_images() {
+  local builder
+  builder="$(docker context show)" || builder=
+  # Not "grep -q": it can end the pipe early, which pipefail takes as an error.
+  if [[ -z $builder ]] ||
+    ! docker buildx inspect "$builder" | grep -E '^Driver: +docker$' >/dev/null; then
+    echo 'sandbox: refused: the builder is not the local Docker Engine' >&2
+    exit 1
+  fi
+  compose build --builder "$builder"
 }
 
 # V1 must reach its database and nothing outside. The database connection is the
@@ -339,12 +365,20 @@ check_routes() {
   [[ $failed == 0 ]] || fail 'a public route failed'
 }
 
+# Signs in on both sides with the fixture accounts. Runs in the V2 container,
+# which has the packages that derive the keys, and goes through the proxy.
+check_sign_in() {
+  compose exec -T v2 node_modules/.bin/tsx scripts/shadow/sandbox/sign-in.ts \
+    http://proxy:3000 http://proxy:3001 || fail 'a sign-in failed'
+}
+
 check() {
   published_ports
   check_egress
   check_host
   print_left_out
   check_routes
+  check_sign_in
 }
 
 published_ports() {
@@ -376,6 +410,236 @@ run_compare() {
     --story muitas_vozes:1200 --story muitas_vozes:1201 \
     --story muitas_vozes:1202 \
     --out "$1" --summary "$2")
+}
+
+# What a viewer, member, editor and admin of rio_verde see on both sides. $1 is
+# the records file and $2 the summary file (its counts are read back).
+# "check" must have run: V2 refuses an admin who has no recovery codes, and
+# sign-in.ts creates them.
+run_signed_in() {
+  [[ -x ../../../node_modules/.bin/tsx ]] || fail 'the comparison needs the Node packages: npm ci'
+  local accounts status=0
+  # mktemp creates it with mode 600. The accounts are synthetic: see
+  # tests/fixtures/rails/README.md. Viewer 20 is not in V2; 27 is on both sides.
+  accounts="$(mktemp)"
+  cat >"$accounts" <<'JSON'
+[
+  { "role": "viewer", "login": "nullemail_user", "password": "fixture-pass-nullemail-2026" },
+  { "role": "member", "login": "member_rio", "password": "fixture-pass-member-2026" },
+  { "role": "editor", "login": "editor_rio", "password": "fixture-pass-editor-2026" },
+  { "role": "admin", "login": "admin_rio", "password": "fixture-pass-admin-2026" }
+]
+JSON
+  (cd ../../.. && npm run --silent shadow:signed-in -- \
+    --v1 "$v1" --v2 "$v2" --accounts-file "$accounts" \
+    --out "$1" --summary "$2") || status=$?
+  rm -f "$accounts"
+  return "$status"
+}
+
+# Story 1206 is for members. This changes who sees it, in the V2 database only.
+set_story_audience() {
+  compose exec -T v2 node -e '
+    const { changes } = require("better-sqlite3")("/tmp/data/v2.sqlite")
+      .prepare("UPDATE stories SET privacy_level = ? WHERE id = 1206")
+      .run(process.argv[1]);
+    if (changes !== 1) throw new Error("story 1206 is not in V2");
+  ' "$1"
+}
+
+# With story 1206 for editors only, V2 hides it from exactly one role: member.
+# Every record the fault adds must name that role and that story, one of them in
+# the story list, and no other record may change. Records are compared with
+# their multiplicity: the same record twice is one more than once. Lengths are
+# left out: they count rows, so the fault moves them in records that were there
+# before. Neither run may have a failed request, and the baseline must belong to
+# the running sandbox and this code.
+prove_signed_in() {
+  local status=0 baseline_failures fault_failures baseline_identity identity_now
+  [[ -f $out/signed-in.jsonl ]] || fail "no records of a normal run in $out; run: $0 signed-in"
+  baseline_failures="$(summary_value "$out/signed-in-summary.json" failures)" ||
+    fail "no baseline summary in $out; run: $0 signed-in again"
+  if [[ $baseline_failures != 0 ]]; then
+    echo "sandbox: the baseline run had $baseline_failures request failures; run: $0 signed-in again" >&2
+    return 1
+  fi
+  [[ -s $out/signed-in-meta.txt ]] ||
+    fail "no baseline identity in $out; run: $0 signed-in again"
+  baseline_identity="$(cat "$out/signed-in-meta.txt")"
+  identity_now="$(current_identity)" ||
+    fail "cannot read the running sandbox identity; run: $0 signed-in again"
+  if [[ $baseline_identity != "$identity_now" ]]; then
+    echo "sandbox: the baseline was made by another sandbox or code (container ids, git revision or source stamp differ); run: $0 signed-in again" >&2
+    return 1
+  fi
+  # Before the fault run: the running container must still be this checkout.
+  check_source || return 1
+  trap 'set_story_audience members_only' EXIT
+  set_story_audience editors
+  # Truncate first: a fault run that does not finish must leave no old records
+  # or counts behind for the comparison below to pass on.
+  : >"$out/signed-in-fault.jsonl"
+  : >"$out/signed-in-fault-summary.json"
+  run_signed_in "$out/signed-in-fault.jsonl" "$out/signed-in-fault-summary.json" >/dev/null ||
+    status=$?
+  set_story_audience members_only
+  trap - EXIT
+  # After the fault run: code that changed meanwhile would explain a record.
+  check_source || return 1
+  if [[ $status == 2 || ! -s $out/signed-in-fault-summary.json ]]; then
+    echo "sandbox: the fault run did not finish (exit $status); run: $0 prove-signed-in again" >&2
+    return 1
+  fi
+  fault_failures="$(summary_value "$out/signed-in-fault-summary.json" failures)" ||
+    { echo "sandbox: the fault run left no readable summary; run: $0 prove-signed-in again" >&2; return 1; }
+  if [[ $fault_failures != 0 ]]; then
+    echo "sandbox: the fault run had $fault_failures request failures; run: $0 prove-signed-in again" >&2
+    return 1
+  fi
+  [[ $status == 1 ]] || fail "the signed-in comparison ended with $status, not 1"
+  node -e '
+    const { readFileSync } = require("node:fs");
+    const [before, after] = process.argv.slice(1).map((file) =>
+      readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => {
+        const r = JSON.parse(line);
+        return JSON.stringify([r.role, r.route, r.request.id ?? null, r.path,
+          r.kind, r.direction ?? null, r.ids]);
+      }));
+    const counts = (lines) => {
+      const held = new Map();
+      for (const line of lines) held.set(line, (held.get(line) ?? 0) + 1);
+      return held;
+    };
+    const [was, is] = [counts(before), counts(after)];
+    const added = [];
+    for (const [line, count] of is)
+      for (let n = was.get(line) ?? 0; n < count; n++) added.push(JSON.parse(line));
+    const gone = [];
+    for (const [line, count] of was)
+      for (let n = is.get(line) ?? 0; n < count; n++) gone.push(line);
+    for (const r of added) console.log("added by the fault:", ...r.flat());
+    for (const r of gone) console.log("gone with the fault:", r);
+    const exact = added.every(([role, , , , , , ids]) =>
+      role === "member" && ids.length === 1 && ids[0] === 1206);
+    const listed = added.some(([, route, , , , direction]) =>
+      route === "stories" && direction === "missing");
+    if (!exact || !listed || gone.length > 0) process.exit(1);
+  ' "$out/signed-in.jsonl" "$out/signed-in-fault.jsonl" || {
+    echo 'sandbox: the hidden story was not reported as expected' >&2
+    return 1
+  }
+  echo 'proved: a story missing for one role is reported for that role only'
+}
+
+# Copies one side of the sandbox to $writes/$1-$2, as a V2 database. V1 goes
+# through the same three migration stages as at the start.
+writes=/tmp/writes
+# Each step has its own "|| fail": bash ignores "set -e" in a function that is
+# called in a condition.
+snapshot() {
+  local dir="$writes/$1-$2"
+  local lost="cannot copy $1 $2 the writes"
+  if [[ $1 == v1 ]]; then
+    compose exec -T v1 tar -C /media -cf - . |
+      compose exec -T v2 sh -ec "mkdir -p '$dir/blobs'; tar -C '$dir/blobs' -xf -" ||
+      fail "$lost: files"
+    compose exec -T v2 sh -ec "
+      cd '$dir'
+      app() { (cd /app && node_modules/.bin/tsx \"\$@\") >>'$dir/log' 2>&1; }
+      app scripts/migrate-rails.ts --source postgresql://postgres@db:5432/terrastories \\
+        --output '$dir/bundle' --blob-root '$dir/blobs'
+      app scripts/migrate-rails-transform.ts --bundle '$dir/bundle' --output '$dir/out' \\
+        --allow-manual --include-system-users
+      app scripts/migrate-rails-load.ts --transform-output '$dir/out' --target node-sqlite \\
+        --data-dir '$dir' --storage-root '$dir/uploads'
+      cp out/manifest.json manifest.json" || fail "$lost: migration"
+  else
+    compose exec -T v2 sh -ec "
+      mkdir -p '$dir'
+      cp -r /tmp/data/uploads '$dir/uploads'" || fail "$lost: files"
+    compose exec -T v2 node -e '
+      require("better-sqlite3")("/tmp/data/v2.sqlite").backup(process.argv[1])
+        .catch(() => process.exit(1));
+    ' "$dir/v2.sqlite" || fail "$lost: database"
+  fi
+}
+
+# Compares the four copies. $1 is the V2 copy to use as "after".
+compare_writes() {
+  local status=0
+  compose exec -T v2 node_modules/.bin/tsx scripts/shadow/writes.ts "$writes" "$1" || status=$?
+  # 0 and 1 both wrote the records; 2 (and anything unexpected) did not.
+  if [[ $status == 0 || $status == 1 ]]; then
+    compose exec -T v2 cat "$writes/$1.jsonl" >"$out/$1.jsonl" ||
+      fail 'cannot read the records'
+    echo "records: $out/$1.jsonl"
+  fi
+  return "$status"
+}
+
+# Both servers finish their work on files after they answer.
+settle() { sleep 10; }
+
+run_writes() {
+  snapshot v1 before
+  snapshot v2 before
+  compose exec -T v2 node_modules/.bin/tsx scripts/shadow/sandbox/writes.ts \
+    run "$writes/plan.json" || fail 'the writes did not finish'
+  settle
+  snapshot v1 after
+  snapshot v2 after
+  compare_writes v2-after
+}
+
+# Puts V2 back as the writes left it, plants one fault ($1) and compares again.
+# The new records must be exactly the lines of $2, sorted; "" means none.
+prove_fault() {
+  local status=0 added gone
+  compose exec -T v2 rm -rf "$writes/v2-fault" || fail 'cannot remove the old copy'
+  compose exec -T v2 node_modules/.bin/tsx scripts/shadow/sandbox/writes.ts \
+    fault "$writes/plan.json" "$1" || fail "the fault \"$1\" was not planted"
+  settle
+  snapshot v2 fault
+  compare_writes v2-fault >/dev/null || status=$?
+  # An equal comparison writes no record and ends with 0. "none" plants nothing,
+  # so it may end that way; every planted fault must still end with 1.
+  if [[ $1 == none && $status == 0 && ! -s $out/v2-fault.jsonl ]]; then
+    :
+  else
+    [[ $status == 1 ]] || fail "the comparison ended with $status, not 1"
+  fi
+  added="$(comm -13 <(sort "$out/v2-after.jsonl") <(sort "$out/v2-fault.jsonl"))"
+  gone="$(comm -23 <(sort "$out/v2-after.jsonl") <(sort "$out/v2-fault.jsonl"))"
+  echo "fault \"$1\" adds: ${added:-nothing}"
+  if [[ -n $gone || $added != "$2" ]]; then
+    echo "sandbox: not as expected (gone: ${gone:-nothing})" >&2
+    return 1
+  fi
+}
+
+# Without a fault nothing may change; that also shows that the start is right.
+prove_writes() {
+  # "writes" removes it first and only a finished comparison writes it, so an
+  # empty file is a run without differences, not a missing run.
+  [[ -f $out/v2-after.jsonl ]] || fail "no records of a normal run in $out; run: $0 writes"
+  # The baseline must be of this sandbox and this code.
+  local identity
+  check_source || return 1
+  identity="$(current_identity)" || fail 'cannot read the running sandbox identity'
+  if [[ ! -s $out/writes-meta.txt || $(cat "$out/writes-meta.txt") != "$identity" ]]; then
+    echo "sandbox: the records were made by another sandbox or code; run: $0 writes again" >&2
+    return 1
+  fi
+  prove_fault none ''
+  prove_fault field \
+    '{"kind":"value","key":"places new:place-a","column":"region","v1":"text of 5","v2":"text of 13"}'
+  # The link is gone, and with it a part of what "create story" had to leave.
+  prove_fault link '{"kind":"no-effect","key":"create story story-a","side":"v2"}
+{"kind":"only-v1","key":"story_places (stories new:story-a, places new:place-a)"}'
+  prove_fault file '{"kind":"bytes","key":"files new:photo-of-place-a","side":"v2"}'
+  prove_fault none ''
+  check_source || return 1
+  echo 'proved: a wrong field, a lost link and a changed file are reported, and only that'
 }
 
 # Makes the proxy alter one field of one V2 answer. Only the proxy of this
@@ -524,18 +788,44 @@ prove() {
   fi
 }
 
-case "${1:-}" in
-  up)
+# Start from empty, so that V1 and V2 hold the same data.
+up() {
+  # An exported stamp of an earlier build must not stamp an image that this run
+  # does not build: without a build the container stays unstamped, and
+  # "compare", "prove", "signed-in" and "prove-signed-in" refuse it.
+  # Set, not unset: Compose would then read it from an .env file.
+  export SANDBOX_SOURCE_REVISION=unstamped
+  # First, so that a refused builder changes nothing. The images do not depend on
+  # the running containers.
+  # SANDBOX_NO_BUILD=1 keeps the images of an earlier "up", which is only right
+  # when nothing but scripts/shadow has changed since. For hosts short of disk.
+  # Those images may hold older code, so the container then stays unstamped and
+  # "compare" and "prove" refuse it.
+  if [[ ${SANDBOX_NO_BUILD:-} != 1 ]]; then
     # The revision this build holds; "compare" and "prove" read it back from
     # the running V2 container.
     SANDBOX_SOURCE_REVISION="$(source_revision)" ||
       fail 'cannot read the revision of this checkout'
     export SANDBOX_SOURCE_REVISION
-    # Start from empty, so that V1 and V2 hold the same data.
-    compose down --volumes --remove-orphans
-    compose build
-    compose up --detach --wait --wait-timeout "$SANDBOX_WAIT_SECONDS" || fail 'a service did not become ready'
-    check
+    build_images
+  fi
+  compose down --volumes --remove-orphans
+  compose up --no-build --detach --wait --wait-timeout "$SANDBOX_WAIT_SECONDS" || fail 'a service did not become ready'
+  check
+}
+
+# The tests load the functions without running a command.
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+
+case "${1:-}" in
+  up | check | compare | prove | signed-in | prove-signed-in | writes | prove-writes | down)
+    require_local_docker
+    ;;
+esac
+
+case "${1:-}" in
+  up)
+    up
     echo "V1: $v1  V2: $v2  Stop with: $0 down"
     ;;
   check) check ;;
@@ -566,9 +856,54 @@ case "${1:-}" in
     published_ports
     prove
     ;;
+  signed-in)
+    # First of all: a run that is refused or does not finish must not leave old
+    # records, counts or identity behind for "prove-signed-in" to pass on.
+    mkdir -p "$out"
+    : >"$out/signed-in.jsonl"
+    : >"$out/signed-in-summary.json"
+    : >"$out/signed-in-meta.txt"
+    published_ports
+    # The V2 container must hold this checkout before and after the run: the
+    # baseline records the code its answers came from.
+    check_source || exit 1
+    status=0
+    run_signed_in "$out/signed-in.jsonl" "$out/signed-in-summary.json" || status=$?
+    check_source || exit 1
+    # Only a finished run (its summary was written) becomes the baseline that
+    # "prove-signed-in" checks the running sandbox and code against.
+    if [[ $status != 2 && -s $out/signed-in-summary.json ]]; then
+      current_identity >"$out/signed-in-meta.txt" ||
+        fail 'cannot read the running sandbox identity'
+    fi
+    echo "records: $out/signed-in.jsonl"
+    exit "$status"
+    ;;
+  prove-signed-in)
+    published_ports
+    prove_signed_in
+    ;;
+  writes)
+    mkdir -p "$out"
+    rm -f "$out"/v2-after.jsonl "$out"/v2-fault.jsonl
+    : >"$out/writes-meta.txt"
+    # Always a fresh stack: the writes cannot be done twice.
+    up
+    check_source || exit 1
+    status=0
+    run_writes || status=$?
+    check_source || exit 1
+    # Only a finished comparison leaves records.
+    if [[ -f $out/v2-after.jsonl ]]; then
+      current_identity >"$out/writes-meta.txt" ||
+        fail 'cannot read the running sandbox identity'
+    fi
+    exit "$status"
+    ;;
+  prove-writes) prove_writes ;;
   down) compose down --volumes --remove-orphans ;;
   *)
-    echo "usage: $0 up|check|compare|prove|down" >&2
+    echo "usage: $0 up|check|compare|prove|signed-in|prove-signed-in|writes|prove-writes|down" >&2
     exit 2
     ;;
 esac

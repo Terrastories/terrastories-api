@@ -35,7 +35,6 @@
  * happen.
  */
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -61,8 +60,6 @@ export interface Finding {
   /** Operation, status, media type and schema location of the difference. */
   at: string;
   change: string;
-  /** What changed, when `change` does not say it. */
-  detail?: string;
 }
 
 /** Where `run` reads the two documents. */
@@ -183,15 +180,6 @@ const isJson = (value: unknown): value is Json =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const show = (value: unknown): string =>
   value === undefined ? 'absent' : JSON.stringify(value);
-/** A value to tell two changes apart: whole when short, else its digest. */
-const cite = (value: unknown): string => {
-  const text = show(value);
-  return text.length <= 120
-    ? text
-    : `sha256:${createHash('sha256').update(canonical(value)).digest('hex').slice(0, 16)}`;
-};
-const fromTo = (before: unknown, after: unknown): string =>
-  `${cite(before)} -> ${cite(after)}`;
 const compareCodeUnits = (a: string, b: string): number =>
   a < b ? -1 : a > b ? 1 : 0;
 
@@ -213,16 +201,12 @@ class Reporter {
   findings: Finding[] = [];
   narrowed = 0;
   constructor(private readonly collect: boolean) {}
-  breaking(at: string, change: string, detail?: string): void {
+  breaking(at: string, change: string): void {
     this.narrowed += 1;
-    this.add('breaking', at, change, detail);
+    if (this.collect) this.findings.push({ kind: 'breaking', at, change });
   }
-  additive(at: string, change: string, detail?: string): void {
-    this.add('additive', at, change, detail);
-  }
-  private add(kind: Verdict, at: string, change: string, detail?: string) {
-    if (this.collect)
-      this.findings.push({ kind, at, change, ...(detail && { detail }) });
+  additive(at: string, change: string): void {
+    if (this.collect) this.findings.push({ kind: 'additive', at, change });
   }
 }
 
@@ -303,8 +287,7 @@ export function compareOpenApi(baseline: unknown, current: unknown): Finding[] {
       `components.securitySchemes.${name}`,
       name in (schemes(cur) ?? {})
         ? 'security scheme changed'
-        : 'security scheme removed',
-      fromTo(schemes(base)?.[name], schemes(cur)?.[name])
+        : 'security scheme removed'
     );
   }
 
@@ -319,8 +302,7 @@ export function compareOpenApi(baseline: unknown, current: unknown): Finding[] {
       : {};
   const changed = (before: Json, after: Json, at: string): void => {
     for (const key of new Set([...Object.keys(before), ...Object.keys(after)]))
-      if (!equal(before[key], after[key]))
-        r.breaking(at, `${key} changed`, fromTo(before[key], after[key]));
+      if (!equal(before[key], after[key])) r.breaking(at, `${key} changed`);
   };
   const ROOT = ['openapi', 'info', 'paths', 'components'];
   changed(
@@ -385,16 +367,12 @@ function compareOperation(
       compareRequestBody(before, after, at, documents, r);
     else if (key === 'security') {
       if (!equal(before ?? [], after ?? []))
-        r.breaking(
-          at,
-          'authentication requirement changed',
-          fromTo(before, after)
-        );
+        r.breaking(at, 'authentication requirement changed');
     } else if (key === 'x-registry-caller') {
       if (String(before ?? '').trim() !== String(after ?? '').trim())
-        r.breaking(at, 'caller changed', fromTo(before, after));
+        r.breaking(at, 'caller changed');
     } else if (!ANNOTATIONS.has(key) && !equal(before, after))
-      r.breaking(at, `${key} changed`, fromTo(before, after));
+      r.breaking(at, `${key} changed`);
   }
 }
 
@@ -430,7 +408,7 @@ function compareParameters(
       );
     for (const key of new Set([...Object.keys(b), ...Object.keys(c)]))
       if (!PARAMETER_FIELDS.has(key) && !equal(b[key], c[key]))
-        r.breaking(where, `parameter ${key} changed`, fromTo(b[key], c[key]));
+        r.breaking(where, `parameter ${key} changed`);
     compareSchemas(
       b.schema ?? true,
       c.schema ?? true,
@@ -569,11 +547,7 @@ function compareEncoding(
       return rest;
     };
     if (!equal(settings(before), settings(after)))
-      r.breaking(
-        where,
-        `part ${part} encoding changed`,
-        fromTo(settings(before), settings(after))
-      );
+      r.breaking(where, `part ${part} encoding changed`);
     for (const type of accepted.get(part) ?? [])
       if (!declared.get(part)?.has(type))
         r.breaking(where, `part ${part} no longer takes ${type}`);
@@ -621,7 +595,7 @@ function compareResponses(
     const where = `${at} ${code}`;
     for (const key of new Set([...Object.keys(b), ...Object.keys(c)]))
       if (key !== 'content' && !ANNOTATIONS.has(key) && !equal(b[key], c[key]))
-        r.breaking(where, `response ${key} changed`, fromTo(b[key], c[key]));
+        r.breaking(where, `response ${key} changed`);
     const accepted = mediaOf(b);
     const declared = mediaOf(c);
     for (const type of new Set([
@@ -643,11 +617,7 @@ function compareResponses(
       const now = declared[type];
       for (const key of new Set([...Object.keys(old), ...Object.keys(now)]))
         if (key !== 'schema' && !equal((old as Json)[key], (now as Json)[key]))
-          r.breaking(
-            media,
-            `response ${key} changed`,
-            fromTo((old as Json)[key], (now as Json)[key])
-          );
+          r.breaking(media, `response ${key} changed`);
       compareSchemas(
         old.schema ?? true,
         now.schema ?? true,
@@ -1075,7 +1045,7 @@ function compareItems(
   }
   if (restB === false && restC !== false) r.additive(at, 'items allowed');
   else if (restB === true && restC !== true)
-    r.breaking(at, 'item validation added', cite(cur.items));
+    r.breaking(at, 'item validation added');
   else
     r[restC === true && !isBare(cur.items) ? 'additive' : 'breaking'](
       at,
@@ -1144,9 +1114,9 @@ function compareBranches(
   const part = junction ? 'alternative' : 'constraint';
   if (!Array.isArray(before) || !Array.isArray(after)) {
     if (Array.isArray(before) === Array.isArray(after)) return;
-    if (Array.isArray(after)) r.breaking(at, `${key} added`, cite(after));
+    if (Array.isArray(after)) r.breaking(at, `${key} added`);
     else if (side === 'request') r.additive(at, `${key} removed`);
-    else r.breaking(at, `${key} removed`, cite(before));
+    else r.breaking(at, `${key} removed`);
     return;
   }
   // Each released request alternative must still be accepted, so every
@@ -1199,8 +1169,7 @@ function compareBranches(
     if (!keptReleased.has(index))
       r[side === 'request' && !junction ? 'additive' : 'breaking'](
         at,
-        `${key} ${part} removed`,
-        cite(before[index])
+        `${key} ${part} removed`
       );
   for (const index of after.keys())
     if (!keptCurrent.has(index))
@@ -1210,17 +1179,12 @@ function compareBranches(
           : 'breaking'
       ](
         at,
-        `${key} ${part} ${side === 'response' ? 'added or changed' : meets(index) ? 'added that meets another' : 'added'}`,
-        cite(after[index])
+        `${key} ${part} ${side === 'response' ? 'added or changed' : meets(index) ? 'added that meets another' : 'added'}`
       );
   // Additive edits inside a kept branch are still worth listing.
   for (const [released, current] of pairs) {
     if (meets(current) && !equal(before[released], after[current]))
-      r.breaking(
-        at,
-        `${key} alternative now meets another`,
-        cite(after[current])
-      );
+      r.breaking(at, `${key} alternative now meets another`);
     diffSchema(
       before[released],
       after[current],
@@ -1341,29 +1305,23 @@ export function run(
     );
     return 2;
   }
-  const textOf = ({ change, detail }: Finding) =>
-    detail ? `${change}: ${detail}` : change;
-  // One entry approves one finding.
-  const unused = approved.filter((entry) => entry.release === ref);
-  const approvals = new Map<Finding, string>();
+  const approval = ({ kind, at, change }: Finding) =>
+    kind === 'breaking'
+      ? approved.find(
+          (entry) =>
+            entry.release === ref && entry.at === at && entry.change === change
+        )?.approval
+      : undefined;
   for (const finding of findings) {
-    if (finding.kind !== 'breaking') continue;
-    const index = unused.findIndex(
-      (entry) => entry.at === finding.at && entry.change === textOf(finding)
-    );
-    if (index >= 0) approvals.set(finding, unused.splice(index, 1)[0].approval);
-  }
-  for (const finding of findings) {
-    const by = approvals.get(finding);
+    const by = approval(finding);
     print(
-      `${by ? 'approved' : finding.kind}  ${finding.at}: ${textOf(finding)}${by ? ` (${by})` : ''}`
+      `${by ? 'approved' : finding.kind}  ${finding.at}: ${finding.change}${by ? ` (${by})` : ''}`
     );
   }
   const count = (kind: Verdict) =>
-    findings.filter(
-      (finding) => finding.kind === kind && !approvals.has(finding)
-    ).length;
-  const accepted = approvals.size;
+    findings.filter((finding) => finding.kind === kind && !approval(finding))
+      .length;
+  const accepted = findings.filter(approval).length;
   print(
     `openapi compat: breaking=${count('breaking')} additive=${count('additive')}${accepted ? ` approved=${accepted}` : ''}`
   );

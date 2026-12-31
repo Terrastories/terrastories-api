@@ -779,6 +779,39 @@ export class HonoAuthRepository {
     });
   }
 
+  /**
+   * Refuse to go on when the throttle store takes no writes. A caller runs this
+   * after a password verified and before anything is committed: a wrong password
+   * already fails when its failure cannot be counted, so a right one must fail
+   * the same way, or the two answers tell a guesser which password is right
+   * while no guess is counted (SPEC-V2 §6.2, §7 step 6).
+   *
+   * It is the insert and update of `incrementStatement` without its effect: an
+   * existing counter keeps every value. A new row holds zero failures in a
+   * window that is already over, so that the first real failure starts its own
+   * window when the reset did not clear the row.
+   */
+  async assertThrottleWritable(
+    account: { id: number; communityId: number | null },
+    secret: string
+  ): Promise<void> {
+    const throttle = this.tables.authThrottle;
+    await this.db
+      .insert(throttle)
+      .values({
+        key: await this.accountThrottleKey(account.id, secret),
+        kind: 'account',
+        communityId: account.communityId,
+        failures: 0,
+        windowStartedAt: 0,
+        blockedUntil: null,
+      })
+      .onConflictDoUpdate({
+        target: throttle.key,
+        set: { failures: sql`${throttle.failures}` },
+      });
+  }
+
   /** Current throttle state of one account or IP key. */
   async throttleState(
     throttleKey: string,

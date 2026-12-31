@@ -25,7 +25,7 @@ The recording holds what visitors typed. The summary and the `--out` file never 
 
 `--out` receives the record format of `shadow:compare`, with `request` as `{route, line}`, `recorded`, the number of times the request was recorded, and `undecided` where [one request cannot decide](#what-it-cannot-prove). The same difference in the same field has the same fingerprint in both tools, with two exceptions:
 
-- A request with several filters, or a filter and a sort order, has a label that the crawl never uses.
+- A request with several filters, a filter and a sort order, or the order `sort=updated_at asc`, has a label that the crawl never uses.
 - In a story list with several pages, a lost, extra or reordered story can have other fingerprints here than in the crawl. The crawl compares the stories of all pages joined, the replay compares one page. Match these by hand.
 
 In the summary, "requests" are recorded requests: a path recorded 40 times counts 40 times.
@@ -46,6 +46,9 @@ Some rules of `shadow:compare` need several requests. The replay does not guess:
 - `undecided=option-may-have-no-story-in-v1`: V2 does not offer a filter option. That is allowed only when V1's list for it is empty.
 - `undecided=row-may-be-on-another-page`: the two pages hold different stories. Stories that V1 dates alike, or the title order, can move a story to another page. A page is marked only when the list has another page, V2's page is in its documented order and no story is repeated. Under a date sort, both pages must also show the same dates in the same places, and each story that differs must have the date of the first story when there is an earlier page, or of the last story when there is a next page.
 - `undecided=story-may-be-newer-than-copy` and `undecided=place-may-have-no-public-story`: V1 answers 200 and V2 answers 404.
+- `undecided=place-may-have-no-coordinates`: V1 has a point at 0,0 and V2 has none. That is allowed only when V1's community answer shows that the place has no coordinates.
+
+V2 joins topics that differ only in capitals or spaces. A difference that comes from this also stays `unexplained`, unmarked: only the crawl asks V1 for all spellings ([Topic filter](../../docs/EXPLORE-ADAPTER.md#topic-filter)).
 
 It does not request media files, only compares their URLs, and it cannot replay signed-in pages or writes. It covers only what was recorded: see [what the counters cannot show](RECORD-REQUESTS.md#what-the-counters-cannot-show).
 

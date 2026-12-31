@@ -534,6 +534,8 @@ export class Walk {
             ...meta,
             passed,
             failed: failures,
+            // Also true when a chapter stopped, or a persona could not run.
+            runFailed: this.failed,
             skipped,
             uncovered,
             steps: this.records,

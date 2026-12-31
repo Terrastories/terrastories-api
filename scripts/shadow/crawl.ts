@@ -3,6 +3,7 @@
  * GET only, without cookies or credentials, one request at a time per server.
  */
 import { createHash } from 'node:crypto';
+import { deriveTopicNormalized } from '../../src/shared/utils/derived-columns.js';
 import { CONVERTED, type Context, optionKey } from './allowed.js';
 import {
   checkV2,
@@ -40,7 +41,7 @@ const mayBeConverted = ({ v1, contentType = '' }: MediaPair) =>
  * V1's payload or its served type. The name counts only when V1 states
  * neither: an opaque download and no contentType.
  */
-const convertedTo = ({ v1, contentType }: MediaPair, served: string) =>
+export const convertedTo = ({ v1, contentType }: MediaPair, served: string) =>
   CONVERTED[contentType ?? ''] ??
   CONVERTED[served] ??
   (!contentType && served === 'application/octet-stream'
@@ -67,11 +68,47 @@ export function checkUrl(value: string): URL {
   return url;
 }
 
+/** A story to open by community slug and id, even when no list returns it. */
+export interface StoryRef {
+  slug: string;
+  id: number;
+}
+
+/**
+ * Parses repeated "--story SLUG:ID" values. A slug that is not a --community,
+ * or an id that is not a positive whole number, is refused; a repeated story
+ * is kept once. The message never repeats a value.
+ */
+export function storyRefs(
+  values: string[] = [],
+  communities: string[] = []
+): StoryRef[] {
+  const refs = new Map<string, StoryRef>();
+  for (const value of values) {
+    const match = /^([^:]+):([0-9]+)$/.exec(value);
+    const slug = match?.[1];
+    const id = Number(match?.[2]);
+    if (
+      slug === undefined ||
+      !communities.includes(slug) ||
+      !Number.isSafeInteger(id) ||
+      id < 1
+    )
+      throw new RefusedError(
+        'a --story value must be SLUG:ID of a --community, with a positive whole id'
+      );
+    refs.set(slug + ':' + id, { slug, id });
+  }
+  return [...refs.values()];
+}
+
 export interface CrawlOptions {
   v1: string;
   v2: string;
   communities: string[];
   capturedAt: Date;
+  /** Stories to open by slug and id, even when no list returns them. */
+  stories?: StoryRef[];
   /** Other origins media may be read from (the private V1's file store). */
   mediaOrigins?: string[];
   delayMs?: number;
@@ -282,6 +319,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     query?: string,
     extra: {
       rowCreatedAt?: string;
+      placeHasCoordinates?: boolean;
       /** What only further requests can tell about these two bodies. */
       emptyOptions?: (v1: Body, v2: Body) => Promise<Set<string>>;
       /**
@@ -289,11 +327,24 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
        * add the whole answers here for the caller to compare their rows.
        */
       pages?: Array<[Answer, Answer]>;
+      /** Spellings of one topic: V1 gets them all, V2 the one in the path. */
+      topicSpellings?: string[];
     } = {}
   ): Promise<{ v1?: Body; v2?: Body } | null> => {
     await pause();
+    const { topicSpellings } = extra;
+    let v1Path = path;
+    let topicAsked: string | undefined;
+    if (topicSpellings) {
+      const [route, query_] = path.split('?');
+      const params = new URLSearchParams(query_);
+      topicAsked = params.get('topic[]') ?? undefined;
+      params.delete('topic[]');
+      for (const topic of topicSpellings) params.append('topic[]', topic);
+      v1Path = route + '?' + params;
+    }
     const [v1, v2] = await Promise.all([
-      get('v1', '/api' + path),
+      get('v1', '/api' + v1Path),
       get('v2', '/explore' + path),
     ]);
     if ('code' in v1)
@@ -343,7 +394,24 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     const differences = compareAnswers(where.route, ...answers, {
       ...context,
       emptyOptions,
+      placeHasCoordinates: extra.placeHasCoordinates,
+      topicSpellings,
+      topicAsked,
     });
+    // V1 echoes every spelling. The same echo from V2 would be equal and wrong.
+    const echo = bodies.v2?.meta?.nextPageMeta?.topic;
+    if (topicSpellings && Array.isArray(echo) && echo.length > 1)
+      if (!differences.some((d) => d.path === 'meta.nextPageMeta.topic'))
+        differences.push({
+          route: where.route,
+          step: 'value',
+          kind: 'value',
+          path: 'meta.nextPageMeta.topic',
+          v1: { type: 'array', length: 1 },
+          v2: { type: 'array', length: echo.length },
+          verdict: 'unexplained',
+          ...(query ? { query } : {}),
+        });
     record(where, differences);
     // A row written after the copy was taken is expected not to be found.
     const notCopied = differences.some(
@@ -464,7 +532,16 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     }
 
     const stories = new Set<number>();
+    // Asked for with --story: opened whether a list returns them or not.
+    const requested = new Set(
+      (options.stories ?? [])
+        .filter((ref) => ref.slug === slug)
+        .map((ref) => ref.id)
+    );
     const listedByV2 = new Set<number>();
+    // Public stories that V1 counts and does not list, and what it does list.
+    let gap = 0;
+    const listedByV1 = new Set<number>();
     // What V1's story lists say about when each story was created.
     const createdAt = new Map<number, string>();
     const places = new Set<number>();
@@ -477,6 +554,20 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       ))
         places.add(id);
     }
+    // V1 offers every place of a public story as a filter option, and maps all
+    // of them but those without any coordinate (Place.with_valid_coordinates).
+    const mapped = show.v1.data?.points;
+    const unmapped = new Set(
+      Array.isArray(mapped)
+        ? ids(
+            ((show.v1.data?.filters ?? []) as Body[]).filter(
+              (o) => o?.category === 'places'
+            ),
+            'value'
+          )
+        : []
+    );
+    for (const id of ids(mapped)) unmapped.delete(id);
 
     // ---- story list: every sort, a few values of every filter -------------
     const queries: Array<Array<[string, string]>> = [[]];
@@ -498,6 +589,19 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       used.set(category, count + 1);
       queries.push([[category + '[]', String(option.value)]]);
     }
+
+    // V2 joins the spellings of a topic (capitals, outer spaces), and V1 does
+    // not. So V2's list of one spelling must equal V1's list of them all. V2's
+    // own code says which topics it joins; the rule allows fewer.
+    const topics = ((show.v1.data?.filters ?? []) as Body[])
+      .filter((o) => o?.category === 'topic' && typeof o.value === 'string')
+      .map((o) => o.value as string);
+    const spellings = ([first]: Array<[string, string]>) => {
+      if (first?.[0] !== 'topic[]') return undefined;
+      const key = deriveTopicNormalized(first[1]);
+      const all = topics.filter((t) => deriveTopicNormalized(t) === key);
+      return all.length > 1 ? all : undefined;
+    };
 
     for (const query of queries) {
       const where: Where = { route: 'stories', community };
@@ -526,7 +630,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
           root + '/stories?' + params,
           slug,
           label(query),
-          { pages }
+          { pages, topicSpellings: spellings(query) }
         );
         if (!bodies?.v1 || !bodies.v2) {
           complete = false;
@@ -591,8 +695,10 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
         typeof counted === 'number' &&
         typeof total === 'number' &&
         counted > total
-      )
-        report.unlisted.push({ community, count: counted - total });
+      ) {
+        gap = counted - total;
+        for (const id of walked.v1.seen) listedByV1.add(id);
+      }
       // Following the pages must reach every row the total announces.
       for (const side of ['v1', 'v2'] as const)
         if (walked[side].seen.size !== walked[side].total)
@@ -600,7 +706,10 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     }
 
     // ---- details ----------------------------------------------------------
-    for (const id of [...stories].sort((a, b) => a - b)) {
+    // Each story once, whether a list returned it or --story asked for it.
+    for (const id of [...new Set([...stories, ...requested])].sort(
+      (a, b) => a - b
+    )) {
       const bodies = await pair(
         { route: 'story', community, id },
         `${root}/stories/${id}`,
@@ -613,12 +722,18 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       );
       for (const body of [bodies?.v1, bodies?.v2])
         for (const place of ids(body?.data?.places)) places.add(place);
+      // A --story that no list returned is compared now: one story less in the
+      // gap. One that did not open leaves the gap as it was.
+      if (requested.has(id) && !listedByV1.has(id) && bodies?.v1?.data) gap--;
     }
+    if (gap > 0) report.unlisted.push({ community, count: gap });
     for (const id of [...places].sort((a, b) => a - b))
       await pair(
         { route: 'place', community, id },
         `${root}/places/${id}`,
-        slug
+        slug,
+        undefined,
+        { placeHasCoordinates: unmapped.has(id) ? false : undefined }
       );
   }
 

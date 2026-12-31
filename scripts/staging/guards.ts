@@ -7,15 +7,21 @@
  * CLI (exit 0 ok, 1 refused, 2 usage):
  *   tsx guards.ts name <resource-name>...      every name starts with the prefix
  *   tsx guards.ts account <expected-id>        reads `wrangler whoami` text on stdin
+ *   tsx guards.ts account-config <expected-id> <wrangler.jsonc>...
+ *                                              no config names another account_id
  *   tsx guards.ts crons <wrangler.jsonc> <env> [other-crons] [free|paid]
  *                                              cron triggers within the plan limit
  *   tsx guards.ts d1-size <bytes> [free|paid]  D1 database within the plan headroom
  *   tsx guards.ts d1-size --json [free|paid]   stdin: `wrangler d1 info --json` within the plan headroom
- *   tsx guards.ts d1-id <wrangler.jsonc>       stdin: `wrangler d1 list --json` uuid matches env.staging DB database_id
- *   tsx guards.ts config <wrangler.jsonc> [free|paid]
+ *   tsx guards.ts d1-id <wrangler.jsonc> [refresh]  stdin: `wrangler d1 list --json` uuid matches env.staging DB database_id
+ *   tsx guards.ts config <wrangler.jsonc> [free|paid] [refresh]
  *                                              env.staging matches the kit's fixed names and plan limits
+ *   tsx guards.ts refresh-config <wrangler.jsonc> <refresh>
+ *                                              stdin: `wrangler d1 list --json`; prints the config of that refresh
  *   tsx guards.ts prod-config <wrangler.jsonc> [free|paid]
  *                                              env.production has no placeholders and valid bindings, crons, and plan limits
+ *   tsx guards.ts no-placeholder <wrangler.jsonc> <env>
+ *                                              env.<env> holds no REPLACE-WITH-* placeholder
  *   tsx guards.ts url <staging-url> [--local]  URL is a staging origin (--local: loopback http only)
  *   tsx guards.ts origin <origin>              bare frontend origin (scheme://host[:port])
  *   tsx guards.ts cors-file <path> <origin>    R2 CORS rules[] file allows that origin's part PUT
@@ -52,6 +58,22 @@ export const STAGING_NAMES = {
   media: 'terrastories-staging-media',
   erasure: 'terrastories-staging-erasure-records',
 } as const;
+export type StagingNames = Record<keyof typeof STAGING_NAMES, string>;
+
+/**
+ * Names for one refresh, YYYYMMDD: its own database and media bucket, so that
+ * the copy in use is never touched. The Worker and the erasure records stay.
+ */
+export function stagingNames(refresh?: string): StagingNames {
+  if (!refresh) return STAGING_NAMES;
+  if (!/^20[0-9]{6}$/.test(refresh))
+    throw new GuardError('refused: a refresh is named YYYYMMDD');
+  return {
+    ...STAGING_NAMES,
+    d1: STAGING_NAMES.d1 + '-' + refresh,
+    media: STAGING_NAMES.media + '-' + refresh,
+  };
+}
 /** Exact cron strings src/worker.ts dispatches on (matched by string equality). */
 export const WORKER_CRONS = ['0 * * * *', '* * * * *', '*/1 * * * *'] as const;
 
@@ -157,6 +179,7 @@ export function countCrons(config: unknown, env: string): number {
 
 export type WranglerEnvBlock = {
   name?: string;
+  account_id?: string;
   d1_databases?: Array<{
     binding?: string;
     database_name?: string;
@@ -262,7 +285,8 @@ const PLACEHOLDER_RE = /REPLACE-WITH-/i;
 
 function findPlaceholderValue(value: unknown, path: string): string | null {
   if (typeof value === 'string') {
-    return PLACEHOLDER_RE.test(value) ? `${path} (${value})` : null;
+    // The field, never the value: a config value may hold an address or a secret.
+    return PLACEHOLDER_RE.test(value) ? path : null;
   }
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i += 1) {
@@ -280,29 +304,68 @@ function findPlaceholderValue(value: unknown, path: string): string | null {
   return null;
 }
 
+/**
+ * Wrangler reads `account_id` from its config before CLOUDFLARE_ACCOUNT_ID, so
+ * a config naming another account would send every resource and every write
+ * there. An absent account_id is fine; a set one must be the expected id, at
+ * the top level (it applies to every environment) and in env.staging (which
+ * may repeat or override it). Never prints an id: the source and the field.
+ */
+export function assertConfigAccount(
+  config: unknown,
+  expected: string,
+  source = 'the Wrangler config'
+): void {
+  const want = (expected ?? '').trim().toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(want)) {
+    throw new GuardError(
+      'refused: CLOUDFLARE_ACCOUNT_ID must be set to the expected 32-hex account id'
+    );
+  }
+  const root = (
+    config && typeof config === 'object' ? config : {}
+  ) as WranglerConfig;
+  const fields: Array<[string, unknown]> = [
+    ['account_id', root.account_id],
+    ['env.staging.account_id', root.env?.staging?.account_id],
+  ];
+  for (const [field, value] of fields) {
+    // Wrangler treats an empty account_id as absent.
+    if (value === undefined || value === null || value === '') continue;
+    if (typeof value !== 'string' || value.toLowerCase() !== want) {
+      throw new GuardError(
+        `refused: ${source} sets ${field} to another account than CLOUDFLARE_ACCOUNT_ID`
+      );
+    }
+  }
+}
+
 /** The committed env.staging block must match the names the scripts create and the plan's limits rules. */
 export function assertStagingConfig(
   config: unknown,
-  plan: WorkersPlan = 'free'
+  plan: WorkersPlan = 'free',
+  refresh?: string
 ): void {
+  const names = stagingNames(refresh);
   const resolvedPlan = parseWorkersPlan(plan);
   const staging = resolveEffectiveEnvConfig(config, 'staging');
   const rawStaging = (config as WranglerConfig).env?.staging as StagingEnv;
   const bad = (what: string): never => {
     throw new GuardError('refused: env.staging ' + what);
   };
-  if (rawStaging.name !== STAGING_NAMES.worker)
-    bad('name is not ' + STAGING_NAMES.worker);
+  if (rawStaging.name !== names.worker) bad('name is not ' + names.worker);
   const d1 = staging.d1_databases?.find((d) => d.binding === 'DB');
-  if (d1?.database_name !== STAGING_NAMES.d1)
-    bad('DB binding is not ' + STAGING_NAMES.d1);
+  if (d1?.database_name !== names.d1) bad('DB binding is not ' + names.d1);
+  // Wrangler takes the first binding whose name or database name is the one of
+  // the command: with a second one, a load could go to another database.
+  if (staging.d1_databases?.length !== 1) bad('must have one D1 binding only');
   const bucket = (binding: string) =>
     staging.r2_buckets?.find((b) => b.binding === binding)?.bucket_name;
-  if (bucket('MEDIA') !== STAGING_NAMES.media)
-    bad('MEDIA binding is not ' + STAGING_NAMES.media);
-  if (bucket('ERASURE_RECORDS') !== STAGING_NAMES.erasure)
-    bad('ERASURE_RECORDS binding is not ' + STAGING_NAMES.erasure);
-  if (staging.vars?.R2_BUCKET_NAME !== STAGING_NAMES.media)
+  if (bucket('MEDIA') !== names.media)
+    bad('MEDIA binding is not ' + names.media);
+  if (bucket('ERASURE_RECORDS') !== names.erasure)
+    bad('ERASURE_RECORDS binding is not ' + names.erasure);
+  if (staging.vars?.R2_BUCKET_NAME !== names.media)
     bad('R2_BUCKET_NAME var is not the media bucket');
   if (!staging.vars?.PUBLIC_ORIGIN) bad('has no PUBLIC_ORIGIN');
   const crons = [...(rawStaging.triggers?.crons ?? [])].sort();
@@ -511,7 +574,12 @@ const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
  * pasted under the staging name cannot bind the staging Worker to production
  * data. Never prints UUIDs or account listings in error messages.
  */
-export function assertStagingD1Id(config: unknown, d1ListJson: string): void {
+export function assertStagingD1Id(
+  config: unknown,
+  d1ListJson: string,
+  refresh?: string
+): void {
+  const names = stagingNames(refresh);
   const staging = (config as { env?: { staging?: StagingEnv } }).env?.staging;
   if (!staging) {
     throw new GuardError('refused: wrangler.jsonc has no env.staging');
@@ -528,10 +596,8 @@ export function assertStagingD1Id(config: unknown, d1ListJson: string): void {
       'refused: wrangler.jsonc env.staging has multiple DB bindings'
     );
   }
-  if (db.database_name !== STAGING_NAMES.d1) {
-    throw new GuardError(
-      'refused: env.staging DB binding is not ' + STAGING_NAMES.d1
-    );
+  if (db.database_name !== names.d1) {
+    throw new GuardError('refused: env.staging DB binding is not ' + names.d1);
   }
   const configuredId = typeof db.database_id === 'string' ? db.database_id : '';
   if (!UUID_RE.test(configuredId) || configuredId.toLowerCase() === ZERO_UUID) {
@@ -559,21 +625,19 @@ export function assertStagingD1Id(config: unknown, d1ListJson: string): void {
       Boolean(entry) &&
       typeof entry === 'object' &&
       !Array.isArray(entry) &&
-      (entry as Record<string, unknown>).name === STAGING_NAMES.d1
+      (entry as Record<string, unknown>).name === names.d1
   );
   const [match] = matches;
   if (!match) {
     throw new GuardError(
       'refused: ' +
-        STAGING_NAMES.d1 +
+        names.d1 +
         ' was not found in wrangler d1 list --json for this account'
     );
   }
   if (matches.length > 1) {
     throw new GuardError(
-      'refused: multiple ' +
-        STAGING_NAMES.d1 +
-        ' entries in wrangler d1 list --json'
+      'refused: multiple ' + names.d1 + ' entries in wrangler d1 list --json'
     );
   }
 
@@ -585,7 +649,7 @@ export function assertStagingD1Id(config: unknown, d1ListJson: string): void {
   ) {
     throw new GuardError(
       'refused: ' +
-        STAGING_NAMES.d1 +
+        names.d1 +
         ' entry in wrangler d1 list --json has no valid uuid'
     );
   }
@@ -593,10 +657,60 @@ export function assertStagingD1Id(config: unknown, d1ListJson: string): void {
   if (configuredId.toLowerCase() !== accountUuid.toLowerCase()) {
     throw new GuardError(
       'refused: wrangler.jsonc env.staging DB database_id does not match ' +
-        STAGING_NAMES.d1 +
+        names.d1 +
         ' in this account'
     );
   }
+}
+
+/**
+ * `env.<env>` must hold no `REPLACE-WITH-*` placeholder. The config of a
+ * refresh is env.staging of the base config with another database and bucket,
+ * so provision.sh checks the base before it creates either.
+ */
+export function assertNoPlaceholders(config: unknown, env: string): void {
+  const block = (config as WranglerConfig).env?.[env];
+  const placeholder = findPlaceholderValue(block, `env.${env}`);
+  if (placeholder)
+    throw new GuardError('refused: unreplaced placeholder at ' + placeholder);
+}
+
+/**
+ * The Wrangler config of one refresh: the staging environment of the base
+ * config with the database and the bucket of that refresh, and nothing else
+ * changed. Deploying it switches the Worker to that copy, both at once.
+ */
+export function refreshConfig(
+  base: unknown,
+  refresh: string,
+  d1ListJson: string
+): unknown {
+  assertStagingConfig(base);
+  const names = stagingNames(refresh);
+  const { env, ...top } = structuredClone(base) as WranglerConfig;
+  const staging = env!.staging!;
+  const db = staging.d1_databases!.find((d) => d.binding === 'DB')!;
+  let list: unknown;
+  try {
+    list = JSON.parse(d1ListJson);
+  } catch {
+    throw new GuardError(
+      'refused: wrangler d1 list --json output is not valid JSON'
+    );
+  }
+  const found = (Array.isArray(list) ? list : []).find(
+    (d: { name?: unknown } | null) => d?.name === names.d1
+  ) as { uuid?: string } | undefined;
+  db.database_name = names.d1;
+  db.database_id = found?.uuid ?? '';
+  staging.r2_buckets!.find((b) => b.binding === 'MEDIA')!.bucket_name =
+    names.media;
+  staging.vars!.R2_BUCKET_NAME = names.media;
+  const config = { ...top, env: { staging } };
+  assertNoPlaceholders(config, 'staging');
+  assertStagingConfig(config, 'free', refresh);
+  assertStagingD1Id(config, d1ListJson, refresh);
+  return config;
 }
 
 export function assertStagingUrl(
@@ -637,6 +751,119 @@ export function assertStagingUrl(
         '*.workers.dev); set STAGING_ALLOW_HOST to the exact host to override'
     );
   }
+}
+
+// Which copy the Worker serves (served-copy.ts). These three read what wrangler
+// wrote or answered, and refuse every shape that they do not know.
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
+/** One JSON object from `text`, or a refusal that names where it came from. */
+function jsonObject(text: string, source: string): Record<string, unknown> {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    // Said below.
+  }
+  if (!isRecord(value))
+    throw new GuardError(`refused: ${source} is not in the expected form`);
+  return value;
+}
+
+/**
+ * The https origins that the last deploy entry names among its targets, in the
+ * ND-JSON file that wrangler writes to WRANGLER_OUTPUT_FILE_PATH. A route, a
+ * custom domain or a schedule is not an origin and is left out.
+ */
+export function lastDeployOrigins(ndjson: string): string[] {
+  const source = 'the record of the deploy';
+  const deploy = ndjson
+    .split('\n')
+    .filter((line) => line.trim())
+    .map((line) => {
+      try {
+        return jsonObject(line, source);
+      } catch {
+        // Wrangler appends, so another deploy would not remove the line.
+        throw new GuardError(
+          `refused: ${source} holds a broken line: move the record away and deploy this copy again`
+        );
+      }
+    })
+    .filter((entry) => entry.type === 'deploy')
+    .pop();
+  const targets = deploy?.targets;
+  const origins = (
+    Array.isArray(targets) && targets.every((t) => typeof t === 'string')
+      ? (targets as string[])
+      : []
+  ).filter((t) => {
+    try {
+      const url = new URL(t);
+      return url.protocol === 'https:' && url.origin === t.replace(/\/$/, '');
+    } catch {
+      return false;
+    }
+  });
+  if (origins.length === 0)
+    throw new GuardError(
+      `refused: ${source} names no https address: deploy this copy again`
+    );
+  return origins.map((t) => new URL(t).origin);
+}
+
+/** The version with all the traffic, from `wrangler deployments status --json`. */
+export function activeVersionId(statusJson: string): string {
+  const source = 'the answer of wrangler deployments status';
+  const { versions } = jsonObject(statusJson, source);
+  const only =
+    Array.isArray(versions) && versions.length === 1 ? versions[0] : null;
+  if (
+    !isRecord(only) ||
+    only.percentage !== 100 ||
+    typeof only.version_id !== 'string' ||
+    !UUID_RE.test(only.version_id)
+  )
+    throw new GuardError(
+      'refused: the active deployment is not one version with 100 % of the traffic'
+    );
+  return only.version_id;
+}
+
+/**
+ * The version of `wrangler versions view <id> --json` must bind DB to the
+ * database and MEDIA to the bucket of the copy.
+ */
+export function assertVersionBindsCopy(
+  viewJson: string,
+  copy: { d1: string; bucket: string; day?: string }
+): void {
+  const source = 'the answer of wrangler versions view';
+  const { resources } = jsonObject(viewJson, source);
+  const bindings = isRecord(resources) ? resources.bindings : undefined;
+  if (!Array.isArray(bindings))
+    throw new GuardError(`refused: ${source} is not in the expected form`);
+  const only = (name: string, type: string) => {
+    const found = bindings.filter(
+      (b): b is Record<string, unknown> => isRecord(b) && b.name === name
+    );
+    return found.length === 1 && found[0]!.type === type ? found[0]! : {};
+  };
+  const db = only('DB', 'd1');
+  // The id is named `id` or `database_id`: each one that is there must match.
+  const ids = [db.id, db.database_id].filter((id) => id !== undefined);
+  const want = copy.d1.toLowerCase();
+  if (
+    ids.length === 0 ||
+    !ids.every((id) => typeof id === 'string' && id.toLowerCase() === want) ||
+    only('MEDIA', 'r2_bucket').bucket_name !== copy.bucket
+  )
+    throw new GuardError(
+      'refused: the Worker does not serve the copy' +
+        (copy.day ? ` of refresh ${copy.day}` : '')
+    );
 }
 
 // Wrangler colours its tables on a TTY: strip ANSI so a captured answer and
@@ -938,19 +1165,45 @@ export function main(argv: string[]): number {
     if (cmd === 'name' && rest.length > 0) rest.forEach(assertStagingName);
     else if (cmd === 'has-name' && rest.length === 1)
       return listHasName(readStdin(), rest[0] as string) ? 0 : 3;
-    else if (cmd === 'config' && (rest.length === 1 || rest.length === 2))
+    else if (cmd === 'config' && rest.length >= 1 && rest.length <= 3)
       assertStagingConfig(
         parseJsonc(readFileSync(rest[0] as string, 'utf8')),
-        parseWorkersPlan(rest[1])
+        parseWorkersPlan(rest[1]),
+        rest[2]
+      );
+    else if (cmd === 'refresh-config' && rest.length === 2)
+      process.stdout.write(
+        JSON.stringify(
+          refreshConfig(
+            parseJsonc(readFileSync(rest[0] as string, 'utf8')),
+            rest[1] as string,
+            readStdin()
+          ),
+          null,
+          2
+        ) + '\n'
       );
     else if (cmd === 'prod-config' && (rest.length === 1 || rest.length === 2))
       assertProductionConfig(
         parseJsonc(readFileSync(rest[0] as string, 'utf8')),
         parseWorkersPlan(rest[1])
       );
+    else if (cmd === 'no-placeholder' && rest.length === 2)
+      assertNoPlaceholders(
+        parseJsonc(readFileSync(rest[0] as string, 'utf8')),
+        rest[1] as string
+      );
     else if (cmd === 'account' && rest.length === 1)
       assertAccountMatches(readStdin(), rest[0]);
-    else if (cmd === 'crons' && rest.length >= 2 && rest.length <= 4) {
+    else if (cmd === 'account-config' && rest.length >= 2) {
+      const expected = rest[0] as string;
+      for (const path of rest.slice(1))
+        assertConfigAccount(
+          parseJsonc(readFileSync(path, 'utf8')),
+          expected,
+          path
+        );
+    } else if (cmd === 'crons' && rest.length >= 2 && rest.length <= 4) {
       const config = parseJsonc(readFileSync(rest[0] as string, 'utf8'));
       const otherRaw = rest[2] ?? '0';
       const otherCrons = otherRaw === '' ? Number.NaN : Number(otherRaw);
@@ -973,10 +1226,11 @@ export function main(argv: string[]): number {
         rest[0] === '' ? Number.NaN : Number(rest[0]),
         parseWorkersPlan(rest[1])
       );
-    else if (cmd === 'd1-id' && rest.length === 1)
+    else if (cmd === 'd1-id' && (rest.length === 1 || rest.length === 2))
       assertStagingD1Id(
         parseJsonc(readFileSync(rest[0] as string, 'utf8')),
-        readStdin()
+        readStdin(),
+        rest[1]
       );
     else if (cmd === 'url' && rest.length === 1)
       assertStagingUrl(rest[0] as string, process.env.STAGING_ALLOW_HOST);
@@ -999,7 +1253,7 @@ export function main(argv: string[]): number {
       assertCorsPreflight(rest[0] as string, readStdin());
     else {
       process.stderr.write(
-        'usage: guards.ts name|has-name|account|crons|d1-size|d1-id|config|prod-config|url|' +
+        'usage: guards.ts name|has-name|account|account-config|crons|d1-size|d1-id|config|refresh-config|prod-config|no-placeholder|url|' +
           'origin|cors-file|cors-policy|media-bucket|lifecycle|preflight ...\n'
       );
       return 2;

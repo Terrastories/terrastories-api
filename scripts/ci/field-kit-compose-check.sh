@@ -3,18 +3,25 @@
 # one HTTPS login and one Explore read through nginx (GAP-02, GAP-09).
 #
 # The start and clock-recovery commands are read from the operator docs and run
-# as written, so the docs and this check cannot drift apart. Needs ports 80, 443
-# and 8080 free. Only the Compose project created here is torn down, volumes
-# included.
+# as written, so the docs and this check cannot drift apart. Needs ports 80 and
+# 8080 free. HTTPS is published on a free port, not 443: CI runners have had 443
+# taken ("address already in use"). Only the Compose project created here is
+# torn down, volumes included.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 PROJECT="terrastories-fk-ci-$$"
 HOST=fieldkit.terrastories-host.org
-BASE="https://${HOST}"
+# Below the Linux ephemeral range, so no outgoing connection can take it first.
+for _ in $(seq 1 20); do
+  HTTPS_PORT=$((20000 + RANDOM % 10000))
+  [ -n "$(ss -Hltn "sport = :${HTTPS_PORT}")" ] || break
+done
+BASE="https://${HOST}:${HTTPS_PORT}"
 WORK="$(mktemp -d)"
 
 export HONO_PUBLIC_ORIGIN="$BASE" HONO_ALLOW_PLAIN_HTTP=false
+export FIELD_KIT_HTTPS_PORT="$HTTPS_PORT"
 export FIELD_KIT_TLS_HOSTS='' FIELD_KIT_CA_FINGERPRINT=''
 export JWT_SECRET="$(openssl rand -hex 32)" SESSION_SECRET="$(openssl rand -hex 32)"
 export AUTH_SERVER_SECRET="$(openssl rand -hex 32)" BOOTSTRAP_SECRET="$(openssl rand -hex 24)"
@@ -54,6 +61,11 @@ fail() {
   exit 1
 }
 
+# Evidence for the next port clash: what already listens before the start.
+echo "HTTPS port ${HTTPS_PORT}; listeners on 80 and 443 before the start:"
+sudo -n ss -ltnp 'sport = :80 or sport = :443' ||
+  ss -ltn 'sport = :80 or sport = :443'
+
 # Fetched up front only to bound the time; on a kit these are loaded or pulled
 # once.
 timeout 300 docker compose -f docker-compose.yml -f docker-compose.field-kit.yml \
@@ -69,7 +81,7 @@ compose exec -T nginx cat /etc/nginx/tls/ca.crt >"$WORK/ca.crt"
 
 request() {
   curl -fsS --max-time 30 --cacert "$WORK/ca.crt" \
-    --resolve "${HOST}:443:127.0.0.1" "$@"
+    --resolve "${HOST}:${HTTPS_PORT}:127.0.0.1" "$@"
 }
 
 # Status of a plain-HTTP request to :80.
@@ -79,11 +91,17 @@ status_80() {
 }
 
 # Default: :80 only redirects, apart from the public CA for enrolling devices.
-[ "$(status_80 /v2/bootstrap)" = 301 ] || fail ':80 did not redirect to HTTPS'
+redirect="$(curl -sS --max-time 30 --resolve "${HOST}:80:127.0.0.1" \
+  -o /dev/null -w '%{http_code} %{redirect_url}' "http://${HOST}/v2/bootstrap")"
+[ "$redirect" = "301 ${BASE}/v2/bootstrap" ] || fail ":80 did not redirect to HTTPS: ${redirect}"
 curl -fsS --max-time 30 --resolve "${HOST}:80:127.0.0.1" \
   -o "$WORK/ca-80.crt" "http://${HOST}/ca.crt"
 request -o "$WORK/ca-443.crt" "${BASE}/ca.crt"
 cmp -s "$WORK/ca-80.crt" "$WORK/ca-443.crt" || fail '/ca.crt differs between :80 and :443'
+
+# nginx's own redirect must keep the port the client used.
+root="$(request -L -o /dev/null -w '%{url_effective}' "${BASE}/")"
+[ "$root" = "${BASE}/v2/bootstrap" ] || fail "/ redirected to ${root}"
 
 # Random verifier material: the server stores only its hash.
 derived="$(openssl rand -hex 32)"

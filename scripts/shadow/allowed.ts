@@ -5,6 +5,11 @@
  * RULES, each narrowed to routes, field paths, one kind of difference and a
  * check of the two values. No rule may cover a whole route.
  */
+import { exploreDescription } from '../../src/shared/utils/explore-description.js';
+import {
+  knownEntities,
+  sanitizeDescriptionForMigration,
+} from '../../src/shared/utils/safe-description.js';
 import { sortByText } from '../../src/shared/utils/text-sort.js';
 import type { Kind, Route } from './compare.js';
 
@@ -43,14 +48,22 @@ export const DOCUMENTED = {
     'video and PDF have no preview (docs/EXPLORE-ADAPTER.md, "Deliberately not served")',
   pointOrder:
     'points come in place id order (docs/EXPLORE-ADAPTER.md, "Stories index": deterministic lowest place ids)',
+  unmappedPlace:
+    'a place without coordinates has no point; Rails sent one at 0,0 (docs/EXPLORE-ADAPTER.md, "Place show")',
   titleOrder:
     'title sort and filter lists use the application text order (docs/EXPLORE-ADAPTER.md, "Text order")',
   defaultedLanguage:
     'a NULL story language migrates as an empty string (docs/RAILS-MIGRATION.md, "Dispositions")',
+  sanitizedHtml:
+    'unsafe or unsupported HTML is removed from descriptions (docs/EXPLORE-ADAPTER.md, "Descriptions")',
+  emptyDescription:
+    'an empty description migrates as null (docs/EXPLORE-ADAPTER.md, "Descriptions")',
   speakerOrder:
     "a story's speakers come in speaker id order (docs/SPEC-V2.md 6.3, stable ID-based tie-breaker)",
   tieOrder:
     'date sorts break ties by id (docs/EXPLORE-ADAPTER.md, "Stories index" and "Communities index")',
+  joinedTopic:
+    'topics that differ only in capitals or outer spaces are one filter in V2 (docs/EXPLORE-ADAPTER.md, "Topic filter")',
   unlistedOption:
     'filter options come from the listed stories only, so an option V1 lists no story for is gone (docs/EXPLORE-ADAPTER.md, "Intentional divergences from Rails")',
 } as const;
@@ -81,11 +94,36 @@ export interface Context {
    */
   placeHasPublicStory?: boolean;
   /**
+   * Set to false only when the caller knows V1 holds no coordinates for the
+   * requested place. Unknown (undefined) never allows a lost point.
+   */
+  placeHasCoordinates?: boolean;
+  /**
    * Filter options (see optionKey) whose V1 story list the caller requested
    * and found empty. Unknown never allows a missing option.
    */
   emptyOptions?: ReadonlySet<string>;
+  /**
+   * Set only when the caller asked V1 for all these spellings of one topic,
+   * and V2 for one of them.
+   */
+  topicSpellings?: readonly string[];
+  /** The one spelling that V2 was asked for. */
+  topicAsked?: string;
 }
+
+/**
+ * What the owner allowed V2 to join: capitals and outer spaces. The Greek
+ * capital sigma has two small forms, so they count as one. V2 also joins the
+ * forms in which Unicode can store one letter. The crawl asks V1 for those too,
+ * but the rule takes only topics in the usual form (NFC).
+ */
+const allowedKey = (topic: string) =>
+  topic
+    // Spaces only: V2 also drops tabs and the like.
+    .replace(/^ +| +$/g, '')
+    .toLowerCase()
+    .replace(/\u03c2/g, '\u03c3');
 
 export const optionKey = (option: { category?: unknown; value?: unknown }) =>
   JSON.stringify([option.category, option.value]);
@@ -213,6 +251,116 @@ const mapConfig = (fields: string[]) => ({
   community: under('data.mapConfig.', fields),
 });
 
+const descriptions = {
+  communities: ['data[].description'],
+  community: [
+    'data.description',
+    'data.details.description',
+    'data.points[].properties.description',
+  ],
+  stories: ['data.stories[].desc', 'data.points[].properties.description'],
+  story: [
+    'data.desc',
+    'data.places[].description',
+    'data.points[].properties.description',
+  ],
+  place: ['data.description', 'data.points[].properties.description'],
+};
+
+/**
+ * HTML element names. "<ana@example.org>" and "<mata>" are not markup. Tables
+ * are left out: HTML moves text that stands between their cells.
+ */
+const ELEMENTS = new Set(
+  (
+    'a abbr address area article aside audio b base basefont bdi bdo big ' +
+    'blockquote body br button canvas center cite code ' +
+    'data dd del details dfn div dl dt em embed fieldset figcaption figure ' +
+    'font footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html i ' +
+    'iframe img input ins kbd label legend li link main map mark math menu ' +
+    'meta nav noscript object ol optgroup option p param picture pre q s samp ' +
+    'script section select small source span strike strong style sub summary ' +
+    'sup svg template textarea time title ' +
+    'track tt u ul var video wbr'
+  ).split(' ')
+);
+
+/**
+ * Elements that V2 removes with everything up to their end tag, or whose
+ * content HTML reads as text.
+ */
+const OWN_CONTENT = new Set(
+  (
+    'applet audio canvas frameset head iframe map math noscript object ' +
+    'picture script style svg textarea title video'
+  ).split(' ')
+);
+
+/**
+ * One piece of a text whose meaning in HTML is beyond doubt. HTML knows five
+ * space characters; "\s" would also take a non-breaking space.
+ */
+const PIECE = new RegExp(
+  [
+    '[^&<]+',
+    // "<" and "&" that HTML reads as text.
+    '<(?=[\\t\\n\\f\\r \\d=])',
+    '&(?![a-z#])',
+    '(?<comment><!--(?!-?>)(?:(?!--)[^])*-->)',
+    // Whole attributes only: a stray quote hides the end of a tag.
+    '<(?<end>/?)(?<tag>[a-z][a-z0-9]*)' +
+      '(?:[\\t\\n\\f\\r ]+[a-z][a-z0-9:_-]*(?:[\\t\\n\\f\\r ]*=[\\t\\n\\f\\r ]*(?:"[^"]*"|\'[^\']*\'|[^\\t\\n\\f\\r "\'<>=`]+))?)*' +
+      '[\\t\\n\\f\\r ]*/?>',
+    '(?<entity>&(?:[a-z][a-z0-9]*|#\\d+|#x[0-9a-f]+);)',
+  ].join('|'),
+  'iy'
+);
+
+/**
+ * Whether a text holds markup or an entity, and nothing that HTML may drop or
+ * change although it is text, such as "<ana@example.org", "<mata>" or
+ * "?a=1&copy=2". It does not guess: every piece of the text must be one of the
+ * whole pieces above, with known names, and an element of OWN_CONTENT must be
+ * closed and hold only text. Anything else is reported.
+ */
+const holdsMarkup = (text: string) => {
+  const known = knownEntities(text);
+  let inside = '';
+  let found = false;
+  for (let at = 0; at < text.length;) {
+    PIECE.lastIndex = at;
+    const match = PIECE.exec(text);
+    if (!match) return false;
+    at = PIECE.lastIndex;
+    const { comment, end, tag, entity } = match.groups!;
+    // HTML reads tags and comments in "<script>" and others in its own way, so
+    // the end that it sees may be another one.
+    const name = tag?.toLowerCase();
+    if (inside && (comment || (name && !(end && name === inside))))
+      return false;
+    if (entity && !entity.startsWith('&#') && !known.has(entity)) return false;
+    if (name) {
+      if (!ELEMENTS.has(name)) return false;
+      if (OWN_CONTENT.has(name)) {
+        if (end && !inside) return false;
+        inside = end ? '' : name;
+      }
+    }
+    found ||= Boolean(comment || tag || entity);
+  }
+  return found && !inside;
+};
+
+/** What V2 sends for a V1 description: cleaned at migration, then Explore's. */
+const cleaned = (text: string) => {
+  try {
+    return exploreDescription(sanitizeDescriptionForMigration(text).html);
+  } catch {
+    // Too large or too deep: V2 holds no such text.
+    return undefined;
+  }
+};
+
 /** Every option only V1 has is one whose V1 story list is empty. */
 const onlyUnlisted = (v1: Item[], v2: Item[], context: Context, at: At) => {
   const theirs = v1.map(optionKey);
@@ -228,6 +376,21 @@ const onlyUnlisted = (v1: Item[], v2: Item[], context: Context, at: At) => {
   );
 };
 
+const hasKeys = (value: unknown, keys: string) =>
+  typeof value === 'object' &&
+  value !== null &&
+  Object.keys(value).sort().join() === keys;
+
+/** A point as Rails' public_point_feature sends it. */
+const isPointFeature = (point: Item | undefined): point is Item =>
+  hasKeys(point, 'geometry,id,properties,type') &&
+  point!.type === 'Feature' &&
+  hasKeys(point!.geometry, 'coordinates,type') &&
+  hasKeys(
+    point!.properties,
+    'description,name,photo,placenameAudio,region,thumbnail,typeOfPlace'
+  );
+
 export const RULES: readonly Rule[] = [
   {
     reason: 'defaultedLanguage',
@@ -237,6 +400,25 @@ export const RULES: readonly Rule[] = [
       story: ['data.language'],
     },
     when: (v1, v2) => v1 === null && v2 === '',
+  },
+  {
+    // V2's own code gives the expected text, so tests/unit/
+    // explore-description.test.ts pins what that code does.
+    reason: 'sanitizedHtml',
+    kind: 'value',
+    paths: descriptions,
+    when: (v1, v2) =>
+      typeof v1 === 'string' &&
+      typeof v2 === 'string' &&
+      holdsMarkup(v1) &&
+      v2 === cleaned(v1),
+  },
+  {
+    // Only this way round, and only "": a lost text stays unexplained.
+    reason: 'emptyDescription',
+    kind: 'type',
+    paths: descriptions,
+    when: (v1, v2) => v1 === '' && v2 === null,
   },
   {
     reason: 'speakerOrder',
@@ -438,6 +620,29 @@ export const RULES: readonly Rule[] = [
       typeof v1 === 'string' && /^\d+$/.test(v1) && Number(v1) === v2,
   },
   {
+    // Only the echo of the filter: rows, totals and points must be equal.
+    reason: 'joinedTopic',
+    kind: 'length',
+    paths: { stories: ['meta.nextPageMeta.topic'] },
+    when: (v1, v2, context) => {
+      const asked = context.topicSpellings ?? [];
+      return (
+        asked.length > 1 &&
+        new Set(asked).size === asked.length &&
+        // In another Unicode form, more than case and spaces may differ.
+        asked.every((topic) => topic === topic.normalize('NFC')) &&
+        new Set(asked.map(allowedKey)).size === 1 &&
+        Array.isArray(v1) &&
+        Array.isArray(v2) &&
+        v1.length === asked.length &&
+        same(v1, [...asked]) &&
+        asked.includes(context.topicAsked ?? '') &&
+        v2.length === 1 &&
+        v2[0] === context.topicAsked
+      );
+    },
+  },
+  {
     reason: 'convertedType',
     kind: 'value',
     paths: { story: ['data.media[].contentType'] },
@@ -493,6 +698,29 @@ export const RULES: readonly Rule[] = [
     kind: 'order',
     paths: { community: ['data.filters[]'] },
     when: (v1, v2) => inTextOrder(v1 as Item[], v2 as Item[]),
+  },
+  {
+    // RGeo reads an empty coordinate as 0. With one coordinate Rails sends 0
+    // beside the other, which stays unexplained, as does a real place at 0,0.
+    reason: 'unmappedPlace',
+    kind: 'length',
+    paths: { place: ['data.points'] },
+    when: (v1, v2, context, at) => {
+      if (context.placeHasCoordinates !== false) return false;
+      if (!Array.isArray(v1) || !Array.isArray(v2)) return false;
+      const point = v1[0] as Item | undefined;
+      const coordinates = point?.geometry?.coordinates;
+      return (
+        v1.length === 1 &&
+        v2.length === 0 &&
+        isPointFeature(point) &&
+        point.id === at.siblings.id &&
+        point.geometry.type === 'Point' &&
+        Array.isArray(coordinates) &&
+        coordinates.length === 2 &&
+        coordinates.every((value) => value === 0)
+      );
+    },
   },
   {
     // The only status rule: it needs the caller's knowledge of the place.

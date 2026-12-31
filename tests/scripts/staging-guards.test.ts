@@ -2,12 +2,15 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmdirSync,
   rmSync,
+  symlinkSync,
+  truncateSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -23,9 +26,11 @@ import {
   PAID_CRON_LIMIT_PER_ACCOUNT,
   WORKER_CRONS,
   assertAccountMatches,
+  assertConfigAccount,
   assertCronBudget,
   assertD1Size,
   assertMediaBucket,
+  assertNoPlaceholders,
   assertPlanLimits,
   assertProductionConfig,
   assertStagingConfig,
@@ -48,6 +53,64 @@ import {
 const ROOT = resolve(__dirname, '../..');
 const ACCOUNT = 'a'.repeat(32);
 const OTHER = 'b'.repeat(32);
+/** The id of the staging database in a copy: the checkout holds a placeholder. */
+const D1_ID = '11111111-1111-4111-8111-111111111111';
+
+/**
+ * A temporary copy of the staging kit, made as staging-refresh.test.ts kit()
+ * does it: the scripts resolve their own directory, so a test that needs a
+ * filled-in wrangler.jsonc runs them from a copy instead of the checkout. The
+ * fake npx answers what wrangler would: whoami, the d1 list that the id guard
+ * compares with the config, and tsx for the guards themselves. Every call is
+ * logged in `calls`; `extra` is shell appended for the wrangler calls that a
+ * test fakes (r2 objects). Nothing reaches the network.
+ */
+function loadKit(extra = '', env: Record<string, string> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'staging-kit-'));
+  for (const path of ['scripts/staging', 'package.json'])
+    cpSync(join(ROOT, path), join(dir, path), { recursive: true });
+  symlinkSync(join(ROOT, 'node_modules'), join(dir, 'node_modules'));
+  const config = join(dir, 'wrangler.jsonc');
+  writeFileSync(
+    config,
+    readFileSync(join(ROOT, 'wrangler.jsonc'), 'utf8')
+      .replace('REPLACE-WITH-STAGING-D1-ID', D1_ID)
+      .replace('REPLACE-WITH-SUBDOMAIN', 'example')
+  );
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  const calls = join(dir, 'calls');
+  writeFileSync(calls, '');
+  writeFileSync(
+    join(bin, 'npx'),
+    `#!/usr/bin/env bash
+echo "$@" >> "${calls}"
+case "$*" in
+  *whoami*) echo "Account ${ACCOUNT}"; exit 0 ;;
+  *"d1 list"*) echo '[{"name":"terrastories-staging-db","uuid":"${D1_ID}"}]'; exit 0 ;;
+  *tsx*) shift; shift; exec "${ROOT}/node_modules/.bin/tsx" "$@" ;;
+esac
+${extra}
+exit 0
+`
+  );
+  writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0\n');
+  chmodSync(join(bin, 'npx'), 0o755);
+  chmodSync(join(bin, 'npm'), 0o755);
+  const run = (args: string[], more: Record<string, string> = {}) =>
+    spawnSync('bash', ['scripts/staging/load-community.sh', ...args], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
+        ...env,
+        ...more,
+      },
+    });
+  return { dir, calls, config, run };
+}
 
 describe('staging guards', () => {
   it('accepts only terrastories-staging-* names', () => {
@@ -71,6 +134,67 @@ describe('staging guards', () => {
     expect(() => assertAccountMatches(who, OTHER)).toThrow(/does not show/);
     expect(() => assertAccountMatches(who, undefined)).toThrow(/must be set/);
     expect(() => assertAccountMatches(who, 'short')).toThrow(/must be set/);
+  });
+
+  it('refuses another account_id in a config, naming only file and field', () => {
+    expect(() => assertConfigAccount({}, ACCOUNT)).not.toThrow();
+    expect(() =>
+      assertConfigAccount({ account_id: ACCOUNT }, ACCOUNT)
+    ).not.toThrow();
+    // Hex ids compare case-insensitively, as the whoami check does.
+    expect(() =>
+      assertConfigAccount({ account_id: ACCOUNT.toUpperCase() }, ACCOUNT)
+    ).not.toThrow();
+    expect(() =>
+      assertConfigAccount(
+        { env: { staging: { account_id: ACCOUNT } } },
+        ACCOUNT
+      )
+    ).not.toThrow();
+    // An empty account_id is absent, as Wrangler treats it.
+    for (const config of [
+      { account_id: '' },
+      { env: { staging: { account_id: '' } } },
+    ])
+      expect(() => assertConfigAccount(config, ACCOUNT)).not.toThrow();
+    for (const config of [
+      { account_id: OTHER },
+      { env: { staging: { account_id: OTHER } } },
+      { account_id: ACCOUNT, env: { staging: { account_id: OTHER } } },
+      { account_id: 42 },
+    ]) {
+      let caught: unknown;
+      try {
+        assertConfigAccount(config, ACCOUNT, 'wrangler.jsonc');
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, JSON.stringify(config)).toBeInstanceOf(GuardError);
+      const msg = (caught as Error).message;
+      expect(msg).toContain('wrangler.jsonc');
+      expect(msg).toContain('account_id');
+      expect(msg).not.toContain(ACCOUNT);
+      expect(msg).not.toContain(OTHER);
+    }
+    expect(() => assertConfigAccount({}, 'short')).toThrow(/must be set/);
+  });
+
+  it('names a placeholder field and never prints its value', () => {
+    const value = 'https://REPLACE-WITH-SUBDOMAIN.workers.dev';
+    let caught: unknown;
+    try {
+      assertNoPlaceholders(
+        { env: { staging: { vars: { PUBLIC_ORIGIN: value } } } },
+        'staging'
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(GuardError);
+    const msg = (caught as Error).message;
+    expect(msg).toContain('env.staging.vars.PUBLIC_ORIGIN');
+    expect(msg).not.toContain('REPLACE-WITH');
+    expect(msg).not.toContain('workers.dev');
   });
 
   it('enforces the free cron limit and counts the committed staging env', () => {
@@ -249,50 +373,22 @@ esac
 });
 
 describe('load-community.sh resume guard (fake npx)', () => {
-  const work = mkdtempSync(join(tmpdir(), 'load-guard-'));
-  const bin = join(work, 'bin');
-  mkdirSync(bin);
-  writeFileSync(
-    join(bin, 'npx'),
-    `#!/usr/bin/env bash
-case "$*" in
-  *whoami*) echo "Account ${ACCOUNT}" ;;
-  *tsx*) shift; shift; exec "${ROOT}/node_modules/.bin/tsx" "$@" ;;
-  *) exit 0 ;;
-esac
-`
-  );
-  writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0\n');
-  chmodSync(join(bin, 'npx'), 0o755);
-  chmodSync(join(bin, 'npm'), 0o755);
-  const transform = join(work, 'transform');
+  const { dir, run: runScript } = loadKit();
+  const transform = join(dir, 'transform');
   mkdirSync(transform);
   writeFileSync(join(transform, 'manifest.json'), '{"a":1}');
   const run = (sqlOut: string) =>
-    spawnSync(
-      'bash',
-      [
-        'scripts/staging/load-community.sh',
-        '--transform-output',
-        transform,
-        '--sql-out',
-        sqlOut,
-        '--apply',
-        '--skip-r2',
-      ],
-      {
-        cwd: ROOT,
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          PATH: `${bin}:${process.env.PATH}`,
-          CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
-        },
-      }
-    );
+    runScript([
+      '--transform-output',
+      transform,
+      '--sql-out',
+      sqlOut,
+      '--apply',
+      '--skip-r2',
+    ]);
 
   it('refuses an sql-out dir built from another transform output', () => {
-    const other = join(work, 'sql-other');
+    const other = join(dir, 'sql-other');
     mkdirSync(other);
     writeFileSync(join(other, '.transform-manifest.sha256'), 'deadbeef');
     writeFileSync(join(other, 'd1-import.json'), '{"files":[]}');
@@ -302,7 +398,7 @@ esac
   });
 
   it('refuses an unstamped existing sql-out dir', () => {
-    const bare = join(work, 'sql-bare');
+    const bare = join(dir, 'sql-bare');
     mkdirSync(bare);
     writeFileSync(join(bare, 'd1-import.json'), '{"files":[]}');
     const r = run(bare);
@@ -311,23 +407,79 @@ esac
   });
 });
 
+describe('load-community.sh database id check (fake npx)', () => {
+  const OTHER_ID = '22222222-2222-4222-8222-222222222222';
+  // Anything that writes to the copy: wrangler writes to the id in the config,
+  // whatever the database name says.
+  const WRITES = /d1 (execute|export|migrations)|r2 object/;
+  const committed = () => readFileSync(join(ROOT, 'wrangler.jsonc'), 'utf8');
+  const setup = () => {
+    const kit = loadKit();
+    const transform = join(kit.dir, 'transform');
+    mkdirSync(transform);
+    writeFileSync(join(transform, 'manifest.json'), '{"a":1}');
+    const sqlOut = join(kit.dir, 'sql');
+    const load = (extra: string[]) =>
+      kit.run([
+        '--transform-output',
+        transform,
+        '--sql-out',
+        sqlOut,
+        '--apply',
+        '--skip-r2',
+        ...extra,
+      ]);
+    return { ...kit, transform, sqlOut, load };
+  };
+
+  it('refuses a config id that is not the listed one, also with --wipe-and-retry', () => {
+    for (const extra of [[], ['--wipe-and-retry']]) {
+      const { calls, config, load } = setup();
+      writeFileSync(
+        config,
+        readFileSync(config, 'utf8').replace(D1_ID, OTHER_ID)
+      );
+      const r = load(extra);
+      expect(r.status, extra.join(' ')).toBe(1);
+      expect(r.stderr).toContain("guard 'd1-id' refused");
+      expect(r.stderr).toContain('does not match');
+      expect(readFileSync(calls, 'utf8')).not.toMatch(WRITES);
+    }
+  });
+
+  it('refuses the placeholder id of the checkout', () => {
+    const { calls, config, load } = setup();
+    writeFileSync(config, committed());
+    const r = load([]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("guard 'd1-id' refused");
+    expect(r.stderr).toContain('not a valid D1 UUID');
+    expect(readFileSync(calls, 'utf8')).not.toMatch(WRITES);
+  });
+
+  it('a dry run without --refresh still works with the placeholder', () => {
+    const { calls, config, run, sqlOut, transform } = setup();
+    writeFileSync(config, committed());
+    const r = run([
+      '--transform-output',
+      transform,
+      '--sql-out',
+      sqlOut,
+      '--skip-r2',
+    ]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('dry run only');
+    expect(readFileSync(calls, 'utf8')).not.toContain('d1 list');
+  });
+});
+
 describe('load-community.sh --r2-via-wrangler (fake npx)', () => {
   const work = mkdtempSync(join(tmpdir(), 'load-r2-'));
-  const bin = join(work, 'bin');
-  mkdirSync(bin);
-  const calls = join(work, 'calls.log');
   const store = join(work, 'store');
   mkdirSync(store);
   // Fake wrangler: r2 object put copies to store; get copies back (or fails).
-  writeFileSync(
-    join(bin, 'npx'),
-    `#!/usr/bin/env bash
-case "$*" in
-  *whoami*) echo "Account ${ACCOUNT}" ; exit 0 ;;
-  *tsx*) shift; shift; exec "${ROOT}/node_modules/.bin/tsx" "$@" ;;
-esac
-echo "$*" >> "${calls}"
-args=("$@")
+  const { calls, run: runScript } = loadKit(
+    `args=("$@")
 if [ "\${args[1]}" = r2 ] && [ "\${args[2]}" = object ]; then
   op="\${args[3]}"; key="\${args[4]//\\//_}"
   for i in "\${!args[@]}"; do [ "\${args[$i]}" = --file ] && f="\${args[$((i+1))]}"; done
@@ -337,12 +489,9 @@ if [ "\${args[1]}" = r2 ] && [ "\${args[2]}" = object ]; then
     cp "${store}/$key" "$f"
   fi
 fi
-exit 0
-`
+`,
+    { R2_ACCESS_KEY_ID: '', R2_SECRET_ACCESS_KEY: '', R2_ACCOUNT_ID: '' }
   );
-  writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0\n');
-  chmodSync(join(bin, 'npx'), 0o755);
-  chmodSync(join(bin, 'npm'), 0o755);
   const transform = join(work, 'transform');
   mkdirSync(join(transform, 'v2-media'), { recursive: true });
   writeFileSync(join(transform, 'manifest.json'), '{"a":1}');
@@ -371,28 +520,19 @@ exit 0
     `printf '%s' "$(sha256sum "${transform}/manifest.json" | cut -d' ' -f1)" > "${sqlOut}/.transform-manifest.sha256"`,
   ]);
   expect(stamp.status).toBe(0);
-  const env = {
-    ...process.env,
-    PATH: `${bin}:${process.env.PATH}`,
-    CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
-    R2_ACCESS_KEY_ID: '',
-    R2_SECRET_ACCESS_KEY: '',
-    R2_ACCOUNT_ID: '',
-  };
   const run = (extra: string[]) =>
-    spawnSync(
-      'bash',
-      [
-        'scripts/staging/load-community.sh',
-        '--transform-output',
-        transform,
-        '--sql-out',
-        sqlOut,
-        '--apply',
-        ...extra,
-      ],
-      { cwd: ROOT, encoding: 'utf8', env }
-    );
+    runScript([
+      '--transform-output',
+      transform,
+      '--sql-out',
+      sqlOut,
+      '--apply',
+      ...extra,
+    ]);
+  const runDry = (extra: string[]) =>
+    runScript(['--transform-output', transform, '--sql-out', sqlOut, ...extra]);
+  const puts = () =>
+    readFileSync(calls, 'utf8').split('r2 object put').length - 1;
 
   it('refuses the S3 path without credentials', () => {
     const r = run([]);
@@ -403,6 +543,10 @@ exit 0
   it('refuses the whole wrangler path when an object is over 300 MiB', () => {
     const manifest = join(sqlOut, 'r2-upload-manifest.json');
     const original = readFileSync(manifest, 'utf8');
+    const big = join(transform, 'v2-media', 'big');
+    const size = 314572801;
+    writeFileSync(big, '');
+    truncateSync(big, size);
     writeFileSync(
       manifest,
       JSON.stringify({
@@ -410,7 +554,7 @@ exit 0
         objects: [
           {
             key: 'big',
-            size: 400 * 1024 * 1024,
+            size,
             sha256: 'y',
             contentType: 'video/mp4',
           },
@@ -423,6 +567,100 @@ exit 0
       expect(r.stderr).toMatch(/over 300 MiB/);
     } finally {
       writeFileSync(manifest, original);
+      unlinkSync(big);
+    }
+  });
+
+  it('checks the real size of each source file, not the size in the list', () => {
+    const manifest = join(sqlOut, 'r2-upload-manifest.json');
+    const original = readFileSync(manifest, 'utf8');
+    const source = join(transform, 'v2-media', 'k1');
+    const list = JSON.parse(original);
+    const before = puts();
+    // A D1 file is waiting: a refusal after the size check would apply it.
+    const importList = join(sqlOut, 'd1-import.json');
+    const originalImport = readFileSync(importList, 'utf8');
+    writeFileSync(importList, JSON.stringify({ files: ['0001-late.sql'] }));
+    writeFileSync(join(sqlOut, '0001-late.sql'), 'SELECT 1;');
+    try {
+      writeFileSync(
+        manifest,
+        JSON.stringify({
+          ...list,
+          objects: [{ ...list.objects[0], size: 6 }],
+        })
+      );
+      const wrong = run(['--r2-via-wrangler']);
+      expect(wrong.status).not.toBe(0);
+      expect(wrong.stderr).toMatch(/size of the source file/);
+      expect(wrong.stderr).not.toMatch(/over 300 MiB/);
+      expect(
+        existsSync(calls) ? readFileSync(calls, 'utf8') : ''
+      ).not.toContain('0001-late.sql');
+
+      writeFileSync(manifest, original);
+      unlinkSync(source);
+      const missing = run(['--r2-via-wrangler']);
+      expect(missing.status).not.toBe(0);
+      expect(missing.stderr).toMatch(/source file missing/);
+      expect(
+        existsSync(calls) ? readFileSync(calls, 'utf8') : ''
+      ).not.toContain('0001-late.sql');
+    } finally {
+      writeFileSync(manifest, original);
+      writeFileSync(source, 'hello');
+      writeFileSync(importList, originalImport);
+      unlinkSync(join(sqlOut, '0001-late.sql'));
+    }
+    expect(puts()).toBe(before);
+  });
+
+  it('reports a broken upload list as that, not as an oversized object', () => {
+    const manifest = join(sqlOut, 'r2-upload-manifest.json');
+    const original = readFileSync(manifest, 'utf8');
+    try {
+      writeFileSync(manifest, '{ not json');
+      const r = run(['--r2-via-wrangler']);
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/cannot be read/);
+      expect(r.stderr).not.toMatch(/over 300 MiB/);
+      expect(r.stderr).not.toContain('not json');
+    } finally {
+      writeFileSync(manifest, original);
+    }
+  });
+
+  it('a dry run uses an upload list only from this transform output', () => {
+    const manifest = join(sqlOut, 'r2-upload-manifest.json');
+    const stamp = join(sqlOut, '.transform-manifest.sha256');
+    const originalManifest = readFileSync(manifest, 'utf8');
+    const originalStamp = readFileSync(stamp, 'utf8');
+    const list = JSON.parse(originalManifest);
+    try {
+      writeFileSync(
+        manifest,
+        JSON.stringify({
+          ...list,
+          objects: [{ ...list.objects[0], size: 6 }],
+        })
+      );
+      // The list of another transform is not read: the size waits for apply.
+      writeFileSync(stamp, 'deadbeef');
+      const stale = runDry(['--r2-via-wrangler']);
+      expect(stale.status, stale.stderr).toBe(0);
+      expect(stale.stdout).toContain('checked at apply time');
+      expect(stale.stdout + stale.stderr).not.toMatch(
+        /size of the source file/
+      );
+
+      // The list of this transform is read, so the wrong size is refused.
+      writeFileSync(stamp, originalStamp);
+      const current = runDry(['--r2-via-wrangler']);
+      expect(current.status).not.toBe(0);
+      expect(current.stderr).toMatch(/size of the source file/);
+    } finally {
+      writeFileSync(manifest, originalManifest);
+      writeFileSync(stamp, originalStamp);
     }
   });
 
@@ -446,20 +684,10 @@ describe('load-community.sh --r2-via-wrangler fail-closed get (fake npx)', () =>
   // simulates a read failure that is NOT a not-found (a 403 from the R2 API).
   const setup = () => {
     const work = mkdtempSync(join(tmpdir(), 'load-r2-failclosed-'));
-    const bin = join(work, 'bin');
-    mkdirSync(bin);
-    const calls = join(work, 'calls.log');
     const store = join(work, 'store');
     mkdirSync(store);
-    writeFileSync(
-      join(bin, 'npx'),
-      `#!/usr/bin/env bash
-case "$*" in
-  *whoami*) echo "Account ${ACCOUNT}" ; exit 0 ;;
-  *tsx*) shift; shift; exec "${ROOT}/node_modules/.bin/tsx" "$@" ;;
-esac
-echo "$*" >> "${calls}"
-args=("$@")
+    const { calls, run: runScript } = loadKit(
+      `args=("$@")
 if [ "\${args[1]}" = r2 ] && [ "\${args[2]}" = object ]; then
   op="\${args[3]}"; key="\${args[4]//\\//_}"
   for i in "\${!args[@]}"; do [ "\${args[$i]}" = --file ] && f="\${args[$((i+1))]}"; done
@@ -469,16 +697,17 @@ if [ "\${args[1]}" = r2 ] && [ "\${args[2]}" = object ]; then
       echo "Failed to fetch /accounts/x/r2/buckets/b/objects/$key - 403: Forbidden;" >&2
       exit 1
     fi
-    if [ ! -f "${store}/$key" ]; then echo "The specified key does not exist." >&2; exit 1; fi
+    if [ ! -f "${store}/$key" ]; then
+      echo "The specified key does not exist." >&2
+      if [ -n "\${R2_GET_NOISE:-}" ]; then head -c 1048576 /dev/zero | tr '\\0' 'x' >&2; fi
+      exit 1
+    fi
     cp "${store}/$key" "$f"
   fi
 fi
-exit 0
-`
+`,
+      { R2_ACCESS_KEY_ID: '', R2_SECRET_ACCESS_KEY: '', R2_ACCOUNT_ID: '' }
     );
-    writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0\n');
-    chmodSync(join(bin, 'npx'), 0o755);
-    chmodSync(join(bin, 'npm'), 0o755);
     const transform = join(work, 'transform');
     mkdirSync(join(transform, 'v2-media'), { recursive: true });
     writeFileSync(join(transform, 'manifest.json'), '{"a":1}');
@@ -508,10 +737,8 @@ exit 0
       createHash('sha256').update('{"a":1}').digest('hex')
     );
     const run = (env: Record<string, string> = {}) =>
-      spawnSync(
-        'bash',
+      runScript(
         [
-          'scripts/staging/load-community.sh',
           '--transform-output',
           transform,
           '--sql-out',
@@ -519,19 +746,7 @@ exit 0
           '--apply',
           '--r2-via-wrangler',
         ],
-        {
-          cwd: ROOT,
-          encoding: 'utf8',
-          env: {
-            ...process.env,
-            PATH: `${bin}:${process.env.PATH}`,
-            CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
-            R2_ACCESS_KEY_ID: '',
-            R2_SECRET_ACCESS_KEY: '',
-            R2_ACCOUNT_ID: '',
-            ...env,
-          },
-        }
+        env
       );
     return { calls, store, run };
   };
@@ -546,6 +761,17 @@ exit 0
     const log = readFileSync(calls, 'utf8');
     expect(log).toMatch(/r2 object get terrastories-staging-media\/k1/);
     expect(log).toMatch(/r2 object put terrastories-staging-media\/k1/);
+    expect(readFileSync(join(store, stored), 'utf8')).toBe('hello');
+  });
+
+  it('a long answer after the not-found line still confirms the key is absent', () => {
+    // grep -q would stop at the match and let tail die of SIGPIPE under
+    // pipefail, wrongly reading the get as a failure that confirms nothing.
+    const { calls, store, run } = setup();
+    const r = run({ R2_GET_NOISE: '1' });
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(r.stdout).toMatch(/uploaded=1 already_present=0/);
+    expect(readFileSync(calls, 'utf8')).toMatch(/r2 object put/);
     expect(readFileSync(join(store, stored), 'utf8')).toBe('hello');
   });
 
@@ -622,20 +848,10 @@ describe('staging script --help', () => {
 
 describe('load-community.sh --r2-via-wrangler empty fields (fake npx)', () => {
   const work = mkdtempSync(join(tmpdir(), 'load-r2-empty-'));
-  const bin = join(work, 'bin');
-  mkdirSync(bin);
-  const calls = join(work, 'calls.log');
   const store = join(work, 'store');
   mkdirSync(store);
-  writeFileSync(
-    join(bin, 'npx'),
-    `#!/usr/bin/env bash
-case "$*" in
-  *whoami*) echo "Account ${ACCOUNT}" ; exit 0 ;;
-  *tsx*) shift; shift; exec "${ROOT}/node_modules/.bin/tsx" "$@" ;;
-esac
-echo "$*" >> "${calls}"
-args=("$@")
+  const { calls, run } = loadKit(
+    `args=("$@")
 if [ "\${args[1]}" = r2 ] && [ "\${args[2]}" = object ]; then
   op="\${args[3]}"; key="\${args[4]//\\//_}"
   for i in "\${!args[@]}"; do [ "\${args[$i]}" = --file ] && f="\${args[$((i+1))]}"; done
@@ -645,12 +861,9 @@ if [ "\${args[1]}" = r2 ] && [ "\${args[2]}" = object ]; then
     cp "${store}/$key" "$f"
   fi
 fi
-exit 0
-`
+`,
+    { R2_ACCESS_KEY_ID: '', R2_SECRET_ACCESS_KEY: '', R2_ACCOUNT_ID: '' }
   );
-  writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0\n');
-  chmodSync(join(bin, 'npx'), 0o755);
-  chmodSync(join(bin, 'npm'), 0o755);
   const transform = join(work, 'transform');
   mkdirSync(join(transform, 'v2-media'), { recursive: true });
   writeFileSync(join(transform, 'manifest.json'), '{"a":1}');
@@ -677,34 +890,21 @@ exit 0
   expect(stamp.status).toBe(0);
 
   it('uploads and verifies an object whose contentType is empty', () => {
-    const r = spawnSync(
-      'bash',
-      [
-        'scripts/staging/load-community.sh',
-        '--transform-output',
-        transform,
-        '--sql-out',
-        sqlOut,
-        '--apply',
-        '--r2-via-wrangler',
-      ],
-      {
-        cwd: ROOT,
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          PATH: `${bin}:${process.env.PATH}`,
-          CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
-          R2_ACCESS_KEY_ID: '',
-          R2_SECRET_ACCESS_KEY: '',
-          R2_ACCOUNT_ID: '',
-        },
-      }
-    );
+    const r = run([
+      '--transform-output',
+      transform,
+      '--sql-out',
+      sqlOut,
+      '--apply',
+      '--r2-via-wrangler',
+    ]);
     expect(r.status, r.stderr + r.stdout).toBe(0);
     expect(r.stdout).toMatch(/uploaded=1 already_present=0/);
-    // the empty contentType stays the last argument; fields did not shift
-    expect(readFileSync(calls, 'utf8')).toMatch(/--content-type\s*$/m);
+    // the empty contentType keeps its place, before the named environment; fields
+    // did not shift
+    expect(readFileSync(calls, 'utf8')).toMatch(
+      /--content-type\s+--env staging --config \S+$/m
+    );
   });
 });
 
@@ -963,6 +1163,58 @@ PATH="\${PATH#*:}" exec npx "$@"
       cleanMarker();
     }
   };
+
+  // Without --allow-destructive the walkthrough ends as FAIL, because three rows
+  // are not walked. Only that failure may pass.
+  const DESTRUCTIVE = ['V04', 'V05', 'V06'];
+  const runSkipping = (results: unknown, args = ['--skip-destructive']) => {
+    const fixture = join(work, 'results-fixture.json');
+    writeFileSync(fixture, JSON.stringify(results));
+    writeFileSync(join(work, 'date.state'), '0');
+    writeFileSync(join(work, 'npm.log'), '');
+    cleanMarker();
+    try {
+      const r = run(['--apply', '--local', ...args], {
+        WT_SUPER_IDENTIFIER: 'test-super',
+        WT_SUPER_PASSWORD: 'test-password',
+        WT_RESULTS_FIXTURE: fixture,
+        NPM_RC: '1',
+      });
+      return { ...r, npm: readFileSync(join(work, 'npm.log'), 'utf8') };
+    } finally {
+      cleanMarker();
+    }
+  };
+  const incomplete = {
+    failed: 0,
+    runFailed: false,
+    uncovered: DESTRUCTIVE,
+    steps: [],
+  };
+
+  it('--skip-destructive walks no erasure and says what is not verified', () => {
+    const r = runSkipping(incomplete);
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(r.npm).toContain('run walkthrough');
+    expect(r.npm).not.toContain('--allow-destructive');
+    expect(r.stdout).toMatch(/V04, V05 and V06 .*NOT verified/);
+    expect(r.stdout).not.toContain('89/89');
+  });
+
+  it('--skip-destructive still fails on any other gap or failure', () => {
+    for (const results of [
+      { ...incomplete, failed: 1 },
+      { ...incomplete, runFailed: true },
+      { ...incomplete, runFailed: undefined },
+      { ...incomplete, uncovered: [...DESTRUCTIVE, 'V07'] },
+      { ...incomplete, uncovered: [] },
+      null,
+    ])
+      expect(runSkipping(results).status, JSON.stringify(results)).not.toBe(0);
+    const whole = runSkipping(incomplete, []);
+    expect(whole.status).not.toBe(0);
+    expect(whole.npm).toContain('--allow-destructive');
+  });
 
   it('marker falls back to the walkthrough START day, never the end time', () => {
     // no results.json: the fake npm writes nothing without a fixture
@@ -1496,11 +1748,13 @@ esac
     expect(r.status, r.stderr + r.stdout).toBe(0);
     expect(r.stdout).toContain('D1 database_id verified');
     const log = calls();
+    // By id: the name would give the id of the config, right or wrong.
+    expect(log).toContain(`wrangler d1 info ${stagingId} --json`);
     const d1IdPos = log.indexOf('guards.ts d1-id');
     const config = join(repo, 'wrangler.jsonc');
     const deploy = `wrangler deploy --env staging --config ${config}`;
     expect(log.match(/^wrangler d1 list .*$/gm)).toEqual(
-      Array(2).fill(`wrangler d1 list --json --config ${config}`)
+      Array(2).fill(`wrangler d1 list --json --env staging --config ${config}`)
     );
     const dryDeployPos = log.indexOf(`${deploy} --dry-run\n`);
     const realDeployPos = log.indexOf(`${deploy}\n`);
@@ -1946,9 +2200,7 @@ esac
     expect(applied.stdout).toContain(
       'D1 size verified within free plan headroom'
     );
-    expect(calls()).toContain(
-      'wrangler d1 info terrastories-staging-db --json'
-    );
+    expect(calls()).toContain(`wrangler d1 info ${stagingId} --json`);
   });
 
   it('free plan refuses oversized D1 (460 MB) and inherited top-level limits', () => {

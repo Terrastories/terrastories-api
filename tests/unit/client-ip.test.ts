@@ -139,4 +139,29 @@ describe('clientIpOf', () => {
   it('becomes the unknown bucket when nothing usable exists', () => {
     expect(clientIpOf(new Headers(), {})).toBe('unknown');
   });
+
+  it('consults no other client-address header, Forwarded included', () => {
+    // RFC 7239 `Forwarded` and the other forwarding spellings a proxy may
+    // pass through are never read (#138): a forged address in any of them
+    // steers nothing — the per-IP bucket is the socket peer, or `unknown`.
+    const headers = new Headers({
+      forwarded: 'for=203.0.113.9;proto=http, for=198.51.100.1',
+      'x-forwarded': '203.0.113.9',
+      'forwarded-for': '203.0.113.9',
+      'x-client-ip': '203.0.113.9',
+      'true-client-ip': '203.0.113.9',
+      'x-cluster-client-ip': '203.0.113.9',
+    });
+    expect(clientIpOf(headers, {})).toBe('unknown');
+    expect(clientIpOf(headers, { trustProxy: true })).toBe('unknown');
+    for (const options of [
+      { remoteAddress: '198.51.100.4' },
+      { trustProxy: true, remoteAddress: '198.51.100.4' },
+      { isWorkers: true, remoteAddress: '198.51.100.4' },
+    ])
+      expect(clientIpOf(headers, options)).toBe('198.51.100.4');
+    // A real chain still wins, at its proxy-appended (rightmost) entry.
+    headers.set('x-forwarded-for', '203.0.113.66, 198.51.100.7');
+    expect(clientIpOf(headers, { trustProxy: true })).toBe('198.51.100.7');
+  });
 });

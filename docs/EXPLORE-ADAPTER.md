@@ -10,6 +10,7 @@ API**; it is not a second canonical namespace.
 - Implementation: `src/explore-adapter.ts` (routes, mounted by
   `src/hono-app.ts`), `src/services/explore-adapter.service.ts` (Rails shapes),
   `src/repositories/explore-adapter.repository.ts` (read-only queries).
+- Description text: `src/shared/utils/explore-description.ts`.
 - Contract tests: `tests/hono/explore-adapter.test.ts` (SQLite), `tests/hono/explore-adapter-media.test.ts`,
   `tests/migration/explore-adapter.integration.test.ts`, using request
   shapes recorded from the Explore client's `src/api/*`.
@@ -129,10 +130,10 @@ Rails field → V2 source:
 | `mapConfig.pmBasemapStyle`             | `protomapsBasemapStyle` under the name the Explore client reads; omitted when unset                                                                                                         |
 | `mapConfig.mapboxAccessToken`          | `pk.*` token from `community_map_configs` when `exposeMapboxCredentials = true` (online mode); otherwise `null` (§6.6)                                                                      |
 | `mapConfig.mapboxStyle`                | `mapboxStyleUrl` when `exposeMapboxCredentials = true` and valid `pk.*` token is present (online mode), else credential-free `http(s)` `styleUrl` (or legacy active theme URL), else `null` |
-| `mapConfig.mapbox3dEnabled`            | `community_map_configs.mapbox_3d` (defaults `false`)                                                                                                                                        |
-| `mapConfig.mapProjection`              | `community_map_configs.projection` (`null` when unset)                                                                                                                                      |
-| `mapConfig.center`                     | `[centerLong, centerLat]`, nulls preserved                                                                                                                                                  |
-| `mapConfig.zoom` / `pitch` / `bearing` | `community_map_configs` values (`null` for legacy `themes` fallback)                                                                                                                        |
+| `mapConfig.mapbox3dEnabled`            | `community_map_configs.mapbox_3d`; `null` when 3D was never set, `false` without settings                                                                                                   |
+| `mapConfig.mapProjection`              | `community_map_configs.projection`; `mercator` when unset, see "Map defaults"                                                                                                               |
+| `mapConfig.center`                     | `[centerLong, centerLat]`, each with its default when unset                                                                                                                                 |
+| `mapConfig.zoom` / `pitch` / `bearing` | `community_map_configs` values, each with its default when unset                                                                                                                            |
 | `search`                               | case-insensitive name substring (`containsInsensitive`, portable across SQLite/D1 and PostgreSQL); ordering `updated_at DESC` with id tie-break                                             |
 
 ### Community show (`:slug`)
@@ -155,7 +156,21 @@ Rails field → V2 source:
 Point features are Rails `public_point_feature`: `{ type: "Feature", id, geometry: { coordinates: [long, lat] }, properties: { name, description, placenameAudio, photo, thumbnail, region, typeOfPlace } }`. `photo` is the first browser-renderable `place_photo`; `thumbnail` is the same URL (V2 stores no variants).
 
 Multiple active themes (a V1 state) resolve deterministically to the lowest
-theme id; zero active themes produce an all-null mapConfig.
+theme id; with no active theme every value has its default below.
+
+#### Map defaults
+
+A value that is not set is sent as Rails sends it. `Theme` fills in each empty
+value when it is loaded (`set_map_defaults` in
+`rails/app/models/concerns/map_configurable.rb`): center latitude 15, center
+longitude 0, zoom 2, pitch 0, bearing 0, projection `mercator`. `mapbox_3d` is
+`false` by its column default. Where a Rails row holds NULL, Rails sends `null`,
+and so does V2: the migration keeps that NULL in `three_dimensional`. Settings
+saved in V2 with 3D off and no `three_dimensional` value are also sent as
+`null`; the client treats `null` as off. Bounds have no default and stay `null`.
+
+Only the `/explore` answers do this. The stored settings and the `/v2` answers
+stay empty.
 
 ### Stories index
 
@@ -220,6 +235,24 @@ filters plus `sort_by`, `sort_dir`, `limit`, and `offset` (next offset or
 | `places[]`                                 | publishable places with a `story_places` edge: `{ id, name, description, region, placenameAudio, photoUrl, typeOfPlace, center: <GeoJSON feature, properties null> }`            |
 | `points`                                   | point features of those places                                                                                                                                                   |
 
+### Topic filter
+
+Rails matches a topic exactly, so `Water`, `water` and `water ` are three
+filters there. V2 joins topics that differ only in capitals or in spaces at the
+start or end: each of the three lists the stories of all of them (SPEC-V2
+§6.3, `topicNormalized`). The options still show every spelling.
+For each topic it samples, `shadow:compare` therefore asks Rails for all
+spellings that V2 joins, and V2 for one. Stories, totals and points must then
+be equal; only the echoed filter may be shorter (`joinedTopic`). Topics that
+differ in a letter, an accent or an inner space are compared one by one.
+Confirmed by the owner on 2026-12-30.
+
+V2 also joins two topics that look the same but store a letter in different
+Unicode forms. The owner has not been asked about these, so `shadow:compare`
+reports the spellings of a topic when any of them is not in the usual form
+(NFC). It also reports spellings that differ by a tab, line break or other blank
+sign at the start or end, which V2 drops like a space.
+
 ### Place show
 
 `{ id, name, description, region, placenameAudio, typeOfPlace, points: [pointFeature] }`.
@@ -228,7 +261,61 @@ served only when SPEC §6.4a makes it visible to an anonymous caller: it must be
 associated with a publicly readable story through a `story_places` edge or as
 that story's `interview_location_id`. Otherwise the same 404 as a missing id.
 Coordinates are not required: a place without a valid pair is served with
-`points: []` (Rails sent one feature there).
+`points: []`. Rails sends one point there, because RGeo reads an empty
+coordinate as 0: at 0,0 when both are empty, and at 0 beside the other value
+when one is. V2 leaves the point out on purpose, since 0,0 is a real position
+in the Atlantic. `shadow:compare` allows the 0,0 point only
+(`unmappedPlace`), and only when V1's community answer offers the place as a
+filter option but does not map it, which proves that it has no coordinates. A
+place at 0,0 and a place with one coordinate stay unexplained. Confirmed by the
+owner on 2026-12-30.
+
+### Descriptions
+
+Rails sends a description exactly as stored (Jbuilder adds no HTML escaping),
+and the client prints it as text, not as HTML. V2 stores sanitised HTML
+(SPEC-V2 §6.9), in which `&` is `&amp;` and `<` is `&lt;`, so people would
+read `fish &amp; water`. The adapter sends the plain character again
+(`src/shared/utils/explore-description.ts`):
+
+- `&`, unless the text after it could make it an entity (`&amp;lt;`,
+  `&amp;#60;`, `&amp;copy;`) or a markup sign (`&amp;lt`, `&amp;gt`, `&amp;amp`,
+  `&amp;quot`, also without `;`), which stay as they are;
+- `<`, only before a space, a line break, a digit or `=`, where HTML cannot
+  read it as a tag.
+
+Read as HTML, the answer has exactly the markup of the stored HTML:
+`&lt;script&gt;` stays escaped, attributes are not changed, and nothing that was
+removed comes back. `/v2` answers are not changed. A plain `&copy` or `&para`
+is sent as typed, byte for byte as Rails does. The client prints it as text; a
+client that read the answer as HTML would show the sign instead.
+
+These descriptions therefore still differ from Rails:
+
+- removed or rewritten markup: scripts, images, headings, attributes, unsafe
+  links, unclosed tags, and links, which get a `rel`;
+- `&` before `#` or before a word that ends in `;` (`&#x`, `&foo;`), and
+  before `lt`, `gt`, `amp` or `quot`, which stays `&amp;`;
+- `<` before a letter, `/`, `!`, `?` or other sign, or at the end;
+- text that Rails holds with entities: `&amp;` is sent as `&`, `&gt;` as `>`,
+  and `&eacute;` or `&nbsp;` as the character HTML reads. Without the `;`, as in
+  `?a=1&copy=2`, it stays as typed only in a text without markup; beside a tag
+  or comment, HTML reads it as usual, and `shadow:compare` reports the change. V2 stores the same HTML for `&` and `&amp;`, so it
+  cannot tell them apart;
+- Windows line ends, which HTML reads as one line break.
+
+Removing unsafe HTML is intended. `shadow:compare` allows a changed description
+(`sanitizedHtml`) only when Rails' text is well-formed, holds real markup or a complete entity,
+and V2 sends exactly what its own code makes of that text. The summary counts
+the changed texts. A change in a text without markup, a cut text, and a word or
+address in angle brackets that was removed, closed or not, stay unexplained. Confirmed by the
+owner on 2026-12-30.
+
+An empty description is `null` in V2 and `""` in Rails. This is intended: the
+migration stores a blank description as no description, and the client shows
+nothing for either. `shadow:compare` allows `""` against `null` in description
+fields only (`emptyDescription`), not the reverse. Confirmed by the owner on
+2026-12-30.
 
 ### Media
 
@@ -245,13 +332,13 @@ the bytes while direct navigation downloads them.
 
 ## Deliberately not served
 
-| Legacy field                                                                           | Treatment               | Reason                                                                                                                        |
-| -------------------------------------------------------------------------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Video and PDF thumbnails                                                               | `mediaPreviewUrl: null` | V2 stores no derived variants; the client shows a type icon                                                                   |
-| External media links                                                                   | not in `media`          | Rails `api/stories#show` did not serve them either                                                                            |
-| `mapboxAccessToken`, `mapbox://` styles (when unexposed)                               | `null`                  | withheld unless `exposeMapboxCredentials = true` on a public community (online mode, §6.6); secret `sk.*` tokens never served |
-| `mapConfig.zoom`, `pitch`, `bearing`, `mapProjection`, `mapbox3dEnabled` (legacy rows) | `null` / `false`        | populated when a `community_map_configs` row exists                                                                           |
-| Rails routes outside `namespace :api`                                                  | none                    | member/super-admin/session routes are not public Explore surfaces                                                             |
+| Legacy field                                                                     | Treatment               | Reason                                                                                                                        |
+| -------------------------------------------------------------------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Video and PDF thumbnails                                                         | `mediaPreviewUrl: null` | V2 stores no derived variants; the client shows a type icon                                                                   |
+| External media links                                                             | not in `media`          | Rails `api/stories#show` did not serve them either                                                                            |
+| `mapboxAccessToken`, `mapbox://` styles (when unexposed)                         | `null`                  | withheld unless `exposeMapboxCredentials = true` on a public community (online mode, §6.6); secret `sk.*` tokens never served |
+| `mapConfig` values of legacy `themes` rows without a `community_map_configs` row | defaults / `false`      | only center, bounds and style are read from a legacy row; see "Map defaults"                                                  |
+| Rails routes outside `namespace :api`                                            | none                    | member/super-admin/session routes are not public Explore surfaces                                                             |
 
 ## Intentional divergences from Rails (IMPROVE)
 
@@ -261,6 +348,8 @@ true)` only; V2 adds the lifecycle gate, §4).
   (Rails had no such concepts).
 - Place show requires a §6.4a story association (Rails served every place of a
   public community).
+- Topics that differ only in capitals or outer spaces are one filter
+  ([Topic filter](#topic-filter)); Rails matches the exact text.
 - Points require a valid coordinate pair (Rails only required non-null), and
   unpaged points projections are capped at 2000 deterministic entries.
 - Filter options derive from the same hardened relation as the story list, so
@@ -274,7 +363,8 @@ true)` only; V2 adds the lifecycle gate, §4).
 
 ## Removal
 
-Delete `src/explore-adapter.ts`, the two adapter modules, the
+Delete `src/explore-adapter.ts`, the two adapter modules,
+`src/shared/utils/explore-description.ts` and its test, the
 `registerExploreAdapter` call in `src/hono-app.ts`, the `connection` getter on
 `HonoFoundationRepository`, this document, and the contract test when the V2
 frontend consumes the canonical API (#185). The route set is also registered in

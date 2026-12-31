@@ -398,11 +398,8 @@ describe('Slice 8 story CRUD routes', () => {
     expect(story.dateInterviewed).toBe('2026-05-15T10:30:00.000Z');
     expect(story.interviewLocation?.id).toBe(ids.plOwnA);
     expect(story.interviewer?.id).toBe(ids.spOwnA);
-    expect(story.places.map((p) => p.id)).toEqual([
-      ids.plOwnB,
-      ids.plOwnA,
-      ids.plOwnB,
-    ]);
+    // Both edges stay stored (checked below); the answer shows each place once.
+    expect(story.places.map((p) => p.id)).toEqual([ids.plOwnB, ids.plOwnA]);
     expect(story.speakers.map((s) => s.id)).toEqual([
       ids.spOwnB,
       ids.spOwnA,
@@ -419,6 +416,12 @@ describe('Slice 8 story CRUD routes', () => {
     expect(dbStory?.topicNormalized).toBe('école river traditions');
     expect(dbStory?.isRestricted).toBe(false);
     expect(dbStory?.privacyLevel).toBe('public');
+
+    const storedPlaceEdges = await db
+      .select()
+      .from(tables.storyPlaces)
+      .where(eq(tables.storyPlaces.storyId, story.id));
+    expect(storedPlaceEdges).toHaveLength(3);
 
     const audits = await db
       .select()
@@ -923,7 +926,6 @@ describe('Slice 8 StoryPlace and StorySpeaker edge routes', () => {
     expect(bodyPlaces1.data.places.map((p) => p.id)).toEqual([
       ids.plOwnB,
       ids.plOwnA,
-      ids.plOwnB,
     ]);
 
     const dbPlaceEdges1 = await db
@@ -970,7 +972,7 @@ describe('Slice 8 StoryPlace and StorySpeaker edge routes', () => {
       StoryWriteResponseSchema.parse(putPlacesMax.json).data.places.map(
         (p) => p.id
       )
-    ).toEqual(maxPlaces);
+    ).toEqual([ids.plOwnA, ids.plOwnB]);
 
     // Clear edges cleanly with []
     const clearPlaces = await requestJson(

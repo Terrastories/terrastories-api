@@ -10,13 +10,20 @@ import { writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { ROUTES, type Difference } from './compare.js';
-import { crawl, RefusedError, type Report, type Where } from './crawl.js';
+import {
+  crawl,
+  RefusedError,
+  storyRefs,
+  type Report,
+  type Where,
+} from './crawl.js';
 
 const USAGE =
   'usage: shadow:compare --v1 URL --v2 URL --community SLUG [--community SLUG] ' +
-  '--captured-at ISO_TIME --out FILE [--media-origin URL] [--delay-ms N] ' +
-  '[--timeout-ms N] [--page-size 1-100] [--media-samples N] ' +
-  '[--mapbox-exposed SLUG] [--mapbox-hidden SLUG] [--v1-default-style URL]';
+  '--captured-at ISO_TIME --out FILE [--summary FILE] [--media-origin URL] ' +
+  '[--delay-ms N] [--timeout-ms N] [--page-size 1-100] [--media-samples N] ' +
+  '[--filter-samples N] [--story SLUG:ID] [--mapbox-exposed SLUG] ' +
+  '[--mapbox-hidden SLUG] [--v1-default-style URL]';
 
 const where = (at: Where) =>
   ROUTES[at.route] +
@@ -27,7 +34,8 @@ const where = (at: Where) =>
 export const describe = (d: Difference) =>
   `${d.step} ${d.kind} ${d.path || '-'} ` +
   (d.query ? d.query + ' ' : '') +
-  `(${d.v1.status ?? d.v1.type} / ${d.v2.status ?? d.v2.type})`;
+  `(${d.v1.status ?? d.v1.type} / ${d.v2.status ?? d.v2.type})` +
+  (d.reason ? ` rule=${d.reason}` : '');
 
 /** A whole number option, or undefined when it is not given. */
 export function integer(
@@ -65,6 +73,24 @@ export function summarize(report: Report): string[] {
     `differences: allowed ${count('allowed')}, changed ${count('changed')}, unexplained ${count('unexplained')}`,
     `failures: ${report.failures.length}, skipped communities: ${report.skipped.length}`,
   ];
+  // Lists repeat a text, so each is counted once, in its own answer.
+  const cleaned = (route: string, path: string) =>
+    new Set(
+      report.records
+        .filter(
+          (r) =>
+            r.reason === 'sanitizedHtml' && r.route === route && r.path === path
+        )
+        .map((r) => `${r.request.community} ${r.request.id}`)
+    ).size;
+  const all = report.records.filter((r) => r.reason === 'sanitizedHtml').length;
+  if (all > 0)
+    lines.push(
+      `rule sanitizedHtml: ${all} differences, in the descriptions of ` +
+        `${cleaned('story', 'data.desc')} stories, ` +
+        `${cleaned('place', 'data.description')} places, ` +
+        `${cleaned('community', 'data.description')} communities`
+    );
   const groups = new Map<string, Report['records']>();
   for (const record of report.records) {
     const key = record.fingerprint + ' ' + record.verdict;
@@ -117,11 +143,14 @@ export async function run(
         community: { type: 'string', multiple: true },
         'captured-at': { type: 'string' },
         out: { type: 'string' },
+        summary: { type: 'string' },
         'media-origin': { type: 'string', multiple: true },
         'delay-ms': { type: 'string' },
         'timeout-ms': { type: 'string' },
         'page-size': { type: 'string' },
         'media-samples': { type: 'string' },
+        'filter-samples': { type: 'string' },
+        story: { type: 'string', multiple: true },
         'mapbox-exposed': { type: 'string', multiple: true },
         'mapbox-hidden': { type: 'string', multiple: true },
         'v1-default-style': { type: 'string' },
@@ -151,9 +180,11 @@ export async function run(
       mapboxExposed,
       v1DefaultStyle: values['v1-default-style'],
       mediaSamples: number(values['media-samples'], 0, 100_000),
+      filterSamples: number(values['filter-samples'], 0, 100_000),
       v1: values.v1,
       v2: values.v2,
       communities: values.community,
+      stories: storyRefs(values.story, values.community),
       capturedAt,
       mediaOrigins: values['media-origin'],
       delayMs: number(values['delay-ms'], 0, 60_000),
@@ -164,6 +195,18 @@ export async function run(
       values.out,
       report.records.map((r) => JSON.stringify(r) + '\n').join('')
     );
+    // Only a finished comparison writes a summary; a refused or unfinished
+    // run leaves any path given here untouched for the caller to truncate.
+    if (values.summary)
+      await writeFile(
+        values.summary,
+        JSON.stringify({
+          failures: report.failures.length,
+          skipped: report.skipped.length,
+          unexplained: report.records.filter((r) => r.verdict === 'unexplained')
+            .length,
+        }) + '\n'
+      );
     for (const line of summarize(report)) print(line);
     return passed(report) ? 0 : 1;
   } catch (error) {

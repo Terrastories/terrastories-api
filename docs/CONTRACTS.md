@@ -18,14 +18,14 @@ Both classes fail closed on status mismatches, body-check failures, or uncovered
 
 ## Comparing a running V1 with V2
 
-`npm run shadow:compare` sends the same `GET` requests for every public Explore route to two servers, normally the private Rails copy and the V2 shadow, and compares status, content type, structure and then values (#428, #426). A different status or content type ends the comparison of that answer; structure and value differences are reported together.
+`npm run shadow:compare` sends the same `GET` requests for every public Explore route to two servers, normally the private Rails copy and the V2 shadow (with one exception, topics in several spellings, below), and compares status, content type, structure and then values (#428, #426). A different status or content type ends the comparison of that answer; structure and value differences are reported together.
 
 ```bash
 npm run shadow:compare -- --v1 http://private-v1:3000 --v2 http://shadow:3000 \
   --community SLUG --captured-at 2026-12-01T00:00:00Z --out records.jsonl
 ```
 
-`--captured-at` is when the copy was taken. Repeat `--community` for each community. Add `--media-origin` when V1 redirects media to a separate file store; other origins are not read. The tool refuses the live V1 hosts, but it cannot recognise another DNS name for them, so check the address first.
+`--captured-at` is when the copy was taken. Repeat `--community` for each community. Repeat `--story SLUG:ID` to open that story's detail even when no list returns it; its slug must be one of the `--community` values and its id a positive whole number, or the run is refused (exit 2). Add `--media-origin` when V1 redirects media to a separate file store; other origins are not read. The tool refuses the live V1 hosts, but it cannot recognise another DNS name for them, so check the address first.
 
 State what each community is expected to expose with `--mapbox-exposed SLUG` or `--mapbox-hidden SLUG`; for an unlisted community a lost `pk.*` token or its style is unexplained. Pass `--v1-default-style` when the private V1's default map style is a tile server URL. V2 media URLs must use the origin given to `--v2`.
 
@@ -38,16 +38,43 @@ A `leak` is reported from the V2 answer alone, even when V1 serves the same valu
 The run covers these only in part:
 
 - **Communities:** only those passed with `--community`. The summary counts the others that V1 lists.
-- **Filters:** every filter option is compared in the community answer, but the story list is compared for only two values of each category, one at a time. For each option V2 does not offer, the crawl also asks V1 for that list, and allows the loss only when it is empty. It allows nothing when either side repeats an option; the repeat is reported as a missing or extra row.
+- **Filters:** every filter option is compared in the community answer, but the story list is compared for only two values of each category, one at a time. A topic that V1 offers in several spellings that V2 joins is the exception: V1 is asked for all of them and V2 for one ([Topic filter](EXPLORE-ADAPTER.md#topic-filter)). For each option V2 does not offer, the crawl also asks V1 for that list, and allows the loss only when it is empty. It allows nothing when either side repeats an option; the repeat is reported as a missing or extra row.
 - **Media:** status and content type for `--media-samples` V1/V2 file pairs (default 10) per community and field path, plus every file that V1 declares, or names, as SVG or MPEG. A sampled file that V2 serves as SVG or MPEG is reported whatever V1 serves. A file that V1 declares or serves as SVG or MPEG, or serves as `application/octet-stream` with no declared type under such a name, must come from V2 converted. Size and hash are also compared, in memory, for sampled files that V1 serves from a blob URL and that are not converted. A file is checked only when it is sampled, so an SVG or MPEG with no declared type and another name can be missed. Identity is **not proven** for unsampled files, converted files, and files V1 serves only as resized variants; the summary counts them. Only URL pairs that passed the media rule are sampled.
-- **Stories:** V1 lists only stories with a mapped place, and stories are found through the lists. The summary counts, as a coverage gap, the stories that `storiesCount` includes and the list does not; they are not compared and do not fail the run.
-- **Places:** only places that a story or community answer names are requested. The public V1 answers give no creation time for a place, so a place added after the capture is unexplained and fails.
+- **Stories:** V1 lists only stories with a mapped place, so stories are found through the lists and through `--story`. A `--story` that the list also returns is opened once. The summary counts, as a coverage gap, the stories that `storiesCount` includes and the list does not: a story opened with `--story` is compared and no longer counted, and the others are not compared and do not fail the run. A story that answers 404 on both sides is a failed request, and one that answers 404 on one side only is an unexplained difference.
+- **Places:** only places that a story or community answer names are requested. The public V1 answers give no creation time for a place, so a place added after the capture is unexplained and fails. V1's point at 0,0 for a place that V2 does not map is allowed only when V1's community answer offers the place as a filter option and leaves it out of its points, so V1 holds no coordinates for it.
 - **New content:** a story added after the capture still changes values V1 does not date, such as the list `total` and the community's `storiesCount`. Those stay unexplained, so take a new copy rather than expecting a clean run.
 - **List order:** the stories of each query are compared joined over all pages, so a tie or the title order can move a row between pages. Each page's row count, `points`, `meta`, status and content type are still compared page by page. V2's joined list must be in its documented order (title order, or date then id in the sort direction), and under a date sort only rows that V1 dates alike may change places. When the pages cannot be joined, because one failed or has no story list, rows are compared page by page.
 
 `--out` receives one JSON record per difference, without values; the summary counts them by fingerprint. The exit code is 1 for any unexplained difference, failed request or skipped community, and 2 if the run did not happen.
 
 The crawl (`scripts/shadow/crawl.ts`) uses `compareAnswers` from [`scripts/shadow/compare.ts`](../scripts/shadow/compare.ts). `npm run shadow:replay` uses the same function and the same requests code on recorded requests; see [its operator guide](../scripts/shadow/REPLAY-REQUESTS.md) (#434). In both, a JSON answer over 32 MiB is a failed request.
+
+### Signed-in reads
+
+`npm run shadow:signed-in` compares what a viewer, member, editor and admin of one community see in the private V1's HTML pages and in the signed-in V2 API (#433, check 2 of #426). It sends `GET` requests and the sign-ins only.
+
+```bash
+npm run shadow:signed-in -- --v1 http://127.0.0.1:3300 --v2 http://127.0.0.1:3301 \
+  --accounts-file accounts.json --out records.jsonl
+```
+
+The accounts file must have mode 600 and hold a JSON list with one `{"role", "login", "password"}` for each role; `communitySlug` is optional. Without the option the same JSON is read from `SHADOW_ACCOUNTS`. All four accounts must belong to the same community on both sides, otherwise the run is refused (exit 2). `--v1` and `--v2` take an origin only, without a path. Use accounts made for the comparison: V2 replaces a migrated password verifier at its first sign-in, and the V2 sessions stay until they expire.
+
+V2 answers a community admin without recovery codes with `403 recovery_codes_required` on every route the run reads, and the run fails with `recovery-codes-required`. The tool does not create them. Do it once after each load, because a load brings accounts without codes:
+
+1. Sign in as the admin account. The first sign-in replaces the migrated verifier with an Argon2id one; a run of the tool that ended with this failure has already done that.
+2. Ask `POST /v2/auth/prelogin` again and derive the current key from its answer. After the first sign-in that is the Argon2id key, not the bcrypt one.
+3. Send it with the session cookie as `{"currentDerivedKey": "…"}` to `POST /v2/auth/recovery-codes`. The answer shows the codes once; they are secrets, so do not log them.
+
+Searching needs a word. The run takes words from real titles and names and sends them in the address, so they stay in the request logs of both private servers. Those logs are private like the databases: agents must not read them, and they are deleted with the copy.
+
+For each role the run compares record ids in the lists, V1's map screen, its story filters and searches. It then requests every story, place and speaker that any role saw on either side, so a record hidden from a role must be refused by both. A record that a role saw in any list, search, filter or relation and that both sides then refuse is a difference with the path `listed`. A role without one story or place that both sides list fails with `nothing-compared`, because V1 states its community by name only. A relation that is repeated on one side only is a difference with `repeated` in its query. Speakers and the interviewer are compared apart, by name and count; birth date and birthplace are compared apart, by value. V1 prints both alike: a lone date fails with `ambiguous-birth` when a birthplace could have that name. Not covered: a birthplace named like a date that V2 also renamed and stored as a birth date.
+
+V1's map screen shows only stories with a speaker and a place that has a latitude or a longitude, and V1's story maps leave out places without either. The run therefore compares the map screen with the V2 stories and points that meet the same rule, and the markers of a story page with the V2 places that have coordinates and with the points of V2's answer. V2 also maps the place of an interview, which V1 does not. What the rule leaves out is printed as `map rule` with its cause, count and first ids, and is not a difference. A story that V1 shows although V2's data does not meet the rule, for example because V2 has no coordinates, is a difference with `rule` in its query.
+
+Files are compared by size and SHA-256 as each role gets them, and each file's address is tried with each role. An SVG or MPEG file that V2 serves converted is `allowed` (`convertedType`) and counted apart as "bytes not proven". It is paired only when it is the one photo or audio of its record on both sides, or when its name is the same and unique in its story. No other difference is allowed by the tool.
+
+A failed sign-in, a login page, a page whose layout [`scripts/shadow/v1-pages.ts`](../scripts/shadow/v1-pages.ts) does not recognise, an incomplete list, or a kind of record that no role saw on both sides fails the run. Records hold route, role, counts and ids only. Exit codes are those of `shadow:compare`.
 
 ## Adding a canonical contract case
 
@@ -67,7 +94,9 @@ Once a V2 contract is released, accidental breaking changes are forbidden. An in
 - **OpenAPI.** [`docs/openapi/v2.json`](openapi/v2.json) is generated by [`scripts/openapi/generate.ts`](../scripts/openapi/generate.ts) from [`docs/V2-ROUTE-REGISTRY.md`](V2-ROUTE-REGISTRY.md), the mounted Hono routes and the zod schemas. Its `info.version` is the literal string `v2` today. That is not a release number and does not change per release.
 - **Git release tag.** A release is identified by a git tag on the released commit. No V2 release tag exists yet, so the released baseline starts at the first V2 release tag and nothing is released-baseline protected before it.
 
-[SPEC-V2.md §9](SPEC-V2.md#9-api-contract) requires CI detection of breaking changes after release. Issue #148 tracks it, and it must exist before the first breaking change to a released contract; until then, a reviewer compares the generated OpenAPI document against the last release tag by hand.
+[SPEC-V2.md §9](SPEC-V2.md#9-api-contract) requires CI detection of breaking changes after release. Issue #148 tracks it, and it must exist before the first breaking change to a released contract. Until CI runs it, a reviewer runs `npm run openapi:compat -- --baseline <release tag>` ([`scripts/openapi/compat.ts`](../scripts/openapi/compat.ts)), which exits 1 when it finds a breaking change.
+
+The check reads the two documents only: routes, statuses, content types, authentication, caller and JSON schemas, with `/explore/*` left out. A change is additive only when it is on the list above or widens what a request accepts; anything else is breaking. Response ordering, and rules that a zod refinement cannot express as JSON Schema, are not in the document and stay with the canonical contract tests.
 
 ### Breaking and additive changes
 

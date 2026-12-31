@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   compareOpenApi,
   gitSources,
+  latestRelease,
   run,
   type Finding,
 } from '../../scripts/openapi/compat.js';
@@ -1256,6 +1257,93 @@ describe('openapi:compat', () => {
     expect(
       invoke(['--baseline', 'x'], documents(before, '{"paths": 1}')).code
     ).toBe(2);
+  });
+});
+
+describe('openapi:compat --latest-release', () => {
+  const before = JSON.stringify(one(operation()));
+  const after = JSON.stringify(one(operation(), '/v2/widgets'));
+  const entry = {
+    release: 'v2.1.0',
+    at: 'GET /v2/things',
+    change: 'operation removed',
+    approval: 'https://github.com/Terrastories/terrastories-api/issues/1',
+  };
+  const check = (approvals: unknown, tags = ['v2.0.0', 'v2.1.0']) => {
+    const lines: string[] = [];
+    const refs: string[] = [];
+    const code = run(
+      ['--latest-release'],
+      {
+        baseline: (ref) => (refs.push(ref), before),
+        current: () => after,
+        tags: () => tags,
+        approvals: () => JSON.stringify(approvals),
+      },
+      (line: string) => lines.push(line)
+    );
+    return { code, lines, refs };
+  };
+
+  it('takes the highest V2 release tag, by number', () => {
+    expect(
+      latestRelease([
+        'v2.9.0',
+        'v2.10.0',
+        'v2.10.1-rc.1',
+        'v3.0.0',
+        'archive/v2.99.0',
+      ])
+    ).toBe('v2.10.0');
+    expect(check([]).refs).toEqual(['v2.1.0']);
+  });
+
+  it('passes before the first release', () => {
+    expect(check([], ['archive/branch-x']).code).toBe(0);
+  });
+
+  it('refuses a breaking change that is not approved for this release', () => {
+    expect(check([]).code).toBe(1);
+    for (const other of [
+      { release: 'v2.0.0' },
+      { at: 'GET /v2/other' },
+      { change: 'caller changed' },
+    ])
+      expect(check([{ ...entry, ...other }]).code).toBe(1);
+  });
+
+  it('accepts an approved one and prints where it was approved', () => {
+    const { code, lines } = check([entry]);
+    expect(code).toBe(0);
+    expect(lines).toContain(
+      `approved  GET /v2/things: operation removed (${entry.approval})`
+    );
+    expect(lines.at(-1)).toBe(
+      'openapi compat: breaking=0 additive=1 approved=1'
+    );
+  });
+
+  it('exits 2 when the approvals or the tags cannot be trusted', () => {
+    expect(check([{ ...entry, approval: 'yes' }]).code).toBe(2);
+    expect(check({}).code).toBe(2);
+    const sources = {
+      baseline: () => before,
+      current: () => before,
+      approvals: () => '[]',
+      tags: () => {
+        throw new Error('shallow clone');
+      },
+    };
+    expect(run(['--latest-release'], sources, () => {})).toBe(2);
+    expect(
+      run(['--latest-release', '--baseline', 'x'], sources, () => {})
+    ).toBe(2);
+  });
+
+  it('has a valid list of approvals in the repository', () => {
+    expect(
+      run(['--latest-release'], { ...gitSources(), tags: () => [] }, () => {})
+    ).toBe(0);
   });
 });
 

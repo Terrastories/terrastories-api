@@ -82,6 +82,19 @@ Keep Route → Service → Repository → Database separation. Avoid business lo
 - Stage intentional files explicitly. Do not use broad staging that captures unrelated work.
 - Perform irreversible actions through the scope guard: `npm run scope -- merge --ref N --head <reviewed-sha>` or `npm run scope -- close-issue --ref N`. For `merge` the guard resolves the target PR's real linked issues (closing refs + body); for `close-issue` the issue's own number is the reference. It blocks if any reference is outside the active goal's allowed set. Merge/close need a human terminal grant, and the guard performs the `gh` call itself. For `pr-create`/`push-feature`/`push-main` the guard only returns an allow/deny decision — you still run the command. If the guard blocks, stop and report; do not look for a workaround. The TTY grant is a guardrail against accidental drift, not a hard boundary against an agent sharing your OS account. See "Scope guard" below.
 
+### Ask first
+
+These wait for a person's explicit yes:
+
+- merging a PR, closing an issue or pushing to `main`. After a yes, only a person runs the scope guard's `allow`, never an agent;
+- deploying to or changing staging or production, including DNS, bindings and secrets;
+- deleting data, buckets, databases or backups, and any destructive migration;
+- reading from or writing to a real community's data outside an approved rehearsal;
+- spending money or moving to a paid plan;
+- changing who has access, required CI checks, or a product decision in `docs/SPEC-V2.md`.
+
+Goes without asking: reading, terminating tests, builds, and edits on your own branch.
+
 ### Scope guard
 
 The scope guard keeps an agent's irreversible actions tied to the active goal. Scope lives in `$(git rev-parse --git-dir)/scope.json` (per-worktree) and holds the tracking issue, goal, allowed issues, human grants, and agent acks.
@@ -122,6 +135,20 @@ npm run test:compatibility
 ```
 
 Run the smallest affected terminating test set first, then the broader required suite. Issue #133 landed in PR #152: `npm run validate:ci` is the canonical terminating aggregate gate, `npm run validate` is its alias, and `npm run test:ci` executes the bounded deterministic full-suite shards. Coverage and API comparison remain separate gates so neither can hide full-suite failures. Do not treat a configured script as proof unless it actually completes successfully on the revision being reviewed.
+
+### Check your work
+
+Always run `npm run validate:ci` before you call a change done. Two parts of it use the V2 app with throwaway SQLite data and take a few minutes each, so you can run them while you work:
+
+- `npm run walkthrough:sqlite` starts the Hono app on a free loopback port and walks every persona through it, refusals included ([`docs/WALKTHROUGHS.md`](docs/WALKTHROUGHS.md)).
+- `npm run qa:personas:sqlite` reaches every registered Hono endpoint and holds the cross-community denials. It also runs the legacy Fastify journeys, so read which stack failed.
+
+Working means: every test passes and the command exits 0. `validate:ci` does not cover everything:
+
+- a change to shared database behavior, or to PostgreSQL migrations or its driver, also needs `test:db:postgres`, `test:postgres:suites` and `qa:personas:postgres`;
+- a change that reaches Workers, D1 or R2 also needs `walkthrough:workers` and `qa:personas:workers`.
+
+A new or changed V2 route gets its own step in the walkthrough and the persona QA. When a check fails, fix the cause; never skip, delete or loosen it.
 
 ### API migration/contracts
 
@@ -176,6 +203,12 @@ Never merge unless the user explicitly authorizes merge. A request for a PR cycl
 
 An authorized merge is not the end of validation when the target branch runs post-merge checks. Verify the exact resulting target-branch commit and its required workflows. If `main` becomes red, pause the merge queue and repair the failure before advancing another PR; first determine whether the failure is a code regression or a newly changed external condition such as a dependency advisory.
 
+### Second review
+
+A second agent, in a fresh session that did not write the change, reviews every change before it merges, small fixes included. End your last message with `Reviewed by: ...` or `Not reviewed`. The mechanics are in the PR-cycle skill.
+
+Most worth catching: community data leaking through lists, counts, metadata or files; super admins reaching protected content; SQLite and PostgreSQL drifting apart; data lost in migration; secrets or session IDs in logs; gates that do not fail closed. Do not report formatting that Prettier and ESLint own.
+
 ### Operator notifications
 
 Important autonomous PR lifecycle transitions must be surfaced out of band through the configured Terrastories Hermes/Signal profile, not only reported inside the coding session. The PR-cycle skill owns the exact destination, invocation, message, deduplication, and failure-handling mechanics.
@@ -194,6 +227,7 @@ Keep durable context small and single-owned:
 - `docs/PRODUCTION-READINESS-ROADMAP-2026.md`: current hardening/release plan.
 - `AGENTS.md`: repository execution rules.
 - repository skills: narrow repeatable workflows.
+- `factory/`: the roles and notes [OpenFactory](https://github.com/AgentlyLabs/openfactory) reads. This file wins where they differ.
 - `README.md` / `CONTRIBUTING.md`: human-facing orientation only.
 
 Do not add completion reports, session diaries, duplicate roadmaps, provider-specific instruction copies, or historical review summaries to the repository. Git history and GitHub issues/PRs already preserve that history.
@@ -201,6 +235,22 @@ Do not add completion reports, session diaries, duplicate roadmaps, provider-spe
 Feature-specific operator documentation may live beside a migration/deployment tool when required to run it safely and does not duplicate the canonical product contract.
 
 If a canonical product decision changes, update `SPEC-V2.md` (or an explicitly accepted amendment/ADR) and downstream active plans/issues in the same change. An issue alone is not a spec amendment.
+
+### Principles
+
+`docs/SPEC-V2.md` owns these. Read the section before a change that touches it.
+
+#### Product
+
+Sections 1, 2 and 4. Geostorytelling for Indigenous and local communities. Keep what people can do today and lose none of their data.
+
+#### Design
+
+Section 9. The API contract is the interface; this repository has no UI. Keep it small, explicit and versioned.
+
+#### Security
+
+Section 7. Community isolation and data sovereignty come first, also against privileged administrators. Fail closed.
 
 ## 9. Learning capture
 
@@ -211,6 +261,8 @@ At the end of substantial implementation/PR work, run an explicit self-improveme
 - repeatable workflow → narrow `.agents/skills/*` skill;
 - deterministic mechanics → script/test/config;
 - feature-specific context → issue/PR, not permanent project instructions.
+
+When a person corrects you, a review finds a real problem, or a check fails for a reason you should have known, add the missing fact to the file that owns it, in the same PR unless that PR is already verified.
 
 Do not destabilize an already verified implementation PR merely to record meta-process learning. The exact reviewer-evidence, merge-state, follow-up-change, and cleanup mechanics are single-owned by `.agents/skills/pr-cycle/SKILL.md`; keep repository-wide guidance here at the invariant level. A checkpoint may legitimately produce no change when there is no reusable lesson.
 

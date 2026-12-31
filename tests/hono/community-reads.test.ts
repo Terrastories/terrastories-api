@@ -873,6 +873,12 @@ describe('Slice 6 §6.4a role differentiation and #162 hiding', () => {
       expect(parsed.data.stories.map((s) => s.id)).toEqual(
         check.visibleStories
       );
+      // A doubly linked place shows once in the list answer too.
+      expect(
+        parsed.data.stories
+          .find((s) => s.id === ids.stPublic)
+          ?.places.map((p) => p.id)
+      ).toEqual([ids.plPublic, ids.plNullCoords]);
 
       for (const id of check.visibleStories) {
         const detail = await fetchJson(
@@ -892,9 +898,10 @@ describe('Slice 6 §6.4a role differentiation and #162 hiding', () => {
       }
     }
 
-    // Check stPublic detail: edge multiplicity (plPublic, plNullCoords, plPublic),
-    // #162 restricted place & media omitted, withdrawn speaker hidden from viewer,
-    // storyless birthplace hidden from viewer but shown to editor.
+    // Check stPublic detail: a doubly linked place shows once
+    // (plPublic, plNullCoords) while both stored edges remain, #162 restricted
+    // place & media omitted, withdrawn speaker hidden from viewer, storyless
+    // birthplace hidden from viewer but shown to editor.
     const viewerDetail = await fetchJson(
       `/v2/stories/${ids.stPublic}`,
       cookies.viewer
@@ -905,8 +912,12 @@ describe('Slice 6 §6.4a role differentiation and #162 hiding', () => {
     expect(vStory.places.map((p) => p.id)).toEqual([
       ids.plPublic,
       ids.plNullCoords,
-      ids.plPublic,
     ]);
+    const storedPublicEdges = await db
+      .select()
+      .from(tables.storyPlaces)
+      .where(eq(tables.storyPlaces.storyId, ids.stPublic!));
+    expect(storedPublicEdges).toHaveLength(4);
     expect(vStory.speakers.map((s) => s.id)).toEqual([ids.spPublic]);
     expect(vStory.speakers[0]?.birthplace).toBeNull();
     expect(vStory.attachments.map((a) => a.fileId)).toEqual([
@@ -1060,11 +1071,13 @@ describe('Slice 6 search, spatial bbox/near, D1 param bounds & fail-closed check
       cookies.viewer
     );
     expect(sigmaRes.status).toBe(200);
-    expect(
-      CommunityStoriesListResponseSchema.parse(sigmaRes.json).data.stories.map(
-        (s) => s.id
-      )
-    ).toEqual([ids.stPublic]);
+    const sigmaList = CommunityStoriesListResponseSchema.parse(sigmaRes.json);
+    expect(sigmaList.data.stories.map((s) => s.id)).toEqual([ids.stPublic]);
+    // The search answer shows the doubly linked place once too.
+    expect(sigmaList.data.stories[0]?.places.map((p) => p.id)).toEqual([
+      ids.plPublic,
+      ids.plNullCoords,
+    ]);
 
     // NFC query matches NFD descriptionPlain
     const nfcRes = await fetchJson(

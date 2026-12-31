@@ -40,9 +40,9 @@ services:
     build:
       # Terrastories/terrastories, branch heroku-production, pinned.
       context: https://github.com/Terrastories/terrastories.git#3b57a0aa1e789fa9304f2602d4ea55e66eea19ca:rails
-      # API only: no Node packages and no asset build, so HTML pages do not render.
+      # The assets stage needs the internet; the running container has none.
       dockerfile_inline: |
-        FROM ruby:3.2.4-alpine3.19
+        FROM ruby:3.2.4-alpine3.19 AS base
         RUN apk add --no-cache build-base postgresql-dev libffi-dev libxml2-dev libxslt-dev \
             libc6-compat tzdata nodejs vips imagemagick ffmpeg poppler-utils \
           && gem install bundler --no-document -v 2.4.22
@@ -51,7 +51,21 @@ services:
         RUN bundle config set --local without 'development test' \
           && bundle config build.nokogiri --use-system-libraries \
           && bundle install
+
+        FROM base AS assets
+        RUN apk add --no-cache yarn
+        COPY package.json yarn.lock ./
+        RUN yarn install --frozen-lockfile
         COPY . .
+        # Dummy value: Rails does not start without one. No database is used.
+        RUN RAILS_ENV=production SECRET_KEY_BASE=assets \
+            DATABASE_URL=postgresql://postgres@127.0.0.1:5432/none \
+            bundle exec rake assets:precompile
+
+        FROM base
+        COPY . .
+        COPY --from=assets /api/public/assets ./public/assets
+        COPY --from=assets /api/public/packs ./public/packs
     command:
       - sh
       - -ec
@@ -59,6 +73,8 @@ services:
     environment:
       RAILS_ENV: production
       RAILS_LOG_TO_STDOUT: '1'
+      # V1 has no web server in front of it here.
+      RAILS_SERVE_STATIC_FILES: '1'
       DATABASE_URL: postgresql://postgres@db:5432/terrastories
       ACTIVE_STORAGE_SRC: local
       # V1 builds story preview URLs from this, not from the request.
@@ -114,6 +130,8 @@ services:
       HONO_HOST: 0.0.0.0
       HONO_PORT: '3001'
       HONO_PUBLIC_ORIGIN: http://127.0.0.1:${SANDBOX_V2_PORT:-3301}
+      # Sign-in answers 503 without it. Fixed dummy value; not a secret.
+      AUTH_SERVER_SECRET: '0000000000000000000000000000000000000000000000000000000000000000'
       # The client address is the last X-Forwarded-For entry, set by the proxy.
       TRUSTED_PROXY: 'true'
       # The checkout revision "up" built this container from (#433).
@@ -123,6 +141,8 @@ services:
     volumes:
       - ../../../tests/fixtures/rails/blobs:/fixtures:ro
       - ./media.sh:/sandbox/media.sh:ro
+      # The checks that run in here; a change to them needs no new image.
+      - ..:/app/scripts/shadow:ro
     depends_on:
       db: { condition: service_healthy }
     healthcheck:

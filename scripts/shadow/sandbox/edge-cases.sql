@@ -68,6 +68,12 @@ INSERT INTO stories(id, title, "desc", created_at, updated_at, permission_level,
   (1204, 'RESTRICTED-MARKER editor story', 'RESTRICTED-MARKER', '2023-01-02 00:00:00', '2023-01-02 00:00:00', 2, 'RESTRICTED-MARKER', 1009, 1006, 1000, 'RESTRICTED-MARKER'),
   (1205, 'RESTRICTED-MARKER private community story', 'RESTRICTED-MARKER', '2023-01-03 00:00:00', '2023-01-03 00:00:00', 0, 'RESTRICTED-MARKER', NULL, NULL, 1002, 'RESTRICTED-MARKER');
 
+-- A member story of rio_verde that both sides show alike, for
+-- "sandbox.sh prove-signed-in". Its title has no word of three letters, so the
+-- signed-in comparison takes no search word from it.
+INSERT INTO stories(id, title, "desc", created_at, updated_at, permission_level, community_id) VALUES
+  (1206, 'Eu & tu', 'Só nós.', '2023-01-04 00:00:00', '2023-01-04 00:00:00', 1, 10);
+
 -- Places are shared by many stories. Some stories have a second place or
 -- speaker, in mixed order.
 INSERT INTO places_stories(id, story_id, place_id)
@@ -77,7 +83,7 @@ SELECT 1200 + n, 1000 + n, (ARRAY[1006, 1000])[1 + n / 10 % 2]
 FROM generate_series(1, 111, 10) AS n;
 INSERT INTO places_stories(id, story_id, place_id) VALUES
   (1400, 1201, 1000), (1401, 1202, 1006), (1402, 1203, 1009), (1403, 1204, 1009),
-  (1404, 1205, 1010), (1405, 1203, 1000);
+  (1404, 1205, 1010), (1405, 1203, 1000), (1406, 1206, 50);
 
 INSERT INTO speaker_stories(id, speaker_id, story_id)
 SELECT 1000 + n, 1000 + n % 6, 1000 + n FROM generate_series(0, 119) AS n;
@@ -85,7 +91,7 @@ INSERT INTO speaker_stories(id, speaker_id, story_id)
 SELECT 1200 + n, 1000 + (n + 3) % 6, 1000 + n FROM generate_series(0, 110, 11) AS n;
 INSERT INTO speaker_stories(id, speaker_id, story_id) VALUES
   (1400, 1000, 1200), (1401, 1000, 1202), (1402, 1006, 1203), (1403, 1006, 1204),
-  (1404, 1007, 1205), (1405, 1000, 1203);
+  (1404, 1007, 1205), (1405, 1000, 1203), (1406, 40, 1206);
 
 -- Story 1002 has four media whose ids, times and blob ids are in three
 -- different orders. The attachments reuse image blobs of the fixtures.

@@ -9,14 +9,18 @@
  *  - CPU time per operation (process.cpuUsage, user + system), taken while the
  *    V8 profiler samples, so its own cost is in the number;
  *  - CPU time of the first call of each route, in the order of the report and
- *    without the profiler: a later route finds shared code already compiled;
+ *    without the profiler. It is not fully cold: the setup already ran the
+ *    migrations, the inserts and createSession. Warm calls run with the
+ *    profiler on, so the two columns are not directly comparable;
  *  - SQL statements per request that the repositories prepare. The BEGIN and
  *    COMMIT of better-sqlite3 are not counted, and on Workers several can go
  *    as one D1 batch, so this is not a count of D1 round trips;
- *  - where one V8 CPU profile spends its time, by package and by function. The
- *    shares are of samples of the main thread, waiting included. The CPU time
- *    is of all threads (crypto.subtle works on another one), so a share times
- *    the CPU time is not the cost of a package.
+ *  - where one V8 CPU profile spends its time, by package and by function, as
+ *    an own share (samples whose innermost frame is in that package) and an
+ *    inclusive share, "with everything it calls". The shares are of non-idle
+ *    samples of the main thread: "(idle)" and "(program)" are left out. The
+ *    CPU time is of all threads (crypto.subtle works on another one), so a
+ *    share times the CPU time is not the cost of a package.
  *
  * A LOCAL BENCHMARK IS NOT WORKERS CPU TIME. Node's V8 shares the engine
  * family with workerd, so the ranking of JavaScript cost centres is
@@ -27,8 +31,12 @@
  * bindings, the native stream tee and FixedLengthStream of the Workers upload
  * path (this bench runs the Node pass-through) and the console write of a log
  * line. The numbers do include Node's own `Request` and `Headers`, which are
- * slower than the platform's: the first workload measures them alone. SQLite is synchronous, so its native time is in
- * every request total but in no named bucket.
+ * slower than the platform's: the first workload measures building one small
+ * POST request with JSON.stringify. Native SQLite time is the "(native)"
+ * entry. It is inside the inclusive share of drizzle-orm, which calls it, and
+ * on D1 it is not Worker CPU: D1 runs SQLite elsewhere, so the Worker only
+ * serialises the query and waits for the answer. Shares are omitted when the
+ * profiler clock and performance.now() cannot be aligned within a few ms.
  */
 import { Session } from 'node:inspector';
 import { createHash } from 'node:crypto';
@@ -60,8 +68,17 @@ export interface CpuBucket {
   /** Package name (`node_modules/<name>`) or repository-relative file. */
   where: string;
   fn: string;
-  /** Share of the workload's profiled samples whose top frame this is. */
+  /** Share of the workload's non-idle samples whose top frame this is. */
   self: number;
+}
+
+/** A package or source file, by its own samples and by its whole subtree. */
+export interface CpuPackage {
+  where: string;
+  /** Share of non-idle samples whose innermost frame is in this package. */
+  own: number;
+  /** Share of non-idle samples with any frame in it: everything it calls. */
+  total: number;
 }
 
 export interface CpuSample {
@@ -69,14 +86,18 @@ export interface CpuSample {
   ops: number;
   /** CPU microseconds per operation. */
   cpuUsPerOp: number;
-  /** CPU microseconds of the first call in the process; `undefined` for primitives. */
+  /**
+   * CPU microseconds of the first call in the process, without the profiler.
+   * Not fully cold: the setup already ran the migrations, the inserts and
+   * createSession. `undefined` for primitives.
+   */
   firstCallUs?: number;
-  /** SQL statements one request executed; `undefined` for primitives. */
+  /** SQL statements one request prepared; `undefined` for primitives. */
   statements?: number;
   /** Top functions by self time. */
   buckets: CpuBucket[];
-  /** Inclusive share per package or source file, largest first. */
-  packages: Array<{ where: string; total: number }>;
+  /** Own and inclusive share per package or source file, largest own first. */
+  packages: CpuPackage[];
 }
 
 export interface RouteCpuBenchOptions {
@@ -96,15 +117,48 @@ interface Workload {
   work: () => Promise<unknown> | unknown;
 }
 
-interface ProfileNode {
+export interface ProfileNode {
   id: number;
   callFrame: { functionName: string; url: string };
   children?: number[];
 }
 
+/** The parts of a V8 CPU profile this report reads. */
+export interface CpuProfile {
+  nodes: ProfileNode[];
+  samples: number[];
+  timeDeltas: number[];
+  startTime: number;
+  endTime: number;
+}
+
+/** A measured window on the profiler's clock, in microseconds. */
+export interface ProfileWindow {
+  from: number;
+  to: number;
+}
+
+export interface WindowAttribution {
+  /** Non-idle samples in the window: the denominator of the shares. */
+  hits: number;
+  buckets: CpuBucket[];
+  packages: CpuPackage[];
+}
+
+/** How well the profiler's clock and performance.now() agree. */
+export interface ClockAlignment {
+  /** Distance between the offsets estimated at start and at stop, in us. */
+  slopUs: number;
+  /** False when they disagree: the shares are then not reported. */
+  ok: boolean;
+}
+
+/** Maximum accepted clock disagreement, in microseconds (a few ms). */
+export const ALIGNMENT_TOLERANCE_US = 5_000;
+
 const CWD = process.cwd();
 
-function whereOf(url: string): string {
+export function whereOf(url: string, cwd = CWD): string {
   if (!url) return '(native)';
   const marker = url.lastIndexOf('node_modules/');
   if (marker !== -1) {
@@ -114,13 +168,122 @@ function whereOf(url: string): string {
   }
   if (url.startsWith('node:')) return 'node built-in';
   const onDisk = url.replace(/^file:\/\//, '').replace(/^\/([A-Za-z]:)/, '$1');
-  return onDisk.startsWith(`${CWD}/`) ? onDisk.slice(CWD.length + 1) : url;
+  return onDisk.startsWith(`${cwd}/`) ? onDisk.slice(cwd.length + 1) : url;
 }
 
 const cpuUs = (start: NodeJS.CpuUsage) => {
   const usage = process.cpuUsage(start);
   return usage.user + usage.system;
 };
+
+/**
+ * Map performance.now() windows onto the profiler's clock. The offset is
+ * estimated twice, at Profiler.start and at Profiler.stop. Both estimates are
+ * above the true offset by the round trip of their request, so they agree only
+ * when that round trip is negligible; `min` is the closest of the two. On
+ * disagreement the windows are dropped, so no share is reported.
+ */
+export function alignWindows(
+  windows: Array<{ from: number; to: number }>,
+  profile: { startTime: number; endTime: number },
+  stamps: { startRequested: number; stopRequested: number },
+  toleranceUs = ALIGNMENT_TOLERANCE_US
+): { windows: ProfileWindow[]; alignment: ClockAlignment } {
+  const startOffset = profile.startTime - stamps.startRequested * 1000;
+  const stopOffset = profile.endTime - stamps.stopRequested * 1000;
+  const slopUs = Math.abs(startOffset - stopOffset);
+  const alignment = { slopUs, ok: slopUs <= toleranceUs };
+  const offset = Math.min(startOffset, stopOffset);
+  return {
+    windows: alignment.ok
+      ? windows.map((window) => ({
+          from: window.from * 1000 + offset,
+          to: window.to * 1000 + offset,
+        }))
+      : [],
+    alignment,
+  };
+}
+
+/**
+ * Attribute the samples of one CPU profile to measured windows. "(idle)" and
+ * "(program)" samples are left out entirely, so the shares are of non-idle
+ * samples. A sample belongs to a window when it falls inside it, edges
+ * included. Own share counts the innermost frame; inclusive share counts a
+ * package once per sample, however many frames of it are on the stack.
+ */
+export function attributeSamples(
+  profile: CpuProfile,
+  windows: ProfileWindow[],
+  options: { top: number; cwd?: string }
+): WindowAttribution[] {
+  const cwd = options.cwd ?? CWD;
+  const byId = new Map(profile.nodes.map((node) => [node.id, node]));
+  const parents = new Map<number, number>();
+  for (const node of profile.nodes)
+    for (const child of node.children ?? []) parents.set(child, node.id);
+  const self = windows.map(() => new Map<string, CpuBucket>());
+  const own = windows.map(() => new Map<string, number>());
+  const total = windows.map(() => new Map<string, number>());
+  const hits = windows.map(() => 0);
+  let clock = profile.startTime;
+  for (let i = 0; i < profile.samples.length; i += 1) {
+    clock += profile.timeDeltas[i] ?? 0;
+    const index = windows.findIndex(
+      (window) => clock >= window.from && clock <= window.to
+    );
+    if (index === -1) continue;
+    const top = byId.get(profile.samples[i]!);
+    if (!top) continue;
+    const { functionName, url } = top.callFrame;
+    // Waiting is not CPU work, and V8 writes it under these names.
+    if (functionName === '(idle)' || functionName === '(program)') continue;
+    const where = whereOf(url, cwd);
+    hits[index] += 1;
+    own[index]!.set(where, (own[index]!.get(where) ?? 0) + 1);
+    const key = `${where}\u0000${functionName || '(anonymous)'}`;
+    const bucket = self[index]!.get(key);
+    if (bucket) bucket.self += 1;
+    else
+      self[index]!.set(key, {
+        where,
+        fn: functionName || '(anonymous)',
+        self: 1,
+      });
+    const seen = new Set<string>();
+    for (
+      let current: number | undefined = profile.samples[i], depth = 0;
+      current !== undefined && depth < 512;
+      current = parents.get(current), depth += 1
+    ) {
+      const frame = byId.get(current)!.callFrame;
+      const name = whereOf(frame.url, cwd);
+      // V8 puts every sample under a synthetic root, which is no package.
+      if (frame.functionName !== '(root)' && !seen.has(name)) {
+        seen.add(name);
+        total[index]!.set(name, (total[index]!.get(name) ?? 0) + 1);
+      }
+    }
+  }
+  return windows.map((_, index) => {
+    const denominator = Math.max(1, hits[index]!);
+    return {
+      hits: hits[index]!,
+      buckets: [...self[index]!.values()]
+        .map((bucket) => ({ ...bucket, self: bucket.self / denominator }))
+        .sort((a, b) => b.self - a.self)
+        .slice(0, options.top),
+      packages: [...total[index]!.keys()]
+        .map((name) => ({
+          where: name,
+          own: (own[index]!.get(name) ?? 0) / denominator,
+          total: total[index]!.get(name)! / denominator,
+        }))
+        .sort((a, b) => b.own - a.own || b.total - a.total)
+        .slice(0, options.top),
+    };
+  });
+}
 
 /**
  * First calls, then steady state, then one CPU profile for everything.
@@ -132,7 +295,7 @@ export async function profileWorkloads(
   options: { sampleIntervalUs: number; top: number },
   /** Runs once the first calls are measured and before anything is warm. */
   afterFirstCalls: () => Promise<void> = async () => {}
-): Promise<CpuSample[]> {
+): Promise<{ samples: CpuSample[]; alignment: ClockAlignment }> {
   const samples: CpuSample[] = workloads.map((workload) => ({
     label: workload.label,
     ops: workload.iterations,
@@ -142,7 +305,8 @@ export async function profileWorkloads(
     packages: [],
   }));
 
-  // First call of every request path before any of them is warm.
+  // First call of every request path, without the profiler. The setup has
+  // already run, so this is not fully cold; warm calls run with it on.
   for (const [index, workload] of workloads.entries()) {
     if (!workload.request) continue;
     const before = process.cpuUsage();
@@ -164,8 +328,10 @@ export async function profileWorkloads(
   await post('Profiler.setSamplingInterval', {
     interval: options.sampleIntervalUs,
   });
+  const startRequested = performance.now();
   await post('Profiler.start');
   const windows: Array<{ from: number; to: number }> = [];
+  let alignment: ClockAlignment = { slopUs: 0, ok: false };
   try {
     for (const [index, workload] of workloads.entries()) {
       for (let i = 0; i < Math.min(workload.iterations, 300); i += 1)
@@ -182,86 +348,28 @@ export async function profileWorkloads(
   } finally {
     const stopRequested = performance.now();
     const { profile } = (await post('Profiler.stop')) as {
-      profile: {
-        nodes: ProfileNode[];
-        samples: number[];
-        timeDeltas: number[];
-        startTime: number;
-        endTime: number;
-      };
+      profile: CpuProfile;
     };
     session.disconnect();
-    // Both clocks are the same monotonic source: the profile in microseconds
-    // since boot, `performance.now()` in milliseconds since the process
-    // started. The stop time fixes the offset; the idle gap around each
-    // window absorbs its jitter.
-    const offset = profile.endTime - stopRequested * 1000;
-    for (const window of windows) {
-      window.from = window.from * 1000 + offset;
-      window.to = window.to * 1000 + offset;
-    }
-
-    const byId = new Map(profile.nodes.map((node) => [node.id, node]));
-    const parents = new Map<number, number>();
-    for (const node of profile.nodes)
-      for (const child of node.children ?? []) parents.set(child, node.id);
-    const self = windows.map(() => new Map<string, CpuBucket>());
-    const total = windows.map(() => new Map<string, number>());
-    const hits = windows.map(() => 0);
-    let clock = profile.startTime;
-    for (let i = 0; i < profile.samples.length; i += 1) {
-      clock += profile.timeDeltas[i] ?? 0;
-      const index = windows.findIndex(
-        (window) => clock >= window.from && clock <= window.to
-      );
-      if (index === -1) continue;
-      hits[index] += 1;
-      const top = byId.get(profile.samples[i]!)!;
-      const key = `${whereOf(top.callFrame.url)}\u0000${
-        top.callFrame.functionName || '(anonymous)'
-      }`;
-      const bucket = self[index]!.get(key);
-      if (bucket) bucket.self += 1;
-      else
-        self[index]!.set(key, {
-          where: whereOf(top.callFrame.url),
-          fn: top.callFrame.functionName || '(anonymous)',
-          self: 1,
-        });
-      const seen = new Set<string>();
-      for (
-        let current: number | undefined = profile.samples[i], depth = 0;
-        current !== undefined && depth < 512;
-        current = parents.get(current), depth += 1
-      ) {
-        const { functionName, url } = byId.get(current)!.callFrame;
-        const where = whereOf(url);
-        // V8 puts every sample under a synthetic root, which is no package.
-        if (functionName !== '(root)' && !seen.has(where)) {
-          seen.add(where);
-          total[index]!.set(where, (total[index]!.get(where) ?? 0) + 1);
-        }
+    const aligned = alignWindows(windows, profile, {
+      startRequested,
+      stopRequested,
+    });
+    alignment = aligned.alignment;
+    // Fewer windows than samples means that a workload threw: keep its error.
+    if (alignment.ok) {
+      const attributed = attributeSamples(profile, aligned.windows, {
+        top: options.top,
+      });
+      for (const [index, sample] of samples
+        .slice(0, attributed.length)
+        .entries()) {
+        sample.buckets = attributed[index]!.buckets;
+        sample.packages = attributed[index]!.packages;
       }
     }
-    // Fewer windows than samples means that a workload threw: keep its error.
-    for (const [index, sample] of samples.slice(0, windows.length).entries()) {
-      sample.buckets = [...self[index]!.values()]
-        .map((bucket) => ({
-          ...bucket,
-          self: bucket.self / Math.max(1, hits[index]!),
-        }))
-        .sort((a, b) => b.self - a.self)
-        .slice(0, options.top);
-      sample.packages = [...total[index]!.entries()]
-        .map(([where, count]) => ({
-          where,
-          total: count / Math.max(1, hits[index]!),
-        }))
-        .sort((a, b) => b.total - a.total)
-        .slice(0, options.top);
-    }
   }
-  return samples;
+  return { samples, alignment };
 }
 
 /** In-memory storage: every byte is counted once, nothing is hashed. */
@@ -297,7 +405,7 @@ const STORY_HTML =
 
 export async function runRouteCpuBench(
   options: RouteCpuBenchOptions = {}
-): Promise<{ samples: CpuSample[]; note: string }> {
+): Promise<{ samples: CpuSample[]; note: string; alignment: ClockAlignment }> {
   const iterations = options.iterations ?? 500;
   if (!Number.isSafeInteger(iterations) || iterations < 1)
     throw new RangeError('iterations must be a positive whole number');
@@ -461,10 +569,10 @@ export async function runRouteCpuBench(
   };
 
   const megabyte = new Uint8Array(1024 * 1024).fill(0x5a);
-  const samples = await profileWorkloads(
+  const { samples, alignment } = await profileWorkloads(
     [
       {
-        label: 'Request construction only (POST body; not app)',
+        label: 'Request construction only (POST body via JSON.stringify)',
         iterations,
         work: () =>
           new Request(`${origin}/v2/stories`, {
@@ -534,6 +642,7 @@ export async function runRouteCpuBench(
   sqlite.close();
   return {
     samples,
+    alignment,
     note: 'Local Node CPU; not Workers CPU time (see file header).',
   };
 }
@@ -543,11 +652,15 @@ if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
-  const { samples, note } = await runRouteCpuBench({
+  const { samples, note, alignment } = await runRouteCpuBench({
     iterations: Number(process.env.BENCH_ITER ?? 500),
   });
   const share = (value: number) => `${(value * 100).toFixed(0)}%`;
   console.log(note);
+  if (!alignment.ok)
+    console.log(
+      `Clock alignment failed by ${(alignment.slopUs / 1000).toFixed(1)} ms: shares are not reported.`
+    );
   console.log(
     `${'workload'.padEnd(56)}${'cpu/op'.padStart(10)}${'1st call'.padStart(9)}${'sql'.padStart(5)}`
   );
@@ -559,8 +672,15 @@ if (
           : `${Math.round(sample.firstCallUs)} us`.padStart(9)
       }${sample.statements === undefined ? ''.padStart(5) : String(sample.statements).padStart(5)}`
     );
+    if (!alignment.ok) continue;
     console.log(
-      `  incl: ${sample.packages
+      `  own: ${sample.packages
+        .slice(0, 5)
+        .map((entry) => `${entry.where} ${share(entry.own)}`)
+        .join(', ')}`
+    );
+    console.log(
+      `  with everything it calls: ${sample.packages
         .slice(0, 5)
         .map((entry) => `${entry.where} ${share(entry.total)}`)
         .join(', ')}`

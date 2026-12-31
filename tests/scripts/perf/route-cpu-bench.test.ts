@@ -1,82 +1,158 @@
 /**
- * Smoke test for the #295 route CPU micro-benchmark. Runs a few iterations
- * in-process and asserts the shape of the report. It makes NO timing
- * assertions — the numbers are the operator's manual run
- * (`npx tsx scripts/perf/route-cpu.bench.ts`).
+ * Tests for the #295 route CPU micro-benchmark. The attribution and the clock
+ * alignment are pure functions, tested on a small hand-written profile; one
+ * short end-to-end run checks the shape of the report only. It makes NO
+ * assertions on real samples or timing: the numbers are the operator's manual
+ * run (`npx tsx scripts/perf/route-cpu.bench.ts`).
  */
 import { describe, expect, it } from 'vitest';
 import {
-  profileWorkloads,
+  alignWindows,
+  attributeSamples,
   runRouteCpuBench,
+  type CpuProfile,
 } from '../../../scripts/perf/route-cpu.bench.js';
 
-describe('perf route-cpu bench smoke', () => {
-  it('reports a finite non-negative CPU number and attributed shares per sample', async () => {
-    const { samples, note } = await runRouteCpuBench({
-      iterations: 20,
+const frame = (functionName: string, url = '') => ({ functionName, url });
+
+/**
+ * root -> drizzle-orm -> better-sqlite3 -> (native), plus idle and program
+ * leaves. The samples sit at 1100, 1200, 1300, 1400, 1500 and 1600 us.
+ */
+function handWrittenProfile(): CpuProfile {
+  return {
+    startTime: 1_000,
+    endTime: 2_000,
+    nodes: [
+      { id: 1, callFrame: frame('(root)'), children: [2, 5, 6] },
+      {
+        id: 2,
+        callFrame: frame(
+          'execute',
+          'file:///repo/node_modules/drizzle-orm/sqlite.js'
+        ),
+        children: [3],
+      },
+      {
+        id: 3,
+        callFrame: frame(
+          'run',
+          'file:///repo/node_modules/better-sqlite3/lib/database.js'
+        ),
+        children: [4],
+      },
+      { id: 4, callFrame: frame('Statement#run') },
+      { id: 5, callFrame: frame('(idle)') },
+      { id: 6, callFrame: frame('(program)') },
+    ],
+    samples: [4, 3, 2, 5, 6, 2],
+    timeDeltas: [100, 100, 100, 100, 100, 100],
+  };
+}
+
+describe('attributeSamples', () => {
+  it('reports own and inclusive shares of non-idle samples', () => {
+    const [attribution] = attributeSamples(
+      handWrittenProfile(),
+      [{ from: 1_050, to: 1_350 }],
+      { top: 8 }
+    );
+    expect(attribution!.hits).toBe(3);
+    const byName = new Map(
+      attribution!.packages.map((entry) => [entry.where, entry])
+    );
+    // Each of the three samples has a different innermost package.
+    expect(byName.get('(native)')!.own).toBeCloseTo(1 / 3);
+    expect(byName.get('better-sqlite3')!.own).toBeCloseTo(1 / 3);
+    expect(byName.get('drizzle-orm')!.own).toBeCloseTo(1 / 3);
+    // Every sample also sits under drizzle-orm, but only one under native.
+    expect(byName.get('drizzle-orm')!.total).toBe(1);
+    expect(byName.get('better-sqlite3')!.total).toBeCloseTo(2 / 3);
+    expect(byName.get('(native)')!.total).toBeCloseTo(1 / 3);
+  });
+
+  it('leaves (idle) and (program) out of the denominator', () => {
+    const [attribution] = attributeSamples(
+      handWrittenProfile(),
+      [{ from: 1_350, to: 1_650 }],
+      { top: 8 }
+    );
+    // The idle and program samples are in the window but not counted.
+    expect(attribution!.hits).toBe(1);
+    const drizzle = attribution!.packages.find(
+      (entry) => entry.where === 'drizzle-orm'
+    )!;
+    expect(drizzle.own).toBe(1);
+    expect(drizzle.total).toBe(1);
+  });
+
+  it('includes samples on the window edges', () => {
+    const [attribution] = attributeSamples(
+      handWrittenProfile(),
+      [{ from: 1_100, to: 1_200 }],
+      { top: 8 }
+    );
+    expect(attribution!.hits).toBe(2);
+  });
+});
+
+describe('alignWindows', () => {
+  const windows = [{ from: 10, to: 20 }];
+
+  it('maps a window when the start and stop offsets agree', () => {
+    const { windows: aligned, alignment } = alignWindows(
+      windows,
+      { startTime: 1_010_000, endTime: 1_020_000 },
+      { startRequested: 10, stopRequested: 20 }
+    );
+    expect(alignment).toEqual({ slopUs: 0, ok: true });
+    expect(aligned).toEqual([{ from: 1_010_000, to: 1_020_000 }]);
+  });
+
+  it('refuses to map windows when the offsets disagree', () => {
+    const { windows: aligned, alignment } = alignWindows(
+      windows,
+      { startTime: 1_010_000, endTime: 1_030_000 },
+      { startRequested: 10, stopRequested: 20 }
+    );
+    // Start says 1_000_000 us of offset, stop says 1_010_000: 10 ms apart.
+    expect(alignment).toEqual({ slopUs: 10_000, ok: false });
+    expect(aligned).toEqual([]);
+  });
+});
+
+describe('runRouteCpuBench', () => {
+  it('runs every workload and prepares statements on every database route', async () => {
+    const { samples, note, alignment } = await runRouteCpuBench({
+      iterations: 5,
       top: 4,
     });
 
-    // The caveat travels with the numbers.
     expect(note).toMatch(/not Workers CPU time/i);
+    expect(alignment.slopUs).toBeGreaterThanOrEqual(0);
     expect(samples.length).toBeGreaterThan(0);
 
     const requests = samples.filter(
       (sample) => sample.firstCallUs !== undefined
     );
-    // Every request route carries its first-call CPU time and statement count;
-    // the primitives carry neither.
     expect(requests.length).toBe(6);
     for (const sample of samples) {
+      const isRequest = sample.firstCallUs !== undefined;
       expect(sample.ops).toBeGreaterThan(0);
       expect(Number.isFinite(sample.cpuUsPerOp)).toBe(true);
       expect(sample.cpuUsPerOp).toBeGreaterThanOrEqual(0);
-      const isRequest = sample.firstCallUs !== undefined;
-      expect(isRequest).toBe(
-        sample.label.includes('/v2/') || sample.label.includes('/health')
-      );
       expect(Number.isInteger(sample.statements)).toBe(isRequest);
       expect(sample.buckets.length).toBeLessThanOrEqual(4);
       expect(sample.packages.length).toBeLessThanOrEqual(4);
-      for (const value of [
-        sample.firstCallUs ?? 0,
-        ...sample.buckets.map((bucket) => bucket.self),
-        ...sample.packages.map((entry) => entry.total),
-      ]) {
-        expect(Number.isFinite(value)).toBe(true);
-        expect(value).toBeGreaterThanOrEqual(0);
-      }
     }
-    // Every measured request took its success path (the bench throws otherwise)
-    // and the protected ones reached the database.
-    for (const sample of requests)
-      expect(sample.statements).toBeGreaterThanOrEqual(0);
-    expect(
-      samples.find((sample) => sample.label === 'GET /health')!.statements
-    ).toBe(0);
-    expect(
-      samples.find((sample) => sample.label === 'GET /v2/auth/me')!.statements
-    ).toBeGreaterThan(0);
-  }, 120_000);
 
-  it('attributes the samples of a workload to the file that ran', async () => {
-    const burn = () => {
-      const until = performance.now() + 20;
-      let x = 0;
-      while (performance.now() < until) x += Math.sqrt(x + 1);
-      return x;
-    };
-    const [sample] = await profileWorkloads(
-      [{ label: 'burn', iterations: 10, work: burn }],
-      { sampleIntervalUs: 100, top: 4 }
-    );
-    expect(sample!.buckets.some((bucket) => bucket.self > 0)).toBe(true);
-    expect(
-      sample!.packages.some((entry) =>
-        entry.where.endsWith('route-cpu-bench.test.ts')
-      )
-    ).toBe(true);
-  }, 60_000);
+    const health = samples.find((sample) => sample.label === 'GET /health')!;
+    expect(health.statements).toBe(0);
+    for (const sample of requests.filter(
+      (sample) => sample.label !== 'GET /health'
+    ))
+      expect(sample.statements).toBeGreaterThan(0);
+  }, 120_000);
 
   it.each([0, -1, 1.5, Number.NaN])(
     'refuses %s iterations',

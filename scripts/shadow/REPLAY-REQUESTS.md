@@ -48,7 +48,7 @@ Some rules of `shadow:compare` need several requests. The replay does not guess:
 - `undecided=story-may-be-newer-than-copy` and `undecided=place-may-have-no-public-story`: V1 answers 200 and V2 answers 404.
 - `undecided=place-may-have-no-coordinates`: V1 has a point at 0,0 and V2 has none. That is allowed only when V1's community answer shows that the place has no coordinates.
 
-A request with one topic whose other spellings differ only in capitals or spaces also stays `unexplained`, unmarked: V2 joins them, and only the crawl asks V1 for all of them ([Topic filter](../../docs/EXPLORE-ADAPTER.md#topic-filter)).
+V2 joins topics that differ only in capitals or spaces. A difference that comes from this also stays `unexplained`, unmarked: only the crawl asks V1 for all spellings ([Topic filter](../../docs/EXPLORE-ADAPTER.md#topic-filter)).
 
 It does not request media files, only compares their URLs, and it cannot replay signed-in pages or writes. It covers only what was recorded: see [what the counters cannot show](RECORD-REQUESTS.md#what-the-counters-cannot-show).
 

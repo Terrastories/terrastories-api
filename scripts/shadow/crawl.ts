@@ -3,7 +3,8 @@
  * GET only, without cookies or credentials, one request at a time per server.
  */
 import { createHash } from 'node:crypto';
-import { CONVERTED, type Context, optionKey, topicKey } from './allowed.js';
+import { deriveTopicNormalized } from '../../src/shared/utils/derived-columns.js';
+import { CONVERTED, type Context, optionKey } from './allowed.js';
 import {
   checkV2,
   compareAnswers,
@@ -333,9 +334,11 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
     await pause();
     const { topicSpellings } = extra;
     let v1Path = path;
+    let topicAsked: string | undefined;
     if (topicSpellings) {
       const [route, query_] = path.split('?');
       const params = new URLSearchParams(query_);
+      topicAsked = params.get('topic[]') ?? undefined;
       params.delete('topic[]');
       for (const topic of topicSpellings) params.append('topic[]', topic);
       v1Path = route + '?' + params;
@@ -393,6 +396,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       emptyOptions,
       placeHasCoordinates: extra.placeHasCoordinates,
       topicSpellings,
+      topicAsked,
     });
     record(where, differences);
     // A row written after the copy was taken is expected not to be found.
@@ -572,14 +576,16 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       queries.push([[category + '[]', String(option.value)]]);
     }
 
-    // V2 joins topics that differ only in capitals or outer spaces, and V1
-    // does not. So V2's list of one spelling must equal V1's list of them all.
+    // V2 joins the spellings of a topic (capitals, outer spaces), and V1 does
+    // not. So V2's list of one spelling must equal V1's list of them all. V2's
+    // own code says which topics it joins; the rule allows fewer.
     const topics = ((show.v1.data?.filters ?? []) as Body[])
       .filter((o) => o?.category === 'topic' && typeof o.value === 'string')
       .map((o) => o.value as string);
     const spellings = ([first]: Array<[string, string]>) => {
       if (first?.[0] !== 'topic[]') return undefined;
-      const all = topics.filter((t) => topicKey(t) === topicKey(first[1]));
+      const key = deriveTopicNormalized(first[1]);
+      const all = topics.filter((t) => deriveTopicNormalized(t) === key);
       return all.length > 1 ? all : undefined;
     };
 

@@ -241,11 +241,15 @@ Rails matches a topic exactly, so `Water`, `water` and `water ` are three
 filters there. V2 joins topics that differ only in capitals or in spaces at the
 start or end: each of the three lists the stories of all of them (SPEC-V2
 §6.3, `topicNormalized`). The options still show every spelling.
-`shadow:compare` therefore asks Rails for all spellings of a topic at once and
-V2 for one of them. Stories, totals and points must then be equal; only the
-echoed filter may be shorter (`joinedTopic`). Topics that differ in anything
-else, such as an accent or an inner space, are compared one by one. Confirmed
-by the owner on 2026-12-30.
+For each topic it samples, `shadow:compare` therefore asks Rails for all
+spellings that V2 joins, and V2 for one. Stories, totals and points must then
+be equal; only the echoed filter may be shorter (`joinedTopic`). Topics that
+differ in a letter, an accent or an inner space are compared one by one.
+Confirmed by the owner on 2026-12-30.
+
+V2 also joins two things that look alike: an accent stored in either Unicode
+form, and the two small forms of the Greek sigma. The owner has not been asked
+about these, so `shadow:compare` reports such a pair.
 
 ### Place show
 
@@ -342,6 +346,8 @@ true)` only; V2 adds the lifecycle gate, §4).
   (Rails had no such concepts).
 - Place show requires a §6.4a story association (Rails served every place of a
   public community).
+- Topics that differ only in capitals or outer spaces are one filter
+  ([Topic filter](#topic-filter)); Rails matches the exact text.
 - Points require a valid coordinate pair (Rails only required non-null), and
   unpaged points projections are capped at 2000 deterministic entries.
 - Filter options derive from the same hardened relation as the story list, so

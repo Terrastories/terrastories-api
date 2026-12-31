@@ -108,10 +108,16 @@ export interface Context {
    * and V2 for one of them.
    */
   topicSpellings?: readonly string[];
+  /** The one spelling that V2 was asked for. */
+  topicAsked?: string;
 }
 
-/** Topics with the same key are one filter in V2. Nothing else is joined. */
-export const topicKey = (topic: string) => topic.trim().toLowerCase();
+/**
+ * What the owner allowed V2 to join: capitals and outer spaces. V2 also joins
+ * the two ways to write an accent in Unicode, and the two small sigmas. The
+ * crawl asks V1 for those too, but the difference stays unexplained.
+ */
+const allowedKey = (topic: string) => topic.trim().toLowerCase();
 
 export const optionKey = (option: { category?: unknown; value?: unknown }) =>
   JSON.stringify([option.category, option.value]);
@@ -615,14 +621,15 @@ export const RULES: readonly Rule[] = [
     when: (v1, v2, context) => {
       const asked = context.topicSpellings ?? [];
       return (
-        asked.length > 1 &&
-        new Set(asked.map(topicKey)).size === 1 &&
+        new Set(asked).size > 1 &&
+        new Set(asked.map(allowedKey)).size === 1 &&
         Array.isArray(v1) &&
         Array.isArray(v2) &&
         v1.length === asked.length &&
         same(v1, [...asked]) &&
+        asked.includes(context.topicAsked ?? '') &&
         v2.length === 1 &&
-        asked.includes(v2[0])
+        v2[0] === context.topicAsked
       );
     },
   },

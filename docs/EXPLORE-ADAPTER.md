@@ -321,8 +321,8 @@ fields only (`emptyDescription`), not the reverse. Confirmed by the owner on
 Windows line ends arrive in V2 as plain ones. Both are one line break to a
 reader. `shadow:compare` allows it in description fields only (`lineEnds`),
 only when every other character is equal, not the reverse and not a lone
-carriage return. In a text with markup or entities, `sanitizedHtml` comes first
-and covers the line ends too. Confirmed by the owner on 2026-12-31.
+carriage return. Where `sanitizedHtml` allows a text, it comes first and
+covers the line ends too. Confirmed by the owner on 2026-12-31.
 
 ### Media
 

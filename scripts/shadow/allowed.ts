@@ -417,7 +417,8 @@ export const RULES: readonly Rule[] = [
       v2 === cleaned(v1),
   },
   {
-    // Only CRLF to LF, every other character equal; a lone "\r" stays unexplained.
+    // Only CRLF to LF, every other character equal. V2 never sends "\r", so a
+    // text with a lone one stays unexplained.
     reason: 'lineEnds',
     kind: 'value',
     paths: descriptions,
@@ -425,6 +426,7 @@ export const RULES: readonly Rule[] = [
       typeof v1 === 'string' &&
       typeof v2 === 'string' &&
       v1.includes('\r\n') &&
+      !v2.includes('\r') &&
       v2 === v1.replace(/\r\n/g, '\n'),
   },
   {

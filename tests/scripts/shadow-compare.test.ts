@@ -17,6 +17,7 @@ import {
   vi,
 } from 'vitest';
 import { ALLOWED, DOCUMENTED, RULES } from '../../scripts/shadow/allowed.js';
+import { sanitizeDescriptionForMigration } from '../../src/shared/utils/safe-description.js';
 import { run } from '../../scripts/shadow/cli.js';
 import {
   compareAnswers,
@@ -1939,6 +1940,8 @@ describe('Windows line ends (#433)', () => {
   ];
 
   it('allows Windows line ends to become plain ones', () => {
+    // What V2 makes of such a text at migration.
+    expect(sanitizeDescriptionForMigration('a\r\nb').html).toBe('a\nb');
     expect(verdict('a\r\nb', 'a\nb')).toEqual(['lineEnds']);
     expect(verdict('a\r\n\r\nb & c\r\n', 'a\n\nb & c\n')).toEqual(['lineEnds']);
   });
@@ -1968,6 +1971,7 @@ describe('Windows line ends (#433)', () => {
     // A lone carriage return, and the reverse change.
     expect(verdict('a\rb', 'a\nb')).toEqual(['unexplained']);
     expect(verdict('a\r\nb\rc', 'a\nb\nc')).toEqual(['unexplained']);
+    expect(verdict('a\r\r\nb', 'a\r\nb')).toEqual(['unexplained']);
     expect(verdict('a\nb', 'a\r\nb')).toEqual(['unexplained']);
     // The same change in a title.
     expect(verdict('a\r\nb', 'a\nb', 'title')).toEqual(['unexplained']);

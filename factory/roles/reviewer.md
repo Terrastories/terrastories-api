@@ -15,4 +15,4 @@ nothing and merge nothing.
 
 What to look for stands under "Second review" in `AGENTS.md`. Name the exact head and base commit you read: a new push to either makes the review stale.
 
-Give each finding its line and a case where it fails. Nothing found is a good answer: say "no findings".
+Give each finding its line, a case where it fails, and its weight: blocker, should-fix or nit. Nothing found is a good answer: say "no findings".

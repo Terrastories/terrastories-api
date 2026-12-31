@@ -64,6 +64,8 @@ The permanent project-context surface is intentionally small:
 - `docs/PRODUCTION-READINESS-ROADMAP-2026.md` — current path to production; delete/replace after production readiness is proven and a new active plan exists.
 - `.agents/skills/spec-guard/SKILL.md` — pre-implementation drift gate.
 - `.agents/skills/pr-cycle/SKILL.md` — PR/review/CI lifecycle.
+- `factory/` — short agent role pages and notes for OpenFactory; `AGENTS.md` wins where they differ.
+- `.claude/agents/` — thin files that only point to `factory/roles/`.
 
 Do not add another general roadmap, architecture overview, completion report, test guide, setup guide, or provider-specific workflow file unless it owns information that cannot live cleanly in one of these canonical documents.
 

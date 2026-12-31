@@ -86,7 +86,7 @@ Keep Route → Service → Repository → Database separation. Avoid business lo
 
 These wait for a person's explicit yes:
 
-- merging a PR, closing an issue through the scope guard, or granting its `allow`;
+- merging a PR, closing an issue or pushing to `main`. After a yes, only a person runs the scope guard's `allow`, never an agent;
 - deploying to or changing staging or production, including DNS, bindings and secrets;
 - deleting data, buckets, databases or backups, and any destructive migration;
 - reading from or writing to a real community's data outside an approved rehearsal;
@@ -138,12 +138,15 @@ Run the smallest affected terminating test set first, then the broader required 
 
 ### Check your work
 
-`npm run validate:ci` is the one command to run before you call a change done. Two parts of it use the running V2 app over HTTP, with throwaway SQLite data, and are quick enough to run while you work:
+Always run `npm run validate:ci` before you call a change done. Two parts of it use the V2 app with throwaway SQLite data and take a few minutes each, so you can run them while you work:
 
 - `npm run walkthrough:sqlite` starts the Hono app on a free loopback port and walks every persona through it, refusals included ([`docs/WALKTHROUGHS.md`](docs/WALKTHROUGHS.md)).
-- `npm run qa:personas:sqlite` reaches every registered Hono endpoint and holds the cross-community denials.
+- `npm run qa:personas:sqlite` reaches every registered Hono endpoint and holds the cross-community denials. It also runs the legacy Fastify journeys, so read which stack failed.
 
-Working means: every test passes and the command exits 0. Both cover SQLite on Node only. PostgreSQL and Workers have their own: `test:db:postgres`, `qa:personas:postgres`, `walkthrough:workers`, `qa:personas:workers`.
+Working means: every test passes and the command exits 0. `validate:ci` does not cover everything:
+
+- a change to shared database behavior also needs `test:db:postgres`, `test:postgres:suites` and `qa:personas:postgres`;
+- a change that reaches Workers, D1 or R2 also needs `walkthrough:workers` and `qa:personas:workers`.
 
 A new or changed V2 route gets its own step there. When a check fails, fix the cause; never skip, delete or loosen it.
 

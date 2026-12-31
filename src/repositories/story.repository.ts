@@ -8,6 +8,7 @@
 import type { TransitionalStoryReadAccess } from '../shared/authorization/sovereignty-policy.js';
 import { storyVisibilityToPhysical } from '../policy/canonical-state.js';
 import { normalizeSearchText } from '../shared/utils/search-normalize.js';
+import { dedupeByKey } from '../shared/utils/dedupe-by-key.js';
 import {
   eq,
   and,
@@ -509,31 +510,35 @@ export class StoryRepository {
       )
       .orderBy(...associationOrder(storyPlacesTable));
 
-    const places = placesWithAssociations.map(
-      (p: {
-        id: number;
-        name: string;
-        description: string | null;
-        latitude: number;
-        longitude: number;
-        region: string | null;
-        culturalSignificance: string | null;
-        isRestricted: boolean;
-        culturalContext: string | null;
-        sortOrder: number | null;
-      }) => ({
-        id: p.id,
-        name: p.name,
-        description: p.description || undefined,
-        latitude: p.latitude,
-        longitude: p.longitude,
-        region: p.region || undefined,
-        culturalSignificance: p.culturalSignificance || undefined,
-        isRestricted: p.isRestricted,
-        culturalContext: p.culturalContext || undefined,
-        storyRelationship: 'mentioned',
-        sortOrder: p.sortOrder || 0,
-      })
+    // Stored rows keep edge multiplicity; the answer shows a place once.
+    const places = dedupeByKey<StoryWithRelations['places'][number]>(
+      placesWithAssociations.map(
+        (p: {
+          id: number;
+          name: string;
+          description: string | null;
+          latitude: number;
+          longitude: number;
+          region: string | null;
+          culturalSignificance: string | null;
+          isRestricted: boolean;
+          culturalContext: string | null;
+          sortOrder: number | null;
+        }) => ({
+          id: p.id,
+          name: p.name,
+          description: p.description || undefined,
+          latitude: p.latitude,
+          longitude: p.longitude,
+          region: p.region || undefined,
+          culturalSignificance: p.culturalSignificance || undefined,
+          isRestricted: p.isRestricted,
+          culturalContext: p.culturalContext || undefined,
+          storyRelationship: 'mentioned',
+          sortOrder: p.sortOrder || 0,
+        })
+      ),
+      (p) => p.id
     );
 
     // Get speakers through proper database joins
@@ -883,7 +888,8 @@ export class StoryRepository {
 
         // Get places for this story
         const storyPlaces = placesByStory.get(story.id) || [];
-        const places = storyPlaces.map((p) => ({
+        // Stored rows keep edge multiplicity; the answer shows a place once.
+        const places = dedupeByKey(storyPlaces, (p) => p.placeId).map((p) => ({
           id: p.placeId,
           name: p.name,
           description: p.description || undefined,

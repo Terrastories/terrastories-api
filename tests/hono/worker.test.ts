@@ -471,7 +471,7 @@ it('serves the foundation through workerd D1/R2 without Node compatibility', asy
       };
     };
     const d1StoryId = createdStoryBody.data.id;
-    expect(createdStoryBody.data.places.map((p) => p.id)).toEqual([10, 10]);
+    expect(createdStoryBody.data.places.map((p) => p.id)).toEqual([10]);
     expect(createdStoryBody.data.speakers.map((s) => s.id)).toEqual([20, 20]);
 
     expect(

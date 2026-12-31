@@ -892,9 +892,10 @@ describe('Slice 6 §6.4a role differentiation and #162 hiding', () => {
       }
     }
 
-    // Check stPublic detail: edge multiplicity (plPublic, plNullCoords, plPublic),
-    // #162 restricted place & media omitted, withdrawn speaker hidden from viewer,
-    // storyless birthplace hidden from viewer but shown to editor.
+    // Check stPublic detail: a doubly linked place shows once
+    // (plPublic, plNullCoords) while both stored edges remain, #162 restricted
+    // place & media omitted, withdrawn speaker hidden from viewer, storyless
+    // birthplace hidden from viewer but shown to editor.
     const viewerDetail = await fetchJson(
       `/v2/stories/${ids.stPublic}`,
       cookies.viewer
@@ -905,8 +906,12 @@ describe('Slice 6 §6.4a role differentiation and #162 hiding', () => {
     expect(vStory.places.map((p) => p.id)).toEqual([
       ids.plPublic,
       ids.plNullCoords,
-      ids.plPublic,
     ]);
+    const storedPublicEdges = await db
+      .select()
+      .from(tables.storyPlaces)
+      .where(eq(tables.storyPlaces.storyId, ids.stPublic!));
+    expect(storedPublicEdges).toHaveLength(4);
     expect(vStory.speakers.map((s) => s.id)).toEqual([ids.spPublic]);
     expect(vStory.speakers[0]?.birthplace).toBeNull();
     expect(vStory.attachments.map((a) => a.fileId)).toEqual([

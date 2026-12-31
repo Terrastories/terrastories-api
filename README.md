@@ -45,7 +45,7 @@ volumes remain intact.
 
 ### Field kit: first start
 
-Set `HONO_PUBLIC_ORIGIN`, `AUTH_SERVER_SECRET`, `BOOTSTRAP_SECRET`, `JWT_SECRET` and `SESSION_SECRET` in `.env` or the shell, set the device date and time, then run these from the repository root. CI runs this block as written (`scripts/ci/field-kit-compose-check.sh`).
+Set `HONO_PUBLIC_ORIGIN`, `AUTH_SERVER_SECRET`, `BOOTSTRAP_SECRET`, `JWT_SECRET` and `SESSION_SECRET` in `.env` or the shell, set the device date and time, then run these from the repository root. HTTPS is published on port 443; to use another, set `FIELD_KIT_HTTPS_PORT` and include the port in `HONO_PUBLIC_ORIGIN`. CI runs this block as written (`scripts/ci/field-kit-compose-check.sh`).
 
 <!-- field-kit-first-start -->
 

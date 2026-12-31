@@ -17,7 +17,7 @@ Before the task goes on the list, the lead brings the OpenFactory checkout to an
 
 The work needs a GitHub issue: the scope guard blocks without one ([`AGENTS.md`](../../AGENTS.md) section 4). Read its labels with `gh issue view`. On `status:blocked` or `status:needs-decision`, change nothing and end with `Ask:`, never `No change`, which closes the task as done. A new worktree has no packages, so run `npm ci` first.
 
-First reproduce it with a test that fails because of it. Can't reproduce it? Say what you tried, and don't guess a fix. Then fix the cause, not the place where it shows. Do the preflight in section 2 of `AGENTS.md`, run the checks "Check your work" there names, and commit on your branch. Don't push.
+Do the preflight in section 2 of `AGENTS.md` before you change anything. Then reproduce it with a test that fails because of it. Can't reproduce it? Say what you tried, and don't guess a fix. Then fix the cause, not the place where it shows. Run the checks "Check your work" in `AGENTS.md` names, and commit on your branch. Don't push.
 
 ## 2. Review
 
@@ -33,7 +33,7 @@ A fresh session that did not write the change reads it, as ["Second review"](../
 - By: lead
 - Asks: the person, whether to push and open the pull request
 
-After their yes, work in the task's folder. It must be clean (`git status --short`) and `git rev-parse HEAD` must be the commit the reviewer named. Otherwise send the task back to review.
+After their yes, work in the task's folder. It must be clean (`git status --short`) and `git rev-parse HEAD` must be the commit the reviewer named. Otherwise the person sends the task back to review: `openfactory answer <id> --next review`.
 
 Check the guard's scope with `npm run scope -- status`. Start one only when there is none; one for another issue means stop. `N` is the issue's number, and the quotes matter:
 

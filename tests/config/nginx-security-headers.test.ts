@@ -81,6 +81,12 @@ describe.each(['nginx.conf', 'nginx.field-kit.conf'])('%s', (file) => {
     });
     expect(locations).toBeGreaterThan(3);
   });
+  if (file === 'nginx.field-kit.conf')
+    it('keeps redirects relative, so a custom host port survives', () => {
+      expect(readFileSync(`config/nginx/${file}`, 'utf8')).toMatch(
+        /^\s*absolute_redirect off;$/m
+      );
+    });
   it('adds no http- or server-level headers inherited by proxied /v2/', () => {
     walk(root, (b) => {
       if (b.name === 'http' || b.name.startsWith('server'))

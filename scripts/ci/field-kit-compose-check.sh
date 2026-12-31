@@ -99,6 +99,10 @@ curl -fsS --max-time 30 --resolve "${HOST}:80:127.0.0.1" \
 request -o "$WORK/ca-443.crt" "${BASE}/ca.crt"
 cmp -s "$WORK/ca-80.crt" "$WORK/ca-443.crt" || fail '/ca.crt differs between :80 and :443'
 
+# nginx's own redirect must keep the port the client used.
+root="$(request -L -o /dev/null -w '%{url_effective}' "${BASE}/")"
+[ "$root" = "${BASE}/v2/bootstrap" ] || fail "/ redirected to ${root}"
+
 # Random verifier material: the server stores only its hash.
 derived="$(openssl rand -hex 32)"
 salt="$(openssl rand -base64 16)"

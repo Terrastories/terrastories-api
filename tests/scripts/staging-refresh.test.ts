@@ -64,7 +64,8 @@ function kit() {
   mkdirSync(bin);
   const log = join(dir, 'calls');
   writeFileSync(log, '');
-  // "d1 create" and "r2 bucket create" make the next list show the name.
+  // "d1 create" and "r2 bucket create" make the next list show the name. The
+  // first staging database is there from the start: the base config names it.
   writeFileSync(
     join(bin, 'npx'),
     `#!/usr/bin/env bash
@@ -77,7 +78,7 @@ case "$*" in
   *whoami*) echo "Account ${ACCOUNT}" ;;
   *"d1 create"*) touch "${dir}/d1" ;;
   *"r2 bucket create"*) echo "name:  $5" >> "${dir}/r2" ;;
-  *"d1 list"*) if [ -e "${dir}/d1" ]; then echo '${listed}'; else echo '[]'; fi ;;
+  *"d1 list"*) if [ -e "${dir}/d1" ]; then echo '${listed}'; else echo '[{"name":"terrastories-staging-db","uuid":"${OLD_ID}"}]'; fi ;;
   *"r2 bucket list"*) cat "${dir}/r2" 2>/dev/null ;;
   *"wrangler deploy "*) echo "output=\${WRANGLER_OUTPUT_FILE_PATH:-none}" >> "${log}" ;;
   *"deployments status"*) cat "${dir}/status" ;;

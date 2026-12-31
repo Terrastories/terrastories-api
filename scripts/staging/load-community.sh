@@ -137,9 +137,11 @@ guard config "$WRANGLER_CONFIG" free ${REFRESH:+"$REFRESH"}
 check_account
 info "mode: $([ "$APPLY" = 1 ] && echo APPLY || echo DRY-RUN)"
 cd "$REPO_ROOT"
-if [ -n "$REFRESH" ]; then
+# Wrangler writes to the id in the config, whatever the name says. A dry run
+# without --refresh may still have the placeholder id.
+if [ -n "$REFRESH" ] || [ "$APPLY" = 1 ]; then
   d1_list="$(npx wrangler d1 list --json --env staging --config "$WRANGLER_CONFIG" 2>/dev/null)" || die "wrangler d1 list failed"
-  printf '%s' "$d1_list" | guard d1-id "$WRANGLER_CONFIG" "$REFRESH"
+  printf '%s' "$d1_list" | guard d1-id "$WRANGLER_CONFIG" ${REFRESH:+"$REFRESH"}
 fi
 
 load() { npm run --silent migrate:rails:load -- --transform-output "$TRANSFORM" "$@"; }

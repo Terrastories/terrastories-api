@@ -2113,6 +2113,8 @@ describe('topics that V2 joins (#433)', () => {
     // Omega and the ohm sign: one letter in Unicode, both lowercase to omega.
     const ohm = ['\u03a9', '\u2126'];
     expect(left(ohm, ohm, [ohm[0]!], ohm[0])).toBe(1);
+    const tabbed = ['Water', 'Water\t'];
+    expect(left(tabbed, tabbed, ['Water'], 'Water')).toBe(1);
     const padded = ['\u2126', '\u2126 '];
     expect(left(padded, padded, [padded[0]!], padded[0])).toBe(1);
     // One capital, two small forms.

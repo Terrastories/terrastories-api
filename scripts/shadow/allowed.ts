@@ -120,7 +120,8 @@ export interface Context {
  */
 const allowedKey = (topic: string) =>
   topic
-    .trim()
+    // Spaces only: V2 also drops tabs and the like.
+    .replace(/^ +| +$/g, '')
     .toLowerCase()
     .replace(/\u03c2/g, '\u03c3');
 

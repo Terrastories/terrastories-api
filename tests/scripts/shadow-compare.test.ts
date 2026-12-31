@@ -1967,6 +1967,7 @@ describe('Windows line ends (#433)', () => {
     expect(verdict('a\r\nb\r\nc', 'a\nb\r\nc')).toEqual(['unexplained']);
     // A lone carriage return, and the reverse change.
     expect(verdict('a\rb', 'a\nb')).toEqual(['unexplained']);
+    expect(verdict('a\r\nb\rc', 'a\nb\nc')).toEqual(['unexplained']);
     expect(verdict('a\nb', 'a\r\nb')).toEqual(['unexplained']);
     // The same change in a title.
     expect(verdict('a\r\nb', 'a\nb', 'title')).toEqual(['unexplained']);

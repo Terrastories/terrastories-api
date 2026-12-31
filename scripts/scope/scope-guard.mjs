@@ -25,8 +25,8 @@
 //   allow --action <action> --ref N            (human only, needs a TTY)
 //   merge --ref N --head <40-character sha>    (exactly one PR; the reviewed head)
 //   close-issue --ref N
-//   pr-create|push-feature --ref N --ack "why"
-//   push-main --ref N
+//   pr-create|push-feature --ref '#N' --ack "why"
+//   push-main --ref '#N'
 
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';

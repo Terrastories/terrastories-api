@@ -18,6 +18,15 @@
 //   - Any error on a gated path fails closed (blocks).
 //
 // This module is importable (for tests) and runnable as a CLI.
+//
+// Usage (npm run scope -- <command>):
+//   start --issue N --goal "text" [--ref N ...]
+//   status
+//   allow --action <action> --ref N            (human only, needs a TTY)
+//   merge --ref N --head <40-character sha>    (exactly one PR; the reviewed head)
+//   close-issue --ref N
+//   pr-create|push-feature --ref N --ack "why"
+//   push-main --ref N
 
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
@@ -55,6 +64,7 @@ const NEGATION_RE = /\b(?:not|never|don't|do\s+not|doesn't|didn't|no)\s+$/i;
 const BRANCH_RE =
   /\b(?:fix|feat|chore|perf|docs|test|ci|refactor|build|style)\/(\d+)(?:-|$)/g;
 const ANY_REF_RE = /#(\d+)/g;
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 
 const TRAILER_LINE_RE =
   /^\s*(?:refs?|part\s+of|scope)\s*:?\s*((?:#\d+[\s,]+)*#\d+)\s*$/i;
@@ -271,12 +281,20 @@ export function sourceRefs({ action, target, command = '', resolvePr }) {
 
 function parseArgs(argv) {
   const [cmd, ...rest] = argv;
-  const opts = { refs: [], action: null, ack: null, goal: null, issue: null };
+  const opts = {
+    refs: [],
+    action: null,
+    ack: null,
+    goal: null,
+    issue: null,
+    head: null,
+  };
   for (let i = 0; i < rest.length; i += 1) {
     const a = rest[i];
     if (a === '--action') opts.action = rest[(i += 1)];
     else if (a === '--ack') opts.ack = rest[(i += 1)];
     else if (a === '--goal') opts.goal = rest[(i += 1)];
+    else if (a === '--head') opts.head = rest[(i += 1)];
     else if (a === '--issue') opts.issue = Number(rest[(i += 1)]);
     else if (a === '--ref')
       opts.refs.push(Number(rest[(i += 1)].replace('#', '')));
@@ -285,11 +303,23 @@ function parseArgs(argv) {
   return { cmd, opts };
 }
 
-function runGh(action, refs) {
+// A merge must be bound to the one head that was reviewed, so a later push
+// cannot be merged unreviewed. Returns the refusal reason, or null.
+function mergeTargetError({ refs, head }) {
+  if (refs.length !== 1) {
+    return 'merge takes exactly one PR (--ref N); one head SHA cannot cover several';
+  }
+  if (!FULL_SHA_RE.test(head || '')) {
+    return 'merge needs --head <40-character sha>: the reviewed PR head commit';
+  }
+  return null;
+}
+
+function runGh(action, refs, head) {
   // The wrapper performs the actual gh call after a positive decision.
   // Kept thin and explicit so the guard is the single decision point.
   const args = {
-    merge: ['pr', 'merge', ...refs, '--squash'],
+    merge: ['pr', 'merge', ...refs, '--squash', '--match-head-commit', head],
     'close-issue': ['issue', 'close', ...refs],
   }[action];
   if (!args) throw new Error(`no gh mapping for action ${action}`);
@@ -397,6 +427,14 @@ function main() {
   const action = cmd;
   const scope = readScope(cwd);
 
+  if (action === 'merge') {
+    const error = mergeTargetError(opts);
+    if (error) {
+      process.stderr.write(`BLOCKED: ${error}\n`);
+      return EXIT_BLOCKED;
+    }
+  }
+
   // merge resolves the TARGET PR's real references (its closing issues / body
   // refs via gh), not just the typed number, so a PR whose body says
   // "Closes #340" can't be merged under an in-scope number. close-issue has no
@@ -442,7 +480,7 @@ function main() {
   // decision-only actions (pr-create, push-feature, push-main) return the
   // decision and let the agent run its own gh/git command.
   if (ACTIONS[action].gh === 'merge' || ACTIONS[action].gh === 'issue-close') {
-    runGh(action, opts.refs);
+    runGh(action, opts.refs, opts.head);
   } else {
     process.stdout.write(
       `allowed: ${action} ${refs.map((n) => `#${n}`).join(' ')}\n`

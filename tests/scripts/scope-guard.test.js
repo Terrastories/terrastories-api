@@ -1,4 +1,16 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   decide,
   extractRefs,
@@ -225,5 +237,110 @@ describe('reversible actions allow an agent ack with a reason', () => {
     });
     expect(decision.allowed).toBe(false);
     expect(decision.reason).toMatch(/--ack/i);
+  });
+});
+
+describe('CLI merge is bound to the reviewed head SHA', () => {
+  const script = fileURLToPath(
+    new URL('../../scripts/scope/scope-guard.mjs', import.meta.url)
+  );
+  const sha = '0123456789abcdef0123456789abcdef01234567';
+  let dir;
+  let log;
+  let env;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'scope-guard-cli-'));
+    log = join(dir, 'gh.log');
+
+    // Fake gh, first on PATH. The invalid host and empty config dir keep a
+    // real gh harmless if it were ever reached.
+    const gh = join(dir, 'gh');
+    writeFileSync(
+      gh,
+      `#!/bin/sh
+echo "$*" >> "$FAKE_GH_LOG"
+if [ "$1 $2" = "pr view" ]; then
+  echo '{"closingIssuesReferences":[{"number":338}],"title":"","body":""}'
+fi
+`
+    );
+    chmodSync(gh, 0o755);
+
+    // Hooks export GIT_DIR, which would point the script at the real scope.
+    env = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))
+    );
+    Object.assign(env, {
+      PATH: `${dir}${delimiter}${process.env.PATH}`,
+      FAKE_GH_LOG: log,
+      GH_HOST: 'invalid.test',
+      GH_CONFIG_DIR: dir,
+    });
+
+    execFileSync('git', ['init', '--quiet'], { cwd: dir, env });
+    const at = new Date().toISOString();
+    writeFileSync(
+      join(dir, '.git', 'scope.json'),
+      JSON.stringify({
+        ...scope328,
+        grants: {
+          [grantKey('merge', [338])]: { by: 'human', at },
+          [grantKey('close-issue', [338])]: { by: 'human', at },
+        },
+      })
+    );
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const run = (...args) =>
+    spawnSync(process.execPath, [script, ...args], {
+      cwd: dir,
+      env,
+      encoding: 'utf8',
+    });
+  const ghCalls = () =>
+    existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [];
+  const mergeCalls = () => ghCalls().filter((c) => c.startsWith('pr merge'));
+
+  it('passes the reviewed head to gh as --match-head-commit', () => {
+    const result = run('merge', '--ref', '338', '--head', sha);
+
+    expect(result.status).toBe(EXIT_OK);
+    expect(mergeCalls()).toEqual([
+      `pr merge 338 --squash --match-head-commit ${sha}`,
+    ]);
+  });
+
+  it.each([
+    ['missing', []],
+    ['flag without a value', ['--head']],
+    ['short', ['--head', sha.slice(0, 7)]],
+    ['too long', ['--head', `${sha}0`]],
+    ['not hexadecimal', ['--head', 'z'.repeat(40)]],
+  ])('refuses a merge when the head SHA is %s', (_label, headArgs) => {
+    const result = run('merge', '--ref', '338', ...headArgs);
+
+    expect(result.status).toBe(EXIT_BLOCKED);
+    expect(result.stderr).toMatch(/BLOCKED: merge needs --head/);
+    expect(ghCalls()).toEqual([]);
+  });
+
+  it('refuses several PR refs, since one SHA cannot cover them', () => {
+    const result = run('merge', '--ref', '338', '#339', '--head', sha);
+
+    expect(result.status).toBe(EXIT_BLOCKED);
+    expect(result.stderr).toMatch(/BLOCKED: merge takes exactly one PR/);
+    expect(ghCalls()).toEqual([]);
+  });
+
+  it('closes an issue without a head SHA', () => {
+    const result = run('close-issue', '--ref', '338');
+
+    expect(result.status).toBe(EXIT_OK);
+    expect(ghCalls()).toEqual(['issue close 338']);
   });
 });

@@ -144,9 +144,9 @@ Only `up`, `check` and `down` work.
   `20240410210545`, with `data.sql`, `edge-data.sql` and `golden-data.sql`),
   then `edge-cases.sql` from this folder. `sequences.sql` then moves each id
   sequence past the loaded ids.
-- V1 from `Terrastories/terrastories`, branch `heroku-production`, at the commit
-  pinned in `compose.yml`. That this commit matches the Heroku release is **not
-  confirmed**.
+- V1 from `Terrastories/terrastories`, at the commit pinned in `compose.yml`.
+  It is the commit that the live Heroku app runs (release list read on
+  2026-12-31). After a new deploy of V1, pin the new commit and compare again.
 - V2 from this checkout. It copies the same database through capture, transform
   (`--allow-manual --include-system-users`) and load into SQLite. Run `up` again
   after a code change: `up` stamps the checkout's revision into the container,

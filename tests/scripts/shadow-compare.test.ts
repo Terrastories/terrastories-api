@@ -1164,6 +1164,40 @@ describe('second review findings', () => {
     expect(lost('https://tiles.example/style.json')).toBe(1);
   });
 
+  it('judges the second pair of map credentials like the first', () => {
+    const card = (token: string | null, style: string | null) => ({
+      data: [
+        {
+          slug: 'c',
+          mapConfig: {
+            mapboxAccessToken: token,
+            mapboxStyle: style,
+            mapboxStyleUrl: style,
+            mapboxStyleAccessToken: token,
+          },
+        },
+      ],
+    });
+    const paths = (v1: unknown, v2: unknown, exposed: boolean) =>
+      unexplained('communities', v1, v2, { mapboxExposed: { c: exposed } })
+        .map((d) => d.path)
+        .filter((path) => /mapboxStyle(Url|AccessToken)$/.test(path));
+    const both = [
+      'data[].mapConfig.mapboxStyleUrl',
+      'data[].mapConfig.mapboxStyleAccessToken',
+    ];
+    const shown = card('pk.a', 'mapbox://styles/a/b');
+    // Withheld: explained. Lost although exposed: not.
+    expect(paths(shown, card(null, null), false)).toEqual([]);
+    expect(paths(shown, card(null, null), true).sort()).toEqual(both.sort());
+    // Shown although withheld: a leak, also when V1 shows the same.
+    expect(paths(shown, shown, false).sort()).toEqual(both.sort());
+    expect(paths(shown, shown, true)).toEqual([]);
+    // Another kind of style address is never explained.
+    const https = card('pk.a', 'https://tiles.example/style.json');
+    expect(paths(https, card(null, null), false)).toEqual([both.sort()[1]]);
+  });
+
   it('wants each filter category in one block', () => {
     const filters = (...names: string[]) => ({
       data: {

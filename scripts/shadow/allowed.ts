@@ -546,7 +546,7 @@ export const RULES: readonly Rule[] = [
   {
     reason: 'withheldStyle',
     kind: 'type',
-    paths: mapConfig(['mapboxAccessToken']),
+    paths: mapConfig(['mapboxAccessToken', 'mapboxStyleAccessToken']),
     when: (v1, v2, context, at) =>
       typeof v1 === 'string' &&
       v2 === null &&
@@ -566,6 +566,17 @@ export const RULES: readonly Rule[] = [
         exposure(context, at) === false
       );
     },
+  },
+  {
+    reason: 'withheldStyle',
+    kind: 'type',
+    paths: mapConfig(['mapboxStyleUrl']),
+    when: (v1, v2, context, at) =>
+      typeof v1 === 'string' &&
+      v1.startsWith('mapbox://') &&
+      v2 === null &&
+      (!isPublicToken(at.siblings.mapboxAccessToken) ||
+        exposure(context, at) === false),
   },
   {
     reason: 'protomaps',

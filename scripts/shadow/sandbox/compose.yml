@@ -38,8 +38,8 @@ services:
 
   v1:
     build:
-      # Terrastories/terrastories, branch heroku-production, pinned.
-      context: https://github.com/Terrastories/terrastories.git#3b57a0aa1e789fa9304f2602d4ea55e66eea19ca:rails
+      # Terrastories/terrastories, pinned at the commit of the live release.
+      context: https://github.com/Terrastories/terrastories.git#0fb16c61c6e7cf1d13c32f3828428006322c1aa5:rails
       # The assets stage needs the internet; the running container has none.
       dockerfile_inline: |
         FROM ruby:3.2.4-alpine3.19 AS base

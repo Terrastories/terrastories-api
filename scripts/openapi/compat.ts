@@ -2,6 +2,7 @@
  * V2 released-contract compatibility check (#148).
  *
  *   npm run openapi:compat -- --baseline <release tag>
+ *   npm run openapi:compat -- --latest-release          # what CI runs
  *
  * Compares docs/openapi/v2.json with the document at a git ref, or in a
  * file, and sorts every difference into the breaking and additive lists of
@@ -26,10 +27,15 @@
  * zod refinement cannot express as JSON Schema, stay with the canonical
  * contract tests.
  *
+ * `--latest-release` compares with the highest `v2.<minor>.<patch>` tag, and
+ * passes while there is none. It accepts the breaking changes that
+ * docs/openapi/approved-breaking-changes.json lists for that tag.
+ *
  * Exit status: 0; 1 with a breaking change; 2 when the comparison did not
  * happen.
  */
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -62,9 +68,70 @@ export interface Sources {
   /** The released document at a git ref, or in a file. */
   baseline(ref: string): string;
   current(): string;
+  /** Every tag. Throws when the clone may lack some. */
+  tags?(): string[];
+  /** The text of the list of approved breaking changes. */
+  approvals?(): string;
 }
 
-const USAGE = 'usage: npm run openapi:compat -- --baseline REF_OR_FILE';
+const USAGE =
+  'usage: npm run openapi:compat -- --baseline REF_OR_FILE | --latest-release';
+const APPROVALS_PATH = 'docs/openapi/approved-breaking-changes.json';
+
+/** One breaking change that the owner approved, as the check prints it. */
+const approvalsSchema = z.array(
+  z.strictObject({
+    /** The release it breaks. The entry says nothing about a later one. */
+    release: z.string().regex(/^v2\.\d+\.\d+$/),
+    at: z.string().min(1),
+    change: z.string().min(1),
+    /** `contractDigest` of what was approved: a later change needs a new entry. */
+    contract: z.string().regex(/^[0-9a-f]{64}$/),
+    /** Where the owner approved it. */
+    approval: z.url({ protocol: /^https$/ }),
+  })
+);
+
+/**
+ * SHA-256 of the current contract around a finding: its operation with every
+ * schema in place, its path, its security scheme, or all outside the paths. One finding
+ * can stand for different changes, and this tells them apart.
+ */
+export function contractDigest(at: string, current: unknown): string {
+  const document = documentSchema.parse(current);
+  // Unparsed: the schema drops the components that the check does not read.
+  const { components } = current as Json;
+  const scheme = 'components.securitySchemes.';
+  const [method, path] = at.split(' ');
+  const operation = path && document.paths[path]?.[method.toLowerCase()];
+  let subject: unknown;
+  if (operation) {
+    try {
+      subject = inline(operation, document, new Set());
+    } catch {
+      subject = [operation, components];
+    }
+  } else if (path) subject = 'removed';
+  else if (document.paths[at]) subject = [document.paths[at], components];
+  else if (at.startsWith(scheme))
+    subject = document.components?.securitySchemes?.[at.slice(scheme.length)];
+  else subject = { ...(current as Json), paths: null };
+  return createHash('sha256')
+    .update(canonical(subject ?? 'removed'))
+    .digest('hex');
+}
+
+/** The highest `v2.<minor>.<patch>` tag; other tags are not V2 releases. */
+export function latestRelease(tags: string[]): string | undefined {
+  const versions = tags.flatMap((tag) => {
+    const parts = /^v2\.(\d+)\.(\d+)$/.exec(tag);
+    return parts
+      ? [{ tag, minor: Number(parts[1]), patch: Number(parts[2]) }]
+      : [];
+  });
+  versions.sort((a, b) => b.minor - a.minor || b.patch - a.patch);
+  return versions[0]?.tag;
+}
 
 const documentSchema = z.object({
   paths: z.record(z.string(), z.record(z.string(), z.unknown())),
@@ -388,7 +455,11 @@ function compareParameters(
           : `parameter ${name} no longer required`
       );
     for (const key of new Set([...Object.keys(b), ...Object.keys(c)]))
-      if (!PARAMETER_FIELDS.has(key) && !equal(b[key], c[key]))
+      if (
+        !PARAMETER_FIELDS.has(key) &&
+        !ANNOTATIONS.has(key) &&
+        !equal(b[key], c[key])
+      )
         r.breaking(where, `parameter ${key} changed`);
     compareSchemas(
       b.schema ?? true,
@@ -1278,23 +1349,58 @@ export function run(
   print: (line: string) => void = console.log
 ): number {
   let ref: string | undefined;
+  let latest = false;
   try {
-    ref = parseArgs({
+    const { values } = parseArgs({
       args: argv,
-      options: { baseline: { type: 'string' } },
-    }).values.baseline;
+      options: {
+        baseline: { type: 'string' },
+        'latest-release': { type: 'boolean' },
+      },
+    });
+    ref = values.baseline;
+    latest = values['latest-release'] === true;
   } catch {
     // parseArgs errors repeat the input, so only the usage is printed.
   }
-  if (!ref) {
+  if (latest ? ref !== undefined : !ref) {
     print(USAGE);
     return 2;
   }
+  let approved: z.infer<typeof approvalsSchema> = [];
+  if (latest) {
+    try {
+      approved = approvalsSchema.parse(
+        JSON.parse(sources.approvals?.() ?? 'null')
+      );
+    } catch {
+      print(`openapi compat: ${APPROVALS_PATH} is missing or not valid`);
+      return 2;
+    }
+    try {
+      ref = latestRelease(sources.tags?.() ?? []);
+    } catch {
+      print('openapi compat: the tags could not be read; fetch all of them');
+      return 2;
+    }
+    if (ref === undefined) {
+      print(
+        'openapi compat: no v2.<minor>.<patch> tag yet, nothing to compare'
+      );
+      return 0;
+    }
+    print(`openapi compat: compared with ${ref}`);
+  }
   let findings: Finding[];
+  let current: unknown;
   try {
+    current = JSON.parse(sources.current());
     findings = compareOpenApi(
-      JSON.parse(sources.baseline(ref)),
-      JSON.parse(sources.current())
+      JSON.parse(
+        // A file with the name of the tag must not stand in for the release.
+        sources.baseline(latest ? `refs/tags/${ref}` : (ref as string))
+      ),
+      current
     );
   } catch {
     print(
@@ -1302,23 +1408,67 @@ export function run(
     );
     return 2;
   }
-  for (const { kind, at, change } of findings)
-    print(`${kind}  ${at}: ${change}`);
+  const approval = ({ kind, at, change }: Finding) =>
+    kind === 'breaking'
+      ? approved.find(
+          (entry) =>
+            entry.release === ref &&
+            entry.at === at &&
+            entry.change === change &&
+            entry.contract === contractDigest(at, current)
+        )?.approval
+      : undefined;
+  for (const finding of findings) {
+    const by = approval(finding);
+    print(
+      `${by ? 'approved' : finding.kind}  ${finding.at}: ${finding.change}${by ? ` (${by})` : ''}`
+    );
+  }
   const count = (kind: Verdict) =>
-    findings.filter((finding) => finding.kind === kind).length;
+    findings.filter((finding) => finding.kind === kind && !approval(finding))
+      .length;
+  if (latest && count('breaking') > 0) {
+    print(`To approve, add with the owner's link to ${APPROVALS_PATH}:`);
+    for (const { kind, at, change } of findings.filter((f) => !approval(f)))
+      if (kind === 'breaking')
+        print(
+          JSON.stringify({
+            release: ref,
+            at,
+            change,
+            contract: contractDigest(at, current),
+            approval: '',
+          })
+        );
+  }
+  const accepted = findings.filter(approval).length;
   print(
-    `openapi compat: breaking=${count('breaking')} additive=${count('additive')}`
+    `openapi compat: breaking=${count('breaking')} additive=${count('additive')}${accepted ? ` approved=${accepted}` : ''}`
   );
   return count('breaking') === 0 ? 0 : 1;
 }
 
 /** The working tree's document, and the baseline from git or from a file. */
 export function gitSources(cwd: string = process.cwd()): Sources {
+  const git = (...args: string[]) =>
+    execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
   return {
     current: () => readFileSync(path.resolve(cwd, OPENAPI_PATH), 'utf8'),
+    approvals: () => readFileSync(path.resolve(cwd, APPROVALS_PATH), 'utf8'),
+    tags: () => {
+      // A shallow clone, as CI makes by default, has no tags: that must not
+      // look like a project without a release.
+      if (git('rev-parse', '--is-shallow-repository') !== 'false')
+        throw new Error('shallow clone');
+      return git('tag', '--list').split('\n');
+    },
     baseline: (ref) => {
       const file = path.resolve(cwd, ref);
-      return existsSync(file)
+      return !ref.startsWith('refs/') && existsSync(file)
         ? readFileSync(file, 'utf8')
         : execFileSync('git', ['show', `${ref}:${OPENAPI_PATH}`], {
             cwd,

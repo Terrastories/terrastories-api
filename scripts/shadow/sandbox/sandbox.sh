@@ -57,30 +57,37 @@ fail() {
   exit 1
 }
 
-# Every command here starts, changes or removes containers, so it must not reach
-# the Docker of another machine.
-require_local_docker() {
+# The endpoint of the Docker on this machine, a local unix socket. Every command
+# here starts, changes or removes containers, so it must not reach the Docker of
+# another machine.
+local_docker_endpoint() {
   local host
   host="$(docker context inspect --format '{{.Endpoints.docker.Host}}')" || host=
   if [[ $host != unix://* || ${DOCKER_HOST:-unix://} != unix://* ]]; then
     echo 'sandbox: refused: DOCKER_HOST or the Docker context is not a local unix socket' >&2
-    exit 1
+    return 1
   fi
+  printf '%s' "$host"
+}
+
+require_local_docker() {
+  local_docker_endpoint >/dev/null
 }
 
 # "compose build" would use the builder of BUILDX_BUILDER or "buildx use", which
-# can be on another machine. The builder named like the context, with the driver
-# "docker", is the checked Docker Engine itself.
+# can be on another machine. Addressed by its socket, Docker has one builder,
+# "default": the checked Docker Engine itself. DOCKER_CONTEXT is cleared so that
+# it cannot choose another one.
 build_images() {
-  local builder
-  builder="$(docker context show)" || builder=
+  local host
+  host="$(local_docker_endpoint)" || exit 1
   # Not "grep -q": it can end the pipe early, which pipefail takes as an error.
-  if [[ -z $builder ]] ||
-    ! docker buildx inspect "$builder" | grep -E '^Driver: +docker$' >/dev/null; then
+  if ! DOCKER_HOST="$host" DOCKER_CONTEXT='' docker buildx inspect default |
+    grep -E '^Driver: +docker$' >/dev/null; then
     echo 'sandbox: refused: the builder is not the local Docker Engine' >&2
     exit 1
   fi
-  compose build --builder "$builder"
+  DOCKER_HOST="$host" DOCKER_CONTEXT='' compose build --builder default
 }
 
 # V1 must reach its database and nothing outside. The database connection is the
@@ -617,6 +624,14 @@ prove_fault() {
   fi
 }
 
+# Puts V2 back as the writes left it. One line when that fails: the error of the
+# run itself stays the first one.
+put_writes_back() {
+  compose exec -T v2 node_modules/.bin/tsx scripts/shadow/sandbox/writes.ts \
+    fault "$writes/plan.json" none ||
+    echo 'sandbox: V2 was not put back as the writes left it; run: up' >&2
+}
+
 # Without a fault nothing may change; that also shows that the start is right.
 prove_writes() {
   # "writes" removes it first and only a finished comparison writes it, so an
@@ -630,6 +645,11 @@ prove_writes() {
     echo "sandbox: the records were made by another sandbox or code; run: $0 writes again" >&2
     return 1
   fi
+  # A planted fault stays in V2 when a step fails or the run is interrupted.
+  # The EXIT trap puts it back; bash keeps the status of the run.
+  trap 'put_writes_back' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   prove_fault none ''
   prove_fault field \
     '{"kind":"value","key":"places new:place-a","column":"region","v1":"text of 5","v2":"text of 13"}'
@@ -638,6 +658,7 @@ prove_writes() {
 {"kind":"only-v1","key":"story_places (stories new:story-a, places new:place-a)"}'
   prove_fault file '{"kind":"bytes","key":"files new:photo-of-place-a","side":"v2"}'
   prove_fault none ''
+  trap - EXIT INT TERM
   check_source || return 1
   echo 'proved: a wrong field, a lost link and a changed file are reported, and only that'
 }

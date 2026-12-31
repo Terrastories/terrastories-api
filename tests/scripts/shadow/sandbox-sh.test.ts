@@ -9,18 +9,34 @@ const script = resolve('scripts/shadow/sandbox/sandbox.sh');
 
 /** Answers every call with success, except the calls that hold failOn. */
 function docker(
-  options: { context?: string; driver?: string; failOn?: string } = {}
+  options: {
+    context?: string;
+    contextName?: string;
+    driver?: string;
+    failOn?: string;
+  } = {}
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'sandbox-sh-'));
   const log = join(dir, 'log');
   writeFileSync(log, '');
+  const name = options.contextName ?? 'here';
   writeFileSync(
     join(dir, 'docker'),
     `#!/bin/sh
 echo "$*" | tr '\\n' ' ' >>'${log}'; echo >>'${log}'
-if [ "$1 $2" = 'context show' ]; then echo here; exit; fi
-if [ "$1" = buildx ]; then echo 'Driver: ${options.driver ?? 'docker'}'; exit; fi
-if [ "$1" = context ]; then echo '${options.context ?? 'unix:///var/run/docker.sock'}'; exit; fi
+if [ "$1 $2" = 'context show' ]; then echo '${name}'; exit 0; fi
+if [ "$1" = context ]; then echo '${options.context ?? 'unix:///var/run/docker.sock'}'; exit 0; fi
+# A set context selects its own builders, wherever DOCKER_HOST points.
+building=0
+if [ "$1" = buildx ]; then building=1; fi
+if [ "$1" = compose ]; then case "$*" in *' build '*) building=1 ;; esac; fi
+if [ "$building" = 1 ] && [ -n "$DOCKER_CONTEXT" ]; then
+  echo "use docker --context=$DOCKER_CONTEXT buildx to switch to context" >&2; exit 1
+fi
+if [ "$1" = buildx ]; then echo 'Driver: ${options.driver ?? 'docker'}'; exit 0; fi
+if [ "$building" = 1 ] && [ -z "$DOCKER_HOST" ]; then
+  echo "use docker --context=${name} buildx to switch to context" >&2; exit 1
+fi
 [ -t 0 ] || cat >/dev/null
 [ -z '${options.failOn ?? ''}' ] || case "$*" in *'${options.failOn}'*) exit 1 ;; esac
 `
@@ -90,10 +106,19 @@ describe('the builder of the images', () => {
 
   it('is the one of the checked Docker, whatever is selected', () => {
     const { calls } = docker().command('up', remote);
-    expect(calls).toMatch(/^compose .* build --builder here *$/m);
+    expect(calls).toMatch(/^compose .* build --builder default *$/m);
     // "up" must not build with another one what is still missing.
     expect(calls).toMatch(/^compose .* up --no-build /m);
     expect(calls).not.toContain('elsewhere');
+  });
+
+  it('is reached through the socket of a named context', () => {
+    const { calls } = docker({
+      contextName: 'rootless',
+      context: 'unix:///run/user/1000/docker.sock',
+    }).command('up', { DOCKER_CONTEXT: 'rootless' });
+    expect(calls).toMatch(/^compose .* build --builder default *$/m);
+    expect(calls).not.toContain('--builder rootless');
   });
 
   it('is refused when it is not that Docker itself', () => {
@@ -238,6 +263,65 @@ describe('a writes run without differences', () => {
     );
     expect(status).toBe(1);
     expect(output).toContain('no records of a normal run');
+  });
+});
+
+describe('the proof of the writes', () => {
+  const setup = `
+    out=$(mktemp -d)
+    : >"$out/v2-after.jsonl"
+    echo same >"$out/writes-meta.txt"
+    check_source() { :; }
+    current_identity() { echo same; }
+  `;
+
+  it('puts V2 back when a fault step fails, and keeps its status', () => {
+    const { status, output } = docker().call(
+      setup +
+        `
+      steps=0
+      prove_fault() {
+        steps=$((steps + 1))
+        if [ $steps -eq 2 ]; then echo 'first error' >&2; return 1; fi
+        return 0
+      }
+      compose() { echo "compose $*"; }
+      prove_writes
+    `
+    );
+    expect(status).toBe(1);
+    expect(output).toContain('first error');
+    expect(output).toContain('writes.ts fault /tmp/writes/plan.json none');
+  });
+
+  it('says so when V2 cannot be put back', () => {
+    const { status, output } = docker().call(
+      setup +
+        `
+      prove_fault() { echo 'first error' >&2; return 1; }
+      compose() { return 1; }
+      prove_writes
+    `
+    );
+    expect(status).toBe(1);
+    expect(output).toContain('first error');
+    expect(output).toContain('V2 was not put back');
+  });
+
+  it.each([
+    ['INT', 130],
+    ['TERM', 143],
+  ])('puts V2 back when it is interrupted with %s', (signal, code) => {
+    const { status, output } = docker().call(
+      setup +
+        `
+      prove_fault() { kill -${signal} $$; }
+      compose() { echo "compose $*"; }
+      prove_writes
+    `
+    );
+    expect(status).toBe(code);
+    expect(output).toContain('writes.ts fault /tmp/writes/plan.json none');
   });
 });
 

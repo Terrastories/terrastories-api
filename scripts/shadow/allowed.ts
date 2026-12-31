@@ -573,10 +573,12 @@ export const RULES: readonly Rule[] = [
     paths: mapConfig(['mapboxStyleUrl']),
     when: (v1, v2, context, at) =>
       typeof v1 === 'string' &&
-      v1.startsWith('mapbox://') &&
       v2 === null &&
-      (!isPublicToken(at.siblings.mapboxAccessToken) ||
-        exposure(context, at) === false),
+      // Withheld from the public in every form; else only without a public
+      // token, which V2 needs to serve a Mapbox style.
+      (exposure(context, at) === false ||
+        (v1.startsWith('mapbox://') &&
+          !isPublicToken(at.siblings.mapboxStyleAccessToken))),
   },
   {
     reason: 'protomaps',

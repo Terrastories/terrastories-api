@@ -1165,12 +1165,16 @@ describe('second review findings', () => {
   });
 
   it('judges the second pair of map credentials like the first', () => {
-    const card = (token: string | null, style: string | null) => ({
+    const card = (
+      token: string | null,
+      style: string | null,
+      first: string | null = token
+    ) => ({
       data: [
         {
           slug: 'c',
           mapConfig: {
-            mapboxAccessToken: token,
+            mapboxAccessToken: first,
             mapboxStyle: style,
             mapboxStyleUrl: style,
             mapboxStyleAccessToken: token,
@@ -1186,16 +1190,23 @@ describe('second review findings', () => {
       'data[].mapConfig.mapboxStyleUrl',
       'data[].mapConfig.mapboxStyleAccessToken',
     ];
+    const sorted = [...both].sort();
     const shown = card('pk.a', 'mapbox://styles/a/b');
     // Withheld: explained. Lost although exposed: not.
     expect(paths(shown, card(null, null), false)).toEqual([]);
-    expect(paths(shown, card(null, null), true).sort()).toEqual(both.sort());
+    expect(paths(shown, card(null, null), true).sort()).toEqual(sorted);
     // Shown although withheld: a leak, also when V1 shows the same.
-    expect(paths(shown, shown, false).sort()).toEqual(both.sort());
+    expect(paths(shown, shown, false).sort()).toEqual(sorted);
     expect(paths(shown, shown, true)).toEqual([]);
-    // Another kind of style address is never explained.
+    // The same for an https style, which no token marks.
     const https = card('pk.a', 'https://tiles.example/style.json');
-    expect(paths(https, card(null, null), false)).toEqual([both.sort()[1]]);
+    expect(paths(https, card(null, null), false)).toEqual([]);
+    expect(paths(https, card(null, null), true).sort()).toEqual(sorted);
+    const bare = card(null, 'https://tiles.example/style.json');
+    expect(paths(bare, bare, false)).toEqual([both[0]]);
+    // The token of this pair decides, not that of the first pair.
+    const split = card('pk.a', 'mapbox://styles/a/b', null);
+    expect(paths(split, card('pk.a', null, null), true)).toEqual([both[0]]);
   });
 
   it('wants each filter category in one block', () => {

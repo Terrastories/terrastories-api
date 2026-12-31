@@ -455,7 +455,11 @@ function compareParameters(
           : `parameter ${name} no longer required`
       );
     for (const key of new Set([...Object.keys(b), ...Object.keys(c)]))
-      if (!PARAMETER_FIELDS.has(key) && !equal(b[key], c[key]))
+      if (
+        !PARAMETER_FIELDS.has(key) &&
+        !ANNOTATIONS.has(key) &&
+        !equal(b[key], c[key])
+      )
         r.breaking(where, `parameter ${key} changed`);
     compareSchemas(
       b.schema ?? true,

@@ -1037,6 +1037,21 @@ describe('compareOpenApi', () => {
     ]);
   });
 
+  it('leaves the examples of a parameter alone, not how it is sent', () => {
+    const limit = { name: 'limit', in: 'query', schema: { type: 'integer' } };
+    const query = (extra: Json): Json =>
+      one(operation({ parameters: [{ ...limit, ...extra }] }));
+    expect(
+      changes([
+        query({ example: 5 }),
+        query({ examples: { few: { value: 10 } } }),
+      ])
+    ).toEqual([]);
+    expect(changes([query({}), query({ explode: false })])).toEqual([
+      'B parameter explode changed',
+    ]);
+  });
+
   it('reports a reference it does not follow, in a parameter, a body or a response', () => {
     // The same reference in both documents can name a changed definition.
     const baseline = one(

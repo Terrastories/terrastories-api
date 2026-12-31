@@ -10,20 +10,24 @@
  *    V8 profiler samples, so its own cost is in the number;
  *  - CPU time of the first call of each route, in the order of the report and
  *    without the profiler: a later route finds shared code already compiled;
- *  - SQL statements per request, as better-sqlite3 runs them. On Workers a
- *    repository can send several of them as one D1 batch, so this is not a
- *    count of D1 round trips;
- *  - where one V8 CPU profile spends its time, by package and by function.
+ *  - SQL statements per request that the repositories prepare. The BEGIN and
+ *    COMMIT of better-sqlite3 are not counted, and on Workers several can go
+ *    as one D1 batch, so this is not a count of D1 round trips;
+ *  - where one V8 CPU profile spends its time, by package and by function. The
+ *    shares are of samples of the main thread, waiting included. The CPU time
+ *    is of all threads (crypto.subtle works on another one), so a share times
+ *    the CPU time is not the cost of a package.
  *
  * A LOCAL BENCHMARK IS NOT WORKERS CPU TIME. Node's V8 shares the engine
  * family with workerd, so the ranking of JavaScript cost centres is
  * informative; the absolute numbers are not (they also depend on the machine
  * and its load: compare runs on the same machine, never across machines).
  * Not represented here: isolate startup, the D1 client's serialisation and
- * round trips, the `db.batch` branches that repositories take on D1 only, R2 bindings, the native stream tee and FixedLengthStream of
- * the Workers upload path (this bench runs the Node pass-through), console
- * logging, and Node's own `Request`/`Headers` implementations, which are
- * slower than the platform's. SQLite is synchronous, so its native time is in
+ * round trips, the `db.batch` branches that repositories take on D1 only, R2
+ * bindings, the native stream tee and FixedLengthStream of the Workers upload
+ * path (this bench runs the Node pass-through) and the console write of a log
+ * line. The numbers do include Node's own `Request` and `Headers`, which are
+ * slower than the platform's: the first workload measures them alone. SQLite is synchronous, so its native time is in
  * every request total but in no named bucket.
  */
 import { Session } from 'node:inspector';
@@ -344,7 +348,7 @@ export async function runRouteCpuBench(
     storage: createMemoryStorage(),
     serverSecret: makeDerivedKey(),
     secureCookies: false,
-    logger: createJsonLogger({ level: 'error', sink: () => {} }),
+    logger: createJsonLogger({ level: 'info', sink: () => {} }),
   });
   const origin = 'https://bench.example.test';
   // Hono answers synchronously or by promise; always await, like a server.

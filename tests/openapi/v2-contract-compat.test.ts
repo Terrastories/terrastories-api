@@ -1163,6 +1163,146 @@ describe('compareOpenApi', () => {
     }
   });
 
+  it('request: the tighter of two bounds counts', () => {
+    const limits = {
+      type: 'number',
+      exclusiveMinimum: 0,
+      exclusiveMaximum: 99,
+    };
+    const to = (extra: Json, from: Json = {}) =>
+      changes(requests({ ...limits, ...from }, (s) => Object.assign(s, extra)));
+    expect(to({ minimum: 10 })).toEqual([
+      'B validation narrowed: minimum 0 (exclusive) -> 10',
+    ]);
+    expect(to({ minimum: 20 }, { minimum: 10 })).toEqual([
+      'B validation narrowed: minimum 10 -> 20',
+    ]);
+    expect(to({ maximum: 50 })).toEqual([
+      'B validation narrowed: maximum 99 (exclusive) -> 50',
+    ]);
+    expect(to({ minimum: 0 })).toEqual([]);
+  });
+
+  it('multipart: an entry without a content type says nothing about it', () => {
+    const form = (encoding: Json) =>
+      one(
+        operation({
+          requestBody: {
+            content: {
+              'multipart/form-data': {
+                schema: object({ note: { type: 'string' } }),
+                encoding,
+              },
+            },
+          },
+        })
+      );
+    const octets = { contentType: 'application/octet-stream' };
+    expect(changes([form({ note: {} }), form({ note: octets })])).toEqual([
+      expect.stringMatching(/^B part note now takes application\/octet-stream/),
+    ]);
+    expect(changes([form({ note: octets }), form({ note: {} })])).toEqual([
+      'B part note no longer takes application/octet-stream',
+    ]);
+    expect(changes([form({}), form({ note: {} })])).toEqual([]);
+    expect(changes([form({}), form({ note: { explode: true } })])).toEqual([
+      'B part note encoding changed',
+    ]);
+  });
+
+  it('leaves examples and other plain values alone', () => {
+    const plain = one(
+      operation({
+        responses: {
+          200: {
+            description: 'OK',
+            content: {
+              'application/json': {
+                schema: object({ default: { type: 'string' } }),
+              },
+            },
+          },
+        },
+      })
+    );
+    const current = clone(plain);
+    const media =
+      current.paths['/v2/things'].get.responses['200'].content[
+        'application/json'
+      ];
+    media.example = { default: 'a' };
+    media.schema.examples = [{ $ref: 'customer-123' }];
+    expect(changes([plain, current])).toEqual([]);
+    // A field called `default` is still a schema.
+    media.schema.properties.default = { type: 'number' };
+    expect(changes([plain, current])).toEqual([
+      expect.stringMatching(/^B type changed/),
+    ]);
+  });
+
+  it('oneOf: a null and a changed response alternative can meet another', () => {
+    const kind = (value: string) =>
+      object(
+        { kind: { type: 'string', const: value } },
+        { required: ['kind'], type: ['object', 'null'] }
+      );
+    expect(
+      changes(requests({ oneOf: [kind('a')] }, (s) => s.oneOf.push(kind('b'))))
+    ).toContainEqual(expect.stringMatching(/^B /));
+
+    const text = { type: 'string' };
+    const answers = (first: Json) =>
+      one(
+        operation({
+          responses: {
+            200: {
+              description: 'OK',
+              content: {
+                'application/json': {
+                  schema: {
+                    oneOf: [
+                      object(first, { required: ['x'] }),
+                      object({ x: text, y: text }, { required: ['x', 'y'] }),
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        })
+      );
+    expect(
+      changes([answers({ x: text }), answers({ x: text, y: text })])
+    ).toContainEqual('B oneOf alternative now meets another');
+  });
+
+  it('response: a new field is held to what extra properties were', () => {
+    const map = (properties: Json) =>
+      one(
+        operation({
+          responses: {
+            200: {
+              description: 'OK',
+              content: {
+                'application/json': {
+                  schema: object(properties, {
+                    additionalProperties: { type: 'string' },
+                  }),
+                },
+              },
+            },
+          },
+        })
+      );
+    expect(changes([map({}), map({ count: { type: 'number' } })])).toEqual([
+      'A response field "count" added',
+      'B type changed from "string" to "number"',
+    ]);
+    expect(changes([map({}), map({ count: { type: 'string' } })])).toEqual([
+      'A response field "count" added',
+    ]);
+  });
+
   it('finds breaking changes in the generated document', () => {
     const baseline = released();
     const current = clone(baseline);

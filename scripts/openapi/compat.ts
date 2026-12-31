@@ -102,6 +102,15 @@ const ANNOTATIONS = new Set([
   'readOnly',
   'writeOnly',
 ]);
+/** Keywords that hold plain values, where `$ref` is only a name. */
+const LITERALS = new Set(['example', 'examples', 'default', 'enum', 'const']);
+/** Keywords that hold schemas by name. */
+const NAMED = new Set([
+  'properties',
+  'patternProperties',
+  'dependentSchemas',
+  '$defs',
+]);
 /** Compared as one thing with another keyword, or before the keyword loop. */
 const PAIRED = new Set([
   'enum',
@@ -177,14 +186,20 @@ class Reporter {
 
 /**
  * A copy of `node` with every `#/components/schemas/*` reference replaced.
- * Keywords beside a reference also apply, which the check does not do.
+ * Keywords beside a reference also apply, which the check does not do. In a
+ * map of `named` schemas the keys are names, not keywords.
  */
-function inline(node: unknown, document: Document, seen: Set<string>): unknown {
+function inline(
+  node: unknown,
+  document: Document,
+  seen: Set<string>,
+  named = false
+): unknown {
   if (Array.isArray(node))
     return node.map((item) => inline(item, document, seen));
   if (!isJson(node)) return node;
   const ref = node.$ref;
-  if (typeof ref === 'string') {
+  if (!named && typeof ref === 'string') {
     if (!ref.startsWith(REF_PREFIX))
       throw new Error(`unsupported reference ${ref}`);
     const target = document.components?.schemas?.[ref.slice(REF_PREFIX.length)];
@@ -204,7 +219,9 @@ function inline(node: unknown, document: Document, seen: Set<string>): unknown {
   return Object.fromEntries(
     Object.entries(node).map(([key, value]) => [
       key,
-      inline(value, document, seen),
+      !named && LITERALS.has(key)
+        ? value
+        : inline(value, document, seen, !named && NAMED.has(key)),
     ])
   );
 }
@@ -458,24 +475,29 @@ function compareRequestBody(
 }
 
 /**
- * Content types each multipart part may carry (Encoding Object). An entry
- * without `contentType` says `application/octet-stream`. A part without an
- * entry is sent as the default content type of its schema, which the
- * document does not name.
+ * Content types each multipart part may carry (Encoding Object). A part
+ * without an entry, or with one that has no `contentType`, is sent as the
+ * default content type of its schema, which the document does not name.
  */
 const partTypes = (
   encoding: Media['encoding'] = {}
 ): Map<string, Set<string>> =>
   new Map(
-    Object.entries(encoding).map(([part, { contentType }]) => [
-      part,
-      new Set(
-        (contentType ?? 'application/octet-stream')
-          .split(',')
-          .map((type) => type.trim())
-          .filter(Boolean)
-      ),
-    ])
+    Object.entries(encoding).flatMap(([part, { contentType }]) =>
+      contentType === undefined
+        ? []
+        : [
+            [
+              part,
+              new Set(
+                contentType
+                  .split(',')
+                  .map((type) => type.trim())
+                  .filter(Boolean)
+              ),
+            ] as const,
+          ]
+    )
   );
 
 /**
@@ -503,7 +525,10 @@ function compareEncoding(
   const declared = partTypes(after.encoding);
   const was = partsOf(before, documents[0]);
   const now = partsOf(after, documents[1]);
-  for (const part of new Set([...accepted.keys(), ...declared.keys()])) {
+  for (const part of new Set([
+    ...Object.keys(before.encoding ?? {}),
+    ...Object.keys(after.encoding ?? {}),
+  ])) {
     const where = `${at} part ${part}`;
     // Only the content type is compared; any other setting cannot be judged.
     const settings = (media: Media): Json => {
@@ -581,7 +606,11 @@ function compareResponses(
       const old = accepted[type];
       const now = declared[type];
       for (const key of new Set([...Object.keys(old), ...Object.keys(now)]))
-        if (key !== 'schema' && !equal((old as Json)[key], (now as Json)[key]))
+        if (
+          key !== 'schema' &&
+          !ANNOTATIONS.has(key) &&
+          !equal((old as Json)[key], (now as Json)[key])
+        )
           r.breaking(media, `response ${key} changed`);
       compareSchemas(
         old.schema ?? true,
@@ -755,13 +784,20 @@ function compareValues(
       );
 }
 
-/** An inclusive bound, or the exclusive one when the schema has that. */
+/** The tighter of the inclusive and the exclusive bound: both apply. */
 function boundOf(schema: Json, edge: 'minimum' | 'maximum') {
   const [exclusive, inclusive] = BOUNDS[edge];
-  if (typeof schema[exclusive] === 'number')
-    return { value: schema[exclusive] as number, open: true };
-  if (typeof schema[inclusive] === 'number')
-    return { value: schema[inclusive] as number, open: false };
+  const open = schema[exclusive];
+  const closed = schema[inclusive];
+  if (
+    typeof open === 'number' &&
+    !(
+      typeof closed === 'number' &&
+      (edge === 'minimum' ? closed > open : closed < open)
+    )
+  )
+    return { value: open, open: true };
+  if (typeof closed === 'number') return { value: closed, open: false };
   return undefined;
 }
 type Bound = NonNullable<ReturnType<typeof boundOf>>;
@@ -899,9 +935,13 @@ function compareProperties(
   }
   for (const name of Object.keys(c)) {
     if (Object.hasOwn(b, name)) continue;
-    if (side === 'response')
+    const extra = base.additionalProperties;
+    if (side === 'response') {
       r.additive(at, `response field ${show(name)} added`);
-    else {
+      // The release said what an extra property of any name holds.
+      if (isJson(extraOf(extra)))
+        diffSchema(extra, c[name], side, `${at}.${name}`, documents, r);
+    } else {
       const now = requiredOf(cur).includes(name);
       r[now ? 'breaking' : 'additive'](
         at,
@@ -909,7 +949,6 @@ function compareProperties(
       );
       // A released client could already send this name as an extra property.
       // Left out, the keyword says that the server ignores such a property.
-      const extra = base.additionalProperties;
       if (extra === true || isJson(extra))
         diffSchema(extra, c[name], side, `${at}.${name}`, documents, r);
     }
@@ -1040,7 +1079,8 @@ function unionOf(schema: Json): [Branching, unknown[]] | undefined {
 /**
  * Whether two schemas cannot both accept a value, as far as what they say
  * outright shows: other types, other `enum`/`const` values, or a required
- * property that is a different constant in each. Anything else may meet.
+ * property that is a different constant in each of two objects. Anything
+ * else may meet: `required` says nothing about a null.
  */
 function disjoint(a: unknown, b: unknown): boolean {
   if (!isJson(a) || !isJson(b)) return false;
@@ -1058,9 +1098,10 @@ function disjoint(a: unknown, b: unknown): boolean {
   return (
     noneShared(kinds(a), kinds(b)) ||
     noneShared(valuesOf(a) ?? [], valuesOf(b) ?? []) ||
-    requiredOf(a).some((name) =>
-      noneShared(constants(a, name), constants(b, name))
-    )
+    ([a, b].every((schema) => equal(typesOf(schema.type), ['object'])) &&
+      requiredOf(a).some((name) =>
+        noneShared(constants(a, name), constants(b, name))
+      ))
   );
 }
 
@@ -1089,11 +1130,10 @@ function compareBranches(
   // not grow and a response alternative must not change, so there every
   // current one needs a released partner.
   const keptAlternatives = side === 'request' && junction;
-  // `oneOf` refuses a value that two alternatives take, so a request
-  // alternative that is new or changed must be apart from every other one.
+  // `oneOf` refuses a value that two alternatives take, so an alternative
+  // that is new or changed must be apart from every other one.
   const meets = (index: number) =>
     key === 'oneOf' &&
-    side === 'request' &&
     after.some(
       (other, candidate) =>
         candidate !== index && !disjoint(after[index], other)

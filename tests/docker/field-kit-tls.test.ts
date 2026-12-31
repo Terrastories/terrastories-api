@@ -101,6 +101,29 @@ describe('field-kit device-local CA', () => {
     expect(conf().redirect).not.toContain('server {');
   });
 
+  it('keeps a non-default HTTPS port in the port 80 redirect', () => {
+    const redirect = (origin: string) => {
+      const run = generate({ HONO_PUBLIC_ORIGIN: origin });
+      expect(run.status, run.stderr).toBe(0);
+      return readFileSync(at('tls/http-redirect.conf'), 'utf8').match(
+        /return 301 (.*);/
+      )![1];
+    };
+    for (const origin of ['https://kit.local', 'https://[fd00::1]:443'])
+      expect(redirect(origin)).toBe('https://$host$request_uri');
+    for (const origin of ['https://kit.local:8443', 'https://[fd00::1]:8443/'])
+      expect(redirect(origin)).toBe('https://$host:8443$request_uri');
+    expect(
+      generate({ HONO_PUBLIC_ORIGIN: 'https://kit.local:8x' }).status
+    ).not.toBe(0);
+  });
+
+  it('publishes 443 unless the operator sets another host port', () => {
+    expect(read('docker-compose.field-kit.yml')).toContain(
+      "- '${FIELD_KIT_HTTPS_PORT:-443}:443'"
+    );
+  });
+
   it('rejects a half-made plain-HTTP choice', () => {
     for (const env of [
       {

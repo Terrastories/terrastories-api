@@ -170,7 +170,9 @@ services:
       - "(while sleep 21600; do nginx -s reload; done) & exec nginx -g 'daemon off;'"
     ports:
       - '80:80'
-      - '443:443'
+      # The redirect from :80 follows the port in HONO_PUBLIC_ORIGIN, so a
+      # changed host port must be in that URL too.
+      - '${FIELD_KIT_HTTPS_PORT:-443}:443'
     volumes:
       # Simplified Nginx configuration
       - ./config/nginx/nginx.field-kit.conf:/etc/nginx/nginx.conf:ro

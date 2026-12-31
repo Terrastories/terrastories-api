@@ -141,7 +141,10 @@ def check(origin, curl_options):
         json.loads(get(prefix + "styles/syn.json")),
     ]
     urls = [url for tilejson in tilejsons for url in tilejson["tiles"]]
-    urls += [style["sprite"] + ".json", style["sprite"] + "@2x.png", style["glyphs"]]
+    urls += [
+        style["sprite"] + variant for variant in (".json", ".png", "@2x.json", "@2x.png")
+    ]
+    urls.append(style["glyphs"])
 
     def is_rendered(url):
         return url.endswith(".png") and "{z}" in url

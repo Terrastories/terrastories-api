@@ -113,11 +113,16 @@ export interface Context {
 }
 
 /**
- * What the owner allowed V2 to join: capitals and outer spaces. V2 also joins
- * the two ways to write an accent in Unicode, and the two small sigmas. The
- * crawl asks V1 for those too, but the difference stays unexplained.
+ * What the owner allowed V2 to join: capitals and outer spaces. The Greek
+ * capital sigma has two small forms, so they count as one. V2 also joins the
+ * two ways to write an accent in Unicode. The crawl asks V1 for those too, but
+ * the difference stays unexplained.
  */
-const allowedKey = (topic: string) => topic.trim().toLowerCase();
+const allowedKey = (topic: string) =>
+  topic
+    .trim()
+    .toLowerCase()
+    .replace(/\u03c2/g, '\u03c3');
 
 export const optionKey = (option: { category?: unknown; value?: unknown }) =>
   JSON.stringify([option.category, option.value]);

@@ -2029,6 +2029,11 @@ describe('topics that V2 joins (#433)', () => {
       ['meta.total', (body) => (body.meta.total += 1)],
       ['data.points', (body) => body.data.points.pop()],
       ['meta.nextPageMeta.topic', (b) => (b.meta.nextPageMeta.topic = ['x'])],
+      // V1 was asked for these three and V2 was not.
+      [
+        'meta.nextPageMeta.topic',
+        (body) => (body.meta.nextPageMeta.topic = [...spelled]),
+      ],
     ];
     for (const [path, fault] of faults)
       expect(
@@ -2105,6 +2110,9 @@ describe('topics that V2 joins (#433)', () => {
       }).length;
     expect(left(spelled)).toBe(0);
     expect(left()).toBe(1);
+    // One capital, two small forms.
+    const greek = ['\u039f\u03a3', '\u03bf\u03c3', '\u03bf\u03c2'];
+    expect(left(greek, greek, [greek[1]!], greek[1])).toBe(0);
     expect(left(['Water', 'fire'], ['Water', 'fire'], ['Water'], 'Water')).toBe(
       1
     );

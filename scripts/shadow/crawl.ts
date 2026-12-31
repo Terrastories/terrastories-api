@@ -398,6 +398,20 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       topicSpellings,
       topicAsked,
     });
+    // V1 echoes every spelling. The same echo from V2 would be equal and wrong.
+    const echo = bodies.v2?.meta?.nextPageMeta?.topic;
+    if (topicSpellings && Array.isArray(echo) && echo.length > 1)
+      if (!differences.some((d) => d.path === 'meta.nextPageMeta.topic'))
+        differences.push({
+          route: where.route,
+          step: 'value',
+          kind: 'value',
+          path: 'meta.nextPageMeta.topic',
+          v1: { type: 'array', length: 1 },
+          v2: { type: 'array', length: echo.length },
+          verdict: 'unexplained',
+          ...(query ? { query } : {}),
+        });
     record(where, differences);
     // A row written after the copy was taken is expected not to be found.
     const notCopied = differences.some(

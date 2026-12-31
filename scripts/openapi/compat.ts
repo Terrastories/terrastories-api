@@ -35,6 +35,7 @@
  * happen.
  */
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -84,10 +85,33 @@ const approvalsSchema = z.array(
     release: z.string().regex(/^v2\.\d+\.\d+$/),
     at: z.string().min(1),
     change: z.string().min(1),
+    /** `contractDigest` of what was approved: a later change needs a new entry. */
+    contract: z.string().regex(/^[0-9a-f]{64}$/),
     /** Where the owner approved it. */
     approval: z.url({ protocol: /^https$/ }),
   })
 );
+
+/**
+ * SHA-256 of the current contract around a finding: its operation with every
+ * schema in place, its path, or all that is outside the paths. One finding
+ * can stand for different changes, and this tells them apart.
+ */
+export function contractDigest(at: string, current: unknown): string {
+  const document = documentSchema.parse(current);
+  const [method, path] = at.split(' ');
+  const operation = path && document.paths[path]?.[method.toLowerCase()];
+  let subject: unknown;
+  if (operation) {
+    try {
+      subject = inline(operation, document, new Set());
+    } catch {
+      subject = [operation, document.components];
+    }
+  } else if (path) subject = 'removed';
+  else subject = document.paths[at] ?? { ...(current as Json), paths: null };
+  return createHash('sha256').update(canonical(subject)).digest('hex');
+}
 
 /** The highest `v2.<minor>.<patch>` tag; other tags are not V2 releases. */
 export function latestRelease(tags: string[]): string | undefined {
@@ -1294,10 +1318,15 @@ export function run(
     print(`openapi compat: compared with ${ref}`);
   }
   let findings: Finding[];
+  let current: unknown;
   try {
+    current = JSON.parse(sources.current());
     findings = compareOpenApi(
-      JSON.parse(sources.baseline(ref as string)),
-      JSON.parse(sources.current())
+      JSON.parse(
+        // A file with the name of the tag must not stand in for the release.
+        sources.baseline(latest ? `refs/tags/${ref}` : (ref as string))
+      ),
+      current
     );
   } catch {
     print(
@@ -1309,7 +1338,10 @@ export function run(
     kind === 'breaking'
       ? approved.find(
           (entry) =>
-            entry.release === ref && entry.at === at && entry.change === change
+            entry.release === ref &&
+            entry.at === at &&
+            entry.change === change &&
+            entry.contract === contractDigest(at, current)
         )?.approval
       : undefined;
   for (const finding of findings) {
@@ -1321,6 +1353,20 @@ export function run(
   const count = (kind: Verdict) =>
     findings.filter((finding) => finding.kind === kind && !approval(finding))
       .length;
+  if (latest && count('breaking') > 0) {
+    print(`To approve, add with the owner's link to ${APPROVALS_PATH}:`);
+    for (const { kind, at, change } of findings.filter((f) => !approval(f)))
+      if (kind === 'breaking')
+        print(
+          JSON.stringify({
+            release: ref,
+            at,
+            change,
+            contract: contractDigest(at, current),
+            approval: '',
+          })
+        );
+  }
   const accepted = findings.filter(approval).length;
   print(
     `openapi compat: breaking=${count('breaking')} additive=${count('additive')}${accepted ? ` approved=${accepted}` : ''}`
@@ -1348,7 +1394,7 @@ export function gitSources(cwd: string = process.cwd()): Sources {
     },
     baseline: (ref) => {
       const file = path.resolve(cwd, ref);
-      return existsSync(file)
+      return !ref.startsWith('refs/') && existsSync(file)
         ? readFileSync(file, 'utf8')
         : execFileSync('git', ['show', `${ref}:${OPENAPI_PATH}`], {
             cwd,

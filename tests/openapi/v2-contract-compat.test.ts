@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   compareOpenApi,
+  contractDigest,
   gitSources,
   latestRelease,
   run,
@@ -1267,6 +1268,7 @@ describe('openapi:compat --latest-release', () => {
     release: 'v2.1.0',
     at: 'GET /v2/things',
     change: 'operation removed',
+    contract: contractDigest('GET /v2/things', JSON.parse(after)),
     approval: 'https://github.com/Terrastories/terrastories-api/issues/1',
   };
   const check = (approvals: unknown, tags = ['v2.0.0', 'v2.1.0']) => {
@@ -1295,7 +1297,7 @@ describe('openapi:compat --latest-release', () => {
         'archive/v2.99.0',
       ])
     ).toBe('v2.10.0');
-    expect(check([]).refs).toEqual(['v2.1.0']);
+    expect(check([]).refs).toEqual(['refs/tags/v2.1.0']);
   });
 
   it('passes before the first release', () => {
@@ -1308,6 +1310,7 @@ describe('openapi:compat --latest-release', () => {
       { release: 'v2.0.0' },
       { at: 'GET /v2/other' },
       { change: 'caller changed' },
+      { contract: '0'.repeat(64) },
     ])
       expect(check([{ ...entry, ...other }]).code).toBe(1);
   });
@@ -1321,6 +1324,46 @@ describe('openapi:compat --latest-release', () => {
     expect(lines.at(-1)).toBe(
       'openapi compat: breaking=0 additive=1 approved=1'
     );
+  });
+
+  it('approves the operation as it is, not a later change of the same sort', () => {
+    const attempt = (to: Json, approvals: unknown[]) => {
+      const lines: string[] = [];
+      const from = {
+        'x-registry-caller': 'super_admin',
+        ...body({ type: 'string', maxLength: 254 }, { type: 'integer' }),
+      };
+      const code = run(
+        ['--latest-release'],
+        {
+          baseline: () => JSON.stringify(one(operation(from))),
+          current: () => JSON.stringify(one(operation({ ...from, ...to }))),
+          tags: () => ['v2.0.0'],
+          approvals: () => JSON.stringify(approvals),
+        },
+        (line: string) => lines.push(line)
+      );
+      // The check prints the entries to add.
+      const wanted = lines
+        .filter((line) => line.startsWith('{'))
+        .map((line) => ({ ...JSON.parse(line), approval: entry.approval }));
+      return { code, wanted };
+    };
+    const body = (...anyOf: Json[]) => ({
+      requestBody: { content: { 'application/json': { schema: { anyOf } } } },
+    });
+    const cut = (maxLength: number) =>
+      body({ type: 'string', maxLength }, { type: 'integer' });
+    for (const [approved, later] of [
+      [{ 'x-registry-caller': 'own-admin' }, { 'x-registry-caller': 'nobody' }],
+      [cut(200), cut(10)],
+      [body({ type: 'integer' }), body({ type: 'boolean' })],
+    ] as Json[][]) {
+      const { code, wanted } = attempt(approved, []);
+      expect(code).toBe(1);
+      expect(attempt(approved, wanted).code).toBe(0);
+      expect(attempt(later, wanted).code).toBe(1);
+    }
   });
 
   it('exits 2 when the approvals or the tags cannot be trusted', () => {

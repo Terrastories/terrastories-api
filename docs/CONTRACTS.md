@@ -128,7 +128,7 @@ A security or data-sovereignty fix may skip the window, or an explicit owner wai
 
 The repository owner approves a breaking change. The PR must contain:
 
-- the owner approval reference, also in [`docs/openapi/approved-breaking-changes.json`](openapi/approved-breaking-changes.json): one entry for each breaking change, with `release` (the tag it breaks), `at` and `change` exactly as the check prints them, and `approval` (an `https` link to the approval of the owner). An entry counts for that release only;
+- the owner approval reference, also in [`docs/openapi/approved-breaking-changes.json`](openapi/approved-breaking-changes.json): one entry for each breaking change, as the check prints it, with `approval` filled in (an `https` link to the approval of the owner). An entry counts for that release only, and only while the operation stays exactly as it was approved: a later change to it, also of its texts, needs new entries;
 - the window end date or the exemption (security, data sovereignty, or owner waiver);
 - the route registry update;
 - the regenerated `docs/openapi/v2.json` (`npm run openapi:generate`);

@@ -626,7 +626,9 @@ export const RULES: readonly Rule[] = [
     when: (v1, v2, context) => {
       const asked = context.topicSpellings ?? [];
       return (
-        new Set(asked).size > 1 &&
+        asked.length > 1 &&
+        // Two spellings that are one text in Unicode are not a matter of case.
+        new Set(asked.map((t) => t.normalize('NFC'))).size === asked.length &&
         new Set(asked.map(allowedKey)).size === 1 &&
         Array.isArray(v1) &&
         Array.isArray(v2) &&

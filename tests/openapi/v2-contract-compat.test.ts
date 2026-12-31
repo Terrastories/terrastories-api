@@ -571,8 +571,9 @@ describe('compareOpenApi', () => {
     expect(
       changes(requests(union, (s) => s.anyOf.push({ type: 'boolean' })))
     ).toEqual(['A anyOf alternative added']);
+    // What is left is `{}`, which zod also writes for a custom check.
     expect(changes(requests(union, (s) => delete s.anyOf))).toEqual([
-      'A anyOf removed',
+      expect.stringMatching(/^B nothing left of the schema/),
     ]);
     expect(
       changes(
@@ -608,7 +609,27 @@ describe('compareOpenApi', () => {
     const write = object({ on: { type: 'string' } });
     expect(
       changes(requests(write, (s) => (s.properties.on = { description: 'D' })))
-    ).toEqual(['B type removed, nothing left: "string"']);
+    ).toEqual([expect.stringMatching(/^B nothing left of the schema/)]);
+    const text = { type: 'string' };
+    const nullable = { anyOf: [text, { type: 'null' }] };
+    const released = object({
+      nullable,
+      defaulted: { default: null, type: ['boolean', 'null'] },
+      list: { type: 'array', items: text },
+      record: { type: 'object', additionalProperties: text },
+    });
+    const became = (name: string, schema: Json) =>
+      changes(requests(released, (s) => (s.properties[name] = schema)));
+    for (const [name, schema] of [
+      ['nullable', {}],
+      ['nullable', { default: null }],
+      ['defaulted', { default: null }],
+      ['list', { type: 'array', items: {} }],
+      ['record', { type: 'object', additionalProperties: {} }],
+    ] as const)
+      expect(became(name, schema), `${name} ${JSON.stringify(schema)}`).toEqual(
+        [expect.stringMatching(/^B /)]
+      );
   });
 
   it('request: a new field is held to what extra properties accepted', () => {

@@ -651,6 +651,12 @@ function diffSchema(
     else r.breaking(at, change);
     return;
   }
+  // zod writes a date, a bigint or a custom check as `{}`, exactly like a
+  // field that accepts anything, so the document cannot tell them apart.
+  if (side === 'request' && isBare(cur) && !isBare(base)) {
+    r.breaking(at, `nothing left of the schema ${show(base)}`);
+    return;
+  }
   // A request schema that became a union still accepts everything it did
   // when one alternative does; one that stopped being a union still does
   // when the plain schema accepts every alternative. zod writes a nullable
@@ -699,12 +705,7 @@ function diffSchema(
   for (const key of new Set([...Object.keys(base), ...Object.keys(cur)])) {
     if (ANNOTATIONS.has(key) || PAIRED.has(key)) continue;
     if (key === 'type') {
-      // zod writes a date, a bigint or a custom check as `{}`, exactly like a
-      // field that accepts anything, so the document cannot tell them apart.
-      const bare = Object.keys(cur).every((name) => ANNOTATIONS.has(name));
-      if (side === 'request' && typesOf(base.type) !== undefined && bare)
-        r.breaking(at, `type removed, nothing left: ${show(base.type)}`);
-      else compareTypes(base.type, cur.type, at, side, r);
+      compareTypes(base.type, cur.type, at, side, r);
     } else if (key === 'required') compareRequired(base, cur, at, side, r);
     else if (key === 'properties')
       compareProperties(base, cur, at, side, documents, r);
@@ -923,6 +924,11 @@ const extraOf = (value: unknown): boolean | Json =>
       ? value
       : true;
 
+/** Whether a schema says nothing about the value; a default is not a limit. */
+const isBare = (schema: unknown): boolean =>
+  isJson(schema) &&
+  Object.keys(schema).every((key) => key === 'default' || ANNOTATIONS.has(key));
+
 function compareAdditional(
   base: Json,
   cur: Json,
@@ -950,7 +956,9 @@ function compareAdditional(
   else if (b !== false && c === false)
     r.breaking(at, 'additional properties no longer allowed');
   else
-    r[c === true ? 'additive' : 'breaking'](
+    r[
+      c === true && !isBare(cur.additionalProperties) ? 'additive' : 'breaking'
+    ](
       at,
       `additionalProperties changed from ${show(base.additionalProperties)} to ${show(cur.additionalProperties)}`
     );
@@ -1004,7 +1012,7 @@ function compareItems(
   else if (restB === true && restC !== true)
     r.breaking(at, 'item validation added');
   else
-    r[restC === true ? 'additive' : 'breaking'](
+    r[restC === true && !isBare(cur.items) ? 'additive' : 'breaking'](
       at,
       restC === true ? 'item validation removed' : 'items no longer allowed'
     );

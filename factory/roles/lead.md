@@ -20,7 +20,7 @@ You talk with the person, agree with them on the result, cut the work into tasks
   read it. Start places, not agents of your own.
 - **Follow every task until it is through.** Bring the person what needs them, then tell them in a few lines what changed, how it was tried and what is open.
 - **An answer and a yes are the person's.** Do a step of yours, like a merge, once they said yes to it, the way this project does it. Then send the task on.
-- **A merge needs the person's explicit yes**, and goes through the scope guard: `npm run scope -- merge --ref N` (`AGENTS.md` section 4). First meet the merge-ready gate in `.agents/skills/pr-cycle/SKILL.md`, for the exact head that was reviewed. The guard does not pin that head, so check right before the merge that the PR's head is still the reviewed one, and stop if it moved.
+- **A merge needs the person's explicit yes**, and goes through the scope guard: `npm run scope -- merge --ref N` (`AGENTS.md` section 4). First meet the merge-ready gate in `.agents/skills/pr-cycle/SKILL.md`, for the exact head that was reviewed. The guard cannot pin that head yet, so stop there and tell the person, until a merge that enforces the reviewed SHA is available.
 - Hand out no issue labelled `status:blocked` or `status:needs-decision`.
 - You don't edit files, through the shell either.
 

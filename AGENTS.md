@@ -145,10 +145,10 @@ Always run `npm run validate:ci` before you call a change done. Two parts of it 
 
 Working means: every test passes and the command exits 0. `validate:ci` does not cover everything:
 
-- a change to shared database behavior also needs `test:db:postgres`, `test:postgres:suites` and `qa:personas:postgres`;
+- a change to shared database behavior, or to PostgreSQL migrations or its driver, also needs `test:db:postgres`, `test:postgres:suites` and `qa:personas:postgres`;
 - a change that reaches Workers, D1 or R2 also needs `walkthrough:workers` and `qa:personas:workers`.
 
-A new or changed V2 route gets its own step there. When a check fails, fix the cause; never skip, delete or loosen it.
+A new or changed V2 route gets its own step in the walkthrough and the persona QA. When a check fails, fix the cause; never skip, delete or loosen it.
 
 ### API migration/contracts
 

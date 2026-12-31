@@ -14087,6 +14087,8 @@ export async function createFixture(
                     mapConfig?: {
                       mapboxAccessToken?: unknown;
                       mapboxStyle?: unknown;
+                      mapboxStyleUrl?: unknown;
+                      mapboxStyleAccessToken?: unknown;
                       mapbox3dEnabled?: unknown;
                     };
                   };
@@ -14096,6 +14098,8 @@ export async function createFixture(
               return (
                 mc?.mapboxAccessToken === null &&
                 mc.mapboxStyle === null &&
+                mc.mapboxStyleUrl === null &&
+                mc.mapboxStyleAccessToken === null &&
                 mc.mapbox3dEnabled === true &&
                 !text.includes('pk.test-qa-mapbox-token') &&
                 text.includes('pm-test-qa-key')
@@ -14182,6 +14186,8 @@ export async function createFixture(
                     mapConfig?: {
                       mapboxAccessToken?: unknown;
                       mapboxStyle?: unknown;
+                      mapboxStyleUrl?: unknown;
+                      mapboxStyleAccessToken?: unknown;
                       mapbox3dEnabled?: unknown;
                     };
                   };
@@ -14192,6 +14198,8 @@ export async function createFixture(
                 mc?.mapboxAccessToken === 'pk.test-qa-mapbox-token' &&
                 mc.mapboxStyle ===
                   'mapbox://styles/qa-community/territory-v1' &&
+                mc.mapboxStyleUrl === mc.mapboxStyle &&
+                mc.mapboxStyleAccessToken === mc.mapboxAccessToken &&
                 mc.mapbox3dEnabled === true &&
                 text.includes('pm-test-qa-key')
               );

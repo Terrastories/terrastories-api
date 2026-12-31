@@ -181,8 +181,9 @@ const activeStorage = (value: unknown) =>
 const exposure = (context: Context, at: At) =>
   at.slug === undefined ? undefined : context.mapboxExposed?.[at.slug];
 
+/** Trimmed, as V2 does before it serves one. */
 const isPublicToken = (value: unknown) =>
-  typeof value === 'string' && value.startsWith('pk.');
+  typeof value === 'string' && value.trim().startsWith('pk.');
 
 /** The forms Map.default_style takes (rails/app/services/map.rb). */
 const isDefaultStyle = (value: string, context: Context) =>
@@ -546,7 +547,7 @@ export const RULES: readonly Rule[] = [
   {
     reason: 'withheldStyle',
     kind: 'type',
-    paths: mapConfig(['mapboxAccessToken']),
+    paths: mapConfig(['mapboxAccessToken', 'mapboxStyleAccessToken']),
     when: (v1, v2, context, at) =>
       typeof v1 === 'string' &&
       v2 === null &&
@@ -566,6 +567,17 @@ export const RULES: readonly Rule[] = [
         exposure(context, at) === false
       );
     },
+  },
+  {
+    reason: 'withheldStyle',
+    kind: 'type',
+    paths: mapConfig(['mapboxStyleUrl']),
+    when: (v1, v2, context, at) =>
+      typeof v1 === 'string' &&
+      v2 === null &&
+      // V2 sends this field only with a public token and with exposure.
+      (exposure(context, at) === false ||
+        !isPublicToken(at.siblings.mapboxStyleAccessToken)),
   },
   {
     reason: 'protomaps',

@@ -1164,6 +1164,56 @@ describe('second review findings', () => {
     expect(lost('https://tiles.example/style.json')).toBe(1);
   });
 
+  it('judges the second pair of map credentials like the first', () => {
+    const card = (
+      token: string | null,
+      style: string | null,
+      first: string | null = token
+    ) => ({
+      data: [
+        {
+          slug: 'c',
+          mapConfig: {
+            mapboxAccessToken: first,
+            mapboxStyle: style,
+            mapboxStyleUrl: style,
+            mapboxStyleAccessToken: token,
+          },
+        },
+      ],
+    });
+    const paths = (v1: unknown, v2: unknown, exposed: boolean) =>
+      unexplained('communities', v1, v2, { mapboxExposed: { c: exposed } })
+        .map((d) => d.path)
+        .filter((path) => /mapboxStyle(Url|AccessToken)$/.test(path));
+    const both = [
+      'data[].mapConfig.mapboxStyleUrl',
+      'data[].mapConfig.mapboxStyleAccessToken',
+    ];
+    const sorted = [...both].sort();
+    const shown = card('pk.a', 'mapbox://styles/a/b');
+    // Withheld: explained. Lost although exposed: not.
+    expect(paths(shown, card(null, null), false)).toEqual([]);
+    expect(paths(shown, card(null, null), true).sort()).toEqual(sorted);
+    // Shown although withheld: a leak, also when V1 shows the same.
+    expect(paths(shown, shown, false).sort()).toEqual(sorted);
+    expect(paths(shown, shown, true)).toEqual([]);
+    // The same for an https style, which no token marks.
+    const https = card('pk.a', 'https://tiles.example/style.json');
+    expect(paths(https, card(null, null), false)).toEqual([]);
+    expect(paths(https, card(null, null), true).sort()).toEqual(sorted);
+    const bare = card(null, 'https://tiles.example/style.json');
+    expect(paths(bare, bare, false)).toEqual([both[0]]);
+    // Without a public token V2 has no pair to send. Spaces around one do not
+    // count: V2 trims it.
+    expect(paths(bare, card(null, null), true)).toEqual([]);
+    const padded = card(' pk.a ', 'mapbox://styles/a/b');
+    expect(paths(padded, card(null, null), true).sort()).toEqual(sorted);
+    // The token of this pair decides, not that of the first pair.
+    const split = card('pk.a', 'mapbox://styles/a/b', null);
+    expect(paths(split, card('pk.a', null, null), true)).toEqual([both[0]]);
+  });
+
   it('wants each filter category in one block', () => {
     const filters = (...names: string[]) => ({
       data: {

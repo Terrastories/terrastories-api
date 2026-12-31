@@ -30,8 +30,10 @@
 #      exist."); any other read error, or an existing object whose size/sha256
 #      does not match the manifest, aborts the load without overwriting. If
 #      any object is over 300 MiB (wrangler limit) the whole path is refused
-#      up front: the S3 loader needs x-amz-meta-sha256 on existing objects,
-#      which wrangler cannot set, so do not mix the two paths in one bucket.
+#      once the D1 dump is written and before anything is written to
+#      Cloudflare (a dry run refuses too when that dump is there): the S3
+#      loader needs x-amz-meta-sha256 on existing objects, which wrangler
+#      cannot set, so do not mix the two paths in one bucket.
 #   7. [apply] verify.sql
 # Prints counts and step status only. Wrangler output goes to a mode-600 log
 # under the --sql-out directory, never to the terminal.
@@ -135,15 +137,55 @@ guard config "$WRANGLER_CONFIG" free ${REFRESH:+"$REFRESH"}
 check_account
 info "mode: $([ "$APPLY" = 1 ] && echo APPLY || echo DRY-RUN)"
 cd "$REPO_ROOT"
-if [ -n "$REFRESH" ]; then
-  d1_list="$(npx wrangler d1 list --json --config "$WRANGLER_CONFIG" 2>/dev/null)" || die "wrangler d1 list failed"
-  printf '%s' "$d1_list" | guard d1-id "$WRANGLER_CONFIG" "$REFRESH"
+# Wrangler writes to the id in the config, whatever the name says. A dry run
+# without --refresh may still have the placeholder id.
+if [ -n "$REFRESH" ] || [ "$APPLY" = 1 ]; then
+  d1_list="$(npx wrangler d1 list --json --env staging --config "$WRANGLER_CONFIG" 2>/dev/null)" || die "wrangler d1 list failed"
+  printf '%s' "$d1_list" | guard d1-id "$WRANGLER_CONFIG" ${REFRESH:+"$REFRESH"}
 fi
 
 load() { npm run --silent migrate:rails:load -- --transform-output "$TRANSFORM" "$@"; }
 
 info "step 1: D1 budget dry run"
 load --target d1 --dry-run ${OVER:+"$OVER"}
+
+# Wrangler cannot set the x-amz-meta-sha256 the S3 loader requires on existing
+# objects, so the two paths must not be mixed: refuse before anything is
+# written to the copy. The upload list exists once the D1 dump is written; its
+# sizes are checked against the files on disk, never trusted.
+r2_via_wrangler_size() {
+  local manifest="$SQL_OUT/r2-upload-manifest.json" listing key size src real n=0
+  [ -f "$manifest" ] || die "$manifest missing: run the D1 dump step first"
+  # A broken or unreadable list is said as that, never as an oversized object.
+  listing="$(node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(!m||!Array.isArray(m.objects)) process.exit(2); for (const o of m.objects) { if(!o||typeof o.key!=="string") process.exit(2); console.log(o.key+"\x1f"+o.size); }' "$manifest" 2>/dev/null)" \
+    || die "$manifest cannot be read: run the D1 dump step again"
+  while IFS=$'\x1f' read -r key size; do
+    [ -n "$key" ] || continue
+    n=$((n+1))
+    src="$TRANSFORM/v2-media/$key"
+    [ -f "$src" ] || die "r2 object $n: source file missing: $manifest does not describe $TRANSFORM"
+    real="$(stat -L -c %s "$src")"
+    [ "$real" = "$size" ] || die "r2 object $n: the size of the source file is not the size in the upload list"
+    [ "$real" -le 314572800 ] || die "an object is over 300 MiB: --r2-via-wrangler cannot upload it, and objects it uploads lack the checksum metadata the S3 loader needs; use the S3 path for the whole load"
+  done <<< "$listing"
+}
+
+# A dry run writes no dump. An upload list left by an earlier run counts only
+# when it was made from this transform output (the same stamp the resume
+# checks); otherwise the sizes are checked at apply time.
+r2_via_wrangler_size_dry() {
+  local stamp="$SQL_OUT/.transform-manifest.sha256" sha
+  [ -f "$SQL_OUT/r2-upload-manifest.json" ] || return 0
+  if [ -f "$TRANSFORM/manifest.json" ] && [ -f "$stamp" ]; then
+    sha="$(sha256sum "$TRANSFORM/manifest.json" | cut -d' ' -f1)"
+    if [ "$(cat "$stamp" 2>/dev/null)" = "$sha" ]; then
+      r2_via_wrangler_size
+      return
+    fi
+  fi
+  info "--r2-via-wrangler: the size of each object is checked at apply time (the upload list is not from this transform output)"
+}
+
 # wrangler-based R2 upload: get first, put only a confirmed-absent key, then
 # verify size and sha256. Any other outcome aborts without overwriting.
 r2_via_wrangler() {
@@ -153,10 +195,6 @@ r2_via_wrangler() {
   # contentType) keep their position instead of collapsing into the next field.
   listing="$(node -e 'for (const o of JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).objects) console.log([o.key,o.size,o.contentType,o.sha256].join("\x1f"))' "$manifest")"
   total="$(printf '%s\n' "$listing" | grep -c . || true)"
-  # Wrangler cannot set the x-amz-meta-sha256 the S3 loader requires on existing
-  # objects, so the two paths must not be mixed: refuse before uploading anything.
-  node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(m.objects.some(o=>o.size>314572800)?1:0)' "$manifest" \
-    || die "an object is over 300 MiB: --r2-via-wrangler cannot upload it, and objects it uploads lack the checksum metadata the S3 loader needs; use the S3 path for the whole load"
   tmp="$(mktemp)"; chmod 600 "$tmp"
   while IFS=$'\x1f' read -r key size ct sha; do
     [ -n "$key" ] || continue
@@ -166,7 +204,7 @@ r2_via_wrangler() {
     # Read before writing: an existing object may carry S3 checksum metadata
     # this path cannot reproduce, so it must never be overwritten blindly.
     log_start="$(stat -c %s "$LOG")"
-    if wr r2 object get "$BUCKET/$key" --remote --file "$tmp"; then
+    if wr r2 object get "$BUCKET/$key" --remote --file "$tmp" --env staging --config "$WRANGLER_CONFIG"; then
       got="$(stat -c %s "$tmp")"
       if [ "$got" = "$size" ] && [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$sha" ]; then
         present=$((present+1)); continue
@@ -179,13 +217,13 @@ r2_via_wrangler() {
     # API); permission, network and other API errors print different messages.
     # If that distinction is ever unavailable, fail closed: never PUT over an
     # object whose absence was not confirmed.
-    if ! tail -c +"$((log_start + 1))" "$LOG" | grep -qF 'The specified key does not exist.'; then
+    if ! tail -c +"$((log_start + 1))" "$LOG" | grep -F 'The specified key does not exist.' >/dev/null; then
       rm -f "$tmp"
       die "r2 get $n/$total failed without confirming the key is absent: refusing to upload (an existing object could be overwritten); read $LOG, fix the cause, rerun"
     fi
-    wr r2 object put "$BUCKET/$key" --remote --file "$src" --content-type "$ct" || { rm -f "$tmp"; die "r2 put $n/$total failed; see $LOG"; }
+    wr r2 object put "$BUCKET/$key" --remote --file "$src" --content-type "$ct" --env staging --config "$WRANGLER_CONFIG" || { rm -f "$tmp"; die "r2 put $n/$total failed; see $LOG"; }
     : > "$tmp"
-    wr r2 object get "$BUCKET/$key" --remote --file "$tmp" || { rm -f "$tmp"; die "r2 verify get $n/$total failed; see $LOG"; }
+    wr r2 object get "$BUCKET/$key" --remote --file "$tmp" --env staging --config "$WRANGLER_CONFIG" || { rm -f "$tmp"; die "r2 verify get $n/$total failed; see $LOG"; }
     got="$(stat -c %s "$tmp")"
     [ "$got" = "$size" ] || { rm -f "$tmp"; die "r2 verify $n/$total: size mismatch (expected $size, got $got)"; }
     [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$sha" ] || { rm -f "$tmp"; die "r2 verify $n/$total: sha256 mismatch"; }
@@ -197,6 +235,8 @@ r2_via_wrangler() {
 
 if [ "$APPLY" != 1 ]; then
   info "dry run only. Planned: d1 sql dump -> backup+bookmark -> migrations -> SQL files -> r2 upload -> verify.sql"
+  # A dry run writes no dump; the size is checked when a current list is there.
+  [ "$R2_WRANGLER" = 0 ] || [ "$SKIP_R2" = 1 ] || r2_via_wrangler_size_dry
   [ "$SKIP_R2" = 1 ] || { info "r2 dry run"; if [ "$R2_WRANGLER" = 1 ]; then info "--r2-via-wrangler: objects are put and size-verified with wrangler at apply time"; elif [ -n "${R2_ACCESS_KEY_ID:-}" ]; then load --target r2 --bucket "$BUCKET" --dry-run; else info "R2_* not set: skipping r2 dry run"; fi; }
   exit 0
 fi
@@ -214,6 +254,8 @@ else
   load --target d1 --sql-out "$SQL_OUT" ${OVER:+"$OVER"}
   printf '%s' "$MANIFEST_SHA" > "$STAMP_FILE"
 fi
+# From here on the load writes to the copy, so this comes first.
+[ "$R2_WRANGLER" = 0 ] || [ "$SKIP_R2" = 1 ] || r2_via_wrangler_size
 if [ -n "$REFRESH" ]; then
   info "check: the dump holds $COMMUNITY only"
   checked="$(npx --no-install tsx scripts/staging/one-community.ts "$SQL_OUT" "$COMMUNITY")" || die "nothing was uploaded"
@@ -269,7 +311,7 @@ total="${#FILES[@]}"; n=0; skipped=0
 info "step 5: $total SQL files"
 for f in "${FILES[@]}"; do
   n=$((n+1))
-  if printf '%s\n' "$DONE_LIST" | grep -qxF "$f"; then skipped=$((skipped+1)); continue; fi
+  if grep -qxF "$f" >/dev/null <<<"$DONE_LIST"; then skipped=$((skipped+1)); continue; fi
   if wr d1 execute "$D1_NAME" --remote --env staging --config "$WRANGLER_CONFIG" --yes --file "$SQL_OUT/$f"; then
     echo "applied $n/$total"
   else

@@ -87,6 +87,9 @@ wrangler.refresh-*
 # Walkthrough transcripts and markers of the staging kit: private output
 walkthrough-out/
 
+# The SQL of the super-admin code (REFRESH-CLOUDFLARE.md, step 7), with its hash
+super-admin.sql
+
 # Test files and uploads (generated during development)
 test_media.txt
 uploads/

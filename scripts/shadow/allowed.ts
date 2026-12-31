@@ -115,8 +115,8 @@ export interface Context {
 /**
  * What the owner allowed V2 to join: capitals and outer spaces. The Greek
  * capital sigma has two small forms, so they count as one. V2 also joins the
- * two ways to write an accent in Unicode. The crawl asks V1 for those too, but
- * the difference stays unexplained.
+ * forms in which Unicode can store one letter. The crawl asks V1 for those too,
+ * but the rule takes only topics in the usual form (NFC).
  */
 const allowedKey = (topic: string) =>
   topic
@@ -627,8 +627,9 @@ export const RULES: readonly Rule[] = [
       const asked = context.topicSpellings ?? [];
       return (
         asked.length > 1 &&
-        // Two spellings that are one text in Unicode are not a matter of case.
-        new Set(asked.map((t) => t.normalize('NFC'))).size === asked.length &&
+        new Set(asked).size === asked.length &&
+        // In another Unicode form, more than case and spaces may differ.
+        asked.every((topic) => topic === topic.normalize('NFC')) &&
         new Set(asked.map(allowedKey)).size === 1 &&
         Array.isArray(v1) &&
         Array.isArray(v2) &&

@@ -247,9 +247,10 @@ be equal; only the echoed filter may be shorter (`joinedTopic`). Topics that
 differ in a letter, an accent or an inner space are compared one by one.
 Confirmed by the owner on 2026-12-30.
 
-V2 also joins two topics that look the same but store an accent in different
+V2 also joins two topics that look the same but store a letter in different
 Unicode forms. The owner has not been asked about these, so `shadow:compare`
-reports such a pair.
+reports the spellings of a topic when any of them is not in the usual form
+(NFC).
 
 ### Place show
 

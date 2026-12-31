@@ -9,18 +9,34 @@ const script = resolve('scripts/shadow/sandbox/sandbox.sh');
 
 /** Answers every call with success, except the calls that hold failOn. */
 function docker(
-  options: { context?: string; driver?: string; failOn?: string } = {}
+  options: {
+    context?: string;
+    contextName?: string;
+    driver?: string;
+    failOn?: string;
+  } = {}
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'sandbox-sh-'));
   const log = join(dir, 'log');
   writeFileSync(log, '');
+  const name = options.contextName ?? 'here';
   writeFileSync(
     join(dir, 'docker'),
     `#!/bin/sh
 echo "$*" | tr '\\n' ' ' >>'${log}'; echo >>'${log}'
-if [ "$1 $2" = 'context show' ]; then echo here; exit; fi
-if [ "$1" = buildx ]; then echo 'Driver: ${options.driver ?? 'docker'}'; exit; fi
-if [ "$1" = context ]; then echo '${options.context ?? 'unix:///var/run/docker.sock'}'; exit; fi
+if [ "$1 $2" = 'context show' ]; then echo '${name}'; exit 0; fi
+if [ "$1" = context ]; then echo '${options.context ?? 'unix:///var/run/docker.sock'}'; exit 0; fi
+# A set context selects its own builders, wherever DOCKER_HOST points.
+building=0
+if [ "$1" = buildx ]; then building=1; fi
+if [ "$1" = compose ]; then case "$*" in *' build '*) building=1 ;; esac; fi
+if [ "$building" = 1 ] && [ -n "$DOCKER_CONTEXT" ]; then
+  echo "use docker --context=$DOCKER_CONTEXT buildx to switch to context" >&2; exit 1
+fi
+if [ "$1" = buildx ]; then echo 'Driver: ${options.driver ?? 'docker'}'; exit 0; fi
+if [ "$building" = 1 ] && [ -z "$DOCKER_HOST" ]; then
+  echo "use docker --context=${name} buildx to switch to context" >&2; exit 1
+fi
 [ -t 0 ] || cat >/dev/null
 [ -z '${options.failOn ?? ''}' ] || case "$*" in *'${options.failOn}'*) exit 1 ;; esac
 `
@@ -76,6 +92,18 @@ describe('a Docker that is not on this machine', () => {
     }
   });
 
+  it('stays the checked one for the whole run', () => {
+    const { status, output } = docker({
+      contextName: 'rootless',
+      context: 'unix:///run/user/1000/docker.sock',
+    }).call(
+      'export DOCKER_CONTEXT=rootless; require_local_docker; printenv DOCKER_HOST; echo "context ${DOCKER_CONTEXT-unset}"'
+    );
+    expect(status).toBe(0);
+    expect(output).toContain('unix:///run/user/1000/docker.sock');
+    expect(output).toContain('context unset');
+  });
+
   it('is not the local socket', () => {
     const { status, calls } = docker().command('down', {
       DOCKER_HOST: 'unix:///run/docker.sock',
@@ -90,10 +118,19 @@ describe('the builder of the images', () => {
 
   it('is the one of the checked Docker, whatever is selected', () => {
     const { calls } = docker().command('up', remote);
-    expect(calls).toMatch(/^compose .* build --builder here *$/m);
+    expect(calls).toMatch(/^compose .* build --builder default *$/m);
     // "up" must not build with another one what is still missing.
     expect(calls).toMatch(/^compose .* up --no-build /m);
     expect(calls).not.toContain('elsewhere');
+  });
+
+  it('is reached through the socket of a named context', () => {
+    const { calls } = docker({
+      contextName: 'rootless',
+      context: 'unix:///run/user/1000/docker.sock',
+    }).command('up', { DOCKER_CONTEXT: 'rootless' });
+    expect(calls).toMatch(/^compose .* build --builder default *$/m);
+    expect(calls).not.toContain('--builder rootless');
   });
 
   it('is refused when it is not that Docker itself', () => {
@@ -102,7 +139,7 @@ describe('the builder of the images', () => {
       remote
     );
     expect(status).toBe(1);
-    expect(output).toContain('refused');
+    expect(output).toContain('the builder is not the local Docker Engine');
     expect(calls).not.toMatch(/ build| up /);
   });
 

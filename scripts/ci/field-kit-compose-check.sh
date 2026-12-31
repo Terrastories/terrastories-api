@@ -134,13 +134,21 @@ services:
       - $WORK/map/tiles:/data/tiles:ro
       - $WORK/map/config.json:/data/config.json:ro
 YAML
-compose -f "$WORK/map.yml" up -d --no-deps --wait --wait-timeout 240 tileserver
-# Waits until nginx has resolved the recreated tileserver.
-for attempt in $(seq 1 30); do
-  request "${BASE}/tiles/styles.json" 2>/dev/null | grep -qF '"syn"' && break
-  [ "$attempt" -lt 30 ] || fail 'nginx did not reach tileserver with map data'
-  sleep 1
-done
+# Every later compose call keeps the map, or Compose recreates tileserver
+# without it.
+compose() {
+  docker compose -f docker-compose.yml -f docker-compose.field-kit.yml -f "$WORK/map.yml" "$@"
+}
+# Waits until nginx has resolved a recreated tileserver. $@ fetches one URL.
+wait_for_map() {
+  for attempt in $(seq 1 30); do
+    "$@" 2>/dev/null | grep -qF '"syn"' && return
+    sleep 1
+  done
+  fail 'nginx did not reach tileserver with map data'
+}
+compose up -d --no-deps --wait --wait-timeout 240 tileserver
+wait_for_map request "${BASE}/tiles/styles.json"
 python3 scripts/ci/field-kit-tiles.py check "$BASE" --cacert "$WORK/ca.crt" \
   --resolve "${HOST}:${HTTPS_PORT}:127.0.0.1"
 
@@ -189,6 +197,10 @@ done
 export HONO_PUBLIC_ORIGIN="http://${HOST}" HONO_ALLOW_PLAIN_HTTP=true
 compose up -d --wait --wait-timeout 240
 [ "$(status_80 /v2/bootstrap)" = 200 ] || fail 'the plain-HTTP opt-in did not answer on :80'
-python3 scripts/ci/field-kit-tiles.py check "http://${HOST}" --resolve "${HOST}:80:127.0.0.1"
+# The documented recovery block above names no map file and may have recreated
+# tileserver without it; the `up` above then recreated it again.
+wait_for_map curl -fsS --max-time 30 --resolve "${HOST}:80:127.0.0.1" \
+  "http://${HOST}/tiles/styles.json"
+python3 scripts/ci/field-kit-tiles.py check "http://${HOST}" --no-raster --resolve "${HOST}:80:127.0.0.1"
 
 echo 'field-kit compose check: HTTPS, redirect, login, Explore read, clock recovery, new api address, tile URLs and plain-HTTP opt-in passed'

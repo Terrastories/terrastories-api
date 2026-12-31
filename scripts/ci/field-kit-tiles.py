@@ -3,8 +3,11 @@
 
 fixture <dir> <tileserver config>  writes <dir>/tiles and <dir>/config.json, the
     shipped config plus one synthetic data source and style. No real map data.
-check <origin> [curl options...]   follows every URL tileserver generates for
-    that data through nginx: each must stay under <origin>/tiles/ and answer 200.
+check <origin> [--no-raster] [curl options...]   follows every URL tileserver
+    generates for that data through nginx, sending spoofed forwarding headers:
+    each must stay under <origin>/tiles/, answer 200 and carry the right cache
+    headers. --no-raster skips rendering a tile: a second render in the same
+    container can exceed the kit's tileserver memory limit.
 """
 
 import base64
@@ -88,6 +91,17 @@ def fixture(out, shipped):
 
 def check(origin, curl_options):
     prefix = origin + "/tiles/"
+    raster = "--no-raster" not in curl_options
+    curl_options = [option for option in curl_options if option != "--no-raster"]
+    # nginx must not let a client choose the URLs tileserver generates.
+    for header in (
+        "X-Forwarded-Host: spoofed.invalid",
+        "X-Forwarded-Port: 6666",
+        "X-Forwarded-Path: /spoofed",
+        "X-Forwarded-Proto: " + ("http" if origin.startswith("https:") else "https"),
+        "X-Forwarded-Protocol: " + ("http" if origin.startswith("https:") else "https"),
+    ):
+        curl_options += ["-H", header]
 
     def get(url):
         if not url.startswith(prefix):
@@ -101,17 +115,25 @@ def check(origin, curl_options):
         ):
             url = url.replace(placeholder, value)
         result = subprocess.run(
-            ["curl", "-gsS", "--max-time", "60", *curl_options, "-w", "\n%{http_code}", url],
+            ["curl", "-gsSi", "--max-time", "60", *curl_options, "-w", "\n%{http_code}", url],
             capture_output=True,
         )
-        body, _, status = result.stdout.rpartition(b"\n")
+        response, _, status = result.stdout.rpartition(b"\n")
+        head, _, body = response.partition(b"\r\n\r\n")
         if result.returncode != 0 or status != b"200":
             sys.exit(
                 f"tile URL check: {url} answered {status.decode()} {result.stderr.decode()}"
             )
+        headers = head.decode().lower()
+        cache = "no-cache" if url.endswith(".json") else "max-age=2592000"
+        for expected in ("cache-control: " + cache, "x-content-type-options: nosniff"):
+            if expected not in headers:
+                sys.exit(f"tile URL check: {url} lacks '{expected}'")
         return body
 
     listed = json.loads(get(prefix + "styles.json"))
+    if not listed:
+        sys.exit("tile URL check: styles.json lists no style; map data not loaded")
     style = json.loads(get(listed[0]["url"]))
     tilejsons = [
         json.loads(get(style["sources"]["s"]["url"])),
@@ -120,9 +142,18 @@ def check(origin, curl_options):
     ]
     urls = [url for tilejson in tilejsons for url in tilejson["tiles"]]
     urls += [style["sprite"] + ".json", style["sprite"] + "@2x.png", style["glyphs"]]
+    fetched = 0
     for url in urls:
+        rendered = url.endswith(".png") and "{z}" in url
+        if rendered and not raster:
+            if not url.startswith(prefix):
+                sys.exit(f"tile URL check: {url} is not under {prefix}")
+            continue
         get(url)
-    print(f"tile URL check: {len(urls)} generated URLs resolve under {prefix}")
+        fetched += 1
+    print(
+        f"tile URL check: {fetched} of {len(urls)} generated URLs resolve under {prefix}"
+    )
 
 
 if __name__ == "__main__":

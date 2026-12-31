@@ -735,6 +735,10 @@ describe('the config named in every Wrangler call', () => {
     const provision = run('provision.sh', ...FLAGS, '--apply');
     expect(provision.status, provision.output).toBe(0);
     named(provision.calls, checked(dir, config), 'provision');
+    // Without it, wrangler offers to write the new resource into the config.
+    for (const call of provision.calls.split('\n'))
+      if (/ (d1|bucket) create /.test(call))
+        expect(call).toContain(' --update-config=false ');
     const files = dump(dir);
     const loaded = run('load-community.sh', ...files, ...LOAD);
     expect(loaded.status, loaded.output).toBe(0);

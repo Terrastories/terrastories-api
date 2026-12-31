@@ -125,7 +125,13 @@ fi
 if printf '%s' "$d1_list" | has_name "$D1_NAME"; then
   info "D1 $D1_NAME exists: skipping create"
   if [ "$APPLY" = 1 ]; then
-    d1_info="$(npx wrangler d1 info "$D1_NAME" --json --env staging --config "$BASE_CONFIG" 2>/dev/null)" \
+    # By id: for a name that the config binds, wrangler takes the id of the
+    # config, which can still be the placeholder.
+    d1_id="$(printf '%s' "$d1_list" | node -e '
+      const list = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+      process.stdout.write(list.find((d) => d.name === process.argv[1]).uuid);
+    ' "$D1_NAME" 2>/dev/null)" || die "the D1 listing has no id for $D1_NAME"
+    d1_info="$(npx wrangler d1 info "$d1_id" --json --env staging --config "$BASE_CONFIG" 2>/dev/null)" \
       || die "wrangler d1 info failed"
     printf '%s' "$d1_info" | guard d1-size --json "$PLAN"
     info "D1 size verified within $PLAN plan headroom"
@@ -133,20 +139,20 @@ if printf '%s' "$d1_list" | has_name "$D1_NAME"; then
     echo "+ npx wrangler d1 info $D1_NAME --json --env staging --config \"$BASE_CONFIG\"   (verify D1 size within $PLAN plan headroom)"
   fi
 else
-  run npx wrangler d1 create "$D1_NAME" --env staging --config "$BASE_CONFIG"
+  run npx wrangler d1 create "$D1_NAME" --update-config=false --env staging --config "$BASE_CONFIG"
   [ -n "$REFRESH" ] || info "paste the printed database_id into wrangler.jsonc env.staging.d1_databases[0]"
 fi
 
 if printf '%s' "$r2_list" | has_name "$BUCKET"; then
   info "R2 bucket $BUCKET exists: skipping create"
 else
-  run npx wrangler r2 bucket create "$BUCKET" --env staging --config "$BASE_CONFIG"
+  run npx wrangler r2 bucket create "$BUCKET" --update-config=false --env staging --config "$BASE_CONFIG"
 fi
 
 if printf '%s' "$r2_list" | has_name "$ERASURE_BUCKET"; then
   info "R2 bucket $ERASURE_BUCKET exists: skipping create"
 else
-  run npx wrangler r2 bucket create "$ERASURE_BUCKET" --env staging --config "$BASE_CONFIG"
+  run npx wrangler r2 bucket create "$ERASURE_BUCKET" --update-config=false --env staging --config "$BASE_CONFIG"
 fi
 info "erasure-records bucket: no lifecycle expiration, never restored/copied with D1 or MEDIA, excluded from backups (src/services/ERASURE-OPERATIONS.md)"
 

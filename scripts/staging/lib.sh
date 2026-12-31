@@ -73,6 +73,8 @@ resolve_workers_plan() {
 # BASE_CONFIG when they exist) must name no other account before any call.
 check_account() {
   need_env CLOUDFLARE_ACCOUNT_ID
+  # Set but not exported, wrangler would not see it and could use another one.
+  export CLOUDFLARE_ACCOUNT_ID
   local f g who dup configs=()
   for f in "$REPO_ROOT/wrangler.jsonc" ${WRANGLER_CONFIG:+"$WRANGLER_CONFIG"} ${BASE_CONFIG:+"$BASE_CONFIG"}; do
     [ -e "$f" ] || continue

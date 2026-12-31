@@ -897,10 +897,10 @@ exit 0
     );
     expect(r.status, r.stderr + r.stdout).toBe(0);
     expect(r.stdout).toMatch(/uploaded=1 already_present=0/);
-    // the empty contentType keeps its place, before the named config; fields
+    // the empty contentType keeps its place, before the named environment; fields
     // did not shift
     expect(readFileSync(calls, 'utf8')).toMatch(
-      /--content-type\s+--config \S+$/m
+      /--content-type\s+--env staging --config \S+$/m
     );
   });
 });
@@ -1745,11 +1745,13 @@ esac
     expect(r.status, r.stderr + r.stdout).toBe(0);
     expect(r.stdout).toContain('D1 database_id verified');
     const log = calls();
+    // By id: the name would give the id of the config, right or wrong.
+    expect(log).toContain(`wrangler d1 info ${stagingId} --json`);
     const d1IdPos = log.indexOf('guards.ts d1-id');
     const config = join(repo, 'wrangler.jsonc');
     const deploy = `wrangler deploy --env staging --config ${config}`;
     expect(log.match(/^wrangler d1 list .*$/gm)).toEqual(
-      Array(2).fill(`wrangler d1 list --json --config ${config}`)
+      Array(2).fill(`wrangler d1 list --json --env staging --config ${config}`)
     );
     const dryDeployPos = log.indexOf(`${deploy} --dry-run\n`);
     const realDeployPos = log.indexOf(`${deploy}\n`);
@@ -2195,9 +2197,7 @@ esac
     expect(applied.stdout).toContain(
       'D1 size verified within free plan headroom'
     );
-    expect(calls()).toContain(
-      'wrangler d1 info terrastories-staging-db --json'
-    );
+    expect(calls()).toContain(`wrangler d1 info ${stagingId} --json`);
   });
 
   it('free plan refuses oversized D1 (460 MB) and inherited top-level limits', () => {
@@ -2229,9 +2229,7 @@ esac
     const dry = paidOk.run({ WORKERS_PLAN: 'paid', OTHER_CRON_TRIGGERS: '3' });
     expect(dry.status, dry.stderr).toBe(0);
     expect(dry.stdout).toContain('mode: DRY-RUN plan: paid');
-    expect(dry.stdout).toContain(
-      'wrangler d1 info terrastories-staging-db --json'
-    );
+    expect(dry.stdout).toContain(`wrangler d1 info ${stagingId} --json`);
 
     const applied = paidOk.run(
       { WORKERS_PLAN: 'paid', OTHER_CRON_TRIGGERS: '3' },

@@ -149,12 +149,39 @@ load --target d1 --dry-run ${OVER:+"$OVER"}
 
 # Wrangler cannot set the x-amz-meta-sha256 the S3 loader requires on existing
 # objects, so the two paths must not be mixed: refuse before anything is
-# written to the copy. The upload list exists once the D1 dump is written.
+# written to the copy. The upload list exists once the D1 dump is written; its
+# sizes are checked against the files on disk, never trusted.
 r2_via_wrangler_size() {
-  local manifest="$SQL_OUT/r2-upload-manifest.json"
+  local manifest="$SQL_OUT/r2-upload-manifest.json" listing key size src real n=0
   [ -f "$manifest" ] || die "$manifest missing: run the D1 dump step first"
-  node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.exit(m.objects.some(o=>o.size>314572800)?1:0)' "$manifest" \
-    || die "an object is over 300 MiB: --r2-via-wrangler cannot upload it, and objects it uploads lack the checksum metadata the S3 loader needs; use the S3 path for the whole load"
+  # A broken or unreadable list is said as that, never as an oversized object.
+  listing="$(node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); if(!m||!Array.isArray(m.objects)) process.exit(2); for (const o of m.objects) { if(!o||typeof o.key!=="string") process.exit(2); console.log(o.key+"\x1f"+o.size); }' "$manifest" 2>/dev/null)" \
+    || die "$manifest cannot be read: run the D1 dump step again"
+  while IFS=$'\x1f' read -r key size; do
+    [ -n "$key" ] || continue
+    n=$((n+1))
+    src="$TRANSFORM/v2-media/$key"
+    [ -f "$src" ] || die "r2 object $n: source file missing: $manifest does not describe $TRANSFORM"
+    real="$(stat -c %s "$src")"
+    [ "$real" = "$size" ] || die "r2 object $n: the size of the source file is not the size in the upload list"
+    [ "$real" -le 314572800 ] || die "an object is over 300 MiB: --r2-via-wrangler cannot upload it, and objects it uploads lack the checksum metadata the S3 loader needs; use the S3 path for the whole load"
+  done <<< "$listing"
+}
+
+# A dry run writes no dump. An upload list left by an earlier run counts only
+# when it was made from this transform output (the same stamp the resume
+# checks); otherwise the sizes are checked at apply time.
+r2_via_wrangler_size_dry() {
+  local stamp="$SQL_OUT/.transform-manifest.sha256" sha
+  [ -f "$SQL_OUT/r2-upload-manifest.json" ] || return 0
+  if [ -f "$TRANSFORM/manifest.json" ] && [ -f "$stamp" ]; then
+    sha="$(sha256sum "$TRANSFORM/manifest.json" | cut -d' ' -f1)"
+    if [ "$(cat "$stamp" 2>/dev/null)" = "$sha" ]; then
+      r2_via_wrangler_size
+      return
+    fi
+  fi
+  info "--r2-via-wrangler: the size of each object is checked at apply time (the upload list is not from this transform output)"
 }
 
 # wrangler-based R2 upload: get first, put only a confirmed-absent key, then
@@ -188,7 +215,7 @@ r2_via_wrangler() {
     # API); permission, network and other API errors print different messages.
     # If that distinction is ever unavailable, fail closed: never PUT over an
     # object whose absence was not confirmed.
-    if ! tail -c +"$((log_start + 1))" "$LOG" | grep -qF 'The specified key does not exist.'; then
+    if ! tail -c +"$((log_start + 1))" "$LOG" | grep -F 'The specified key does not exist.' >/dev/null; then
       rm -f "$tmp"
       die "r2 get $n/$total failed without confirming the key is absent: refusing to upload (an existing object could be overwritten); read $LOG, fix the cause, rerun"
     fi
@@ -206,8 +233,8 @@ r2_via_wrangler() {
 
 if [ "$APPLY" != 1 ]; then
   info "dry run only. Planned: d1 sql dump -> backup+bookmark -> migrations -> SQL files -> r2 upload -> verify.sql"
-  # A dry run writes no dump; the size is checked when one is there already.
-  [ "$R2_WRANGLER" = 0 ] || [ "$SKIP_R2" = 1 ] || [ ! -f "$SQL_OUT/r2-upload-manifest.json" ] || r2_via_wrangler_size
+  # A dry run writes no dump; the size is checked when a current list is there.
+  [ "$R2_WRANGLER" = 0 ] || [ "$SKIP_R2" = 1 ] || r2_via_wrangler_size_dry
   [ "$SKIP_R2" = 1 ] || { info "r2 dry run"; if [ "$R2_WRANGLER" = 1 ]; then info "--r2-via-wrangler: objects are put and size-verified with wrangler at apply time"; elif [ -n "${R2_ACCESS_KEY_ID:-}" ]; then load --target r2 --bucket "$BUCKET" --dry-run; else info "R2_* not set: skipping r2 dry run"; fi; }
   exit 0
 fi

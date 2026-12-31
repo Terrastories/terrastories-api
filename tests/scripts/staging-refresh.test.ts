@@ -13,6 +13,7 @@ import {
   readdirSync,
   readFileSync,
   symlinkSync,
+  truncateSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -222,6 +223,19 @@ describe('the config of a refresh', () => {
     for (const name of ['1', '2027-01-15', 'latest', DAY + '-x'])
       expect(() => stagingNames(name)).toThrow(/YYYYMMDD/);
   });
+
+  it('keeps the account of the base, at both levels', () => {
+    type WithAccount = {
+      account_id?: string;
+      env: { staging: { account_id?: string } };
+    };
+    const before = parseJsonc(base()) as WithAccount;
+    before.account_id = ACCOUNT;
+    before.env.staging.account_id = ACCOUNT;
+    const after = refreshConfig(before, DAY, listed) as WithAccount;
+    expect(after.account_id).toBe(ACCOUNT);
+    expect(after.env.staging.account_id).toBe(ACCOUNT);
+  });
 });
 
 describe('provision, load and switch', () => {
@@ -340,6 +354,8 @@ describe('provision, load and switch', () => {
     const files = dump(dir);
     const manifest = join(sqlDir(files), 'r2-upload-manifest.json');
     const { objects } = JSON.parse(readFileSync(manifest, 'utf8'));
+    // The real file is that big (sparse), and the list agrees with it.
+    truncateSync(join(files[1]!, 'v2-media', MEDIA_KEY), 314572801);
     writeFileSync(
       manifest,
       JSON.stringify({
@@ -625,6 +641,77 @@ describe('provision, load and switch', () => {
     expect(skipR2.output).toContain(
       '--refresh loads rows and media together: --skip-r2 is not possible'
     );
+  }, 180_000);
+});
+
+describe('another Cloudflare account in a config', () => {
+  const OTHER = 'b'.repeat(32);
+  const withAccount = (text: string, field: 'top' | 'staging', id: string) =>
+    field === 'top'
+      ? text.replace(
+          '"name": "terrastories-v2-template",',
+          `"name": "terrastories-v2-template",\n  "account_id": "${id}",`
+        )
+      : text.replace(
+          '"name": "terrastories-staging-api",',
+          `"name": "terrastories-staging-api",\n      "account_id": "${id}",`
+        );
+
+  it('provision refuses a config of another account before any call', () => {
+    for (const field of ['top', 'staging'] as const) {
+      const { dir, run } = kit();
+      writeFileSync(
+        join(dir, 'wrangler.jsonc'),
+        withAccount(base(), field, OTHER)
+      );
+      const { status, output, calls } = run('provision.sh');
+      expect(status, field).toBe(1);
+      expect(output, field).toContain('wrangler.jsonc');
+      expect(output, field).toContain('account_id');
+      expect(output, field).not.toContain(OTHER);
+      expect(calls, field).toBe('');
+    }
+  });
+
+  it('provision accepts the same account at both levels', () => {
+    const { dir, run } = kit();
+    writeFileSync(
+      join(dir, 'wrangler.jsonc'),
+      withAccount(withAccount(base(), 'top', ACCOUNT), 'staging', ACCOUNT)
+    );
+    const { status, output, calls } = run('provision.sh');
+    expect(status, output).toBe(0);
+    expect(calls).toContain('whoami');
+  });
+
+  it('provision refuses a refresh config that already names another account', () => {
+    const { config, run } = kit();
+    writeFileSync(config, JSON.stringify({ account_id: OTHER }));
+    const { status, output, calls } = run('provision.sh', ...FLAGS);
+    expect(status).toBe(1);
+    expect(output).toContain(`wrangler.refresh-${DAY}.jsonc`);
+    expect(output).toContain('account_id');
+    expect(output).not.toContain(OTHER);
+    expect(calls).toBe('');
+  });
+
+  it('load-community refuses a refresh config of another account before it writes', () => {
+    const { dir, config, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    writeFileSync(
+      config,
+      withAccount(readFileSync(config, 'utf8'), 'staging', OTHER)
+    );
+    const files = dump(dir);
+    const { status, output, calls } = run(
+      'load-community.sh',
+      ...files,
+      ...CHECK
+    );
+    expect(status).toBe(1);
+    expect(output).toContain('account_id');
+    expect(output).not.toContain(OTHER);
+    expect(calls).toBe('');
   }, 180_000);
 });
 

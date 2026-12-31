@@ -7,6 +7,8 @@
  * CLI (exit 0 ok, 1 refused, 2 usage):
  *   tsx guards.ts name <resource-name>...      every name starts with the prefix
  *   tsx guards.ts account <expected-id>        reads `wrangler whoami` text on stdin
+ *   tsx guards.ts account-config <expected-id> <wrangler.jsonc>...
+ *                                              no config names another account_id
  *   tsx guards.ts crons <wrangler.jsonc> <env> [other-crons] [free|paid]
  *                                              cron triggers within the plan limit
  *   tsx guards.ts d1-size <bytes> [free|paid]  D1 database within the plan headroom
@@ -177,6 +179,7 @@ export function countCrons(config: unknown, env: string): number {
 
 export type WranglerEnvBlock = {
   name?: string;
+  account_id?: string;
   d1_databases?: Array<{
     binding?: string;
     database_name?: string;
@@ -282,7 +285,8 @@ const PLACEHOLDER_RE = /REPLACE-WITH-/i;
 
 function findPlaceholderValue(value: unknown, path: string): string | null {
   if (typeof value === 'string') {
-    return PLACEHOLDER_RE.test(value) ? `${path} (${value})` : null;
+    // The field, never the value: a config value may hold an address or a secret.
+    return PLACEHOLDER_RE.test(value) ? path : null;
   }
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i += 1) {
@@ -298,6 +302,49 @@ function findPlaceholderValue(value: unknown, path: string): string | null {
     }
   }
   return null;
+}
+
+/** account_id of a config: the top level and env.staging (undefined when absent). */
+function accountIds(config: unknown): unknown[] {
+  const root = (
+    config && typeof config === 'object' ? config : {}
+  ) as WranglerConfig;
+  return [root.account_id, root.env?.staging?.account_id];
+}
+
+/**
+ * Wrangler reads `account_id` from its config before CLOUDFLARE_ACCOUNT_ID, so
+ * a config naming another account would send every resource and every write
+ * there. An absent account_id is fine; a set one must be the expected id, at
+ * the top level (it applies to every environment) and in env.staging (which
+ * may repeat or override it). Never prints an id: the source and the field.
+ */
+export function assertConfigAccount(
+  config: unknown,
+  expected: string,
+  source = 'the Wrangler config'
+): void {
+  const want = (expected ?? '').trim().toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(want)) {
+    throw new GuardError(
+      'refused: CLOUDFLARE_ACCOUNT_ID must be set to the expected 32-hex account id'
+    );
+  }
+  const root = (
+    config && typeof config === 'object' ? config : {}
+  ) as WranglerConfig;
+  const fields: Array<[string, unknown]> = [
+    ['account_id', root.account_id],
+    ['env.staging.account_id', root.env?.staging?.account_id],
+  ];
+  for (const [field, value] of fields) {
+    if (value === undefined || value === null) continue;
+    if (typeof value !== 'string' || value.toLowerCase() !== want) {
+      throw new GuardError(
+        `refused: ${source} sets ${field} to another account than CLOUDFLARE_ACCOUNT_ID`
+      );
+    }
+  }
 }
 
 /** The committed env.staging block must match the names the scripts create and the plan's limits rules. */
@@ -664,6 +711,12 @@ export function refreshConfig(
     names.media;
   staging.vars!.R2_BUCKET_NAME = names.media;
   const config = { ...top, env: { staging } };
+  // The refresh config is the base's, so it must name the same account (or
+  // none): a generated config never points at another one.
+  if (JSON.stringify(accountIds(config)) !== JSON.stringify(accountIds(base)))
+    throw new GuardError(
+      'refused: the config of a refresh must keep the account of the base'
+    );
   assertNoPlaceholders(config, 'staging');
   assertStagingConfig(config, 'free', refresh);
   assertStagingD1Id(config, d1ListJson, refresh);
@@ -1152,7 +1205,15 @@ export function main(argv: string[]): number {
       );
     else if (cmd === 'account' && rest.length === 1)
       assertAccountMatches(readStdin(), rest[0]);
-    else if (cmd === 'crons' && rest.length >= 2 && rest.length <= 4) {
+    else if (cmd === 'account-config' && rest.length >= 2) {
+      const expected = rest[0] as string;
+      for (const path of rest.slice(1))
+        assertConfigAccount(
+          parseJsonc(readFileSync(path, 'utf8')),
+          expected,
+          path
+        );
+    } else if (cmd === 'crons' && rest.length >= 2 && rest.length <= 4) {
       const config = parseJsonc(readFileSync(rest[0] as string, 'utf8'));
       const otherRaw = rest[2] ?? '0';
       const otherCrons = otherRaw === '' ? Number.NaN : Number(otherRaw);
@@ -1202,7 +1263,7 @@ export function main(argv: string[]): number {
       assertCorsPreflight(rest[0] as string, readStdin());
     else {
       process.stderr.write(
-        'usage: guards.ts name|has-name|account|crons|d1-size|d1-id|config|refresh-config|prod-config|no-placeholder|url|' +
+        'usage: guards.ts name|has-name|account|account-config|crons|d1-size|d1-id|config|refresh-config|prod-config|no-placeholder|url|' +
           'origin|cors-file|cors-policy|media-bucket|lifecycle|preflight ...\n'
       );
       return 2;

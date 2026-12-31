@@ -64,9 +64,25 @@ resolve_workers_plan() {
 }
 
 # Free-tier / account precheck shared by every script that touches Cloudflare.
+# Wrangler prefers a config's account_id over CLOUDFLARE_ACCOUNT_ID, so every
+# config these scripts can use (the root wrangler.jsonc, WRANGLER_CONFIG and
+# BASE_CONFIG when they exist) must name no other account before any call.
 check_account() {
   need_env CLOUDFLARE_ACCOUNT_ID
-  local who
+  local f g who dup configs=()
+  for f in "$REPO_ROOT/wrangler.jsonc" ${WRANGLER_CONFIG:+"$WRANGLER_CONFIG"} ${BASE_CONFIG:+"$BASE_CONFIG"}; do
+    [ -e "$f" ] || continue
+    dup=0
+    if [ "${#configs[@]}" -gt 0 ]; then
+      for g in "${configs[@]}"; do
+        if [ "$g" = "$f" ]; then dup=1; fi
+      done
+    fi
+    if [ "$dup" = 0 ]; then configs+=("$f"); fi
+  done
+  if [ "${#configs[@]}" -gt 0 ]; then
+    guard account-config "$CLOUDFLARE_ACCOUNT_ID" "${configs[@]}"
+  fi
   who="$(cd "$REPO_ROOT" && npx wrangler whoami 2>&1)" || die "wrangler whoami failed"
   printf '%s' "$who" | guard account "$CLOUDFLARE_ACCOUNT_ID"
   info "account check passed (id not printed)"

@@ -8,6 +8,7 @@ import {
   readFileSync,
   rmdirSync,
   rmSync,
+  truncateSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -23,9 +24,11 @@ import {
   PAID_CRON_LIMIT_PER_ACCOUNT,
   WORKER_CRONS,
   assertAccountMatches,
+  assertConfigAccount,
   assertCronBudget,
   assertD1Size,
   assertMediaBucket,
+  assertNoPlaceholders,
   assertPlanLimits,
   assertProductionConfig,
   assertStagingConfig,
@@ -71,6 +74,62 @@ describe('staging guards', () => {
     expect(() => assertAccountMatches(who, OTHER)).toThrow(/does not show/);
     expect(() => assertAccountMatches(who, undefined)).toThrow(/must be set/);
     expect(() => assertAccountMatches(who, 'short')).toThrow(/must be set/);
+  });
+
+  it('refuses another account_id in a config, naming only file and field', () => {
+    expect(() => assertConfigAccount({}, ACCOUNT)).not.toThrow();
+    expect(() =>
+      assertConfigAccount({ account_id: ACCOUNT }, ACCOUNT)
+    ).not.toThrow();
+    // Hex ids compare case-insensitively, as the whoami check does.
+    expect(() =>
+      assertConfigAccount({ account_id: ACCOUNT.toUpperCase() }, ACCOUNT)
+    ).not.toThrow();
+    expect(() =>
+      assertConfigAccount(
+        { env: { staging: { account_id: ACCOUNT } } },
+        ACCOUNT
+      )
+    ).not.toThrow();
+    for (const config of [
+      { account_id: OTHER },
+      { env: { staging: { account_id: OTHER } } },
+      { account_id: ACCOUNT, env: { staging: { account_id: OTHER } } },
+      { account_id: '' },
+      { account_id: 42 },
+    ]) {
+      let caught: unknown;
+      try {
+        assertConfigAccount(config, ACCOUNT, 'wrangler.jsonc');
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, JSON.stringify(config)).toBeInstanceOf(GuardError);
+      const msg = (caught as Error).message;
+      expect(msg).toContain('wrangler.jsonc');
+      expect(msg).toContain('account_id');
+      expect(msg).not.toContain(ACCOUNT);
+      expect(msg).not.toContain(OTHER);
+    }
+    expect(() => assertConfigAccount({}, 'short')).toThrow(/must be set/);
+  });
+
+  it('names a placeholder field and never prints its value', () => {
+    const value = 'https://REPLACE-WITH-SUBDOMAIN.workers.dev';
+    let caught: unknown;
+    try {
+      assertNoPlaceholders(
+        { env: { staging: { vars: { PUBLIC_ORIGIN: value } } } },
+        'staging'
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(GuardError);
+    const msg = (caught as Error).message;
+    expect(msg).toContain('env.staging.vars.PUBLIC_ORIGIN');
+    expect(msg).not.toContain('REPLACE-WITH');
+    expect(msg).not.toContain('workers.dev');
   });
 
   it('enforces the free cron limit and counts the committed staging env', () => {
@@ -393,6 +452,23 @@ exit 0
       ],
       { cwd: ROOT, encoding: 'utf8', env }
     );
+  const runDry = (extra: string[]) =>
+    spawnSync(
+      'bash',
+      [
+        'scripts/staging/load-community.sh',
+        '--transform-output',
+        transform,
+        '--sql-out',
+        sqlOut,
+        ...extra,
+      ],
+      { cwd: ROOT, encoding: 'utf8', env }
+    );
+  const puts = () =>
+    existsSync(calls)
+      ? readFileSync(calls, 'utf8').split('r2 object put').length - 1
+      : 0;
 
   it('refuses the S3 path without credentials', () => {
     const r = run([]);
@@ -403,6 +479,10 @@ exit 0
   it('refuses the whole wrangler path when an object is over 300 MiB', () => {
     const manifest = join(sqlOut, 'r2-upload-manifest.json');
     const original = readFileSync(manifest, 'utf8');
+    const big = join(transform, 'v2-media', 'big');
+    const size = 314572801;
+    writeFileSync(big, '');
+    truncateSync(big, size);
     writeFileSync(
       manifest,
       JSON.stringify({
@@ -410,7 +490,7 @@ exit 0
         objects: [
           {
             key: 'big',
-            size: 400 * 1024 * 1024,
+            size,
             sha256: 'y',
             contentType: 'video/mp4',
           },
@@ -423,6 +503,87 @@ exit 0
       expect(r.stderr).toMatch(/over 300 MiB/);
     } finally {
       writeFileSync(manifest, original);
+      unlinkSync(big);
+    }
+  });
+
+  it('checks the real size of each source file, not the size in the list', () => {
+    const manifest = join(sqlOut, 'r2-upload-manifest.json');
+    const original = readFileSync(manifest, 'utf8');
+    const source = join(transform, 'v2-media', 'k1');
+    const list = JSON.parse(original);
+    const before = puts();
+    try {
+      writeFileSync(
+        manifest,
+        JSON.stringify({
+          ...list,
+          objects: [{ ...list.objects[0], size: 6 }],
+        })
+      );
+      const wrong = run(['--r2-via-wrangler']);
+      expect(wrong.status).not.toBe(0);
+      expect(wrong.stderr).toMatch(/size of the source file/);
+      expect(wrong.stderr).not.toMatch(/over 300 MiB/);
+
+      writeFileSync(manifest, original);
+      unlinkSync(source);
+      const missing = run(['--r2-via-wrangler']);
+      expect(missing.status).not.toBe(0);
+      expect(missing.stderr).toMatch(/source file missing/);
+    } finally {
+      writeFileSync(manifest, original);
+      writeFileSync(source, 'hello');
+    }
+    expect(puts()).toBe(before);
+  });
+
+  it('reports a broken upload list as that, not as an oversized object', () => {
+    const manifest = join(sqlOut, 'r2-upload-manifest.json');
+    const original = readFileSync(manifest, 'utf8');
+    try {
+      writeFileSync(manifest, '{ not json');
+      const r = run(['--r2-via-wrangler']);
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/cannot be read/);
+      expect(r.stderr).not.toMatch(/over 300 MiB/);
+      expect(r.stderr).not.toContain('not json');
+    } finally {
+      writeFileSync(manifest, original);
+    }
+  });
+
+  it('a dry run uses an upload list only from this transform output', () => {
+    const manifest = join(sqlOut, 'r2-upload-manifest.json');
+    const stamp = join(sqlOut, '.transform-manifest.sha256');
+    const originalManifest = readFileSync(manifest, 'utf8');
+    const originalStamp = readFileSync(stamp, 'utf8');
+    const list = JSON.parse(originalManifest);
+    try {
+      writeFileSync(
+        manifest,
+        JSON.stringify({
+          ...list,
+          objects: [{ ...list.objects[0], size: 6 }],
+        })
+      );
+      // The list of another transform is not read: the size waits for apply.
+      writeFileSync(stamp, 'deadbeef');
+      const stale = runDry(['--r2-via-wrangler']);
+      expect(stale.status, stale.stderr).toBe(0);
+      expect(stale.stdout).toContain('checked at apply time');
+      expect(stale.stdout + stale.stderr).not.toMatch(
+        /size of the source file/
+      );
+
+      // The list of this transform is read, so the wrong size is refused.
+      writeFileSync(stamp, originalStamp);
+      const current = runDry(['--r2-via-wrangler']);
+      expect(current.status).not.toBe(0);
+      expect(current.stderr).toMatch(/size of the source file/);
+    } finally {
+      writeFileSync(manifest, originalManifest);
+      writeFileSync(stamp, originalStamp);
     }
   });
 
@@ -469,7 +630,11 @@ if [ "\${args[1]}" = r2 ] && [ "\${args[2]}" = object ]; then
       echo "Failed to fetch /accounts/x/r2/buckets/b/objects/$key - 403: Forbidden;" >&2
       exit 1
     fi
-    if [ ! -f "${store}/$key" ]; then echo "The specified key does not exist." >&2; exit 1; fi
+    if [ ! -f "${store}/$key" ]; then
+      echo "The specified key does not exist." >&2
+      if [ -n "\${R2_GET_NOISE:-}" ]; then head -c 1048576 /dev/zero | tr '\\0' 'x' >&2; fi
+      exit 1
+    fi
     cp "${store}/$key" "$f"
   fi
 fi
@@ -546,6 +711,17 @@ exit 0
     const log = readFileSync(calls, 'utf8');
     expect(log).toMatch(/r2 object get terrastories-staging-media\/k1/);
     expect(log).toMatch(/r2 object put terrastories-staging-media\/k1/);
+    expect(readFileSync(join(store, stored), 'utf8')).toBe('hello');
+  });
+
+  it('a long answer after the not-found line still confirms the key is absent', () => {
+    // grep -q would stop at the match and let tail die of SIGPIPE under
+    // pipefail, wrongly reading the get as a failure that confirms nothing.
+    const { calls, store, run } = setup();
+    const r = run({ R2_GET_NOISE: '1' });
+    expect(r.status, r.stderr + r.stdout).toBe(0);
+    expect(r.stdout).toMatch(/uploaded=1 already_present=0/);
+    expect(readFileSync(calls, 'utf8')).toMatch(/r2 object put/);
     expect(readFileSync(join(store, stored), 'utf8')).toBe('hello');
   });
 

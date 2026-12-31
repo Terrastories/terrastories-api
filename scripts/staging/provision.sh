@@ -77,6 +77,10 @@ fi
 
 guard name "$D1_NAME" "$BUCKET" "$ERASURE_BUCKET" "$WORKER" "$LIFECYCLE_RULE"
 guard config "$BASE_CONFIG" "$PLAN"
+# The config of a refresh is env.staging of the base with another database and
+# bucket. A base with a placeholder in it cannot give one: refuse now, before
+# a database or a bucket is made.
+[ "$DEPLOY" = 1 ] || [ -z "$REFRESH" ] || guard no-placeholder "$BASE_CONFIG" staging
 check_account
 guard crons "$BASE_CONFIG" staging "${OTHER_CRON_TRIGGERS:-0}" "$PLAN"
 need_env STAGING_FRONTEND_ORIGIN
@@ -87,8 +91,15 @@ cd "$REPO_ROOT"
 
 # Existing resources (read-only listings; failures mean "unknown", create anyway
 # would fail loudly, so treat as hard errors).
-d1_list="$(npx wrangler d1 list --json --config "$BASE_CONFIG" 2>/dev/null)" || die "wrangler d1 list failed"
-r2_list="$(npx wrangler r2 bucket list 2>/dev/null)" || die "wrangler r2 bucket list failed"
+d1_list="$(npx wrangler d1 list --json --env staging --config "$BASE_CONFIG" 2>/dev/null)" || die "wrangler d1 list failed"
+r2_list="$(npx wrangler r2 bucket list --env staging --config "$BASE_CONFIG" 2>/dev/null)" || die "wrangler r2 bucket list failed"
+
+# A refresh config that is already there is checked against the first listing
+# before anything is created or changed: a stale one must stop the run here.
+if [ -n "$REFRESH" ] && [ -e "$WRANGLER_CONFIG" ]; then
+  guard config "$WRANGLER_CONFIG" "$PLAN" "$REFRESH"
+  printf '%s' "$d1_list" | guard d1-id "$WRANGLER_CONFIG" "$REFRESH"
+fi
 
 # Switch the Worker to the copy of one refresh, or back to an older one.
 if [ "$DEPLOY" = 1 ]; then
@@ -96,7 +107,7 @@ if [ "$DEPLOY" = 1 ]; then
   guard config "$WRANGLER_CONFIG" "$PLAN" "$REFRESH"
   printf '%s' "$d1_list" | guard d1-id "$WRANGLER_CONFIG" "$REFRESH"
   printf '%s' "$r2_list" | has_name "$BUCKET" || die "R2 bucket $BUCKET does not exist"
-  d1_info="$(npx wrangler d1 info "$D1_NAME" --json --config "$WRANGLER_CONFIG" 2>/dev/null)" \
+  d1_info="$(npx wrangler d1 info "$D1_NAME" --json --env staging --config "$WRANGLER_CONFIG" 2>/dev/null)" \
     || die "wrangler d1 info failed"
   printf '%s' "$d1_info" | guard d1-size --json "$PLAN"
   # Only the real deploy writes the record that served-copy.ts reads: the
@@ -114,28 +125,34 @@ fi
 if printf '%s' "$d1_list" | has_name "$D1_NAME"; then
   info "D1 $D1_NAME exists: skipping create"
   if [ "$APPLY" = 1 ]; then
-    d1_info="$(npx wrangler d1 info "$D1_NAME" --json --config "$BASE_CONFIG" 2>/dev/null)" \
+    # By id: for a name that the config binds, wrangler takes the id of the
+    # config, which can still be the placeholder.
+    d1_id="$(printf '%s' "$d1_list" | node -e '
+      const list = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+      process.stdout.write(list.find((d) => d.name === process.argv[1]).uuid);
+    ' "$D1_NAME" 2>/dev/null)" || die "the D1 listing has no id for $D1_NAME"
+    d1_info="$(npx wrangler d1 info "$d1_id" --json --env staging --config "$BASE_CONFIG" 2>/dev/null)" \
       || die "wrangler d1 info failed"
     printf '%s' "$d1_info" | guard d1-size --json "$PLAN"
     info "D1 size verified within $PLAN plan headroom"
   else
-    echo "+ npx wrangler d1 info $D1_NAME --json --config \"$BASE_CONFIG\"   (verify D1 size within $PLAN plan headroom)"
+    echo "+ npx wrangler d1 info $D1_NAME --json --env staging --config \"$BASE_CONFIG\"   (verify D1 size within $PLAN plan headroom)"
   fi
 else
-  run npx wrangler d1 create "$D1_NAME"
+  run npx wrangler d1 create "$D1_NAME" --update-config=false --env staging --config "$BASE_CONFIG"
   [ -n "$REFRESH" ] || info "paste the printed database_id into wrangler.jsonc env.staging.d1_databases[0]"
 fi
 
 if printf '%s' "$r2_list" | has_name "$BUCKET"; then
   info "R2 bucket $BUCKET exists: skipping create"
 else
-  run npx wrangler r2 bucket create "$BUCKET"
+  run npx wrangler r2 bucket create "$BUCKET" --update-config=false --env staging --config "$BASE_CONFIG"
 fi
 
 if printf '%s' "$r2_list" | has_name "$ERASURE_BUCKET"; then
   info "R2 bucket $ERASURE_BUCKET exists: skipping create"
 else
-  run npx wrangler r2 bucket create "$ERASURE_BUCKET"
+  run npx wrangler r2 bucket create "$ERASURE_BUCKET" --update-config=false --env staging --config "$BASE_CONFIG"
 fi
 info "erasure-records bucket: no lifecycle expiration, never restored/copied with D1 or MEDIA, excluded from backups (src/services/ERASURE-OPERATIONS.md)"
 
@@ -157,14 +174,14 @@ render_cors() {
 render_cors
 guard cors-file "$CORS_FILE" "$STAGING_FRONTEND_ORIGIN"
 
-run npx wrangler r2 bucket cors set "$BUCKET" --file "$CORS_FILE" -y
+run npx wrangler r2 bucket cors set "$BUCKET" --file "$CORS_FILE" -y --env staging --config "$BASE_CONFIG"
 if [ "$APPLY" = 1 ]; then
-  cors_list="$(npx wrangler r2 bucket cors list "$BUCKET" 2>/dev/null)" \
+  cors_list="$(npx wrangler r2 bucket cors list "$BUCKET" --env staging --config "$BASE_CONFIG" 2>/dev/null)" \
     || die "wrangler r2 bucket cors list failed"
   printf '%s' "$cors_list" | guard cors-policy "$STAGING_FRONTEND_ORIGIN"
   info "R2 CORS verified on $BUCKET: only $STAGING_FRONTEND_ORIGIN, PUT with $PART_UPLOAD_HEADER, ETag exposed, max age >= 3600"
 else
-  echo "+ npx wrangler r2 bucket cors list $BUCKET   (verify: PUT and $PART_UPLOAD_HEADER)"
+  echo "+ npx wrangler r2 bucket cors list $BUCKET --env staging --config \"$BASE_CONFIG\"   (verify: PUT and $PART_UPLOAD_HEADER)"
 fi
 
 # The lifecycle rule is idempotent: it is added only when the read-back does
@@ -172,21 +189,21 @@ fi
 # A dry run reads nothing from the account: it prints the add command only.
 life_list=""
 if [ "$APPLY" = 1 ]; then
-  life_list="$(npx wrangler r2 bucket lifecycle list "$BUCKET" 2>/dev/null)" \
+  life_list="$(npx wrangler r2 bucket lifecycle list "$BUCKET" --env staging --config "$BASE_CONFIG" 2>/dev/null)" \
     || die "wrangler r2 bucket lifecycle list failed"
 fi
 if [ "$APPLY" = 1 ] && guard_ok lifecycle "$LIFECYCLE_DAYS" <<<"$life_list"; then
   info "R2 lifecycle verified on $BUCKET: abort incomplete multipart uploads after $LIFECYCLE_DAYS day(s)"
 else
   run npx wrangler r2 bucket lifecycle add "$BUCKET" "$LIFECYCLE_RULE" \
-    --abort-multipart-days "$LIFECYCLE_DAYS" -y
+    --abort-multipart-days "$LIFECYCLE_DAYS" -y --env staging --config "$BASE_CONFIG"
   if [ "$APPLY" = 1 ]; then
-    life_list="$(npx wrangler r2 bucket lifecycle list "$BUCKET" 2>/dev/null)" \
+    life_list="$(npx wrangler r2 bucket lifecycle list "$BUCKET" --env staging --config "$BASE_CONFIG" 2>/dev/null)" \
       || die "wrangler r2 bucket lifecycle list failed"
     printf '%s' "$life_list" | guard lifecycle "$LIFECYCLE_DAYS"
     info "R2 lifecycle rule $LIFECYCLE_RULE added and verified on $BUCKET"
   else
-    echo "+ npx wrangler r2 bucket lifecycle list $BUCKET   (verify the rule above)"
+    echo "+ npx wrangler r2 bucket lifecycle list $BUCKET --env staging --config \"$BASE_CONFIG\"   (verify the rule above)"
   fi
 fi
 
@@ -194,7 +211,7 @@ if [ -n "$REFRESH" ]; then
   if [ "$APPLY" != 1 ]; then
     echo "+ write $WRANGLER_CONFIG   (wrangler.jsonc env.staging with the new database and bucket)"
   else
-    d1_list="$(npx wrangler d1 list --json --config "$BASE_CONFIG" 2>/dev/null)" || die "wrangler d1 list failed"
+    d1_list="$(npx wrangler d1 list --json --env staging --config "$BASE_CONFIG" 2>/dev/null)" || die "wrangler d1 list failed"
     if [ ! -e "$WRANGLER_CONFIG" ]; then
       printf '%s' "$d1_list" | guard refresh-config "$BASE_CONFIG" "$REFRESH" > "$WRANGLER_CONFIG.tmp"
       mv "$WRANGLER_CONFIG.tmp" "$WRANGLER_CONFIG"
@@ -214,15 +231,15 @@ if grep -q 'REPLACE-WITH-STAGING-D1-ID' "$WRANGLER_CONFIG"; then
   echo "+ npx wrangler deploy --env staging --config \"$WRANGLER_CONFIG\" --dry-run"
 else
   if [ "$APPLY" = 1 ]; then
-    d1_check_list="$(npx wrangler d1 list --json --config "$WRANGLER_CONFIG" 2>/dev/null)" \
+    d1_check_list="$(npx wrangler d1 list --json --env staging --config "$WRANGLER_CONFIG" 2>/dev/null)" \
       || die "wrangler d1 list failed"
     printf '%s' "$d1_check_list" | guard d1-id "$WRANGLER_CONFIG"
     info "D1 database_id verified: wrangler.jsonc env.staging DB matches $D1_NAME in account"
   else
-    echo "+ npx wrangler d1 list --json --config \"$WRANGLER_CONFIG\"   (verify env.staging DB database_id matches $D1_NAME)"
+    echo "+ npx wrangler d1 list --json --env staging --config \"$WRANGLER_CONFIG\"   (verify env.staging DB database_id matches $D1_NAME)"
   fi
   run npx wrangler deploy --env staging --config "$WRANGLER_CONFIG" --dry-run
   run npx wrangler deploy --env staging --config "$WRANGLER_CONFIG"
 fi
-info "secrets by hand, never by this script (npx wrangler secret put <NAME> --env staging): AUTH_SERVER_SECRET BOOTSTRAP_SECRET R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY, optional MAPBOX_ACCESS_TOKEN"
+info "secrets by hand, never by this script (npx wrangler secret put <NAME> --env staging --config wrangler.jsonc): AUTH_SERVER_SECRET BOOTSTRAP_SECRET R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY, optional MAPBOX_ACCESS_TOKEN"
 info "done ($WORKER)"

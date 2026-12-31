@@ -716,6 +716,8 @@ describe('the config named in every Wrangler call', () => {
       .filter((call) => call.startsWith('wrangler '));
     expect(wrangler.length, label).toBeGreaterThan(0);
     for (const call of wrangler) {
+      // Wrangler loads CLOUDFLARE_ENV from .env itself: only --env wins over it.
+      expect(call, label).toContain(' --env staging');
       const found = /--config (\S+)/.exec(call);
       expect(found, `${label}: ${call}`).not.toBeNull();
       expect(ok, `${label}: ${call}`).toContain(found![1]);

@@ -130,7 +130,7 @@ export function assertServesCopy(input: {
       `refused: STAGING_URL is not the address that the deploy of refresh ${day} named`
     );
   assertAccountMatches(
-    wrangler(['whoami', '--config', configPath]),
+    wrangler(['whoami', '--env', 'staging', '--config', configPath]),
     env.CLOUDFLARE_ACCOUNT_ID
   );
   const target = ['--env', 'staging', '--config', configPath, '--json'];

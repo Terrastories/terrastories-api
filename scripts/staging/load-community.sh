@@ -138,7 +138,7 @@ check_account
 info "mode: $([ "$APPLY" = 1 ] && echo APPLY || echo DRY-RUN)"
 cd "$REPO_ROOT"
 if [ -n "$REFRESH" ]; then
-  d1_list="$(npx wrangler d1 list --json --config "$WRANGLER_CONFIG" 2>/dev/null)" || die "wrangler d1 list failed"
+  d1_list="$(npx wrangler d1 list --json --env staging --config "$WRANGLER_CONFIG" 2>/dev/null)" || die "wrangler d1 list failed"
   printf '%s' "$d1_list" | guard d1-id "$WRANGLER_CONFIG" "$REFRESH"
 fi
 
@@ -202,7 +202,7 @@ r2_via_wrangler() {
     # Read before writing: an existing object may carry S3 checksum metadata
     # this path cannot reproduce, so it must never be overwritten blindly.
     log_start="$(stat -c %s "$LOG")"
-    if wr r2 object get "$BUCKET/$key" --remote --file "$tmp" --config "$WRANGLER_CONFIG"; then
+    if wr r2 object get "$BUCKET/$key" --remote --file "$tmp" --env staging --config "$WRANGLER_CONFIG"; then
       got="$(stat -c %s "$tmp")"
       if [ "$got" = "$size" ] && [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$sha" ]; then
         present=$((present+1)); continue
@@ -219,9 +219,9 @@ r2_via_wrangler() {
       rm -f "$tmp"
       die "r2 get $n/$total failed without confirming the key is absent: refusing to upload (an existing object could be overwritten); read $LOG, fix the cause, rerun"
     fi
-    wr r2 object put "$BUCKET/$key" --remote --file "$src" --content-type "$ct" --config "$WRANGLER_CONFIG" || { rm -f "$tmp"; die "r2 put $n/$total failed; see $LOG"; }
+    wr r2 object put "$BUCKET/$key" --remote --file "$src" --content-type "$ct" --env staging --config "$WRANGLER_CONFIG" || { rm -f "$tmp"; die "r2 put $n/$total failed; see $LOG"; }
     : > "$tmp"
-    wr r2 object get "$BUCKET/$key" --remote --file "$tmp" --config "$WRANGLER_CONFIG" || { rm -f "$tmp"; die "r2 verify get $n/$total failed; see $LOG"; }
+    wr r2 object get "$BUCKET/$key" --remote --file "$tmp" --env staging --config "$WRANGLER_CONFIG" || { rm -f "$tmp"; die "r2 verify get $n/$total failed; see $LOG"; }
     got="$(stat -c %s "$tmp")"
     [ "$got" = "$size" ] || { rm -f "$tmp"; die "r2 verify $n/$total: size mismatch (expected $size, got $got)"; }
     [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$sha" ] || { rm -f "$tmp"; die "r2 verify $n/$total: sha256 mismatch"; }

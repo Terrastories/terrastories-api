@@ -100,7 +100,7 @@ cpu_procedure() {
     echo "Worker CPU measurement (manual; Workers Free budget is about 10 ms per invocation)"
   fi
   cat <<'EOF'
- 1. Terminal A: npx wrangler tail terrastories-staging-api --format json > cpu-tail.json
+ 1. Terminal A: npx wrangler tail terrastories-staging-api --config wrangler.jsonc --format json > cpu-tail.json
     (no --env: the worker name already includes "staging"; with an exported
     CLOUDFLARE_API_TOKEN for another account use env -u CLOUDFLARE_API_TOKEN.
     The tail output holds no secrets, but keep it out of git.)

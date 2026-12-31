@@ -173,7 +173,7 @@ describe('assertServesCopy', () => {
     expect(check(ADDRESS + '/')).toBe(ADDRESS);
     const config = join(root, `wrangler.refresh-${DAY}.jsonc`);
     expect(calls).toEqual([
-      `whoami --config ${config}`,
+      `whoami --env staging --config ${config}`,
       `deployments status --env staging --config ${config} --json`,
       `versions view ${VERSION} --env staging --config ${config} --json`,
     ]);
@@ -212,7 +212,7 @@ describe('assertServesCopy', () => {
     account.answers.whoami = 'Account ' + 'b'.repeat(32);
     expect(() => account.check()).toThrow(/^refused: /);
     expect(account.calls).toEqual([
-      `whoami --config ${join(account.root, `wrangler.refresh-${DAY}.jsonc`)}`,
+      `whoami --env staging --config ${join(account.root, `wrangler.refresh-${DAY}.jsonc`)}`,
     ]);
   });
 

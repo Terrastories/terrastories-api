@@ -5,7 +5,8 @@ STAGING_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$STAGING_DIR/../.." && pwd)"
 APPLY=0
 # Wrangler reads it when a command has no --env: a value from the caller's shell
-# would select another env block (e.g. env.production.account_id).
+# would select another env block (e.g. env.production.account_id). Wrangler also
+# loads it from .env itself, so every call names --env staging as well.
 unset CLOUDFLARE_ENV
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -89,7 +90,7 @@ check_account() {
   # Never without --config: Wrangler would pick a stray wrangler.json itself.
   local who_config="$WRANGLER_CONFIG"
   [ -e "$who_config" ] || who_config="$REPO_ROOT/wrangler.jsonc"
-  who="$(cd "$REPO_ROOT" && npx wrangler whoami --config "$who_config" 2>&1)" || die "wrangler whoami failed"
+  who="$(cd "$REPO_ROOT" && npx wrangler whoami --env staging --config "$who_config" 2>&1)" || die "wrangler whoami failed"
   printf '%s' "$who" | guard account "$CLOUDFLARE_ACCOUNT_ID"
   info "account check passed (id not printed)"
 }

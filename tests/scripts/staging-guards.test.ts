@@ -2,12 +2,14 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmdirSync,
   rmSync,
+  symlinkSync,
   truncateSync,
   unlinkSync,
   writeFileSync,
@@ -51,6 +53,64 @@ import {
 const ROOT = resolve(__dirname, '../..');
 const ACCOUNT = 'a'.repeat(32);
 const OTHER = 'b'.repeat(32);
+/** The id of the staging database in a copy: the checkout holds a placeholder. */
+const D1_ID = '11111111-1111-4111-8111-111111111111';
+
+/**
+ * A temporary copy of the staging kit, made as staging-refresh.test.ts kit()
+ * does it: the scripts resolve their own directory, so a test that needs a
+ * filled-in wrangler.jsonc runs them from a copy instead of the checkout. The
+ * fake npx answers what wrangler would: whoami, the d1 list that the id guard
+ * compares with the config, and tsx for the guards themselves. Every call is
+ * logged in `calls`; `extra` is shell appended for the wrangler calls that a
+ * test fakes (r2 objects). Nothing reaches the network.
+ */
+function loadKit(extra = '', env: Record<string, string> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'staging-kit-'));
+  for (const path of ['scripts/staging', 'package.json'])
+    cpSync(join(ROOT, path), join(dir, path), { recursive: true });
+  symlinkSync(join(ROOT, 'node_modules'), join(dir, 'node_modules'));
+  const config = join(dir, 'wrangler.jsonc');
+  writeFileSync(
+    config,
+    readFileSync(join(ROOT, 'wrangler.jsonc'), 'utf8')
+      .replace('REPLACE-WITH-STAGING-D1-ID', D1_ID)
+      .replace('REPLACE-WITH-SUBDOMAIN', 'example')
+  );
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  const calls = join(dir, 'calls');
+  writeFileSync(calls, '');
+  writeFileSync(
+    join(bin, 'npx'),
+    `#!/usr/bin/env bash
+echo "$@" >> "${calls}"
+case "$*" in
+  *whoami*) echo "Account ${ACCOUNT}"; exit 0 ;;
+  *"d1 list"*) echo '[{"name":"terrastories-staging-db","uuid":"${D1_ID}"}]'; exit 0 ;;
+  *tsx*) shift; shift; exec "${ROOT}/node_modules/.bin/tsx" "$@" ;;
+esac
+${extra}
+exit 0
+`
+  );
+  writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0\n');
+  chmodSync(join(bin, 'npx'), 0o755);
+  chmodSync(join(bin, 'npm'), 0o755);
+  const run = (args: string[], more: Record<string, string> = {}) =>
+    spawnSync('bash', ['scripts/staging/load-community.sh', ...args], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
+        ...env,
+        ...more,
+      },
+    });
+  return { dir, calls, config, run };
+}
 
 describe('staging guards', () => {
   it('accepts only terrastories-staging-* names', () => {
@@ -313,50 +373,22 @@ esac
 });
 
 describe('load-community.sh resume guard (fake npx)', () => {
-  const work = mkdtempSync(join(tmpdir(), 'load-guard-'));
-  const bin = join(work, 'bin');
-  mkdirSync(bin);
-  writeFileSync(
-    join(bin, 'npx'),
-    `#!/usr/bin/env bash
-case "$*" in
-  *whoami*) echo "Account ${ACCOUNT}" ;;
-  *tsx*) shift; shift; exec "${ROOT}/node_modules/.bin/tsx" "$@" ;;
-  *) exit 0 ;;
-esac
-`
-  );
-  writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0\n');
-  chmodSync(join(bin, 'npx'), 0o755);
-  chmodSync(join(bin, 'npm'), 0o755);
-  const transform = join(work, 'transform');
+  const { dir, run: runScript } = loadKit();
+  const transform = join(dir, 'transform');
   mkdirSync(transform);
   writeFileSync(join(transform, 'manifest.json'), '{"a":1}');
   const run = (sqlOut: string) =>
-    spawnSync(
-      'bash',
-      [
-        'scripts/staging/load-community.sh',
-        '--transform-output',
-        transform,
-        '--sql-out',
-        sqlOut,
-        '--apply',
-        '--skip-r2',
-      ],
-      {
-        cwd: ROOT,
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          PATH: `${bin}:${process.env.PATH}`,
-          CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
-        },
-      }
-    );
+    runScript([
+      '--transform-output',
+      transform,
+      '--sql-out',
+      sqlOut,
+      '--apply',
+      '--skip-r2',
+    ]);
 
   it('refuses an sql-out dir built from another transform output', () => {
-    const other = join(work, 'sql-other');
+    const other = join(dir, 'sql-other');
     mkdirSync(other);
     writeFileSync(join(other, '.transform-manifest.sha256'), 'deadbeef');
     writeFileSync(join(other, 'd1-import.json'), '{"files":[]}');
@@ -366,7 +398,7 @@ esac
   });
 
   it('refuses an unstamped existing sql-out dir', () => {
-    const bare = join(work, 'sql-bare');
+    const bare = join(dir, 'sql-bare');
     mkdirSync(bare);
     writeFileSync(join(bare, 'd1-import.json'), '{"files":[]}');
     const r = run(bare);
@@ -375,23 +407,79 @@ esac
   });
 });
 
+describe('load-community.sh database id check (fake npx)', () => {
+  const OTHER_ID = '22222222-2222-4222-8222-222222222222';
+  // Anything that writes to the copy: wrangler writes to the id in the config,
+  // whatever the database name says.
+  const WRITES = /d1 (execute|export|migrations)|r2 object/;
+  const committed = () => readFileSync(join(ROOT, 'wrangler.jsonc'), 'utf8');
+  const setup = () => {
+    const kit = loadKit();
+    const transform = join(kit.dir, 'transform');
+    mkdirSync(transform);
+    writeFileSync(join(transform, 'manifest.json'), '{"a":1}');
+    const sqlOut = join(kit.dir, 'sql');
+    const load = (extra: string[]) =>
+      kit.run([
+        '--transform-output',
+        transform,
+        '--sql-out',
+        sqlOut,
+        '--apply',
+        '--skip-r2',
+        ...extra,
+      ]);
+    return { ...kit, transform, sqlOut, load };
+  };
+
+  it('refuses a config id that is not the listed one, also with --wipe-and-retry', () => {
+    for (const extra of [[], ['--wipe-and-retry']]) {
+      const { calls, config, load } = setup();
+      writeFileSync(
+        config,
+        readFileSync(config, 'utf8').replace(D1_ID, OTHER_ID)
+      );
+      const r = load(extra);
+      expect(r.status, extra.join(' ')).toBe(1);
+      expect(r.stderr).toContain("guard 'd1-id' refused");
+      expect(r.stderr).toContain('does not match');
+      expect(readFileSync(calls, 'utf8')).not.toMatch(WRITES);
+    }
+  });
+
+  it('refuses the placeholder id of the checkout', () => {
+    const { calls, config, load } = setup();
+    writeFileSync(config, committed());
+    const r = load([]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("guard 'd1-id' refused");
+    expect(r.stderr).toContain('not a valid D1 UUID');
+    expect(readFileSync(calls, 'utf8')).not.toMatch(WRITES);
+  });
+
+  it('a dry run without --refresh still works with the placeholder', () => {
+    const { calls, config, run, sqlOut, transform } = setup();
+    writeFileSync(config, committed());
+    const r = run([
+      '--transform-output',
+      transform,
+      '--sql-out',
+      sqlOut,
+      '--skip-r2',
+    ]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('dry run only');
+    expect(readFileSync(calls, 'utf8')).not.toContain('d1 list');
+  });
+});
+
 describe('load-community.sh --r2-via-wrangler (fake npx)', () => {
   const work = mkdtempSync(join(tmpdir(), 'load-r2-'));
-  const bin = join(work, 'bin');
-  mkdirSync(bin);
-  const calls = join(work, 'calls.log');
   const store = join(work, 'store');
   mkdirSync(store);
   // Fake wrangler: r2 object put copies to store; get copies back (or fails).
-  writeFileSync(
-    join(bin, 'npx'),
-    `#!/usr/bin/env bash
-case "$*" in
-  *whoami*) echo "Account ${ACCOUNT}" ; exit 0 ;;
-  *tsx*) shift; shift; exec "${ROOT}/node_modules/.bin/tsx" "$@" ;;
-esac
-echo "$*" >> "${calls}"
-args=("$@")
+  const { calls, run: runScript } = loadKit(
+    `args=("$@")
 if [ "\${args[1]}" = r2 ] && [ "\${args[2]}" = object ]; then
   op="\${args[3]}"; key="\${args[4]//\\//_}"
   for i in "\${!args[@]}"; do [ "\${args[$i]}" = --file ] && f="\${args[$((i+1))]}"; done
@@ -401,12 +489,9 @@ if [ "\${args[1]}" = r2 ] && [ "\${args[2]}" = object ]; then
     cp "${store}/$key" "$f"
   fi
 fi
-exit 0
-`
+`,
+    { R2_ACCESS_KEY_ID: '', R2_SECRET_ACCESS_KEY: '', R2_ACCOUNT_ID: '' }
   );
-  writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0\n');
-  chmodSync(join(bin, 'npx'), 0o755);
-  chmodSync(join(bin, 'npm'), 0o755);
   const transform = join(work, 'transform');
   mkdirSync(join(transform, 'v2-media'), { recursive: true });
   writeFileSync(join(transform, 'manifest.json'), '{"a":1}');
@@ -435,45 +520,19 @@ exit 0
     `printf '%s' "$(sha256sum "${transform}/manifest.json" | cut -d' ' -f1)" > "${sqlOut}/.transform-manifest.sha256"`,
   ]);
   expect(stamp.status).toBe(0);
-  const env = {
-    ...process.env,
-    PATH: `${bin}:${process.env.PATH}`,
-    CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
-    R2_ACCESS_KEY_ID: '',
-    R2_SECRET_ACCESS_KEY: '',
-    R2_ACCOUNT_ID: '',
-  };
   const run = (extra: string[]) =>
-    spawnSync(
-      'bash',
-      [
-        'scripts/staging/load-community.sh',
-        '--transform-output',
-        transform,
-        '--sql-out',
-        sqlOut,
-        '--apply',
-        ...extra,
-      ],
-      { cwd: ROOT, encoding: 'utf8', env }
-    );
+    runScript([
+      '--transform-output',
+      transform,
+      '--sql-out',
+      sqlOut,
+      '--apply',
+      ...extra,
+    ]);
   const runDry = (extra: string[]) =>
-    spawnSync(
-      'bash',
-      [
-        'scripts/staging/load-community.sh',
-        '--transform-output',
-        transform,
-        '--sql-out',
-        sqlOut,
-        ...extra,
-      ],
-      { cwd: ROOT, encoding: 'utf8', env }
-    );
+    runScript(['--transform-output', transform, '--sql-out', sqlOut, ...extra]);
   const puts = () =>
-    existsSync(calls)
-      ? readFileSync(calls, 'utf8').split('r2 object put').length - 1
-      : 0;
+    readFileSync(calls, 'utf8').split('r2 object put').length - 1;
 
   it('refuses the S3 path without credentials', () => {
     const r = run([]);
@@ -625,20 +684,10 @@ describe('load-community.sh --r2-via-wrangler fail-closed get (fake npx)', () =>
   // simulates a read failure that is NOT a not-found (a 403 from the R2 API).
   const setup = () => {
     const work = mkdtempSync(join(tmpdir(), 'load-r2-failclosed-'));
-    const bin = join(work, 'bin');
-    mkdirSync(bin);
-    const calls = join(work, 'calls.log');
     const store = join(work, 'store');
     mkdirSync(store);
-    writeFileSync(
-      join(bin, 'npx'),
-      `#!/usr/bin/env bash
-case "$*" in
-  *whoami*) echo "Account ${ACCOUNT}" ; exit 0 ;;
-  *tsx*) shift; shift; exec "${ROOT}/node_modules/.bin/tsx" "$@" ;;
-esac
-echo "$*" >> "${calls}"
-args=("$@")
+    const { calls, run: runScript } = loadKit(
+      `args=("$@")
 if [ "\${args[1]}" = r2 ] && [ "\${args[2]}" = object ]; then
   op="\${args[3]}"; key="\${args[4]//\\//_}"
   for i in "\${!args[@]}"; do [ "\${args[$i]}" = --file ] && f="\${args[$((i+1))]}"; done
@@ -656,12 +705,9 @@ if [ "\${args[1]}" = r2 ] && [ "\${args[2]}" = object ]; then
     cp "${store}/$key" "$f"
   fi
 fi
-exit 0
-`
+`,
+      { R2_ACCESS_KEY_ID: '', R2_SECRET_ACCESS_KEY: '', R2_ACCOUNT_ID: '' }
     );
-    writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0\n');
-    chmodSync(join(bin, 'npx'), 0o755);
-    chmodSync(join(bin, 'npm'), 0o755);
     const transform = join(work, 'transform');
     mkdirSync(join(transform, 'v2-media'), { recursive: true });
     writeFileSync(join(transform, 'manifest.json'), '{"a":1}');
@@ -691,10 +737,8 @@ exit 0
       createHash('sha256').update('{"a":1}').digest('hex')
     );
     const run = (env: Record<string, string> = {}) =>
-      spawnSync(
-        'bash',
+      runScript(
         [
-          'scripts/staging/load-community.sh',
           '--transform-output',
           transform,
           '--sql-out',
@@ -702,19 +746,7 @@ exit 0
           '--apply',
           '--r2-via-wrangler',
         ],
-        {
-          cwd: ROOT,
-          encoding: 'utf8',
-          env: {
-            ...process.env,
-            PATH: `${bin}:${process.env.PATH}`,
-            CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
-            R2_ACCESS_KEY_ID: '',
-            R2_SECRET_ACCESS_KEY: '',
-            R2_ACCOUNT_ID: '',
-            ...env,
-          },
-        }
+        env
       );
     return { calls, store, run };
   };
@@ -816,20 +848,10 @@ describe('staging script --help', () => {
 
 describe('load-community.sh --r2-via-wrangler empty fields (fake npx)', () => {
   const work = mkdtempSync(join(tmpdir(), 'load-r2-empty-'));
-  const bin = join(work, 'bin');
-  mkdirSync(bin);
-  const calls = join(work, 'calls.log');
   const store = join(work, 'store');
   mkdirSync(store);
-  writeFileSync(
-    join(bin, 'npx'),
-    `#!/usr/bin/env bash
-case "$*" in
-  *whoami*) echo "Account ${ACCOUNT}" ; exit 0 ;;
-  *tsx*) shift; shift; exec "${ROOT}/node_modules/.bin/tsx" "$@" ;;
-esac
-echo "$*" >> "${calls}"
-args=("$@")
+  const { calls, run } = loadKit(
+    `args=("$@")
 if [ "\${args[1]}" = r2 ] && [ "\${args[2]}" = object ]; then
   op="\${args[3]}"; key="\${args[4]//\\//_}"
   for i in "\${!args[@]}"; do [ "\${args[$i]}" = --file ] && f="\${args[$((i+1))]}"; done
@@ -839,12 +861,9 @@ if [ "\${args[1]}" = r2 ] && [ "\${args[2]}" = object ]; then
     cp "${store}/$key" "$f"
   fi
 fi
-exit 0
-`
+`,
+    { R2_ACCESS_KEY_ID: '', R2_SECRET_ACCESS_KEY: '', R2_ACCOUNT_ID: '' }
   );
-  writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0\n');
-  chmodSync(join(bin, 'npx'), 0o755);
-  chmodSync(join(bin, 'npm'), 0o755);
   const transform = join(work, 'transform');
   mkdirSync(join(transform, 'v2-media'), { recursive: true });
   writeFileSync(join(transform, 'manifest.json'), '{"a":1}');
@@ -871,30 +890,14 @@ exit 0
   expect(stamp.status).toBe(0);
 
   it('uploads and verifies an object whose contentType is empty', () => {
-    const r = spawnSync(
-      'bash',
-      [
-        'scripts/staging/load-community.sh',
-        '--transform-output',
-        transform,
-        '--sql-out',
-        sqlOut,
-        '--apply',
-        '--r2-via-wrangler',
-      ],
-      {
-        cwd: ROOT,
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          PATH: `${bin}:${process.env.PATH}`,
-          CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
-          R2_ACCESS_KEY_ID: '',
-          R2_SECRET_ACCESS_KEY: '',
-          R2_ACCOUNT_ID: '',
-        },
-      }
-    );
+    const r = run([
+      '--transform-output',
+      transform,
+      '--sql-out',
+      sqlOut,
+      '--apply',
+      '--r2-via-wrangler',
+    ]);
     expect(r.status, r.stderr + r.stdout).toBe(0);
     expect(r.stdout).toMatch(/uploaded=1 already_present=0/);
     // the empty contentType keeps its place, before the named environment; fields

@@ -99,7 +99,11 @@ export interface CpuSample {
   statements?: number;
   /** Top functions by self time. */
   buckets: CpuBucket[];
-  /** Own and inclusive share per package or source file, largest own first. */
+  /**
+   * Own and inclusive share per package or source file, largest own first.
+   * Empty, as `buckets`, when the clocks are not aligned well enough for the
+   * length of this workload.
+   */
   packages: CpuPackage[];
 }
 
@@ -411,6 +415,9 @@ export async function profileWorkloads(
       for (const [index, sample] of samples
         .slice(0, attributed.length)
         .entries()) {
+        // A window hardly longer than the offset error can miss its samples.
+        const window = aligned.windows[index]!;
+        if (window.to - window.from < 20 * alignment.slopUs) continue;
         sample.buckets = attributed[index]!.buckets;
         sample.packages = attributed[index]!.packages;
       }
@@ -706,7 +713,7 @@ if (
   console.log(note);
   if (!alignment.ok)
     console.log(
-      `Clock alignment failed by ${(alignment.slopUs / 1000).toFixed(1)} ms: shares are not reported.`
+      `The profiler clock could not be aligned (uncertain by up to ${(alignment.slopUs / 1000).toFixed(1)} ms): shares are not reported. Run it again.`
     );
   console.log(
     `${'workload'.padEnd(56)}${'cpu/op'.padStart(10)}${'1st call'.padStart(9)}${'sql'.padStart(5)}`
@@ -720,6 +727,10 @@ if (
       }${sample.statements === undefined ? ''.padStart(5) : String(sample.statements).padStart(5)}`
     );
     if (!alignment.ok) continue;
+    if (sample.packages.length === 0) {
+      console.log('  (measured too briefly for shares: raise BENCH_ITER)');
+      continue;
+    }
     console.log(
       `  own: ${sample.packages
         .slice(0, 5)

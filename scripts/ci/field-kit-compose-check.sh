@@ -123,6 +123,27 @@ request -b "$WORK/cookies" -o /dev/null "${BASE}/v2/auth/me"
 request -o "$WORK/explore.json" "${BASE}/explore/communities"
 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$WORK/explore.json"
 
+# Offline map. As started, the kit has no map data and tiles still answer. Then
+# tileserver gets synthetic data, and every URL it generates must resolve.
+request -o /dev/null "${BASE}/tiles/styles.json"
+python3 scripts/ci/field-kit-tiles.py fixture "$WORK/map" config/tileserver/config.field-kit.json
+cat >"$WORK/map.yml" <<YAML
+services:
+  tileserver:
+    volumes:
+      - $WORK/map/tiles:/data/tiles:ro
+      - $WORK/map/config.json:/data/config.json:ro
+YAML
+compose -f "$WORK/map.yml" up -d --no-deps --wait --wait-timeout 240 tileserver
+# Waits until nginx has resolved the recreated tileserver.
+for attempt in $(seq 1 30); do
+  request "${BASE}/tiles/styles.json" 2>/dev/null | grep -qF '"syn"' && break
+  [ "$attempt" -lt 30 ] || fail 'nginx did not reach tileserver with map data'
+  sleep 1
+done
+python3 scripts/ci/field-kit-tiles.py check "$BASE" --cacert "$WORK/ca.crt" \
+  --resolve "${HOST}:${HTTPS_PORT}:127.0.0.1"
+
 # Runbook R4, wrong future date. Create the fault: a certificate issued while the
 # clock ran ten days fast, already loaded by nginx.
 compose run --rm -T --entrypoint rm tls-init /tls/server.crt
@@ -168,5 +189,6 @@ done
 export HONO_PUBLIC_ORIGIN="http://${HOST}" HONO_ALLOW_PLAIN_HTTP=true
 compose up -d --wait --wait-timeout 240
 [ "$(status_80 /v2/bootstrap)" = 200 ] || fail 'the plain-HTTP opt-in did not answer on :80'
+python3 scripts/ci/field-kit-tiles.py check "http://${HOST}" --resolve "${HOST}:80:127.0.0.1"
 
-echo 'field-kit compose check: HTTPS, redirect, login, Explore read, clock recovery, new api address and plain-HTTP opt-in passed'
+echo 'field-kit compose check: HTTPS, redirect, login, Explore read, clock recovery, new api address, tile URLs and plain-HTTP opt-in passed'

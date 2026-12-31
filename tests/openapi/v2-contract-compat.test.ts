@@ -1181,6 +1181,7 @@ describe('compareOpenApi', () => {
         kind: 'breaking',
         at: 'GET /v2/stories',
         change: 'authentication requirement changed',
+        detail: expect.stringMatching(/ -> \[\]$/),
       },
     ]);
   });
@@ -1321,6 +1322,73 @@ describe('openapi:compat --latest-release', () => {
     expect(lines.at(-1)).toBe(
       'openapi compat: breaking=0 additive=1 approved=1'
     );
+  });
+
+  it('approves one change only, not a later one of the same sort', () => {
+    const attempt = (to: Json, approvals: unknown[]) => {
+      const lines: string[] = [];
+      const code = run(
+        ['--latest-release'],
+        {
+          baseline: () =>
+            JSON.stringify(
+              one(
+                operation({
+                  'x-registry-caller': 'super_admin',
+                  requestBody: {
+                    content: {
+                      'application/json': {
+                        schema: {
+                          anyOf: [
+                            { type: 'string' },
+                            { type: 'integer' },
+                            { type: 'boolean' },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                })
+              )
+            ),
+          current: () => JSON.stringify(one(operation(to))),
+          tags: () => ['v2.0.0'],
+          approvals: () => JSON.stringify(approvals),
+        },
+        (line: string) => lines.push(line)
+      );
+      return { code, broken: lines.filter((l) => l.startsWith('breaking')) };
+    };
+    const body = (...types: string[]) => ({
+      requestBody: {
+        content: {
+          'application/json': {
+            schema: { anyOf: types.map((type) => ({ type })) },
+          },
+        },
+      },
+    });
+    const approve = (line: string) => {
+      const [, at, change] = /^breaking {2}(.*?): (.*)$/.exec(line)!;
+      return { ...entry, release: 'v2.0.0', at, change };
+    };
+    const all = body('string', 'integer', 'boolean');
+    const caller = (value: string) => ({ ...all, 'x-registry-caller': value });
+    const first = attempt(caller('own-admin'), []);
+    expect(first.broken).toHaveLength(1);
+    const allowed = first.broken.map(approve);
+    expect(attempt(caller('own-admin'), allowed).code).toBe(0);
+    expect(attempt(caller('Unauthenticated'), allowed).code).toBe(1);
+
+    const same = { 'x-registry-caller': 'super_admin' };
+    const one1 = attempt({ ...body('string', 'integer'), ...same }, []);
+    expect(one1.broken).toHaveLength(1);
+    const two = attempt(
+      { ...body('string'), ...same },
+      one1.broken.map(approve)
+    );
+    expect(two.code).toBe(1);
+    expect(two.broken).toHaveLength(1);
   });
 
   it('exits 2 when the approvals or the tags cannot be trusted', () => {

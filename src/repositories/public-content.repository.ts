@@ -45,6 +45,7 @@ import {
   communityMediaSqlite,
 } from '../db/schema/sessions.js';
 import type { ReadRuleViewer } from '../policy/read-rules.js';
+import { dedupeByKey } from '../shared/utils/dedupe-by-key.js';
 import { deriveTopicNormalized } from '../shared/utils/derived-columns.js';
 import {
   descriptionPlainText,
@@ -1663,7 +1664,8 @@ export class PublicContentRepository {
           asc(this.tables.storyPlaces.id)
         );
 
-      // Preserve edge multiplicity and deterministic (sortOrder, id) order (SPEC-V2 §6.3).
+      // The query gives deterministic (sortOrder, id) order. Stored rows keep
+      // edge multiplicity, but the answer shows each place once (SPEC-V2 §6.3).
       for (const row of rows) {
         const list = result.get(row.storyId) ?? [];
         list.push({
@@ -1679,6 +1681,12 @@ export class PublicContentRepository {
           updatedAt: row.updatedAt,
         });
         result.set(row.storyId, list);
+      }
+      for (const [storyId, list] of result) {
+        result.set(
+          storyId,
+          dedupeByKey(list, (place) => place.id)
+        );
       }
     }
 

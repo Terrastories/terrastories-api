@@ -62,6 +62,8 @@ export const DOCUMENTED = {
     "a story's speakers come in speaker id order (docs/SPEC-V2.md 6.3, stable ID-based tie-breaker)",
   tieOrder:
     'date sorts break ties by id (docs/EXPLORE-ADAPTER.md, "Stories index" and "Communities index")',
+  joinedTopic:
+    'topics that differ only in capitals or outer spaces are one filter in V2 (docs/EXPLORE-ADAPTER.md, "Topic filter")',
   unlistedOption:
     'filter options come from the listed stories only, so an option V1 lists no story for is gone (docs/EXPLORE-ADAPTER.md, "Intentional divergences from Rails")',
 } as const;
@@ -101,7 +103,27 @@ export interface Context {
    * and found empty. Unknown never allows a missing option.
    */
   emptyOptions?: ReadonlySet<string>;
+  /**
+   * Set only when the caller asked V1 for all these spellings of one topic,
+   * and V2 for one of them.
+   */
+  topicSpellings?: readonly string[];
+  /** The one spelling that V2 was asked for. */
+  topicAsked?: string;
 }
+
+/**
+ * What the owner allowed V2 to join: capitals and outer spaces. The Greek
+ * capital sigma has two small forms, so they count as one. V2 also joins the
+ * forms in which Unicode can store one letter. The crawl asks V1 for those too,
+ * but the rule takes only topics in the usual form (NFC).
+ */
+const allowedKey = (topic: string) =>
+  topic
+    // Spaces only: V2 also drops tabs and the like.
+    .replace(/^ +| +$/g, '')
+    .toLowerCase()
+    .replace(/\u03c2/g, '\u03c3');
 
 export const optionKey = (option: { category?: unknown; value?: unknown }) =>
   JSON.stringify([option.category, option.value]);
@@ -596,6 +618,29 @@ export const RULES: readonly Rule[] = [
     },
     when: (v1, v2) =>
       typeof v1 === 'string' && /^\d+$/.test(v1) && Number(v1) === v2,
+  },
+  {
+    // Only the echo of the filter: rows, totals and points must be equal.
+    reason: 'joinedTopic',
+    kind: 'length',
+    paths: { stories: ['meta.nextPageMeta.topic'] },
+    when: (v1, v2, context) => {
+      const asked = context.topicSpellings ?? [];
+      return (
+        asked.length > 1 &&
+        new Set(asked).size === asked.length &&
+        // In another Unicode form, more than case and spaces may differ.
+        asked.every((topic) => topic === topic.normalize('NFC')) &&
+        new Set(asked.map(allowedKey)).size === 1 &&
+        Array.isArray(v1) &&
+        Array.isArray(v2) &&
+        v1.length === asked.length &&
+        same(v1, [...asked]) &&
+        asked.includes(context.topicAsked ?? '') &&
+        v2.length === 1 &&
+        v2[0] === context.topicAsked
+      );
+    },
   },
   {
     reason: 'convertedType',

@@ -13,7 +13,7 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import Sqlite from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { tablesFor } from '../../src/db/dialect.js';
 import { communityMediaSqlite } from '../../src/db/schema/sessions.js';
 import { createHonoApp } from '../../src/hono-app.js';
@@ -1737,7 +1737,7 @@ describe('PR #243 Slice 5 review fixes', () => {
     ).rejects.toThrow('Non-public story reached public summary');
   });
 
-  it('preserves edge multiplicity in (sortOrder, id) order, shares Slice 4/5 visibility, and serves >20k sanitised legacy descriptions cleanly', async () => {
+  it('keeps stored edge multiplicity but shows each place once in (sortOrder, id) order, shares Slice 4/5 visibility, and serves >20k sanitised legacy descriptions cleanly', async () => {
     const isoSqlite = new Sqlite(':memory:');
     isoSqlite.pragma('foreign_keys=ON');
     const isoDb = drizzle(isoSqlite);
@@ -1899,7 +1899,8 @@ describe('PR #243 Slice 5 review fixes', () => {
         },
       });
 
-      // 1) Duplicated edges preserved in (sortOrder, id) order + >20k description served sanitised
+      // 1) Duplicated edges stay stored; the answer shows each place once in
+      //    (sortOrder, id) order + >20k description served sanitised
       const detail = await fetchJson(
         isoApp,
         `/v2/public/communities/parity-village/stories/${story!.id}`
@@ -1909,7 +1910,6 @@ describe('PR #243 Slice 5 review fixes', () => {
       expect(parsedDetail.data.places.map((p) => p.id)).toEqual([
         placeA!.id,
         placeB!.id,
-        placeA!.id,
       ]);
       expect(parsedDetail.data.speakers.map((s) => s.id)).toEqual([
         speakerA!.id,
@@ -1930,13 +1930,19 @@ describe('PR #243 Slice 5 review fixes', () => {
       expect(parsedList.data.stories[0]?.places.map((p) => p.id)).toEqual([
         placeA!.id,
         placeB!.id,
-        placeA!.id,
       ]);
       expect(parsedList.data.stories[0]?.speakers.map((s) => s.id)).toEqual([
         speakerA!.id,
         speakerB!.id,
         speakerA!.id,
       ]);
+
+      // The answer showed placeA once, but both story_places rows remain.
+      const storedPlaceEdges = await isoDb
+        .select()
+        .from(isoTables.storyPlaces)
+        .where(eq(isoTables.storyPlaces.storyId, story!.id));
+      expect(storedPlaceEdges).toHaveLength(3);
 
       // 2) Slice 4 detail and Slice 5 share identical place/speaker visibility
       //    (including interviewLocationId & interviewerId) + sanitised >20k community desc

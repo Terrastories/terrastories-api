@@ -308,7 +308,7 @@ These descriptions therefore still differ from Rails:
 Removing unsafe HTML is intended. `shadow:compare` allows a changed description
 (`sanitizedHtml`) only when Rails' text is well-formed, holds real markup or a complete entity,
 and V2 sends exactly what its own code makes of that text. The summary counts
-the changed texts. A change in a text without markup, a cut text, and a word or
+the changed texts. A change in a text without markup (except line ends, below), a cut text, and a word or
 address in angle brackets that was removed, closed or not, stay unexplained. Confirmed by the
 owner on 2026-12-30.
 
@@ -317,6 +317,12 @@ migration stores a blank description as no description, and the client shows
 nothing for either. `shadow:compare` allows `""` against `null` in description
 fields only (`emptyDescription`), not the reverse. Confirmed by the owner on
 2026-12-30.
+
+Windows line ends arrive in V2 as plain ones. Both are one line break to a
+reader. `shadow:compare` allows it in description fields only (`lineEnds`),
+only when every other character is equal, not the reverse and not a lone
+carriage return. Where `sanitizedHtml` allows a text, it comes first and
+covers the line ends too. Confirmed by the owner on 2026-12-31.
 
 ### Media
 

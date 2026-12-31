@@ -139,7 +139,7 @@ describe('the builder of the images', () => {
       remote
     );
     expect(status).toBe(1);
-    expect(output).toContain('refused');
+    expect(output).toContain('the builder is not the local Docker Engine');
     expect(calls).not.toMatch(/ build| up /);
   });
 

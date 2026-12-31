@@ -150,8 +150,9 @@ Only `up`, `check` and `down` work.
 - V2 from this checkout. It copies the same database through capture, transform
   (`--allow-manual --include-system-users`) and load into SQLite. Run `up` again
   after a code change: `up` stamps the checkout's revision into the container,
-  and `compare`, `prove`, `signed-in`, `prove-signed-in`, `writes` and
-  `prove-writes` refuse when the running stamp is not the checkout's revision.
+  and `compare`, `prove`, `signed-in`, `prove-signed-in` and `prove-writes`
+  refuse when the running stamp is not the checkout's revision (`writes` runs
+  `up` itself first).
   Uncommitted changes and new files are part of the stamp as
   `HEAD-dirty-<digest>`, a digest of their content, so two different edits never
   share one stamp.

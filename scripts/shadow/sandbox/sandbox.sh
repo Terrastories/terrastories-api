@@ -621,7 +621,8 @@ prove_fault() {
 # Puts V2 back as the writes left it. One line when that fails: the error of the
 # run itself stays the first one.
 put_writes_back() {
-  # A second signal must not stop this half-way or change the exit status.
+  # A second signal must not change the exit status. It can still stop the docker
+  # command; the line below then says so.
   trap '' INT TERM
   compose exec -T v2 node_modules/.bin/tsx scripts/shadow/sandbox/writes.ts \
     fault "$writes/plan.json" none ||

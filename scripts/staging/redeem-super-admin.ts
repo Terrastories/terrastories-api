@@ -6,22 +6,32 @@
  *
  *   STAGING_URL=https://terrastories-staging-api.<sub>.workers.dev \
  *   WT_SUPER_PASSWORD=... WT_SUPER_CODE=... \
- *     npx tsx scripts/staging/redeem-super-admin.ts
+ *     npx tsx scripts/staging/redeem-super-admin.ts --refresh YYYYMMDD
  *
- * Everything comes from the environment. The script takes no argument, so
- * neither secret is in the shell history or in the process list. STAGING_URL
- * must pass the staging guard before anything is sent (STAGING_ALLOW_HOST as
- * in smoke.sh), and a redirect is never followed. The code goes once to
+ * The secrets come from the environment only, so neither is in the shell
+ * history or in the process list. The one argument is the refresh day, which is
+ * no secret; STAGING_REFRESH_DAY can name it too. STAGING_URL must pass the
+ * staging guard, and with a day served-copy.ts must prove that our deployed
+ * Worker at that address serves that copy (needs CLOUDFLARE_ACCOUNT_ID).
+ * Without a day it sends only to a rehearsal on this machine (loopback http).
+ * A redirect is never followed. The code goes once to
  * POST /v2/auth/recovery/redeem, with a verifier stretched from the password
  * as the browser does it; the session that starts is ended at once with
- * POST /v2/auth/logout. The output is one line: what was done, or the route
- * and the status that failed. The code, the password, the verifier and the
- * cookie are never printed. Exit 0 when the password is set, 1 for anything
- * else. The code works once and expires 72 hours after it was made.
+ * POST /v2/auth/logout. The output is one line: what was done, or what was
+ * refused, or the route and the status that failed. The code, the password,
+ * the verifier, the cookie and the text of the server are never printed. Exit 0
+ * when the password is set, 1 for anything else. The code works once and
+ * expires 72 hours after it was made.
  */
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertStagingUrl } from './guards.js';
+import {
+  REPO_ROOT,
+  assertServesCopy,
+  wranglerIn,
+  type Wrangler,
+} from './served-copy.js';
 import { newVerifier } from '../walkthrough/kdf.js';
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -53,17 +63,6 @@ async function call(
   }
 }
 
-/** The `error` of a V2 error body, when it is a short plain text. */
-async function errorCode(res: Response): Promise<string> {
-  const body = (await res.json().catch(() => null)) as {
-    error?: unknown;
-  } | null;
-  const code = body?.error;
-  return typeof code === 'string' && /^[\w -]{1,64}$/.test(code)
-    ? ` ${code}`
-    : '';
-}
-
 /**
  * Redeem the one-time code of the system administrator, which sets the
  * password, and end the session that it opens. A code alone names an account
@@ -77,14 +76,24 @@ export async function setSuperAdminPassword(
   password: string,
   code: string
 ): Promise<void> {
+  const body = JSON.stringify({
+    code,
+    password: await newVerifier(password),
+  });
+  // The server may have taken the request before the answer was lost or failed.
+  const maybeSet =
+    'the password may be set; try to sign in before you make a new code';
   const res = await call(fetchImpl, baseUrl, REDEEM, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ code, password: await newVerifier(password) }),
+    body,
+  }).catch((error: Error) => {
+    throw new Error(`${error.message}; ${maybeSet}`);
   });
   if (res.status !== 200)
     throw new Error(
-      `POST ${REDEEM} answered ${res.status}${await errorCode(res)}`
+      `POST ${REDEEM} answered ${res.status}` +
+        (res.status >= 500 ? `; ${maybeSet}` : '')
     );
   // From here on the password is set, and a failure must say so.
   try {
@@ -111,26 +120,42 @@ export async function setSuperAdminPassword(
 export async function main(
   argv: string[],
   env: NodeJS.ProcessEnv,
-  fetchImpl: FetchLike = fetch
+  fetchImpl: FetchLike = fetch,
+  deps: { root: string; wrangler: Wrangler } = {
+    root: REPO_ROOT,
+    wrangler: wranglerIn(REPO_ROOT, env),
+  }
 ): Promise<number> {
-  const baseUrl = env.STAGING_URL?.trim().replace(/\/+$/, '');
+  let baseUrl = env.STAGING_URL?.trim().replace(/\/+$/, '');
   const password = env.WT_SUPER_PASSWORD;
   const code = env.WT_SUPER_CODE;
   try {
-    if (argv.length > 0)
+    if (argv.length > 0 && (argv.length !== 2 || argv[0] !== '--refresh'))
       throw new Error(
-        'this script takes no argument: STAGING_URL, WT_SUPER_PASSWORD and WT_SUPER_CODE come from the environment'
+        'usage: redeem-super-admin.ts [--refresh YYYYMMDD]; STAGING_URL, WT_SUPER_PASSWORD and WT_SUPER_CODE come from the environment'
       );
     if (!baseUrl || !password || !code)
       throw new Error(
         'STAGING_URL, WT_SUPER_PASSWORD and WT_SUPER_CODE are required (environment only)'
       );
     // Before anything is sent.
-    assertStagingUrl(baseUrl, env.STAGING_ALLOW_HOST);
+    const day = argv[1] ?? env.STAGING_REFRESH_DAY;
+    if (day) {
+      assertStagingUrl(baseUrl, env.STAGING_ALLOW_HOST);
+      baseUrl = assertServesCopy({ ...deps, day, url: baseUrl, env });
+    } else {
+      try {
+        assertStagingUrl(baseUrl, undefined, true);
+      } catch {
+        throw new Error(
+          'refused: without --refresh YYYYMMDD (or STAGING_REFRESH_DAY) this script sends only to a rehearsal on this machine'
+        );
+      }
+    }
     await setSuperAdminPassword(fetchImpl, baseUrl, password, code);
   } catch (error) {
-    // Every error from here names a route and a status, or a variable: never
-    // a value. A network error was replaced in call().
+    // Every error from here names a route and a status, a variable or a
+    // refusal: never a value. A network error was replaced in call().
     process.stderr.write(
       `${error instanceof Error ? error.message : String(error)}\n`
     );

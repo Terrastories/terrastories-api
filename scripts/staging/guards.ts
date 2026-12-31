@@ -698,6 +698,119 @@ export function assertStagingUrl(
   }
 }
 
+// Which copy the Worker serves (served-copy.ts). These three read what wrangler
+// wrote or answered, and refuse every shape that they do not know.
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
+/** One JSON object from `text`, or a refusal that names where it came from. */
+function jsonObject(text: string, source: string): Record<string, unknown> {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    // Said below.
+  }
+  if (!isRecord(value))
+    throw new GuardError(`refused: ${source} is not in the expected form`);
+  return value;
+}
+
+/**
+ * The https origins that the last deploy entry names among its targets, in the
+ * ND-JSON file that wrangler writes to WRANGLER_OUTPUT_FILE_PATH. A route, a
+ * custom domain or a schedule is not an origin and is left out.
+ */
+export function lastDeployOrigins(ndjson: string): string[] {
+  const source = 'the record of the deploy';
+  const deploy = ndjson
+    .split('\n')
+    .filter((line) => line.trim())
+    .map((line) => {
+      try {
+        return jsonObject(line, source);
+      } catch {
+        // Wrangler appends, so another deploy would not remove the line.
+        throw new GuardError(
+          `refused: ${source} holds a broken line: move the record away and deploy this copy again`
+        );
+      }
+    })
+    .filter((entry) => entry.type === 'deploy')
+    .pop();
+  const targets = deploy?.targets;
+  const origins = (
+    Array.isArray(targets) && targets.every((t) => typeof t === 'string')
+      ? (targets as string[])
+      : []
+  ).filter((t) => {
+    try {
+      const url = new URL(t);
+      return url.protocol === 'https:' && url.origin === t.replace(/\/$/, '');
+    } catch {
+      return false;
+    }
+  });
+  if (origins.length === 0)
+    throw new GuardError(
+      `refused: ${source} names no https address: deploy this copy again`
+    );
+  return origins.map((t) => new URL(t).origin);
+}
+
+/** The version with all the traffic, from `wrangler deployments status --json`. */
+export function activeVersionId(statusJson: string): string {
+  const source = 'the answer of wrangler deployments status';
+  const { versions } = jsonObject(statusJson, source);
+  const only =
+    Array.isArray(versions) && versions.length === 1 ? versions[0] : null;
+  if (
+    !isRecord(only) ||
+    only.percentage !== 100 ||
+    typeof only.version_id !== 'string' ||
+    !UUID_RE.test(only.version_id)
+  )
+    throw new GuardError(
+      'refused: the active deployment is not one version with 100 % of the traffic'
+    );
+  return only.version_id;
+}
+
+/**
+ * The version of `wrangler versions view <id> --json` must bind DB to the
+ * database and MEDIA to the bucket of the copy.
+ */
+export function assertVersionBindsCopy(
+  viewJson: string,
+  copy: { d1: string; bucket: string; day?: string }
+): void {
+  const source = 'the answer of wrangler versions view';
+  const { resources } = jsonObject(viewJson, source);
+  const bindings = isRecord(resources) ? resources.bindings : undefined;
+  if (!Array.isArray(bindings))
+    throw new GuardError(`refused: ${source} is not in the expected form`);
+  const only = (name: string, type: string) => {
+    const found = bindings.filter(
+      (b): b is Record<string, unknown> => isRecord(b) && b.name === name
+    );
+    return found.length === 1 && found[0]!.type === type ? found[0]! : {};
+  };
+  const db = only('DB', 'd1');
+  // The id is named `id` or `database_id`: each one that is there must match.
+  const ids = [db.id, db.database_id].filter((id) => id !== undefined);
+  const want = copy.d1.toLowerCase();
+  if (
+    ids.length === 0 ||
+    !ids.every((id) => typeof id === 'string' && id.toLowerCase() === want) ||
+    only('MEDIA', 'r2_bucket').bucket_name !== copy.bucket
+  )
+    throw new GuardError(
+      'refused: the Worker does not serve the copy' +
+        (copy.day ? ` of refresh ${copy.day}` : '')
+    );
+}
+
 // Wrangler colours its tables on a TTY: strip ANSI so a captured answer and
 // an interactive one parse the same way.
 const ANSI_RE = new RegExp(String.fromCharCode(27) + '\\[[0-9;]*m', 'g');

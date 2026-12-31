@@ -13,6 +13,7 @@ import {
   readdirSync,
   readFileSync,
   symlinkSync,
+  truncateSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -25,6 +26,7 @@ import {
   refreshConfig,
   stagingNames,
 } from '../../scripts/staging/guards.js';
+import { checkOneCommunity } from '../../scripts/staging/one-community.js';
 import {
   ADDRESS as SERVED_AT,
   statusAnswer,
@@ -62,7 +64,8 @@ function kit() {
   mkdirSync(bin);
   const log = join(dir, 'calls');
   writeFileSync(log, '');
-  // "d1 create" and "r2 bucket create" make the next list show the name.
+  // "d1 create" and "r2 bucket create" make the next list show the name. The
+  // first staging database is there from the start: the base config names it.
   writeFileSync(
     join(bin, 'npx'),
     `#!/usr/bin/env bash
@@ -70,16 +73,18 @@ case "$*" in
   *tsx*) shift; shift; exec "${ROOT}/node_modules/.bin/tsx" "$@" ;;
 esac
 echo "$*" >> "${log}"
+[ -z "\${CLOUDFLARE_ENV:-}" ] || echo "\$CLOUDFLARE_ENV" >> "${log}.env"
 case "$*" in
   *whoami*) echo "Account ${ACCOUNT}" ;;
   *"d1 create"*) touch "${dir}/d1" ;;
   *"r2 bucket create"*) echo "name:  $5" >> "${dir}/r2" ;;
-  *"d1 list"*) if [ -e "${dir}/d1" ]; then echo '${listed}'; else echo '[]'; fi ;;
+  *"d1 list"*) if [ -e "${dir}/d1" ]; then echo '${listed}'; else echo '[{"name":"terrastories-staging-db","uuid":"${OLD_ID}"}]'; fi ;;
   *"r2 bucket list"*) cat "${dir}/r2" 2>/dev/null ;;
   *"wrangler deploy "*) echo "output=\${WRANGLER_OUTPUT_FILE_PATH:-none}" >> "${log}" ;;
   *"deployments status"*) cat "${dir}/status" ;;
   *"versions view"*) cat "${dir}/view" ;;
   *"SELECT sha256"*) echo "npm notice" >&2; cat "${dir}/ledger" 2>/dev/null || { echo '{"error":{"text":"no such table: _rails_migration_load: SQLITE_ERROR"}}'; exit 1; } ;;
+  *"SELECT file"*) cat "${dir}/applied" 2>/dev/null ;;
   *"d1 export"*) while [ "$1" != --output ]; do shift; done; echo x > "$2" ;;
   *"d1 info"*) printf '{"database_size":%s}' "$(cat "${dir}/size" 2>/dev/null || echo 1000)" ;;
   *"cors list"*) printf 'allowed_origins:  https://app.example.org\nallowed_methods:  PUT\nallowed_headers:  x-amz-content-sha256, content-type\nexposed_headers:  ETag\nmax_age_seconds:  3600\n' ;;
@@ -182,6 +187,8 @@ const HASH = 'c'.repeat(64);
 const MANIFEST_SHA = createHash('sha256').update('{}').digest('hex');
 /** What --apply leaves beside a transform output: the day of its first load. */
 const dayFile = (files: string[]) => join(files[1]!, 'refresh-day');
+/** The directory of the D1 dump among the arguments that dump() returns. */
+const sqlDir = (files: string[]) => files[3];
 const FLAGS = ['--refresh', DAY];
 const COMMUNITY = ['--community', 'barbara'];
 /** Already the 15th in UTC, still the 14th where it was written. */
@@ -329,6 +336,88 @@ describe('provision, load and switch', () => {
     expect(existsSync(config + '.verified')).toBe(false);
     // No upload was about to happen, so the day is not written either.
     expect(existsSync(dayFile(files))).toBe(false);
+  }, 180_000);
+
+  it('refuses an object over 300 MiB before any write, in a dry run too', () => {
+    const { dir, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    const files = dump(dir);
+    const manifest = join(sqlDir(files), 'r2-upload-manifest.json');
+    const { objects } = JSON.parse(readFileSync(manifest, 'utf8'));
+    // The real file is that big (sparse), and the list agrees with it.
+    truncateSync(join(files[1]!, 'v2-media', MEDIA_KEY), 314572801);
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        objects: objects.map((o: { size: number }) => ({
+          ...o,
+          size: 314572801,
+        })),
+      })
+    );
+    // The dump is there from the start, as after an earlier run: the dry run
+    // sees it too.
+    for (const args of [[...CHECK, '--r2-via-wrangler'], LOAD]) {
+      const { status, output, calls } = run(
+        'load-community.sh',
+        ...files,
+        ...args
+      );
+      expect(status, output).toBe(1);
+      expect(calls, output).not.toMatch(WRITES);
+      expect(output).toContain('an object is over 300 MiB');
+    }
+  }, 180_000);
+
+  it('creates nothing while the base config has a placeholder', () => {
+    const { dir, run } = kit();
+    // As committed, the id of the database and the address are not filled in;
+    // then with only the address left.
+    const committed = readFileSync(join(ROOT, 'wrangler.jsonc'), 'utf8');
+    const address = base().replace(
+      'example.workers.dev',
+      'REPLACE-WITH-SUBDOMAIN.workers.dev'
+    );
+    for (const [held, text] of [
+      ['as committed', committed],
+      ['without its address', address],
+    ] as const) {
+      writeFileSync(join(dir, 'wrangler.jsonc'), text);
+      for (const args of [FLAGS, [...FLAGS, '--apply']]) {
+        const { status, output, calls } = run('provision.sh', ...args);
+        expect(status, `${held}: ${output}`).toBe(1);
+        expect(output, held).toContain(
+          'unreplaced placeholder at env.staging.'
+        );
+        expect(calls, held).not.toMatch(/create|cors set|lifecycle add|deploy/);
+      }
+    }
+  }, 180_000);
+
+  it('makes nothing while env.staging has a second D1 binding', () => {
+    // Wrangler takes the first binding that has the name of the command.
+    const { dir, run } = kit();
+    for (const other of [
+      { binding: 'OLD', database_name: DB },
+      { binding: DB, database_name: 'other' },
+    ]) {
+      const raw = parseJsonc(base()) as {
+        env: { staging: { d1_databases: object[] } };
+      };
+      raw.env.staging.d1_databases.unshift({
+        ...other,
+        database_id: uuid('e'),
+      });
+      writeFileSync(join(dir, 'wrangler.jsonc'), JSON.stringify(raw));
+      const { status, output, calls } = run(
+        'provision.sh',
+        ...FLAGS,
+        '--apply'
+      );
+      expect(status, output).toBe(1);
+      expect(output).toContain('must have one D1 binding only');
+      expect(calls).toBe('');
+    }
   }, 180_000);
 
   it('writes nothing to a database that is not the one of the config', () => {
@@ -562,7 +651,233 @@ describe('provision, load and switch', () => {
       expect(status, args.join(' ')).toBe(1);
       expect(calls).toBe('');
     }
+    // The copy is not provisioned here, so another refusal would end the run
+    // the same way: --skip-r2 must be what stopped it.
+    const skipR2 = run('load-community.sh', ...files, ...LOAD, '--skip-r2');
+    expect(skipR2.output).toContain(
+      '--refresh loads rows and media together: --skip-r2 is not possible'
+    );
   }, 180_000);
+});
+
+describe('another Cloudflare account in a config', () => {
+  const OTHER = 'b'.repeat(32);
+  const withAccount = (text: string, field: 'top' | 'staging', id: string) =>
+    field === 'top'
+      ? text.replace(
+          '"name": "terrastories-v2-template",',
+          `"name": "terrastories-v2-template",\n  "account_id": "${id}",`
+        )
+      : text.replace(
+          '"name": "terrastories-staging-api",',
+          `"name": "terrastories-staging-api",\n      "account_id": "${id}",`
+        );
+
+  it('provision refuses a config of another account before any call', () => {
+    for (const field of ['top', 'staging'] as const) {
+      const { dir, run } = kit();
+      writeFileSync(
+        join(dir, 'wrangler.jsonc'),
+        withAccount(base(), field, OTHER)
+      );
+      const { status, output, calls } = run('provision.sh');
+      expect(status, field).toBe(1);
+      expect(output, field).toContain('wrangler.jsonc');
+      expect(output, field).toContain('account_id');
+      expect(output, field).not.toContain(OTHER);
+      expect(calls, field).toBe('');
+    }
+  });
+
+  it('provision accepts the same account at both levels', () => {
+    const { dir, run } = kit();
+    writeFileSync(
+      join(dir, 'wrangler.jsonc'),
+      withAccount(withAccount(base(), 'top', ACCOUNT), 'staging', ACCOUNT)
+    );
+    const { status, output, calls } = run('provision.sh');
+    expect(status, output).toBe(0);
+    expect(calls).toContain('whoami');
+  });
+
+  it('provision refuses a refresh config that already names another account', () => {
+    const { config, run } = kit();
+    writeFileSync(config, JSON.stringify({ account_id: OTHER }));
+    const { status, output, calls } = run('provision.sh', ...FLAGS);
+    expect(status).toBe(1);
+    expect(output).toContain(`wrangler.refresh-${DAY}.jsonc`);
+    expect(output).toContain('account_id');
+    expect(output).not.toContain(OTHER);
+    expect(calls).toBe('');
+  });
+
+  it('load-community refuses a refresh config of another account before it writes', () => {
+    const { dir, config, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    writeFileSync(
+      config,
+      withAccount(readFileSync(config, 'utf8'), 'staging', OTHER)
+    );
+    const files = dump(dir);
+    const { status, output, calls } = run(
+      'load-community.sh',
+      ...files,
+      ...CHECK
+    );
+    expect(status).toBe(1);
+    expect(output).toContain('account_id');
+    expect(output).not.toContain(OTHER);
+    expect(calls).toBe('');
+  }, 180_000);
+});
+
+describe('the config named in every Wrangler call', () => {
+  const OTHER = 'b'.repeat(32);
+  const checked = (dir: string, config: string) => [
+    join(dir, 'wrangler.jsonc'),
+    config,
+  ];
+  const named = (calls: string, ok: string[], label: string) => {
+    const wrangler = calls
+      .split('\n')
+      .filter((call) => call.startsWith('wrangler '));
+    expect(wrangler.length, label).toBeGreaterThan(0);
+    for (const call of wrangler) {
+      // Wrangler loads CLOUDFLARE_ENV from .env itself: only --env wins over it.
+      expect(call, label).toContain(' --env staging');
+      const found = /--config (\S+)/.exec(call);
+      expect(found, `${label}: ${call}`).not.toBeNull();
+      expect(ok, `${label}: ${call}`).toContain(found![1]);
+    }
+  };
+
+  it('names a checked config in every call, also with a stray root wrangler.json', () => {
+    const { dir, config, run } = kit();
+    // Wrangler prefers wrangler.json over wrangler.jsonc: a stray one must
+    // never be the config a call reads.
+    writeFileSync(
+      join(dir, 'wrangler.json'),
+      JSON.stringify({ account_id: OTHER })
+    );
+    const provision = run('provision.sh', ...FLAGS, '--apply');
+    expect(provision.status, provision.output).toBe(0);
+    named(provision.calls, checked(dir, config), 'provision');
+    // Without it, wrangler offers to write the new resource into the config.
+    for (const call of provision.calls.split('\n'))
+      if (/ (d1|bucket) create /.test(call))
+        expect(call).toContain(' --update-config=false ');
+    const files = dump(dir);
+    const loaded = run('load-community.sh', ...files, ...LOAD);
+    expect(loaded.status, loaded.output).toBe(0);
+    named(loaded.calls, checked(dir, config), 'load');
+  }, 180_000);
+
+  it('does not pass CLOUDFLARE_ENV on to wrangler', () => {
+    const { dir, env, run } = kit();
+    env.CLOUDFLARE_ENV = 'production';
+    const { status, output } = run('provision.sh');
+    expect(status, output).toBe(0);
+    expect(existsSync(join(dir, 'calls.env'))).toBe(false);
+  });
+
+  it('checks an existing refresh config before it creates or changes anything', () => {
+    const { config, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    writeFileSync(
+      config,
+      readFileSync(config, 'utf8').replace(NEW_ID, uuid('d'))
+    );
+    const { status, output, calls } = run('provision.sh', ...FLAGS, '--apply');
+    expect(status).toBe(1);
+    expect(output).toContain("guard 'd1-id' refused");
+    expect(calls).not.toMatch(/create|cors set|lifecycle add/);
+  }, 180_000);
+
+  it('accepts a media file that is a symlink, as the loader follows it', () => {
+    const { dir, run } = kit();
+    expect(run('provision.sh', ...FLAGS, '--apply').status).toBe(0);
+    const files = dump(dir);
+    const source = join(files[1]!, 'v2-media', MEDIA_KEY);
+    const target = join(dir, 'target');
+    mkdirSync(target);
+    const real = join(target, 'a-file-with-a-long-name.png');
+    writeFileSync(real, MEDIA);
+    unlinkSync(source);
+    symlinkSync(real, source);
+    const { status, output } = run('load-community.sh', ...files, ...LOAD);
+    expect(status, output).toBe(0);
+  }, 180_000);
+
+  it('applies no file twice when the applied list is long', () => {
+    const { dir, run } = kit();
+    const files = dump(dir);
+    const names = ['0001-communities.sql'];
+    for (let i = 0; i < 20000; i += 1) names.push(`filler-${i}.sql`);
+    writeFileSync(
+      join(dir, 'applied'),
+      JSON.stringify([
+        { results: names.map((file) => ({ file })), success: true },
+      ])
+    );
+    const { status, output, calls } = run(
+      'load-community.sh',
+      ...files,
+      '--apply',
+      '--skip-r2'
+    );
+    expect(status, output).toBe(0);
+    expect(output).toContain('already_applied=1');
+    expect(calls).not.toContain(
+      `--file ${join(files[3]!, '0001-communities.sql')}`
+    );
+  }, 180_000);
+});
+
+describe('the check of the dump before the first upload', () => {
+  it('refuses a media file outside the folder of the community, when the rows name it too', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'staging-community-'));
+    const sql = sqlDir(dump(dir));
+    const rows = join(sql, '0001-communities.sql');
+    const list = join(sql, 'r2-upload-manifest.json');
+    const good = readFileSync(rows, 'utf8');
+    // The same key in the rows and in the upload list: the list is right, and
+    // only the folder of the key is not that of the community.
+    for (const key of ['elsewhere/photo.png', 'communities/11/photo.png']) {
+      writeFileSync(rows, good.replaceAll(MEDIA_KEY, key));
+      writeFileSync(
+        list,
+        JSON.stringify({
+          objects: [
+            {
+              key,
+              size: MEDIA.length,
+              contentType: 'image/png',
+              sha256: MEDIA_SHA,
+            },
+          ],
+        })
+      );
+      expect(() => checkOneCommunity(sql, 'barbara'), key).toThrow(
+        'refused: the media to upload are not the files of this community'
+      );
+    }
+  });
+});
+
+describe('what step 7 of the guide leaves in the checkout', () => {
+  it('keeps the output of the walkthrough and the SQL of the code out of git', () => {
+    // The output of smoke.sh holds the content of barbara, a real community,
+    // and super-admin.sql the hash of a code that opens the system administrator.
+    // The slash says that the first path is the folder, as it is once it exists.
+    const ignored = (path: string) =>
+      spawnSync('git', ['check-ignore', '-q', path], { cwd: ROOT }).status;
+    for (const path of [
+      'walkthrough-out/',
+      'walkthrough-out/staging-20270115T031200Z/results.json',
+      'super-admin.sql',
+    ])
+      expect(ignored(path), path).toBe(0);
+  });
 });
 
 describe('smoke of a refreshed copy', () => {
@@ -583,6 +898,7 @@ describe('smoke of a refreshed copy', () => {
       join(bin, 'curl'),
       `#!/usr/bin/env bash
 for a in "$@"; do url="$a"; done
+echo "curl $url" >> "${k.dir}/calls"
 case "$url" in */health) printf 200 ;; *) printf 404 ;; esac
 `
     );
@@ -688,12 +1004,34 @@ case "$*" in *+%F) echo 2026-01-01 ;; *) echo 20260101T000000Z ;; esac
     }
   }, 120_000);
 
+  it('checks the account of the refresh config before its first request', () => {
+    const { dir, stamp, run } = smokeKit();
+    writeFileSync(stamp, 'x\n');
+    const config = join(dir, `wrangler.refresh-${DAY}.jsonc`);
+    const parsed = JSON.parse(readFileSync(config, 'utf8')) as {
+      env: { staging: { account_id?: string } };
+    };
+    parsed.env.staging.account_id = 'b'.repeat(32);
+    writeFileSync(config, JSON.stringify(parsed));
+    const { status, output, calls } = run('smoke.sh', ...SMOKE);
+    expect(status).toBe(1);
+    expect(output).toContain('account_id');
+    expect(calls).not.toContain('curl');
+    expect(calls).not.toContain('whoami');
+  }, 120_000);
+
   it('refuses what does not fit a refreshed copy, before any call', () => {
     const { stamp, run } = smokeKit();
     // What is asked for, with the arguments, the reason, and whether the copy
     // of the refresh was loaded and verified on this machine.
     for (const [what, args, reason, verified] of [
-      ['--local', [...SMOKE, '--local'], /--local/, true],
+      ['--local', [...SMOKE, '--local'], /--refresh is not for --local/, true],
+      [
+        'another community',
+        [...SMOKE, '--community', 'sierra_alta'],
+        /--refresh is for barbara only/,
+        true,
+      ],
       [
         'the erasure',
         ['--apply', '--skip-r2-probe', '--refresh', DAY],

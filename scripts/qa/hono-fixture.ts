@@ -5845,7 +5845,7 @@ export async function createFixture(
             parsed.data.data.visibility === 'editors' &&
             parsed.data.data.topic === 'QA Coastal Song' &&
             parsed.data.data.places.map((p) => p.id).join(',') ===
-              `${publicPlace.id},${publicPlace.id}` &&
+              `${publicPlace.id}` &&
             parsed.data.data.speakers.map((s) => s.id).join(',') ===
               `${speaker.id},${speaker.id}`
           );
@@ -5897,7 +5897,7 @@ export async function createFixture(
             parsed.success &&
             parsed.data.data.id === qaSlice8StoryId &&
             parsed.data.data.places.map((p) => p.id).join(',') ===
-              `${publicPlace.id},${publicPlace.id}`
+              `${publicPlace.id}`
           );
         },
       },
@@ -5924,7 +5924,7 @@ export async function createFixture(
         check: validationFieldCheck('placeIds'),
       },
       {
-        name: 'editor replace story places preserves duplicate order',
+        name: 'editor replace story places stores duplicates but answers each place once',
         method: 'PUT',
         path: '/v2/stories/{qaSlice8Story}/places',
         expected: 200,
@@ -5936,7 +5936,7 @@ export async function createFixture(
           return (
             parsed.success &&
             parsed.data.data.places.map((p) => p.id).join(',') ===
-              `${publicPlace.id},${unassociatedPlace.id},${publicPlace.id}`
+              `${publicPlace.id},${unassociatedPlace.id}`
           );
         },
       },

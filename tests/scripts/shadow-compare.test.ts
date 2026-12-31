@@ -1977,6 +1977,162 @@ describe('--summary and --filter-samples', () => {
   });
 });
 
+describe('topics that V2 joins (#433)', () => {
+  const spelled = ['Water', 'water', 'water '];
+  /** V1 matches a topic exactly; V2 joins capitals and outer spaces. */
+  const world = (
+    topics: string[],
+    fault: (body: Json) => void = () => {},
+    key = (topic: string) => topic.trim().toLowerCase()
+  ): Partial<World> => ({
+    change: (side, path, body, query) => {
+      if (path === '/communities/c')
+        body.data.filters = topics.map((value) => ({
+          category: 'topic',
+          value,
+          label: value,
+        }));
+      const asked = query.getAll('topic[]');
+      if (path !== '/communities/c/stories' || !asked.length) return body;
+      const all = topics.map((topic, i) => ({ ...story(i + 1), topic }));
+      const found = all.filter(({ topic }) =>
+        side === 'v1'
+          ? asked.includes(topic)
+          : asked.map(key).includes(key(topic))
+      );
+      body.data.stories = found;
+      body.meta = {
+        ...body.meta,
+        total: found.length,
+        hasNextPage: false,
+        nextPageMeta: { ...body.meta.nextPageMeta, topic: asked },
+      };
+      if (side === 'v2') fault(body);
+      return body;
+    },
+  });
+  const sampled = (changes: Partial<World>) =>
+    cli(changes, ['c'], ['--filter-samples', '3']);
+
+  it('wants every spelling to list what V1 lists for all of them', async () => {
+    const result = await sampled(world(spelled));
+    expect(result.unexplained).toEqual([]);
+    expect(
+      result.records.filter((r) => r.reason === 'joinedTopic')
+    ).toHaveLength(3);
+  });
+
+  it('reports a lost, a foreign or a miscounted story', async () => {
+    const faults: Array<[string, (body: Json) => void]> = [
+      ['data.stories', (body) => body.data.stories.pop()],
+      ['data.stories', (body) => body.data.stories.push(story(9))],
+      ['meta.total', (body) => (body.meta.total += 1)],
+      ['data.points', (body) => body.data.points.pop()],
+      ['meta.nextPageMeta.topic', (b) => (b.meta.nextPageMeta.topic = ['x'])],
+      // V1 was asked for these three and V2 was not.
+      [
+        'meta.nextPageMeta.topic',
+        (body) => (body.meta.nextPageMeta.topic = [...spelled]),
+      ],
+    ];
+    for (const [path, fault] of faults)
+      expect(
+        (await sampled(world(spelled, fault))).unexplained.map((r) => r.path)
+      ).toContain(path);
+  });
+
+  it('reports a V2 that joins less than its own code, or a new spelling', async () => {
+    // The same word: one letter with its accent, and letter plus accent.
+    const forms = ['\u00e1gua', 'a\u0301gua'];
+    const nfc = (topic: string) => topic.normalize('NFC');
+    // V2 as it should be lists both. The owner allowed no such pair, so only
+    // the echo is reported.
+    const right = await sampled(world(forms, undefined, nfc));
+    expect(new Set(right.unexplained.map((r) => r.path))).toEqual(
+      new Set(['meta.nextPageMeta.topic'])
+    );
+    const wrong = await sampled(world(forms));
+    expect(wrong.unexplained.map((r) => r.path)).toContain('data.stories');
+
+    const base = world(spelled);
+    const added = await sampled({
+      change: (side, path, body, query) => {
+        const sent = base.change!(side, path, body, query);
+        if (side === 'v2' && path === '/communities/c')
+          sent.data.filters.push({
+            category: 'topic',
+            value: 'WATER',
+            label: 'WATER',
+          });
+        return sent;
+      },
+    });
+    expect(added.unexplained.map((r) => r.path)).toContain('data.filters');
+  });
+
+  it('joins no other topics', async () => {
+    // V2 would be wrong to join these: an accent, an inner space, a word.
+    const other = ['agua', 'água', 'a gua'];
+    expect((await sampled(world(other))).unexplained).toEqual([]);
+    const joined = await sampled(
+      world(other, (body) => {
+        body.data.stories = other.map((topic, i) => ({
+          ...story(i + 1),
+          topic,
+        }));
+      })
+    );
+    expect(joined.unexplained.map((r) => r.path)).toContain('data.stories');
+  });
+
+  it('allows the shorter echo only when the caller asked for them all', () => {
+    const unexplained = (
+      route: Parameters<typeof compareAnswers>[0],
+      a: unknown,
+      b: unknown,
+      options: Parameters<typeof compareAnswers>[3]
+    ) =>
+      compareAnswers(route, json(a), json(b), options).filter(
+        (d) => d.verdict === 'unexplained'
+      );
+    const echo = (topic: string[]) => ({
+      meta: { nextPageMeta: { topic } },
+    });
+    const left = (
+      spellings?: string[],
+      v1 = spelled,
+      v2 = ['water'],
+      topicAsked = 'water'
+    ) =>
+      unexplained('stories', echo(v1), echo(v2), {
+        topicSpellings: spellings,
+        topicAsked,
+      }).length;
+    expect(left(spelled)).toBe(0);
+    expect(left()).toBe(1);
+    // Omega and the ohm sign: one letter in Unicode, both lowercase to omega.
+    const ohm = ['\u03a9', '\u2126'];
+    expect(left(ohm, ohm, [ohm[0]!], ohm[0])).toBe(1);
+    const tabbed = ['Water', 'Water\t'];
+    expect(left(tabbed, tabbed, ['Water'], 'Water')).toBe(1);
+    const padded = ['\u2126', '\u2126 '];
+    expect(left(padded, padded, [padded[0]!], padded[0])).toBe(1);
+    // One capital, two small forms.
+    const greek = ['\u039f\u03a3', '\u03bf\u03c3', '\u03bf\u03c2'];
+    expect(left(greek, greek, [greek[1]!], greek[1])).toBe(0);
+    expect(left(['Water', 'fire'], ['Water', 'fire'], ['Water'], 'Water')).toBe(
+      1
+    );
+    expect(left(spelled, spelled, ['WATER'], 'WATER')).toBe(1);
+    // Another spelling of the group than the one sent, or two of them.
+    expect(left(spelled, spelled, ['Water'])).toBe(1);
+    expect(left(spelled, spelled, ['water', 'Water'])).toBe(1);
+    expect(left(spelled, ['Water', 'water', 'fire'])).toBe(1);
+    expect(left(['water', 'water'], ['water', 'water'])).toBe(1);
+    expect(left(spelled, ['Water', 'water'])).toBe(1);
+  });
+});
+
 describe('stories opened by --story (#433)', () => {
   // Story 4 is served by both sides but returned by no list (1-3 are).
   const otherTitle = onV2('/communities/c/stories/4', (body) => {

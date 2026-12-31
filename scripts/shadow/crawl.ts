@@ -3,6 +3,7 @@
  * GET only, without cookies or credentials, one request at a time per server.
  */
 import { createHash } from 'node:crypto';
+import { deriveTopicNormalized } from '../../src/shared/utils/derived-columns.js';
 import { CONVERTED, type Context, optionKey } from './allowed.js';
 import {
   checkV2,
@@ -326,11 +327,24 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
        * add the whole answers here for the caller to compare their rows.
        */
       pages?: Array<[Answer, Answer]>;
+      /** Spellings of one topic: V1 gets them all, V2 the one in the path. */
+      topicSpellings?: string[];
     } = {}
   ): Promise<{ v1?: Body; v2?: Body } | null> => {
     await pause();
+    const { topicSpellings } = extra;
+    let v1Path = path;
+    let topicAsked: string | undefined;
+    if (topicSpellings) {
+      const [route, query_] = path.split('?');
+      const params = new URLSearchParams(query_);
+      topicAsked = params.get('topic[]') ?? undefined;
+      params.delete('topic[]');
+      for (const topic of topicSpellings) params.append('topic[]', topic);
+      v1Path = route + '?' + params;
+    }
     const [v1, v2] = await Promise.all([
-      get('v1', '/api' + path),
+      get('v1', '/api' + v1Path),
       get('v2', '/explore' + path),
     ]);
     if ('code' in v1)
@@ -381,7 +395,23 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       ...context,
       emptyOptions,
       placeHasCoordinates: extra.placeHasCoordinates,
+      topicSpellings,
+      topicAsked,
     });
+    // V1 echoes every spelling. The same echo from V2 would be equal and wrong.
+    const echo = bodies.v2?.meta?.nextPageMeta?.topic;
+    if (topicSpellings && Array.isArray(echo) && echo.length > 1)
+      if (!differences.some((d) => d.path === 'meta.nextPageMeta.topic'))
+        differences.push({
+          route: where.route,
+          step: 'value',
+          kind: 'value',
+          path: 'meta.nextPageMeta.topic',
+          v1: { type: 'array', length: 1 },
+          v2: { type: 'array', length: echo.length },
+          verdict: 'unexplained',
+          ...(query ? { query } : {}),
+        });
     record(where, differences);
     // A row written after the copy was taken is expected not to be found.
     const notCopied = differences.some(
@@ -560,6 +590,19 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
       queries.push([[category + '[]', String(option.value)]]);
     }
 
+    // V2 joins the spellings of a topic (capitals, outer spaces), and V1 does
+    // not. So V2's list of one spelling must equal V1's list of them all. V2's
+    // own code says which topics it joins; the rule allows fewer.
+    const topics = ((show.v1.data?.filters ?? []) as Body[])
+      .filter((o) => o?.category === 'topic' && typeof o.value === 'string')
+      .map((o) => o.value as string);
+    const spellings = ([first]: Array<[string, string]>) => {
+      if (first?.[0] !== 'topic[]') return undefined;
+      const key = deriveTopicNormalized(first[1]);
+      const all = topics.filter((t) => deriveTopicNormalized(t) === key);
+      return all.length > 1 ? all : undefined;
+    };
+
     for (const query of queries) {
       const where: Where = { route: 'stories', community };
       const walked = {
@@ -587,7 +630,7 @@ export async function crawl(options: CrawlOptions): Promise<Report> {
           root + '/stories?' + params,
           slug,
           label(query),
-          { pages }
+          { pages, topicSpellings: spellings(query) }
         );
         if (!bodies?.v1 || !bodies.v2) {
           complete = false;

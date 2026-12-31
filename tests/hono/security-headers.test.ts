@@ -298,6 +298,39 @@ describe('V2 security response headers (#138)', () => {
     expect(exposed).toEqual(expect.arrayContaining(['etag', 'retry-after']));
   });
 
+  it('refuses to mount credentialed CORS on a wildcard or a non-origin entry', () => {
+    // The runtime gate refuses these settings at startup (#150). The app
+    // refuses them again, so no entrypoint can mount `credentials: true`
+    // beside a wildcard `Access-Control-Allow-Origin`.
+    const options = {
+      repository: new HonoFoundationRepository(db),
+      serverSecret: makeServerSecret(),
+      secureCookies: false,
+      storage,
+    };
+    for (const entry of [
+      'https://*.example.test',
+      'https://app.example.test/',
+      'https://app.example.test/path',
+      'ftp://app.example.test',
+    ])
+      expect(
+        () => createHonoApp({ ...options, corsOrigins: [entry] }),
+        entry
+      ).toThrow('Invalid CORS origin');
+    // Not an origin at all: the bare wildcard, the opaque `null` origin.
+    for (const entry of ['*', 'null', 'app.example.test'])
+      expect(
+        () => createHonoApp({ ...options, corsOrigins: [entry] }),
+        entry
+      ).toThrow();
+    // The same-origin default and an exact allowlist both mount.
+    expect(() => createHonoApp({ ...options, corsOrigins: [] })).not.toThrow();
+    expect(() =>
+      createHonoApp({ ...options, corsOrigins: [CLIENT_ORIGIN] })
+    ).not.toThrow();
+  });
+
   it('sends HSTS only over https', async () => {
     const https = await app.request(`${API_ORIGIN}/health`);
     expect(https.headers.get('strict-transport-security')).toBe(HSTS);

@@ -919,7 +919,7 @@ A migration is successful only when automated checks prove:
 - public/private/disabled community behavior is preserved, including private-community override of public stories;
 - Fastify restricted stories and places (Appendix A, when re-activated) remain unavailable until their explicit community-approved audience/archive disposition, and never widen through canonical mapping or direct/list/search/map/count/media/story-derived projections;
 - every Fastify theme row is archived/dispositioned, and zero/multiple active-theme states require explicit community selection rather than implicit ordering (Appendix A, when re-activated);
-- Rails topics retain their exact values and filtering;
+- Rails topics retain their exact values; topics that differ only in capitals or outer spaces are one filter (§6.3, owner decision 2026-12-30);
 - known Rails beta/Flipper-gated outcomes map to canonical V2 capabilities, and every unknown/custom active source flag has an explicit RETAIN/IMPROVE/ARCHIVE disposition;
 - public map/filter data remains representable;
 - migration is deterministic and safe to re-run against a fresh destination;

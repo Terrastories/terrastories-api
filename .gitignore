@@ -84,6 +84,9 @@ scripts/staging/.r2-cors.json*
 # Wrangler config of one refresh, with real ids (provision.sh --refresh)
 wrangler.refresh-*
 
+# Walkthrough transcripts and markers of the staging kit: private output
+walkthrough-out/
+
 # Test files and uploads (generated during development)
 test_media.txt
 uploads/

@@ -596,6 +596,16 @@ export function assertStagingD1Id(
   if (db.database_name !== names.d1) {
     throw new GuardError('refused: env.staging DB binding is not ' + names.d1);
   }
+  // Wrangler takes the first binding whose name or database name is the one of
+  // the command, so another match could send the load to another database.
+  const sameName = (staging.d1_databases ?? []).filter(
+    (d) => d.database_name === names.d1 || d.binding === names.d1
+  );
+  if (sameName.length > 1) {
+    throw new GuardError(
+      'refused: more than one D1 binding of env.staging matches ' + names.d1
+    );
+  }
   const configuredId = typeof db.database_id === 'string' ? db.database_id : '';
   if (!UUID_RE.test(configuredId) || configuredId.toLowerCase() === ZERO_UUID) {
     throw new GuardError(

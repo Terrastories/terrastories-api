@@ -58,7 +58,8 @@ fail() {
 }
 
 # Every command here starts, changes or removes containers, so it must not reach
-# the Docker of another machine.
+# the Docker of another machine. The checked socket is then fixed for the whole
+# run: a "docker context use" elsewhere must not move the later commands.
 require_local_docker() {
   local host
   host="$(docker context inspect --format '{{.Endpoints.docker.Host}}')" || host=
@@ -66,21 +67,21 @@ require_local_docker() {
     echo 'sandbox: refused: DOCKER_HOST or the Docker context is not a local unix socket' >&2
     exit 1
   fi
+  export DOCKER_HOST="$host"
+  unset DOCKER_CONTEXT
 }
 
 # "compose build" would use the builder of BUILDX_BUILDER or "buildx use", which
-# can be on another machine. The builder named like the context, with the driver
-# "docker", is the checked Docker Engine itself.
+# can be on another machine. Addressed by its socket, Docker has one builder,
+# "default": the checked Docker Engine itself.
 build_images() {
-  local builder
-  builder="$(docker context show)" || builder=
   # Not "grep -q": it can end the pipe early, which pipefail takes as an error.
-  if [[ -z $builder ]] ||
-    ! docker buildx inspect "$builder" | grep -E '^Driver: +docker$' >/dev/null; then
+  if ! docker buildx inspect default |
+    grep -E '^Driver: +docker$' >/dev/null; then
     echo 'sandbox: refused: the builder is not the local Docker Engine' >&2
     exit 1
   fi
-  compose build --builder "$builder"
+  compose build --builder default
 }
 
 # V1 must reach its database and nothing outside. The database connection is the

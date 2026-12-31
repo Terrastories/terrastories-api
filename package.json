@@ -153,7 +153,7 @@
       "esbuild": "~0.28.0"
     },
     "@fastify/static": {
-      "glob": "15.0.10"
+      "glob": "15.0.14"
     },
     "@typescript-eslint/typescript-estree": {
       "minimatch": "11.0.25"

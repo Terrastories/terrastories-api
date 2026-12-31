@@ -4,6 +4,7 @@ import type {
   VerifiedBundle,
 } from '../../src/migration/v2/bundle-reader.js';
 import { planTransform } from '../../src/migration/v2/plan.js';
+import { storyVisibilityFromPhysical } from '../../src/policy/canonical-state.js';
 import { createCommunitySchema } from '../../src/shared/schemas/communities.js';
 
 const BCRYPT = '$2b$10$' + 'abcdefghijklmnopqrstuu' + 'A'.repeat(31);
@@ -287,6 +288,147 @@ describe('story slug', () => {
   });
 });
 
+describe('stories without a known audience', () => {
+  // Rails shows a story whose permission_level is NULL or out of range to the
+  // editors and admins of its community, and to nobody else (owner decision
+  // 2026-12-31).
+  const run = (tables: Tables): ReturnType<typeof planTransform> =>
+    planTransform(
+      bundleOf({
+        communities: [community('1', 'one'), community('2', 'two')],
+        ...tables,
+      })
+    );
+  type Plan = ReturnType<typeof planTransform>;
+  const EVENT = 'stories.permission_level:TRANSFORM_DEFAULT';
+  /** Story id -> the visibility the API reads from the imported row. */
+  const audiences = (plan: Plan): Record<string, string> =>
+    Object.fromEntries(
+      plan.canonical.stories.map((s) => [
+        String(s.id),
+        storyVisibilityFromPhysical(s.privacy_level, s.is_restricted === 1),
+      ])
+    );
+  const audienceWarnings = (plan: Plan): string[] =>
+    plan.warnings
+      .filter((w) => w.code === 'audience_defaulted')
+      .map((w) => w.table + '#' + w.id);
+
+  it.each([
+    ['NULL', null],
+    ['9', '9'],
+    ['-1', '-1'],
+    ['3', '3'],
+  ] as const)(
+    'imports permission_level %s as editors, with a warning',
+    (_label, permissionLevel) => {
+      const plan = run({
+        stories: [{ ...story('50', '1'), permission_level: permissionLevel }],
+      });
+      expect(audiences(plan)).toEqual({ '50': 'editors' });
+      expect(plan.manual).toEqual([]);
+      expect(audienceWarnings(plan)).toEqual(['stories#50']);
+      expect(plan.events[EVENT]).toBe(1);
+    }
+  );
+
+  it('never makes such a story public or community', () => {
+    const plan = run({
+      stories: [
+        { ...story('50', '1'), permission_level: null },
+        { ...story('51', '1'), permission_level: '9' },
+        { ...story('52', '2'), permission_level: null },
+      ],
+    });
+    for (const row of plan.canonical.stories) {
+      expect(row.privacy_level).not.toBe('public');
+      expect(row.privacy_level).not.toBe('members_only');
+    }
+    expect(audiences(plan)).toEqual({
+      '50': 'editors',
+      '51': 'editors',
+      '52': 'editors',
+    });
+  });
+
+  it.each([
+    ['a bad created_at', { created_at: 'yesterday' }, 'timestamp_invalid'],
+    [
+      'a bad date_interviewed',
+      { date_interviewed: '2019-02-30 00:00:00' },
+      'date_interviewed_invalid',
+    ],
+    [
+      'an interviewer of another community',
+      { interviewer_id: '20' },
+      'cross_community_reference',
+    ],
+    [
+      'an over-long description',
+      { desc: '<p>' + 'a'.repeat(60000) + '</p>' },
+      'description_exceeds_max_length',
+    ],
+  ] as const)(
+    'keeps a story MANUAL for %s, without the warning',
+    (_reason, extra, code) => {
+      const plan = run({
+        speakers: [
+          {
+            id: '20',
+            name: 'Speaker 20',
+            community_id: '2',
+            birthdate: null,
+            birthplace_id: null,
+            speaker_community: null,
+            created_at: STAMP,
+            updated_at: STAMP,
+          },
+        ],
+        stories: [{ ...story('50', '1'), permission_level: null, ...extra }],
+      });
+      expect(plan.canonical.stories).toEqual([]);
+      expect(plan.manual).toEqual([{ table: 'stories', id: '50', code }]);
+      expect(audienceWarnings(plan)).toEqual([]);
+      expect(plan.events[EVENT]).toBeUndefined();
+    }
+  );
+
+  it('keeps permission_level 0, 1 and 2 as they are, without the warning', () => {
+    const plan = run({
+      stories: [
+        story('50', '1'),
+        { ...story('51', '1'), permission_level: '1' },
+        { ...story('52', '1'), permission_level: '2' },
+      ],
+    });
+    expect(audiences(plan)).toEqual({
+      '50': 'public',
+      '51': 'community',
+      '52': 'editors',
+    });
+    expect(audienceWarnings(plan)).toEqual([]);
+    expect(plan.events[EVENT]).toBeUndefined();
+  });
+
+  it('archives an unknown original value; a NULL one has nothing to archive', () => {
+    const plan = run({
+      stories: [
+        { ...story('50', '1'), permission_level: null },
+        { ...story('51', '1'), permission_level: '9' },
+      ],
+    });
+    expect(plan.archivedFields.filter((f) => f.table === 'stories')).toEqual([
+      {
+        table: 'stories',
+        id: '51',
+        column: 'permission_level',
+        disposition: 'ARCHIVE',
+        value: '9',
+      },
+    ]);
+  });
+});
+
 describe('media reachability', () => {
   const blob = (id: string) => ({
     id,
@@ -544,7 +686,7 @@ describe('community selector resolution', () => {
 
 describe('media of a non-imported owner', () => {
   it('is excluded_dependency, never pending_media_slice', () => {
-    const bad = { ...story('51', '1'), permission_level: '9' };
+    const bad = { ...story('51', '1'), created_at: 'not a timestamp' };
     const b = bundleOf({
       communities: [community('1', 'one')],
       stories: [story('50', '1'), bad],

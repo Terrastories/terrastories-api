@@ -17,7 +17,8 @@
  *    as one D1 batch, so this is not a count of D1 round trips;
  *  - where one V8 CPU profile spends its time, by package and by function, as
  *    an own share (samples whose innermost frame is in that package) and an
- *    inclusive share, "with everything it calls". The shares are of non-idle
+ *    inclusive share, "with its synchronous callees". Work after an `await`
+ *    can lose its caller, so that one is a lower bound. The shares are of non-idle
  *    samples of the main thread: "(idle)" and "(program)" are left out. The
  *    CPU time is of all threads (crypto.subtle works on another one), so a
  *    share times the CPU time is not the cost of a package.
@@ -30,12 +31,14 @@
  * round trips, the `db.batch` branches that repositories take on D1 only, R2
  * bindings, the native stream tee and FixedLengthStream of the Workers upload
  * path (this bench runs the Node pass-through) and the console write of a log
- * line. The numbers do include Node's own `Request` and `Headers`, which are
- * slower than the platform's: the first workload measures building one small
- * POST request with JSON.stringify. Native SQLite time is the "(native)"
- * entry. It is inside the inclusive share of drizzle-orm, which calls it, and
- * on D1 it is not Worker CPU: D1 runs SQLite elsewhere, so the Worker only
- * serialises the query and waits for the answer. Shares are omitted when the
+ * line. The numbers do include Node's own `Request` and `Headers`, not
+ * the ones of workerd: the first workload measures building one small
+ * POST request with JSON.stringify. "(native)" is all code without
+ * JavaScript source: SQLite on the database routes, and also JSON and crypto.
+ * SQLite is inside the inclusive share of drizzle-orm, which calls it, and on
+ * D1 it is not Worker CPU: D1 runs it elsewhere, so the Worker only serialises
+ * the query and waits for the answer. The own share of drizzle-orm is all of
+ * its code, not only the building of queries. Shares are omitted when the
  * profiler clock and performance.now() cannot be aligned within a few ms.
  */
 import { Session } from 'node:inspector';
@@ -77,7 +80,7 @@ export interface CpuPackage {
   where: string;
   /** Share of non-idle samples whose innermost frame is in this package. */
   own: number;
-  /** Share of non-idle samples with any frame in it: everything it calls. */
+  /** Share of non-idle samples with any frame in it: its synchronous callees. */
   total: number;
 }
 
@@ -147,13 +150,13 @@ export interface WindowAttribution {
 
 /** How well the profiler's clock and performance.now() agree. */
 export interface ClockAlignment {
-  /** Distance between the offsets estimated at start and at stop, in us. */
+  /** The most the offset between the two clocks can be wrong, in us. */
   slopUs: number;
-  /** False when they disagree: the shares are then not reported. */
+  /** False when that is too much: the shares are then not reported. */
   ok: boolean;
 }
 
-/** Maximum accepted clock disagreement, in microseconds (a few ms). */
+/** Maximum accepted uncertainty of the clock offset, in microseconds. */
 export const ALIGNMENT_TOLERANCE_US = 5_000;
 
 const CWD = process.cwd();
@@ -171,29 +174,78 @@ export function whereOf(url: string, cwd = CWD): string {
   return onDisk.startsWith(`${cwd}/`) ? onDisk.slice(cwd.length + 1) : url;
 }
 
+/** V8 writes garbage collection without a url, like native code. */
+const whereOfFrame = (
+  frame: { functionName: string; url: string },
+  cwd: string
+) =>
+  frame.functionName === '(garbage collector)'
+    ? frame.functionName
+    : whereOf(frame.url, cwd);
+
 const cpuUs = (start: NodeJS.CpuUsage) => {
   const usage = process.cpuUsage(start);
   return usage.user + usage.system;
 };
 
 /**
- * Map performance.now() windows onto the profiler's clock. The offset is
- * estimated twice, at Profiler.start and at Profiler.stop. Both estimates are
- * above the true offset by the round trip of their request, so they agree only
- * when that round trip is negligible; `min` is the closest of the two. On
- * disagreement the windows are dropped, so no share is reported.
+ * Keeps the thread busy for a known time, so that its samples can be found in
+ * the profile by the name of this function.
+ */
+export function clockMarker(durationMs: number): { from: number; to: number } {
+  const from = performance.now();
+  let to = from;
+  let value = 0;
+  while (to - from < durationMs) {
+    for (let i = 0; i < 2_000; i += 1) value = (value * 31 + i) | 0;
+    to = performance.now();
+  }
+  // Always true: it only keeps the loop above from being optimized away.
+  return value === (value | 0) ? { from, to } : { from: 0, to: 0 };
+}
+
+/**
+ * Map performance.now() windows onto the profiler's clock, with the samples of
+ * `clockMarker`. All of them were taken between its start and its end, so the
+ * first one bounds the offset from above and the last one from below. The
+ * offset is the middle of that range and `slopUs` is its width: the most the
+ * offset can be wrong. V8 stamps a sample with a small error, so the bounds
+ * can also cross by a little; `slopUs` is then by how much. When it is above
+ * the tolerance, or when the marker has no sample, the windows are dropped, so
+ * no share is reported.
  */
 export function alignWindows(
   windows: Array<{ from: number; to: number }>,
-  profile: { startTime: number; endTime: number },
-  stamps: { startRequested: number; stopRequested: number },
+  profile: CpuProfile,
+  marker: { from: number; to: number },
   toleranceUs = ALIGNMENT_TOLERANCE_US
 ): { windows: ProfileWindow[]; alignment: ClockAlignment } {
-  const startOffset = profile.startTime - stamps.startRequested * 1000;
-  const stopOffset = profile.endTime - stamps.stopRequested * 1000;
-  const slopUs = Math.abs(startOffset - stopOffset);
+  const inMarker = new Set<number>();
+  const byId = new Map(profile.nodes.map((node) => [node.id, node]));
+  const open = profile.nodes
+    .filter((node) => node.callFrame.functionName === clockMarker.name)
+    .map((node) => node.id);
+  for (let id = open.pop(); id !== undefined; id = open.pop()) {
+    inMarker.add(id);
+    open.push(...(byId.get(id)?.children ?? []));
+  }
+  let first = Number.NaN;
+  let last = Number.NaN;
+  let clock = profile.startTime;
+  for (const [i, id] of profile.samples.entries()) {
+    clock += profile.timeDeltas[i] ?? 0;
+    if (!inMarker.has(id)) continue;
+    if (Number.isNaN(first)) first = clock;
+    last = clock;
+  }
+  const low = last - marker.to * 1000;
+  const high = first - marker.from * 1000;
+  // Without a sample, all of the marker's time is uncertain.
+  const slopUs = Number.isNaN(first)
+    ? (marker.to - marker.from) * 1000
+    : Math.abs(high - low);
   const alignment = { slopUs, ok: slopUs <= toleranceUs };
-  const offset = Math.min(startOffset, stopOffset);
+  const offset = (low + high) / 2;
   return {
     windows: alignment.ok
       ? windows.map((window) => ({
@@ -235,10 +287,10 @@ export function attributeSamples(
     if (index === -1) continue;
     const top = byId.get(profile.samples[i]!);
     if (!top) continue;
-    const { functionName, url } = top.callFrame;
-    // Waiting is not CPU work, and V8 writes it under these names.
+    const { functionName } = top.callFrame;
+    // Waiting, or time that V8 cannot attribute to a function.
     if (functionName === '(idle)' || functionName === '(program)') continue;
-    const where = whereOf(url, cwd);
+    const where = whereOfFrame(top.callFrame, cwd);
     hits[index] += 1;
     own[index]!.set(where, (own[index]!.get(where) ?? 0) + 1);
     const key = `${where}\u0000${functionName || '(anonymous)'}`;
@@ -257,7 +309,7 @@ export function attributeSamples(
       current = parents.get(current), depth += 1
     ) {
       const frame = byId.get(current)!.callFrame;
-      const name = whereOf(frame.url, cwd);
+      const name = whereOfFrame(frame, cwd);
       // V8 puts every sample under a synthetic root, which is no package.
       if (frame.functionName !== '(root)' && !seen.has(name)) {
         seen.add(name);
@@ -279,8 +331,7 @@ export function attributeSamples(
           own: (own[index]!.get(name) ?? 0) / denominator,
           total: total[index]!.get(name)! / denominator,
         }))
-        .sort((a, b) => b.own - a.own || b.total - a.total)
-        .slice(0, options.top),
+        .sort((a, b) => b.own - a.own || b.total - a.total),
     };
   });
 }
@@ -328,8 +379,8 @@ export async function profileWorkloads(
   await post('Profiler.setSamplingInterval', {
     interval: options.sampleIntervalUs,
   });
-  const startRequested = performance.now();
   await post('Profiler.start');
+  const marker = clockMarker(50);
   const windows: Array<{ from: number; to: number }> = [];
   let alignment: ClockAlignment = { slopUs: 0, ok: false };
   try {
@@ -346,15 +397,11 @@ export async function profileWorkloads(
       await idle();
     }
   } finally {
-    const stopRequested = performance.now();
     const { profile } = (await post('Profiler.stop')) as {
       profile: CpuProfile;
     };
     session.disconnect();
-    const aligned = alignWindows(windows, profile, {
-      startRequested,
-      stopRequested,
-    });
+    const aligned = alignWindows(windows, profile, marker);
     alignment = aligned.alignment;
     // Fewer windows than samples means that a workload threw: keep its error.
     if (alignment.ok) {
@@ -680,7 +727,8 @@ if (
         .join(', ')}`
     );
     console.log(
-      `  with everything it calls: ${sample.packages
+      `  with its synchronous callees: ${[...sample.packages]
+        .sort((a, b) => b.total - a.total)
         .slice(0, 5)
         .map((entry) => `${entry.where} ${share(entry.total)}`)
         .join(', ')}`

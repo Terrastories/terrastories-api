@@ -97,25 +97,61 @@ describe('attributeSamples', () => {
 });
 
 describe('alignWindows', () => {
-  const windows = [{ from: 10, to: 20 }];
-
-  it('maps a window when the start and stop offsets agree', () => {
-    const { windows: aligned, alignment } = alignWindows(
-      windows,
-      { startTime: 1_010_000, endTime: 1_020_000 },
-      { startRequested: 10, stopRequested: 20 }
-    );
-    expect(alignment).toEqual({ slopUs: 0, ok: true });
-    expect(aligned).toEqual([{ from: 1_010_000, to: 1_020_000 }]);
+  const windows = [{ from: 30, to: 40 }];
+  const marker = { from: 10, to: 20 };
+  /** One sample per given time, in us; the marker calls one native function. */
+  const profileOf = (times: number[], name = 'clockMarker'): CpuProfile => ({
+    startTime: 0,
+    endTime: 100_000,
+    nodes: [
+      { id: 1, callFrame: frame('(root)'), children: [2] },
+      { id: 2, callFrame: frame(name), children: [3] },
+      { id: 3, callFrame: frame('now') },
+    ],
+    samples: [1, ...times.map((_, i) => (i % 2 ? 3 : 2)), 1],
+    timeDeltas: [
+      1,
+      ...times.map((time, i) => time - (i ? times[i - 1]! : 1)),
+      1,
+    ],
   });
 
-  it('refuses to map windows when the offsets disagree', () => {
+  it('takes the middle of the offsets that the marker samples allow', () => {
+    // 10 ms is at most 1_010_200 us and 20 ms at least 1_019_800 us.
     const { windows: aligned, alignment } = alignWindows(
       windows,
-      { startTime: 1_010_000, endTime: 1_030_000 },
-      { startRequested: 10, stopRequested: 20 }
+      profileOf([1_010_200, 1_015_000, 1_019_800]),
+      marker
     );
-    // Start says 1_000_000 us of offset, stop says 1_010_000: 10 ms apart.
+    expect(alignment).toEqual({ slopUs: 400, ok: true });
+    expect(aligned).toEqual([{ from: 1_030_000, to: 1_040_000 }]);
+  });
+
+  it('refuses when the samples leave too much room', () => {
+    const { windows: aligned, alignment } = alignWindows(
+      windows,
+      profileOf([1_012_000, 1_014_000]),
+      marker
+    );
+    expect(alignment).toEqual({ slopUs: 8_000, ok: false });
+    expect(aligned).toEqual([]);
+  });
+
+  it('refuses when the samples do not fit in the marker', () => {
+    const { alignment } = alignWindows(
+      windows,
+      profileOf([1_010_000, 1_028_000]),
+      marker
+    );
+    expect(alignment).toEqual({ slopUs: 8_000, ok: false });
+  });
+
+  it('refuses when the marker has no sample', () => {
+    const { windows: aligned, alignment } = alignWindows(
+      windows,
+      profileOf([1_010_200, 1_019_800], 'other'),
+      marker
+    );
     expect(alignment).toEqual({ slopUs: 10_000, ok: false });
     expect(aligned).toEqual([]);
   });
@@ -143,7 +179,6 @@ describe('runRouteCpuBench', () => {
       expect(sample.cpuUsPerOp).toBeGreaterThanOrEqual(0);
       expect(Number.isInteger(sample.statements)).toBe(isRequest);
       expect(sample.buckets.length).toBeLessThanOrEqual(4);
-      expect(sample.packages.length).toBeLessThanOrEqual(4);
     }
 
     const health = samples.find((sample) => sample.label === 'GET /health')!;

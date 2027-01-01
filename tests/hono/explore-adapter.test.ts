@@ -608,6 +608,8 @@ it('serves the Rails communities index envelope for public active communities on
     mapConfig: {
       mapboxAccessToken: null,
       mapboxStyle: 'https://tiles.example.test/style.json',
+      mapboxStyleUrl: null,
+      mapboxStyleAccessToken: null,
       mapbox3dEnabled: false,
       mapProjection: 'mercator',
       center: [-20.25, 10.5],

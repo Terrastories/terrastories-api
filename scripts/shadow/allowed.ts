@@ -58,6 +58,8 @@ export const DOCUMENTED = {
     'unsafe or unsupported HTML is removed from descriptions (docs/EXPLORE-ADAPTER.md, "Descriptions")',
   emptyDescription:
     'an empty description migrates as null (docs/EXPLORE-ADAPTER.md, "Descriptions")',
+  lineEnds:
+    'Windows line ends in a description become plain ones (docs/EXPLORE-ADAPTER.md, "Descriptions")',
   speakerOrder:
     "a story's speakers come in speaker id order (docs/SPEC-V2.md 6.3, stable ID-based tie-breaker)",
   tieOrder:
@@ -181,8 +183,9 @@ const activeStorage = (value: unknown) =>
 const exposure = (context: Context, at: At) =>
   at.slug === undefined ? undefined : context.mapboxExposed?.[at.slug];
 
+/** Trimmed, as V2 does before it serves one. */
 const isPublicToken = (value: unknown) =>
-  typeof value === 'string' && value.startsWith('pk.');
+  typeof value === 'string' && value.trim().startsWith('pk.');
 
 /** The forms Map.default_style takes (rails/app/services/map.rb). */
 const isDefaultStyle = (value: string, context: Context) =>
@@ -414,6 +417,19 @@ export const RULES: readonly Rule[] = [
       v2 === cleaned(v1),
   },
   {
+    // Only CRLF to LF, every other character equal. V2 never sends "\r", so a
+    // text with a lone one stays unexplained.
+    reason: 'lineEnds',
+    kind: 'value',
+    paths: descriptions,
+    when: (v1, v2) =>
+      typeof v1 === 'string' &&
+      typeof v2 === 'string' &&
+      v1.includes('\r\n') &&
+      !v2.includes('\r') &&
+      v2 === v1.replace(/\r\n/g, '\n'),
+  },
+  {
     // Only this way round, and only "": a lost text stays unexplained.
     reason: 'emptyDescription',
     kind: 'type',
@@ -546,7 +562,7 @@ export const RULES: readonly Rule[] = [
   {
     reason: 'withheldStyle',
     kind: 'type',
-    paths: mapConfig(['mapboxAccessToken']),
+    paths: mapConfig(['mapboxAccessToken', 'mapboxStyleAccessToken']),
     when: (v1, v2, context, at) =>
       typeof v1 === 'string' &&
       v2 === null &&
@@ -566,6 +582,17 @@ export const RULES: readonly Rule[] = [
         exposure(context, at) === false
       );
     },
+  },
+  {
+    reason: 'withheldStyle',
+    kind: 'type',
+    paths: mapConfig(['mapboxStyleUrl']),
+    when: (v1, v2, context, at) =>
+      typeof v1 === 'string' &&
+      v2 === null &&
+      // V2 sends this field only with a public token and with exposure.
+      (exposure(context, at) === false ||
+        !isPublicToken(at.siblings.mapboxStyleAccessToken)),
   },
   {
     reason: 'protomaps',

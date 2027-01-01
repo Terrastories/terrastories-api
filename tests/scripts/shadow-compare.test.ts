@@ -17,6 +17,7 @@ import {
   vi,
 } from 'vitest';
 import { ALLOWED, DOCUMENTED, RULES } from '../../scripts/shadow/allowed.js';
+import { sanitizeDescriptionForMigration } from '../../src/shared/utils/safe-description.js';
 import { run } from '../../scripts/shadow/cli.js';
 import {
   compareAnswers,
@@ -1164,6 +1165,56 @@ describe('second review findings', () => {
     expect(lost('https://tiles.example/style.json')).toBe(1);
   });
 
+  it('judges the second pair of map credentials like the first', () => {
+    const card = (
+      token: string | null,
+      style: string | null,
+      first: string | null = token
+    ) => ({
+      data: [
+        {
+          slug: 'c',
+          mapConfig: {
+            mapboxAccessToken: first,
+            mapboxStyle: style,
+            mapboxStyleUrl: style,
+            mapboxStyleAccessToken: token,
+          },
+        },
+      ],
+    });
+    const paths = (v1: unknown, v2: unknown, exposed: boolean) =>
+      unexplained('communities', v1, v2, { mapboxExposed: { c: exposed } })
+        .map((d) => d.path)
+        .filter((path) => /mapboxStyle(Url|AccessToken)$/.test(path));
+    const both = [
+      'data[].mapConfig.mapboxStyleUrl',
+      'data[].mapConfig.mapboxStyleAccessToken',
+    ];
+    const sorted = [...both].sort();
+    const shown = card('pk.a', 'mapbox://styles/a/b');
+    // Withheld: explained. Lost although exposed: not.
+    expect(paths(shown, card(null, null), false)).toEqual([]);
+    expect(paths(shown, card(null, null), true).sort()).toEqual(sorted);
+    // Shown although withheld: a leak, also when V1 shows the same.
+    expect(paths(shown, shown, false).sort()).toEqual(sorted);
+    expect(paths(shown, shown, true)).toEqual([]);
+    // The same for an https style, which no token marks.
+    const https = card('pk.a', 'https://tiles.example/style.json');
+    expect(paths(https, card(null, null), false)).toEqual([]);
+    expect(paths(https, card(null, null), true).sort()).toEqual(sorted);
+    const bare = card(null, 'https://tiles.example/style.json');
+    expect(paths(bare, bare, false)).toEqual([both[0]]);
+    // Without a public token V2 has no pair to send. Spaces around one do not
+    // count: V2 trims it.
+    expect(paths(bare, card(null, null), true)).toEqual([]);
+    const padded = card(' pk.a ', 'mapbox://styles/a/b');
+    expect(paths(padded, card(null, null), true).sort()).toEqual(sorted);
+    // The token of this pair decides, not that of the first pair.
+    const split = card('pk.a', 'mapbox://styles/a/b', null);
+    expect(paths(split, card('pk.a', null, null), true)).toEqual([both[0]]);
+  });
+
   it('wants each filter category in one block', () => {
     const filters = (...names: string[]) => ({
       data: {
@@ -1701,7 +1752,6 @@ describe('cleaned descriptions (#428)', () => {
       'https://example.org/?a=1&copy=2',
       'https://example.org/?a=1©=2',
     ],
-    ['no markup', 'a\r\nb', 'a\nb'],
     ['no markup', 'ends <', 'ends &lt;'],
     ['a tag that is not closed', 'a <b', 'a '],
     ['an address in angle brackets', 'ana <ana@example.org>', 'ana '],
@@ -1853,6 +1903,79 @@ describe('empty descriptions (#428)', () => {
         expect(count('', null, field)).toBe(1);
     }
   );
+});
+
+describe('Windows line ends (#433)', () => {
+  const verdict = (v1: unknown, v2: unknown, field = 'desc') =>
+    compareAnswers(
+      'story',
+      json({ data: { id: 1, [field]: v1 } }),
+      json({ data: { id: 1, [field]: v2 } })
+    ).map((d) => d.reason ?? d.verdict);
+  const point = (fields: object) => ({ id: 5, properties: fields });
+
+  /** One answer per description field, with the field's name. */
+  const fields: Array<
+    [Parameters<typeof compareAnswers>[0], string, (row: object) => object]
+  > = [
+    [
+      'communities',
+      'description',
+      (row) => ({ data: [{ slug: 'c', ...row }] }),
+    ],
+    ['community', 'description', (row) => ({ data: row })],
+    ['community', 'description', (row) => ({ data: { details: row } })],
+    ['community', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['stories', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['stories', 'desc', (row) => ({ data: { stories: [{ id: 1, ...row }] } })],
+    ['story', 'desc', (row) => ({ data: { id: 1, ...row } })],
+    [
+      'story',
+      'description',
+      (row) => ({ data: { places: [{ id: 5, ...row }] } }),
+    ],
+    ['story', 'description', (row) => ({ data: { points: [point(row)] } })],
+    ['place', 'description', (row) => ({ data: { id: 5, ...row } })],
+    ['place', 'description', (row) => ({ data: { points: [point(row)] } })],
+  ];
+
+  it('allows Windows line ends to become plain ones', () => {
+    // What V2 makes of such a text at migration.
+    expect(sanitizeDescriptionForMigration('a\r\nb').html).toBe('a\nb');
+    expect(verdict('a\r\nb', 'a\nb')).toEqual(['lineEnds']);
+    expect(verdict('a\r\n\r\nb & c\r\n', 'a\n\nb & c\n')).toEqual(['lineEnds']);
+  });
+
+  it.each(fields)(
+    'allows it in every description field: %s %s',
+    (route, name, wrap) => {
+      expect(
+        compareAnswers(
+          route,
+          json(wrap({ [name]: 'a\r\nb' })),
+          json(wrap({ [name]: 'a\nb' }))
+        )
+      ).toMatchObject([{ reason: 'lineEnds', verdict: 'allowed' }]);
+    }
+  );
+
+  it('reports any other change beside the line ends', () => {
+    // One changed, missing or extra character in V2.
+    for (const v2 of ['a\nc', 'a\n', 'a\nbx'])
+      expect(verdict('a\r\nb', v2)).toEqual(['unexplained']);
+    // A missing line break.
+    expect(verdict('a\r\nb', 'ab')).toEqual(['unexplained']);
+    expect(verdict('a\r\nb', 'a b')).toEqual(['unexplained']);
+    // Only one of two line ends changed.
+    expect(verdict('a\r\nb\r\nc', 'a\nb\r\nc')).toEqual(['unexplained']);
+    // A lone carriage return, and the reverse change.
+    expect(verdict('a\rb', 'a\nb')).toEqual(['unexplained']);
+    expect(verdict('a\r\nb\rc', 'a\nb\nc')).toEqual(['unexplained']);
+    expect(verdict('a\r\r\nb', 'a\r\nb')).toEqual(['unexplained']);
+    expect(verdict('a\nb', 'a\r\nb')).toEqual(['unexplained']);
+    // The same change in a title.
+    expect(verdict('a\r\nb', 'a\nb', 'title')).toEqual(['unexplained']);
+  });
 });
 
 describe('--summary and --filter-samples', () => {

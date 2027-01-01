@@ -6,6 +6,11 @@ import { COVERAGE_ROWS } from '../../../scripts/walkthrough/coverage.js';
 import { startWorkersApp } from '../../../scripts/walkthrough/workers-app.js';
 import type { Config } from '../../../scripts/walkthrough/context.js';
 import { runWalkthrough } from '../../../scripts/walkthrough/run.js';
+import { runRealUser } from '../../../scripts/walkthrough/real-user-run.js';
+import {
+  expectNothingPrivate,
+  seedRealUser,
+} from '../walkthrough/real-user-fixture.js';
 import { expectAllMediaPlayed } from '../walkthrough/playback.js';
 import { expectNoSecrets } from '../walkthrough/transcript-scan.js';
 
@@ -100,6 +105,45 @@ describe(
           } finally {
             await app.close();
           }
+        }
+      },
+      540_000
+    );
+
+    it.skipIf(!gate)(
+      'walks one real account (an admin) through D1 as a person would, and prints nothing private',
+      async () => {
+        const app = await startWorkersApp({
+          adminRecoveryCode: true,
+          seedExtra: (db, put, seeded) => seedRealUser(db, put, seeded),
+        });
+        const lines: string[] = [];
+        try {
+          const account = app.extra.accounts.admin;
+          const run = await runRealUser({
+            baseUrl: app.baseUrl,
+            community: app.community,
+            identifier: account.identifier,
+            password: account.password,
+            readOnly: false,
+            onLine: (line) => lines.push(line),
+          });
+          const output = lines.join('\n');
+          expect(run.exitCode, output).toBe(0);
+          expect(run.failed).toBe(0);
+          // D1 allows one committed import a day for the whole database: the
+          // import either goes through or says that it cannot.
+          expect(output).toMatch(
+            /C30 import places from a csv file: (ok \(POST \/v2\/imports\/preview 201\)|not possible here \(the daily import limit of this target\))/
+          );
+          expect(output).toContain('upgraded: yes');
+          expect(output).toMatch(/\nresult: done\n?$/);
+          expectNothingPrivate(output, app.extra, [
+            app.superAdmin.password,
+            app.bootstrapSecret,
+          ]);
+        } finally {
+          await app.close();
         }
       },
       540_000

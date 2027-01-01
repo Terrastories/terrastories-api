@@ -200,8 +200,7 @@ describe('container runtime gate (#142 S11)', () => {
     expect(docs).toContain('--network none');
     expect(docs).toContain('scripts/ci/container-runtime-gate.sh');
     expect(docs).toContain('10 s by default');
-    // Restart delays differ per service in docker-compose.prod.yml.
-    expect(docs).toContain('`db` policy declares unless-stopped, 10 s delay');
+    expect(docs).toContain('It has no limit of attempts');
     // Memory failure wording is not 137-only: heap exhaustion aborts too.
     expect(docs).toContain('exit 137');
     expect(docs).toContain('exit 134');

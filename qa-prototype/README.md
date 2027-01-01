@@ -110,8 +110,8 @@ its own.
 - The passwords are stretched in a web worker with hash-wasm (Argon2id; bcrypt
   for an old V1 password, with the salt in its 22-character Rails form). With
   no worker, the page itself does it.
-- A text of the API comes into the page as text only. Rich-text descriptions
-  are shown as text.
+- A text of the API comes into the page as text only. A description shows only
+  the tags that the API allows, made again one by one (`rich` in `dom.js`).
 - An error of the API shows as its status and its `error` text, in a bar
   that stays until it is closed or until the next action. Buttons are
   disabled while a request runs. A delete asks first.

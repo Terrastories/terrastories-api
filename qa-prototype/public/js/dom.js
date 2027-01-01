@@ -3,6 +3,7 @@
  * into the page as text (`el` makes a text node of a string), never as markup.
  */
 import { api, mediaUrl } from './api.js';
+import { session } from './session.js';
 
 /** One element: properties, then children (a string becomes a text node). */
 export function el(tag, props = {}, ...children) {
@@ -67,6 +68,7 @@ export function go(path = location.hash.slice(1) || '/stories') {
 
 export function clearError() {
   const box = view('#error');
+  view('#notice').before(box); // home, when it was in a dialog
   box.hidden = true;
   box.replaceChildren();
   view('#notice').textContent = '';
@@ -93,17 +95,40 @@ export function showError(error) {
       '×'
     )
   );
+  // An open dialog covers the header: the error goes into the dialog.
+  const open = view('dialog[open]');
+  if (open) open.prepend(box);
+  else view('#notice').before(box);
   box.hidden = false;
+}
+
+/** Shows an error. After a 401 it asks whether the session ended: a wrong current password is a 401 too. */
+async function failed(error) {
+  if (error.status === 401 && session.user)
+    try {
+      await api('GET', '/v2/auth/me', undefined, [401]);
+    } catch (answer) {
+      if (answer.status === 401) {
+        view('#dialog').close();
+        dispatchEvent(new Event('signed-out'));
+      }
+    }
+  showError(error);
+}
+
+/** What the page does by itself (a list that loads): what the last action said stays. */
+export async function load(work) {
+  try {
+    await work();
+  } catch (error) {
+    await failed(error);
+  }
 }
 
 /** What a button does: the old error goes, a new one shows and stays. */
 export async function run(work) {
   clearError();
-  try {
-    await work();
-  } catch (error) {
-    showError(error);
-  }
+  await load(work);
 }
 
 export const button = (label, onClick, className) =>
@@ -116,6 +141,37 @@ export const button = (label, onClick, className) =>
 /** Asks before something cannot be undone. */
 export const confirmDelete = (what) =>
   confirm(`Delete the ${what}? This cannot be undone.`);
+
+// ---- rich text -------------------------------------------------------------
+
+const TAGS = ['P', 'BR', 'STRONG', 'EM', 'B', 'I', 'UL', 'OL', 'LI'];
+
+/**
+ * A description of the API: only the tags the API allows, made again one by
+ * one, and a link only to http, https or mail. The parsed document is never
+ * shown and runs nothing.
+ */
+export function rich(html) {
+  const copy = (from) =>
+    [...from.childNodes].flatMap((node) => {
+      if (node.nodeType === Node.TEXT_NODE) return [node.data];
+      if (node.nodeType !== Node.ELEMENT_NODE) return [];
+      if (/^(SCRIPT|STYLE|TEMPLATE)$/.test(node.tagName)) return [];
+      if (TAGS.includes(node.tagName))
+        return [el(node.tagName, {}, copy(node))];
+      const href = node.tagName === 'A' && node.getAttribute('href');
+      return href && /^(https?:\/\/|mailto:)/i.test(href)
+        ? [
+            el(
+              'a',
+              { href, target: '_blank', rel: 'noopener noreferrer nofollow' },
+              copy(node)
+            ),
+          ]
+        : copy(node);
+    });
+  return copy(new DOMParser().parseFromString(html, 'text/html').body);
+}
 
 // ---- forms -----------------------------------------------------------------
 
@@ -201,11 +257,11 @@ export function form(specs, submit, label = 'Save') {
 export const LIMIT = 20;
 
 /**
- * A list that follows the pages of the API: `load(offset)` gives a page (items
+ * A list that follows the pages of the API: `next(offset)` gives a page (items
  * and whether another follows) and a "More" button asks for it. `reset()`
  * starts again from the first page.
  */
-export function paged(load, row, empty = 'Nothing here yet.') {
+export function paged(next, row, empty = 'Nothing here yet.') {
   const list = el('ul', { class: 'cards' });
   const status = el('p', { class: 'status', role: 'status' });
   const more = button('More', fill, 'more');
@@ -214,7 +270,7 @@ export function paged(load, row, empty = 'Nothing here yet.') {
   let generation = 0;
   async function fill() {
     const mine = ++generation;
-    const { items, hasNextPage } = await load(offset);
+    const { items, hasNextPage } = await next(offset);
     if (mine !== generation) return;
     if (offset === 0) list.replaceChildren();
     list.append(...items.map((item) => el('li', {}, row(item))));
@@ -222,7 +278,7 @@ export function paged(load, row, empty = 'Nothing here yet.') {
     status.textContent = list.children.length ? '' : empty;
     more.hidden = !hasNextPage;
   }
-  run(fill);
+  load(fill);
   return {
     node: el('section', {}, list, status, more),
     reset: () => {
@@ -420,10 +476,14 @@ export function picker({ kind, label, multiple = false }) {
 
 // ---- dialogs and the clipboard ---------------------------------------------
 
+/** The one error line goes home before a dialog gets new content. */
+const clearErrorIn = (box) => box.contains(view('#error')) && clearError();
+
 /** Shows content in the dialog of the page. */
 export function dialog(title, ...content) {
   const box = view('#dialog');
   if (box.open) box.close();
+  clearErrorIn(box);
   box.replaceChildren(
     el(
       'button',

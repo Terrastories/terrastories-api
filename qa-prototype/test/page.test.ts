@@ -133,6 +133,12 @@ const shows = (locator: Locator, timeout = 15_000) => ({
     expect.poll(() => locator.first().isChecked(), { timeout }).toBe(checked),
 });
 
+/** On a phone the filters are behind a line that opens them. */
+const openFilters = (page: Page) =>
+  page
+    .locator('details.filters')
+    .evaluate((node: HTMLDetailsElement) => void (node.open = true));
+
 /** What the last window said in its console: a failure shows it. */
 let said: string[] = [];
 
@@ -323,6 +329,7 @@ describe.skipIf(!browser)('the QA page against the synthetic API', () => {
     await search(page, '');
     await page.getByLabel('Sort').selectOption('title_asc');
     await shows(stories(page).first()).text('Filler story 1');
+    await openFilters(page);
     await page.getByLabel('Topic').selectOption({ label: 'water' });
     await shows(stories(page)).texts([NEWEST[0]]);
     await page.getByLabel('Topic').selectOption('');
@@ -344,7 +351,7 @@ describe.skipIf(!browser)('the QA page against the synthetic API', () => {
       'Language: en',
       'Topic: water',
     ]);
-    await shows(page.locator('main .text')).has(
+    await shows(page.locator('main .text p')).text(
       'The text of How the river got its name.'
     );
     await shows(
@@ -454,6 +461,7 @@ describe.skipIf(!browser)('the QA page against the synthetic API', () => {
       0
     );
     // The filters of a member offer the language of the story for members.
+    await openFilters(page);
     await page.getByLabel('Language').selectOption({ label: 'pt' });
     await shows(stories(page)).texts([NEWEST[1]]);
     await page.getByRole('link', { name: NEWEST[1], exact: true }).click();
@@ -501,6 +509,28 @@ describe.skipIf(!browser)('the QA page against the synthetic API', () => {
     await page.getByLabel('Longitude').fill('2.5');
     await page.locator('#error').getByRole('button', { name: 'Close' }).click();
     await shows(page.locator('#error')).hidden();
+
+    // The map has the new place at once, without loading the page again.
+    await page.getByRole('link', { name: 'Map', exact: true }).click();
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const map = (
+              document.querySelector('#map') as unknown as {
+                maplibre?: {
+                  getSource: (id: string) => unknown;
+                  querySourceFeatures: (id: string) => { id: number }[];
+                };
+              } | null
+            )?.maplibre;
+            return map?.getSource('places')
+              ? map.querySourceFeatures('places').map(({ id }) => String(id))
+              : [];
+          }),
+        { timeout: 15_000 }
+      )
+      .toContain(place);
 
     // A speaker.
     await page.getByRole('link', { name: 'Speakers', exact: true }).click();
@@ -657,14 +687,15 @@ describe.skipIf(!browser)('the QA page against the synthetic API', () => {
     await shows(page.locator('main h1'), 30_000).text('Recovery codes');
     await page.getByLabel('Your password').fill(app.admin.password);
     await page.getByRole('button', { name: 'Show my codes' }).click();
-    const codes = page.locator('main .codes li');
+    const codes = page.locator('#dialog .codes li');
     await shows(codes).count(10);
     await page.getByRole('button', { name: 'Copy all codes' }).click();
     expect((await clipboard(page)).split('\n')).toEqual(
       await codes.allTextContents()
     );
-    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByRole('button', { name: 'I have copied them' }).click();
     await shows(page.locator('[data-story-id]').first()).visible();
+    expect(await page.locator('#me').textContent()).not.toContain('false');
     await shows(page.locator('#nav a')).texts([
       'Stories',
       'Places',
@@ -726,6 +757,7 @@ describe.skipIf(!browser)('the QA page against the synthetic API', () => {
     await shows(row.locator('.badge')).texts(['Member']);
     await row.getByRole('combobox').selectOption('editor');
     await row.getByRole('button', { name: 'Save role' }).click();
+    await shows(page.locator('#notice')).text('Role saved: editor.');
     await shows(row.locator('.badge')).texts(['Editor']);
     await row.getByRole('button', { name: 'New code' }).click();
     await shows(dialog.locator('.code')).visible();
@@ -741,6 +773,16 @@ describe.skipIf(!browser)('the QA page against the synthetic API', () => {
     // The user changes their own password and signs in with the new one.
     await other.page.getByRole('button', { name: 'Change password' }).click();
     const change = other.page.locator('#dialog');
+    // A wrong current password: the error is inside the dialog, the session stays.
+    await change.getByLabel('Current password').fill('not the password');
+    await change
+      .getByLabel('New password', { exact: true })
+      .fill('password of the made user 2');
+    await change
+      .getByLabel('New password, again')
+      .fill('password of the made user 2');
+    await change.getByRole('button', { name: 'Save', exact: true }).click();
+    await shows(change.locator('#error')).text(/^\d{3} — /);
     await change
       .getByLabel('Current password')
       .fill('password of the made user 1');

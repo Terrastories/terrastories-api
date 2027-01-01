@@ -77,7 +77,9 @@ const prelogin = (locate = {}) =>
   });
 
 /** Sign in with a password (also an old V1 password: the answer of the API says how to stretch it). */
-export async function signIn({ identifier, password, community }) {
+export async function signIn({ password, ...typed }) {
+  const identifier = typed.identifier.trim();
+  const community = typed.community.trim();
   session.typed = identifier;
   session.typedCommunity = community;
   session.community = null;
@@ -96,7 +98,9 @@ export async function signIn({ identifier, password, community }) {
 }
 
 /** Sign in with a one-time code of an admin and a new password of one's own. */
-export async function signInWithCode({ identifier, code, password }) {
+export async function signInWithCode({ password, ...typed }) {
+  const identifier = typed.identifier.trim();
+  const code = typed.code.trim();
   session.typed = identifier;
   session.community = null;
   const password_ = await stretch('newVerifier', password);
@@ -121,6 +125,11 @@ export async function enter(user) {
       throw error;
     session.gated = true;
   }
+}
+
+/** Reads the community again: its points and filters follow every change of a place or a story. */
+export async function refreshCommunity() {
+  session.community = (await api('GET', '/v2/community')).data;
 }
 
 /** Ends the session; one the API already ended (401) is ended all the same. */

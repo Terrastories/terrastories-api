@@ -18,16 +18,17 @@ import {
   heading,
   joined,
   link,
+  load,
   medium,
   notice,
   page,
   paged,
   picture,
   picker,
-  run,
+  rich,
   searchBox,
 } from './dom.js';
-import { isEditor, session } from './session.js';
+import { isEditor, refreshCommunity, session } from './session.js';
 
 const KIND = { stories: 'story', places: 'place', speakers: 'speaker' };
 const labelled = (control, text) =>
@@ -89,7 +90,8 @@ export async function storyPage({
   return { items: data.stories, hasNextPage: meta.hasNextPage };
 }
 
-export function storiesView() {
+export async function storiesView() {
+  await refreshCommunity();
   const search = searchBox('story-search', 'A word of a title or a text', () =>
     list.reset()
   );
@@ -140,9 +142,19 @@ export function storiesView() {
       'div',
       { class: 'toolbar' },
       labelled(search, 'Search'),
-      labelled(sort, 'Sort'),
-      filters.map(({ key, select }) => labelled(select, CATEGORIES[key]))
+      labelled(sort, 'Sort')
     ),
+    filters.length > 0 &&
+      el(
+        'details',
+        { class: 'filters', open: matchMedia('(min-width: 700px)').matches },
+        el('summary', {}, 'Filters'),
+        el(
+          'div',
+          { class: 'toolbar' },
+          filters.map(({ key, select }) => labelled(select, CATEGORIES[key]))
+        )
+      ),
     list.node
   );
 }
@@ -201,7 +213,7 @@ export async function storyView(id) {
     ),
     editButtons('stories', story),
     el('h2', {}, 'Text'),
-    el('div', { class: 'text' }, story.description ?? 'No text.'),
+    el('div', { class: 'text' }, rich(story.description ?? 'No text.')),
     facts([
       ['Language', story.language],
       ['Topic', story.topic],
@@ -298,12 +310,15 @@ export async function storyForm(id) {
       title: v.title,
       description: v.description || null,
       visibility: v.visibility,
-      language: v.language || 'en',
       topic: v.topic || null,
-      dateInterviewed: v.date ? `${v.date}T00:00:00.000Z` : null,
       interviewLocationId: where.value(),
       interviewerId: by.value(),
     };
+    // Only when changed: a migrated story can have no language, or a time.
+    if (v.language !== (story?.language ?? ''))
+      fields.language = v.language || 'en';
+    if (v.date !== (story?.dateInterviewed?.slice(0, 10) ?? ''))
+      fields.dateInterviewed = v.date ? `${v.date}T00:00:00.000Z` : null;
     if (!story) {
       const { data } = await api('POST', '/v2/stories', {
         ...fields,
@@ -340,7 +355,7 @@ export async function storyForm(id) {
           name: 'visibility',
           label: 'Who may see this story',
           type: 'select',
-          value: story?.visibility ?? 'public',
+          value: story?.visibility ?? 'editors',
           options: AUDIENCE,
         },
         {
@@ -456,9 +471,12 @@ export function mediaSection(owner, role) {
     await refresh();
   }
 
+  /** Each file by itself: one the API refuses does not stop the next. */
   async function attach() {
-    try {
-      for (const file of [...input.files]) {
+    note.textContent = '';
+    const refused = [];
+    for (const file of [...input.files]) {
+      try {
         if (file.size > MAX_FILE) {
           note.textContent = `${file.name}: this page does not send files over 90 MB (${Math.round(file.size / 1024 / 1024)} MB).`;
           continue;
@@ -475,14 +493,20 @@ export function mediaSection(owner, role) {
             })
           ).data.id
         );
+      } catch (error) {
+        error.message = `${file.name}: ${error.message}`;
+        refused.push(error);
       }
-    } finally {
-      input.value = '';
-      await refresh();
+    }
+    input.value = '';
+    await refresh();
+    if (refused.length) {
+      refused[0].message = refused.map((error) => error.message).join(' | ');
+      throw refused[0];
     }
   }
 
-  run(refresh);
+  load(refresh);
   return el(
     'section',
     { class: 'media' },
@@ -568,7 +592,7 @@ export async function placeView(id) {
           originalName: 'Spoken name',
         })
     ),
-    el('div', { class: 'text' }, place.description ?? 'No text.'),
+    el('div', { class: 'text' }, rich(place.description ?? 'No text.')),
     facts([
       ['Region', place.region],
       ['Type of place', place.typeOfPlace],
@@ -794,7 +818,8 @@ export async function speakerForm(id) {
 const STYLE = 'https://tiles.openfreemap.org/styles/liberty';
 let map;
 
-export function mapView() {
+export async function mapView() {
+  await refreshCommunity();
   const box = el('div', { class: 'map', id: 'map', tabindex: '0' });
   const status = el('p', { class: 'status', role: 'status' });
   const search = searchBox(

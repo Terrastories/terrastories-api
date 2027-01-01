@@ -55,7 +55,13 @@ function newUser() {
     });
     notice(`Made the user ${user.username}.`);
     go();
-    codeDialog(user, await api('POST', `/v2/users/${user.id}/login-codes`));
+    try {
+      codeDialog(user, await api('POST', `/v2/users/${user.id}/login-codes`));
+    } catch (error) {
+      document.querySelector('#dialog').close();
+      error.message = `The user was made, but not the code (${error.message}). Press "New code" in the list.`;
+      throw error;
+    }
   };
   dialog(
     'New user',

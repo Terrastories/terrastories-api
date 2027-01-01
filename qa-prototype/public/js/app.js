@@ -6,6 +6,7 @@
 import { api } from './api.js';
 import {
   button,
+  clearError,
   copyButton,
   dialog,
   el,
@@ -197,7 +198,6 @@ function passwordDialog() {
 
 /** The gate of an admin without recovery codes; the codes show once. */
 function recoveryView() {
-  const codes = el('div');
   return el(
     'section',
     { class: 'narrow' },
@@ -222,7 +222,11 @@ function recoveryView() {
       async (v, node) => {
         const data = await recoveryCodes(v.password);
         node.reset();
-        codes.replaceChildren(
+        // The community opens now; the codes stay in a dialog over the menu.
+        if (session.gated) await enter(session.user);
+        dispatchEvent(new Event('session'));
+        dialog(
+          'Your recovery codes',
           el(
             'p',
             {},
@@ -233,12 +237,19 @@ function recoveryView() {
             { class: 'codes' },
             data.codes.map((code) => el('li', {}, code))
           ),
-          copyButton(() => data.codes.join('\n'), 'Copy all codes')
+          copyButton(() => data.codes.join('\n'), 'Copy all codes'),
+          button(
+            'I have copied them',
+            () => {
+              view('#dialog').close();
+              go('/stories');
+            },
+            'primary'
+          )
         );
       },
       'Show my codes'
     ),
-    codes,
     button(
       'Continue',
       async () => {
@@ -276,7 +287,7 @@ function paint(path) {
             await signOut();
             await draw();
           }),
-        ]
+        ].filter(Boolean)
       : [])
   );
 }
@@ -284,6 +295,7 @@ function paint(path) {
 // ---- the views by address --------------------------------------------------
 
 let visit = 0;
+let last;
 
 /** Forgets the session without a request (the API already refused it). */
 function forget() {
@@ -295,6 +307,9 @@ function forget() {
 async function draw() {
   const mine = ++visit;
   const path = location.hash.slice(1) || '/stories';
+  // The same view drawn again keeps what the last action said.
+  if (last !== undefined && last !== path) clearError();
+  last = path;
   show(el('p', { class: 'status' }, 'Loading…'));
   paint(path);
   if (!session.user) return show(signInView());
@@ -367,6 +382,10 @@ async function boot() {
   addEventListener('session', () =>
     paint(location.hash.slice(1) || '/stories')
   );
+  addEventListener('signed-out', () => {
+    forget();
+    draw();
+  });
   view('#checklist-open').addEventListener('click', checklist.open);
   let signedIn = null;
   try {

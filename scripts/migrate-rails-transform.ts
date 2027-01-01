@@ -1,6 +1,8 @@
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  parseAcceptRepairs,
+  repairSummaryLines,
   transformRailsBundle,
   type TransformRailsOptions,
 } from '../src/migration/v2/transform.js';
@@ -19,6 +21,7 @@ Usage:
     [--include-system-users] \
     [--assign-users <file>] \
     [--allow-manual] \
+    [--accept-repairs <community id>=<count> ...] \
     [--require-media-conversion]
 
 Verifies the Stage-1 bundle (archive, row digests, blob checksums) and fails
@@ -29,6 +32,8 @@ closed, then writes to a new owner-only directory (never overwritten):
   archive-media/         protected archive objects (orphans, variants, previews)
   manifest.json          counts, dispositions, id remaps, warnings, checksums,
                          and one disposition per source blob
+  migration-report.json  every row a rule repaired or left out: table, id,
+                         code, action, field; no value and no name
   manual-review.json     MANUAL ids and codes (with --allow-manual only)
   validation-summary.txt counts only; no contents or secrets
 
@@ -41,6 +46,15 @@ Options:
                           "<user id>,<community id>" line per user. Any wrong
                           entry fails the run. Never commit this file.
   --allow-manual          Exclude MANUAL items and list them instead of failing.
+                          For rehearsals only: the cutover runbook forbids it
+                          on the day.
+  --accept-repairs <community id>=<count>
+                          Repeatable. A community with more than 20 repaired or
+                          left-out rows, or more than 2 % of a table (from 5
+                          rows), stops the run. This passes the exact count
+                          the owner approved for that community; any other
+                          count stops. See migration-report.json; a stopped
+                          run writes it to <output>.stopped-<id>/.
   --require-media-conversion
                           Fail if an SVG or MPEG attachment cannot be converted
                           (default: keep it archive-only and report it).
@@ -60,6 +74,7 @@ export function parseArgs(argv: string[]): ParsedTransformArgs {
   let allowManual = false;
   let requireMediaConversion = false;
   const communities: string[] = [];
+  const acceptRepairs: string[] = [];
 
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
@@ -98,6 +113,9 @@ export function parseArgs(argv: string[]): ParsedTransformArgs {
       case '--community':
         communities.push(value);
         break;
+      case '--accept-repairs':
+        acceptRepairs.push(value);
+        break;
       default:
         throw new Error('Unknown argument: ' + (argument ?? ''));
     }
@@ -115,6 +133,9 @@ export function parseArgs(argv: string[]): ParsedTransformArgs {
     requireMediaConversion,
     ...(assignUsersFile !== undefined ? { assignUsersFile } : {}),
     ...(communities.length > 0 ? { communities } : {}),
+    ...(acceptRepairs.length > 0
+      ? { acceptRepairs: parseAcceptRepairs(acceptRepairs) }
+      : {}),
   };
 }
 
@@ -141,6 +162,9 @@ async function main(): Promise<void> {
       manifest.warnings.length +
       ' warnings.\n'
   );
+  for (const line of repairSummaryLines(manifest.repairs)) {
+    process.stdout.write(line + '\n');
+  }
   process.stdout.write('Output: ' + parsed.outputDir + '\n');
 }
 

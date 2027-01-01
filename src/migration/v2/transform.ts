@@ -8,6 +8,7 @@
  *   archive-media/         protected archive objects (orphan/variant/preview blobs)
  *   legacy-archive.sqlite  every source row/field not represented canonically
  *   manifest.json          counts, dispositions, id remaps, warnings, checksums
+ *   migration-report.json  what the rules repaired or left out: ids and codes only
  *   manual-review.json     MANUAL ids and codes (only with allowManual)
  *   validation-summary.txt counts only; no contents or secrets
  */
@@ -50,11 +51,19 @@ import {
   type CanonicalTable,
   type TransformPlan,
 } from './plan.js';
+import {
+  buildMigrationReport,
+  repairCounts,
+  type MigrationReport,
+  type OverLimit,
+  type RepairCounts,
+} from './report.js';
 import { readUserAssignments } from './user-assignments.js';
 
 export const TRANSFORM_FORMAT_VERSION = 1;
 export const V2_DATABASE_FILENAME = 'v2.sqlite';
 export const LEGACY_ARCHIVE_FILENAME = 'legacy-archive.sqlite';
+export const MIGRATION_REPORT_FILENAME = 'migration-report.json';
 
 export interface TransformRailsOptions {
   bundleDir: string;
@@ -64,6 +73,11 @@ export interface TransformRailsOptions {
   allowManual?: boolean;
   /** Private list that places users without a community (ids only). */
   assignUsersFile?: string;
+  /**
+   * Counts the owner approved, by community id. A selected community must have
+   * exactly its approved number of repaired or left-out rows.
+   */
+  acceptRepairs?: Readonly<Record<string, number>>;
   /** Fail instead of archiving a convertible attachment that cannot convert. */
   requireMediaConversion?: boolean;
   /** Converter executables and limits (defaults: PATH and built-in limits). */
@@ -87,6 +101,8 @@ export interface TransformManifest {
     communities: string[];
     includeSystemUsers: boolean;
     allowManual: boolean;
+    /** The count approved per community id, by id. Empty without the option. */
+    acceptRepairs: Record<string, number>;
     requireMediaConversion: boolean;
   };
   /** Present only when an assignment list was given. Ids only. */
@@ -95,6 +111,11 @@ export interface TransformManifest {
     count: number;
     users: NonNullable<TransformPlan['userAssignments']>;
   };
+  /**
+   * What the rules did, counted: the numbers of `migration-report.json`
+   * without its rows. `dispositions` says where every source row went.
+   */
+  repairs: RepairCounts;
   selection: TransformPlan['selection'];
   sourceCounts: Record<string, number>;
   dispositions: TransformPlan['statusCounts'];
@@ -123,21 +144,117 @@ export interface TransformManifest {
   };
 }
 
+const manualLine = (item: TransformPlan['manual'][number]): string =>
+  '  ' + item.table + '#' + item.id + ' ' + item.code;
+
 export class ManualReviewRequiredError extends Error {
   readonly items: TransformPlan['manual'];
-  constructor(items: TransformPlan['manual']) {
-    const lines = items.map(
-      (item) => '  ' + item.table + '#' + item.id + ' ' + item.code
-    );
+  readonly reportPath: string | undefined;
+  constructor(items: TransformPlan['manual'], reportPath?: string) {
+    const lines = items.map(manualLine);
     super(
       'Transform found ' +
         items.length +
         ' MANUAL item(s); resolve them or pass --allow-manual to exclude them:\n' +
-        lines.join('\n')
+        lines.join('\n') +
+        reportLine(reportPath)
     );
     this.name = 'ManualReviewRequiredError';
     this.items = items;
+    this.reportPath = reportPath;
   }
+}
+
+/** Where a stopped run left its report. */
+const reportLine = (path: string | undefined): string =>
+  path === undefined ? '' : '\nEvery row: ' + path;
+
+/** One community over the limits: its id, its count and its codes, never a value. */
+export function repairLimitLine(limit: OverLimit): string {
+  const codes = Object.entries(limit.codes)
+    .map(([code, count]) => code + ' ' + count)
+    .join(', ');
+  const why =
+    limit.approved !== undefined
+      ? ', but ' + limit.approved + ' approved'
+      : limit.table
+        ? ' (' +
+          limit.table.counted +
+          ' of ' +
+          limit.table.source +
+          ' in ' +
+          limit.table.name +
+          ', more than 2 %)'
+        : ', more than 20';
+  return (
+    '  community ' +
+    limit.communityId +
+    ': ' +
+    limit.count +
+    ' repaired or left-out rows' +
+    why +
+    (codes ? ' [' + codes + ']' : '')
+  );
+}
+
+/**
+ * Selected communities with more rows repaired or left out by the rules than
+ * the limits allow. That many points at something wrong in the source.
+ */
+export class RepairsOverLimitError extends Error {
+  readonly communities: OverLimit[];
+  readonly reportPath: string | undefined;
+  constructor(
+    communities: OverLimit[],
+    manual: TransformPlan['manual'] = [],
+    reportPath?: string
+  ) {
+    super(
+      'Transform stopped: ' +
+        communities.length +
+        (communities.length === 1 ? ' community has' : ' communities have') +
+        ' more rows repaired or left out by the rules than the limits allow. ' +
+        'Correct the source in V1 and capture again. For a count the owner approved, ' +
+        'pass --accept-repairs COMMUNITY_ID=COUNT with exactly that count:\n' +
+        communities.map(repairLimitLine).join('\n') +
+        (manual.length === 0
+          ? ''
+          : '\nAlso ' +
+            manual.length +
+            ' MANUAL item(s):\n' +
+            manual.map(manualLine).join('\n')) +
+        reportLine(reportPath)
+    );
+    this.name = 'RepairsOverLimitError';
+    this.communities = communities;
+    this.reportPath = reportPath;
+  }
+}
+
+/**
+ * `--accept-repairs COMMUNITY_ID=COUNT`, repeatable: the count the owner
+ * approved for one community, by community id.
+ */
+export function parseAcceptRepairs(
+  values: readonly string[]
+): Record<string, number> {
+  const approved: Record<string, number> = {};
+  for (const value of values) {
+    const match = /^([1-9][0-9]{0,15})=([0-9]{1,7})$/.exec(value);
+    if (!match) {
+      throw new Error(
+        '--accept-repairs needs COMMUNITY_ID=COUNT, for example 12=7'
+      );
+    }
+    const communityId = match[1] as string;
+    if (Object.hasOwn(approved, communityId)) {
+      throw new Error(
+        '--accept-repairs names one community twice; give one count for it'
+      );
+    }
+    approved[communityId] = Number(match[2]);
+  }
+  return approved;
 }
 
 export class MediaConversionError extends Error {
@@ -156,6 +273,17 @@ export class MediaConversionError extends Error {
 
 function sha256(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+/** A copy with its keys in order, so that the same options give the same manifest. */
+function sortedCounts(
+  counts: Readonly<Record<string, number>> | undefined
+): Record<string, number> {
+  return Object.fromEntries(
+    Object.entries(counts ?? {}).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0
+    )
+  );
 }
 
 async function pathExists(path: string): Promise<boolean> {
@@ -348,6 +476,60 @@ function conversionLines(events: Record<string, number>): string[] {
   ];
 }
 
+/** What the rules did: source rows by action and counts by code, never a row. */
+export function repairSummaryLines(repairs: RepairCounts): string[] {
+  const byAction = (counts: RepairCounts['totals']): string =>
+    counts.repaired +
+    ' repaired, ' +
+    counts.inactive +
+    ' made inactive, ' +
+    counts.leftOut +
+    ' left out, ' +
+    counts.archived +
+    ' archived';
+  const codes = (counts: Record<string, number>): string =>
+    Object.entries(counts)
+      .map(([code, count]) => code + ' ' + count)
+      .join(', ');
+  const byCode = codes(repairs.byCode);
+  const operatorByCode = codes(repairs.operatorByCode);
+  // The totals include the rows of no community, which the line gives apart.
+  const inCommunities = { ...repairs.totals };
+  for (const key of Object.keys(inCommunities) as Array<
+    keyof typeof inCommunities
+  >) {
+    inCommunities[key] -= repairs.operator[key];
+  }
+  const communities = repairs.communities.length;
+  return [
+    'Rows repaired or left out by the rules (migration-report.json): ' +
+      inCommunities.rows +
+      (inCommunities.rows === 1 ? ' source row in ' : ' source rows in ') +
+      communities +
+      (communities === 1 ? ' community (' : ' communities (') +
+      byAction(inCommunities) +
+      '; ' +
+      inCommunities.counted +
+      ' counted toward the limits), and ' +
+      repairs.operator.rows +
+      (repairs.operator.rows === 1
+        ? ' row that belongs to no community ('
+        : ' rows that belong to no community (') +
+      byAction(repairs.operator) +
+      ').',
+    '  By code: ' + (byCode === '' ? 'none' : byCode),
+    ...(operatorByCode === ''
+      ? []
+      : ['  No community, by code: ' + operatorByCode]),
+    ...(repairs.communitiesWithoutAdmin === 0
+      ? []
+      : [
+          'Communities that had no active administrator in V1 (community_without_admin): ' +
+            repairs.communitiesWithoutAdmin,
+        ]),
+  ];
+}
+
 export function buildTransformSummary(manifest: TransformManifest): string {
   const lines = [
     'Terrastories Rails Stage-2 Transform Validation Summary',
@@ -362,6 +544,7 @@ export function buildTransformSummary(manifest: TransformManifest): string {
       ' communities)',
     'MANUAL items: ' + manifest.manual.length,
     'Warnings: ' + manifest.warnings.length,
+    ...repairSummaryLines(manifest.repairs),
     ...(manifest.userAssignments
       ? [
           'Users assigned to a community by the owner: ' +
@@ -449,6 +632,36 @@ async function quarantinePublishedOutput(
   );
 }
 
+/** Ids, codes and counts only: no value and no name of any source row. */
+async function writeReport(
+  directory: string,
+  report: MigrationReport
+): Promise<string> {
+  const path = join(directory, MIGRATION_REPORT_FILENAME);
+  await writeFile(
+    path,
+    JSON.stringify({ formatVersion: 1, ...report }, null, 2) + '\n',
+    { encoding: 'utf8', mode: 0o600 }
+  );
+  return path;
+}
+
+/**
+ * The report of a run that stops, in its own folder beside the output, which
+ * is not created: the same command can run again.
+ */
+async function writeStoppedReport(
+  outputDir: string,
+  report: MigrationReport & {
+    manual: TransformPlan['manual'];
+    overLimit: OverLimit[];
+  }
+): Promise<string> {
+  const directory = outputDir + '.stopped-' + randomUUID();
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  return writeReport(directory, report);
+}
+
 export async function transformRailsBundle(
   options: TransformRailsOptions
 ): Promise<TransformManifest> {
@@ -471,9 +684,22 @@ export async function transformRailsBundle(
       ...(assignmentList
         ? { userAssignments: assignmentList.assignments }
         : {}),
+      ...(options.acceptRepairs
+        ? { acceptRepairs: options.acceptRepairs }
+        : {}),
     });
-    if (plan.manual.length > 0 && options.allowManual !== true) {
-      throw new ManualReviewRequiredError(plan.manual);
+    const report = buildMigrationReport(plan.repairs, plan);
+    // Nothing lets a community over the limits through, also not --allow-manual.
+    const overLimit = plan.overLimit.length > 0;
+    if (overLimit || (plan.manual.length > 0 && options.allowManual !== true)) {
+      const reportPath = await writeStoppedReport(outputDir, {
+        ...report,
+        manual: plan.manual,
+        overLimit: plan.overLimit,
+      });
+      throw overLimit
+        ? new RepairsOverLimitError(plan.overLimit, plan.manual, reportPath)
+        : new ManualReviewRequiredError(plan.manual, reportPath);
     }
 
     const candidates = conversionCandidates(bundle, plan);
@@ -521,6 +747,20 @@ export async function transformRailsBundle(
           'Internal error: media rows left without a final disposition (' +
             table +
             ')'
+        );
+      }
+    }
+    // Accounting: every source row has exactly one final status.
+    for (const [table, source] of Object.entries(plan.sourceCounts)) {
+      const counted = Object.values(dispositions[table] ?? {}).reduce(
+        (sum, status) => sum + status,
+        0
+      );
+      if (counted !== source) {
+        throw new Error(
+          'Internal error: the dispositions of ' +
+            table +
+            ' do not add up to its source rows'
         );
       }
     }
@@ -575,8 +815,10 @@ export async function transformRailsBundle(
         communities: plan.selection.selectors,
         includeSystemUsers: plan.selection.includeSystemUsers,
         allowManual: options.allowManual === true,
+        acceptRepairs: sortedCounts(options.acceptRepairs),
         requireMediaConversion: options.requireMediaConversion === true,
       },
+      repairs: repairCounts(report),
       ...(assignmentList && plan.userAssignments
         ? {
             userAssignments: {
@@ -651,6 +893,7 @@ export async function transformRailsBundle(
       JSON.stringify(manifest, null, 2) + '\n',
       { encoding: 'utf8', mode: 0o600 }
     );
+    await writeReport(temporaryDir, report);
     if (plan.manual.length > 0) {
       await writeFile(
         join(temporaryDir, 'manual-review.json'),

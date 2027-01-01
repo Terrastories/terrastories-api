@@ -709,6 +709,30 @@ describe('capture validation summary and offline archive verification', () => {
       verifyCapturedArchive(archivePath, tamperedManifest)
     ).rejects.toThrow(/row digest mismatch/i);
   });
+
+  // The rules of the transform decide that a row is absent (#490), so a bundle
+  // that lacks a row of the manifest must never open.
+  it('rejects a bundle with a missing row, also when the archive digest fits', async () => {
+    const dir = await makeTempDir('rails-verify-missing-');
+    const { archivePath, manifest } = await writeSyntheticArchive(dir);
+    const db = new Database(archivePath);
+    db.prepare(
+      `DELETE FROM source_rows WHERE table_name = 'communities'`
+    ).run();
+    db.close();
+
+    const bytes = await readFile(archivePath);
+    await expect(
+      verifyCapturedArchive(archivePath, {
+        ...manifest,
+        archive: {
+          ...manifest.archive,
+          byteSize: String(bytes.length),
+          sha256: createHash('sha256').update(bytes).digest('hex'),
+        },
+      })
+    ).rejects.toThrow(/row count mismatch/i);
+  });
 });
 
 describe('Rails fixture integrity', () => {

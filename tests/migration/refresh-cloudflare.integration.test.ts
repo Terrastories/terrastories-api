@@ -6,6 +6,7 @@
 import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { checkOneCommunity } from '../../scripts/staging/one-community.js';
 import { captureRailsToBundle } from '../../src/migration/rails/capture.js';
@@ -150,24 +151,53 @@ describeWithPostgres('the part of a capture that goes to Cloudflare', () => {
     expect(() => checkOneCommunity(sql, 'sierra_alta')).toThrow(/refused/);
   }, 60_000);
 
-  it('stops on users outside the community only with --include-system-users', async () => {
-    const stops = async (name: string, includeSystemUsers: boolean) => {
-      const error = await transformRailsBundle({
+  it('archives a user outside the community by a rule only with --include-system-users, and imports no such user', async () => {
+    const run = async (name: string, includeSystemUsers: boolean) => {
+      const outputDir = join(work, name);
+      const manifest = await transformRailsBundle({
         bundleDir: join(work, 'bundle'),
-        outputDir: join(work, name),
+        outputDir,
         communities: [HOME],
         includeSystemUsers,
-      }).then(
-        () => undefined,
-        (reason: Error) => reason
-      );
-      return error?.message ?? '';
+        allowManual: true,
+      });
+      const db = new Database(join(outputDir, 'v2.sqlite'), { readonly: true });
+      const ids = (
+        db.prepare('SELECT id FROM users').all() as Array<{ id: number }>
+      ).map((row) => row.id);
+      db.close();
+      return {
+        manifest,
+        ids,
+        report: JSON.parse(
+          await readFile(join(outputDir, 'migration-report.json'), 'utf8')
+        ) as { operator: { rows: unknown[] } },
+      };
     };
-    expect(await stops('stop-a', true)).toContain(
-      'users#300 role_requires_community'
+    // With the option the account is archived by a rule, for the operator:
+    // that no longer stops the run.
+    const withSystem = await run('rule-a', true);
+    expect(withSystem.ids).not.toContain(300);
+    expect(withSystem.report.operator.rows).toContainEqual({
+      table: 'users',
+      id: '300',
+      code: 'role_requires_community',
+      action: 'archived',
+      field: null,
+      counted: true,
+    });
+    // Without it the account is not selected: neither imported nor reported.
+    const without = await run('rule-b', false);
+    expect(without.ids).not.toContain(300);
+    expect(without.report.operator.rows).not.toContainEqual(
+      expect.objectContaining({ table: 'users', id: '300' })
     );
-    expect(await stops('stop-b', false)).not.toContain('users#300');
-  });
+    for (const { manifest } of [withSystem, without]) {
+      expect(manifest.manual).not.toContainEqual(
+        expect.objectContaining({ table: 'users', id: '300' })
+      );
+    }
+  }, 60_000);
 
   it('is refused when the upload list is not the files of the rows', async () => {
     const path = join(sql, 'r2-upload-manifest.json');

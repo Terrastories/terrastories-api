@@ -168,15 +168,22 @@ describe('null-community users', () => {
     ],
   };
 
-  it('full run archives a super_admin and flags other null-community users MANUAL', () => {
+  it('full run archives a super_admin, and a user without a community by a rule', () => {
     const plan = planTransform(bundleOf(tables));
     expect(plan.canonical.users.map((u) => u.id)).toEqual([10]);
-    expect(count(plan, 'users', 'archived')).toBe(1);
-    expect(plan.manual).toContainEqual({
-      table: 'users',
-      id: '13',
-      code: 'null_community_user',
-    });
+    expect(count(plan, 'users', 'archived')).toBe(2);
+    expect(plan.manual).toEqual([]);
+    expect(plan.repairs).toEqual([
+      {
+        table: 'users',
+        id: '13',
+        code: 'null_community_user',
+        action: 'archived',
+        field: null,
+        communityId: null,
+        counted: true,
+      },
+    ]);
     const archived = plan.archivedRows.map((r) => r.table + '#' + r.id);
     expect(archived).toEqual(expect.arrayContaining(['users#12', 'users#13']));
   });
@@ -208,19 +215,21 @@ describe('external media links', () => {
     ],
   };
 
-  it('imports safe links; unsafe or over-long ones are MANUAL with the raw row archived', () => {
+  it('imports safe links; unsafe or over-long ones are left out by a rule, the raw row archived', () => {
     const plan = planTransform(bundleOf(tables));
     expect(plan.canonical.external_media_links.map((l) => l.id)).toEqual([1]);
+    expect(plan.manual.filter((m) => m.table === 'media_links')).toEqual([]);
     expect(
-      plan.manual
-        .filter((m) => m.table === 'media_links')
-        .map((m) => m.id + ':' + m.code)
+      plan.repairs
+        .filter((r) => r.table === 'media_links')
+        .map((r) => r.id + ':' + r.code + ':' + r.action)
     ).toEqual([
-      '2:url_invalid',
-      '3:url_invalid',
-      '4:url_invalid',
-      '5:url_invalid',
+      '2:url_invalid:left_out',
+      '3:url_invalid:left_out',
+      '4:url_invalid:left_out',
+      '5:url_invalid:left_out',
     ]);
+    expect(count(plan, 'media_links', 'archived')).toBe(4);
     const archived = plan.archivedRows.filter((r) => r.table === 'media_links');
     expect(archived.map((r) => r.row.url)).toContain('javascript:alert(1)');
   });
@@ -351,8 +360,56 @@ describe('stories without a known audience', () => {
     });
   });
 
+  const speakerOfAnotherCommunity: SourceRow = {
+    id: '20',
+    name: 'Speaker 20',
+    community_id: '2',
+    birthdate: null,
+    birthplace_id: null,
+    speaker_community: null,
+    created_at: STAMP,
+    updated_at: STAMP,
+  };
+
   it.each([
     ['a bad created_at', { created_at: 'yesterday' }, 'timestamp_invalid'],
+    [
+      'an over-long description',
+      { desc: '<p>' + 'a'.repeat(60000) + '</p>' },
+      'description_exceeds_max_length',
+    ],
+    [
+      'a reference to a row that stopped the run',
+      { interviewer_id: '21' },
+      'reference_excluded',
+    ],
+  ] as const)(
+    'keeps a story MANUAL for %s, without the warning',
+    (_reason, extra, code) => {
+      const plan = run({
+        speakers: [
+          speakerOfAnotherCommunity,
+          {
+            ...speakerOfAnotherCommunity,
+            id: '21',
+            community_id: '1',
+            created_at: 'yesterday',
+          },
+        ],
+        stories: [{ ...story('50', '1'), permission_level: null, ...extra }],
+      });
+      expect(plan.canonical.stories).toEqual([]);
+      expect(plan.manual).toContainEqual({
+        table: 'stories',
+        id: '50',
+        code,
+      });
+      expect(audienceWarnings(plan)).toEqual([]);
+      expect(plan.events[EVENT]).toBeUndefined();
+    }
+  );
+
+  it.each([
     [
       'a bad date_interviewed',
       { date_interviewed: '2019-02-30 00:00:00' },
@@ -363,33 +420,18 @@ describe('stories without a known audience', () => {
       { interviewer_id: '20' },
       'cross_community_reference',
     ],
-    [
-      'an over-long description',
-      { desc: '<p>' + 'a'.repeat(60000) + '</p>' },
-      'description_exceeds_max_length',
-    ],
   ] as const)(
-    'keeps a story MANUAL for %s, without the warning',
+    'imports a story a rule repaired (%s) as editors, with the warning',
     (_reason, extra, code) => {
       const plan = run({
-        speakers: [
-          {
-            id: '20',
-            name: 'Speaker 20',
-            community_id: '2',
-            birthdate: null,
-            birthplace_id: null,
-            speaker_community: null,
-            created_at: STAMP,
-            updated_at: STAMP,
-          },
-        ],
+        speakers: [speakerOfAnotherCommunity],
         stories: [{ ...story('50', '1'), permission_level: null, ...extra }],
       });
-      expect(plan.canonical.stories).toEqual([]);
-      expect(plan.manual).toEqual([{ table: 'stories', id: '50', code }]);
-      expect(audienceWarnings(plan)).toEqual([]);
-      expect(plan.events[EVENT]).toBeUndefined();
+      expect(plan.manual).toEqual([]);
+      expect(audiences(plan)).toEqual({ '50': 'editors' });
+      expect(audienceWarnings(plan)).toEqual(['stories#50']);
+      expect(plan.events[EVENT]).toBe(1);
+      expect(plan.repairs.map((r) => r.code)).toContain(code);
     }
   );
 
@@ -583,6 +625,32 @@ describe('media bytes not captured', () => {
     expect(statuses).toEqual({ '1': 'pending_media_slice' });
   });
 
+  it('is MANUAL, never archived, for a photo of a person of no community whose bytes were not captured', () => {
+    const b = bundle();
+    const rows = b.rows.bind(b);
+    b.rows = (table: string) =>
+      table === 'users'
+        ? [
+            user('10', '1'),
+            user('12', null, { role: '2', super_admin: 'false' }),
+          ]
+        : rows(table);
+    const plan = planTransform(b, {
+      communities: ['one'],
+      includeSystemUsers: true,
+    });
+    expect(plan.manual).toEqual([
+      {
+        table: 'active_storage_attachments',
+        id: '2',
+        code: 'media_bytes_not_captured',
+      },
+    ]);
+    // the account is left out by the rule; its file is not claimed
+    expect(plan.repairs.map((r) => r.table + '#' + r.id)).toEqual(['users#12']);
+    expect(plan.pendingMedia.archivedAttachments).toEqual([]);
+  });
+
   it('stays not_selected without --include-system-users', () => {
     const plan = planTransform(bundle(), { communities: ['one'] });
     expect(plan.manual).toEqual([]);
@@ -593,7 +661,7 @@ describe('media bytes not captured', () => {
 });
 
 describe('unknown attachment roles', () => {
-  it('are MANUAL and never promised to the media stage', () => {
+  it('are archived by a rule and never promised to the media stage', () => {
     const b = bundleOf({
       communities: [community('1', 'one')],
       active_storage_attachments: [
@@ -616,12 +684,21 @@ describe('unknown attachment roles', () => {
       },
     ];
     const plan = planTransform(b);
-    expect(plan.manual).toContainEqual({
-      table: 'active_storage_attachments',
-      id: '1',
-      code: 'attachment_role_unknown',
-    });
+    expect(plan.manual).toEqual([]);
+    expect(plan.repairs.map((r) => [r.table, r.id, r.code, r.action])).toEqual([
+      [
+        'active_storage_attachments',
+        '1',
+        'attachment_role_unknown',
+        'archived',
+      ],
+    ]);
     expect(plan.pendingMedia.attachments).toEqual([]);
+    expect(plan.pendingMedia.archivedAttachments).toEqual([
+      { id: '1', blobId: '100' },
+    ]);
+    // The bytes are still written: the blob stays pending for the archive.
+    expect(plan.pendingMedia.blobs[0]?.status).toBe('pending_media_slice');
   });
 });
 
@@ -1046,47 +1123,44 @@ describe('optional references to deleted rows', () => {
     expect(JSON.stringify(run(tables))).toBe(JSON.stringify(plan));
   });
 
-  const badPlace: SourceRow = { ...place('31', '1'), lat: '999' };
-  it.each([
-    ['cross', 'manual', 'cross_community_reference', '21', '32'],
-    ['excluded', 'excluded_dependency', 'reference_excluded', '22', '31'],
-  ])(
-    'still rejects a %s reference, also next to a missing one',
-    (_kind, status, code, speakerId, placeId) => {
-      const plan = run({
-        places: [badPlace, place('32', '2')],
-        speakers: [
-          speaker('21', '2'),
-          { ...speaker('22', '1'), birthdate: 'not a date' },
-          speaker('23', '1', placeId),
-        ],
-        stories: [
-          {
-            ...story('50', '1'),
-            interview_location_id: '999',
-            interviewer_id: speakerId,
-          },
-          {
-            ...story('51', '1'),
-            interview_location_id: placeId,
-            interviewer_id: '999',
-          },
-        ],
-      });
-      expect(plan.canonical.stories).toEqual([]);
-      expect(plan.manual).toEqual(
-        expect.arrayContaining([
-          { table: 'speakers', id: '23', code },
-          { table: 'stories', id: '50', code },
-          { table: 'stories', id: '51', code },
-        ])
-      );
-      expect(plan.statusCounts.stories?.[status as 'manual']).toBe(2);
-      // A rejected row is archived whole; nothing is recorded as cleared.
-      expect(cleared(plan)).toEqual([]);
-      expect(columns(plan, 'stories')).toEqual([]);
-    }
-  );
+  // Rows that still stop the run: a coordinate or a birth date a rule repairs
+  // no longer rejects the row (transform-rules.test.ts).
+  const badPlace: SourceRow = { ...place('31', '1'), created_at: 'yesterday' };
+  const badSpeaker: SourceRow = {
+    ...speaker('22', '1'),
+    created_at: 'yesterday',
+  };
+  it('still rejects a reference to a rejected row, also next to a missing one', () => {
+    const plan = run({
+      places: [badPlace, place('32', '2')],
+      speakers: [speaker('21', '2'), badSpeaker, speaker('23', '1', '31')],
+      stories: [
+        {
+          ...story('50', '1'),
+          interview_location_id: '999',
+          interviewer_id: '22',
+        },
+        {
+          ...story('51', '1'),
+          interview_location_id: '31',
+          interviewer_id: '999',
+        },
+      ],
+    });
+    expect(plan.canonical.stories).toEqual([]);
+    expect(plan.manual).toEqual(
+      expect.arrayContaining([
+        { table: 'speakers', id: '23', code: 'reference_excluded' },
+        { table: 'stories', id: '50', code: 'reference_excluded' },
+        { table: 'stories', id: '51', code: 'reference_excluded' },
+      ])
+    );
+    expect(plan.statusCounts.stories?.excluded_dependency).toBe(2);
+    expect(plan.repairs).toEqual([]);
+    // A rejected row is archived whole; nothing is recorded as cleared.
+    expect(cleared(plan)).toEqual([]);
+    expect(columns(plan, 'stories')).toEqual([]);
+  });
 
   it('still rejects a reference to an existing row with an invalid id', () => {
     const plan = run({
@@ -1107,16 +1181,13 @@ describe('optional references to deleted rows', () => {
         { table: 'stories', id: '51', code: 'reference_excluded' },
       ])
     );
-    // No source row has id -2, so that reference is missing, not rejected.
-    expect(plan.canonical.stories).toMatchObject([
-      { id: 52, interviewer_id: null },
-    ]);
-    expect(cleared(plan)).toEqual([
-      {
-        code: 'optional_reference_missing:interviewer_id',
-        table: 'stories',
-        id: '52',
-      },
-    ]);
+    // -2 is a malformed id: not surely absent, so it stays MANUAL.
+    expect(plan.manual).toContainEqual({
+      table: 'stories',
+      id: '52',
+      code: 'reference_invalid',
+    });
+    expect(plan.canonical.stories).toEqual([]);
+    expect(cleared(plan)).toEqual([]);
   });
 });

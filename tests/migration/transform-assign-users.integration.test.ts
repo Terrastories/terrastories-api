@@ -116,6 +116,7 @@ describeWithPostgres('transform --assign-users', () => {
         'legacy-archive.sqlite',
         'manifest.json',
         'manual-review.json',
+        'migration-report.json',
         'v2.sqlite',
         'validation-summary.txt',
         expect.stringMatching(/^v2-media\/communities\/11\/media\//),
@@ -141,10 +142,21 @@ describeWithPostgres('transform --assign-users', () => {
     expect(await readFile(join(one, 'validation-summary.txt'), 'utf8')).toMatch(
       /assigned to a community by the owner: 1 listed, 1 imported/
     );
-    expect(manifest.manual).toContainEqual({
+    // A user without a community whom the owner does not assign is archived
+    // by a rule, for the operator to see; that does not stop the run.
+    expect(manifest.manual).not.toContainEqual(
+      expect.objectContaining({ table: 'users', id: '301' })
+    );
+    const report = JSON.parse(
+      await readFile(join(one, 'migration-report.json'), 'utf8')
+    ) as { operator: { rows: unknown[] } };
+    expect(report.operator.rows).toContainEqual({
       table: 'users',
       id: '301',
       code: 'null_community_user',
+      action: 'archived',
+      field: null,
+      counted: true,
     });
 
     const archive = new Database(join(one, 'legacy-archive.sqlite'), {
@@ -155,12 +167,18 @@ describeWithPostgres('transform --assign-users', () => {
         "SELECT reason, row_json FROM archived_rows WHERE table_name = 'users' AND source_id = '300'"
       )
       .all() as Array<{ reason: string; row_json: string }>;
+    const notAssigned = archive
+      .prepare(
+        "SELECT reason FROM archived_rows WHERE table_name = 'users' AND source_id = '301'"
+      )
+      .all();
     archive.close();
     expect(raw.map((r) => r.reason)).toEqual(['community_assigned_by_owner']);
     expect(JSON.parse(raw[0]!.row_json)).toMatchObject({
       id: '300',
       community_id: null,
     });
+    expect(notAssigned).toEqual([{ reason: 'null_community_user' }]);
 
     const plain = await readFile(join(without, 'manifest.json'), 'utf8');
     expect(plain).not.toContain('userAssignments');

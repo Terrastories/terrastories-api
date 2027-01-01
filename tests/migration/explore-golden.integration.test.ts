@@ -421,7 +421,8 @@ describeGolden('Legacy Rails data served to the Explore client', () => {
   const password = {
     admin_rio: 'fixture-pass-admin-2026',
     member_rio: 'fixture-pass-member-2026',
-    // the fixture's viewer_rio collides by email and is not imported (MANUAL)
+    // The fixture's viewer_rio shares its email with another account: the
+    // rule removes that email, so the viewer here signs in by username.
     nullemail_user: 'fixture-pass-nullemail-2026',
     admin_sierra: 'fixture-pass-sierra-admin-2026',
   };
@@ -754,7 +755,9 @@ describeGolden('Legacy Rails data served to the Explore client', () => {
       const session = await signIn('admin_rio');
       await passRecoveryGate(session);
       const admin = session.cookie;
-      expect(await storyIds(admin)).toEqual([30, 31, 32, 35, 36]);
+      // Story 33 lost its interviewer of another community by a rule and
+      // stays, for the editors of the community only.
+      expect(await storyIds(admin)).toEqual([30, 31, 32, 33, 35, 36]);
       const mediaPath = await storyMediaPath(admin);
       const media = await send(admin, 'GET', mediaPath);
       expect(media.status).toBe(200);
@@ -766,8 +769,8 @@ describeGolden('Legacy Rails data served to the Explore client', () => {
       );
 
       for (const [username, visible, hidden] of [
-        ['nullemail_user', [30, 35, 36], [31, 32]],
-        ['member_rio', [30, 31, 35, 36], [32]],
+        ['nullemail_user', [30, 35, 36], [31, 32, 33]],
+        ['member_rio', [30, 31, 35, 36], [32, 33]],
       ] as const) {
         const { cookie } = await signIn(username);
         expect(await storyIds(cookie), username).toEqual(visible);

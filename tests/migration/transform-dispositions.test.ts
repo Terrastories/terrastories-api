@@ -6,7 +6,7 @@ import {
   findUnregisteredColumns,
   parseDisposition,
 } from '../../src/migration/v2/dispositions.js';
-import { parseArgs } from '../../scripts/migrate-rails-transform.js';
+import { parseArgs, usage } from '../../scripts/migrate-rails-transform.js';
 
 describe('Stage-2 disposition registry', () => {
   it('has an entry for every pinned Rails column', () => {
@@ -76,6 +76,43 @@ describe('transform CLI args', () => {
       parseArgs([...args, 'list.csv', '--assign-users', 'other.csv'])
     ).toThrow(/--assign-users can be given only once/);
     expect(parseArgs(args.slice(0, 4))).not.toHaveProperty('assignUsersFile');
+  });
+  it('parses --accept-repairs and requires a valid count', () => {
+    const args = ['--bundle', 'b', '--output', 'o'];
+    expect(
+      parseArgs([
+        ...args,
+        '--accept-repairs',
+        '12=7',
+        '--accept-repairs',
+        '3=0',
+      ])
+    ).toMatchObject({ acceptRepairs: { '12': 7, '3': 0 } });
+    expect(parseArgs(args)).not.toHaveProperty('acceptRepairs');
+    expect(() => parseArgs([...args, '--accept-repairs'])).toThrow(
+      /Missing value/
+    );
+    expect(() => parseArgs([...args, '--accept-repairs', 'twelve'])).toThrow(
+      /--accept-repairs needs COMMUNITY_ID=COUNT, for example 12=7/
+    );
+    expect(() =>
+      parseArgs([
+        ...args,
+        '--accept-repairs',
+        '12=7',
+        '--accept-repairs',
+        '12=8',
+      ])
+    ).toThrow(/--accept-repairs names one community twice/);
+  });
+  it('names the limits and --accept-repairs in its usage', () => {
+    expect(usage()).toContain('[--accept-repairs <community id>=<count> ...]');
+    expect(usage()).toMatch(
+      /--accept-repairs <community id>=<count>\n\s+Repeatable\. A community with more than 20 repaired or\n\s+left-out rows/
+    );
+    expect(usage()).toMatch(
+      /--allow-manual\s+Exclude MANUAL items[\s\S]*For rehearsals only: the cutover runbook forbids it\s+on the day\./
+    );
   });
   it('requires bundle and output, rejects unknown args', () => {
     expect(() => parseArgs(['--bundle', 'b'])).toThrow(/--output/);

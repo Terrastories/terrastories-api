@@ -104,7 +104,8 @@ export interface RailsCaptureManifest {
   blobSelection: BlobSelectionMetadata;
   /**
    * true only for a full source capture (blobSelection.mode === 'all').
-   * false means a partial community_allowlist capture for staging/rehearsal.
+   * false means a partial community_allowlist capture for staging/rehearsal:
+   * every row of every table, but only the blob bytes of those communities.
    */
   complete: boolean;
   archive: {

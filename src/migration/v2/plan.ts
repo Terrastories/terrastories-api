@@ -5,13 +5,18 @@
  * entries, per-row dispositions, MANUAL items and warnings. Nothing here
  * touches a target database, so planning is deterministic and testable.
  *
- * Rules: MANUAL never guesses (the row stays out of the canonical set and the
- * run fails unless the operator passes allow-manual); nothing is dropped
- * silently (every source row has exactly one status); defaults are recorded
- * (TRANSFORM_DEFAULT) with a warning, identifiers are never invented. Two
- * owner decisions are exceptions: a private community without a slug gets one
- * derived from its name (2026-12-24), and a story without a known audience is
- * imported as `editors`, which is who saw it in Rails (2026-12-31).
+ * Rules: nothing is dropped silently (every source row has exactly one status);
+ * defaults are recorded (TRANSFORM_DEFAULT) with a warning; identifiers are
+ * never invented. Three owner decisions are exceptions to "as it was": a
+ * private community without a slug gets one derived from its name
+ * (2026-12-24), a story without a known audience is imported as `editors`,
+ * which is who saw it in Rails (2026-12-31), and a row that cannot be mapped
+ * as it is is changed or left out by a rule instead of stopping the run
+ * (2027-01-01, docs/RAILS-MIGRATION.md "Rows that a rule changed"). A rule
+ * never guesses and never gives anybody more access than in Rails: it empties
+ * or leaves out, keeps the original in the restricted archive and reports the
+ * row. What a rule does not cover stays MANUAL: the row stays out of the
+ * canonical set and the run fails unless the operator passes allow-manual.
  */
 import { createHash } from 'node:crypto';
 import {
@@ -25,10 +30,14 @@ import {
   isCanonicalBcryptSalt,
   isStoredBcryptCost,
 } from '../../shared/auth-policy.js';
+import { InvalidDescriptionError } from '../../shared/errors/index.js';
 import { deriveTopicNormalized } from '../../shared/utils/derived-columns.js';
 import {
+  DESCRIPTION_MAX_LENGTH,
   descriptionPlainText,
+  descriptionTextWithoutMarkup,
   sanitizeDescriptionForMigration,
+  textAsDescription,
 } from '../../shared/utils/safe-description.js';
 import {
   PROTOMAPS_BASEMAP_STYLE_MAX_LENGTH,
@@ -51,6 +60,7 @@ import {
   classifyAttachment,
   RAILS_MAP_PROJECTIONS,
 } from './dispositions.js';
+import { checkLimits, type OverLimit, type Repair } from './report.js';
 
 export type RowStatus =
   | 'imported'
@@ -119,6 +129,12 @@ export interface TransformOptions {
   includeSystemUsers?: boolean;
   /** Owner decisions for users whose source community_id is NULL. */
   userAssignments?: readonly UserAssignment[];
+  /**
+   * Counts the owner approved, by community id (`--accept-repairs`). The run
+   * passes only when the community has exactly that many repaired or left-out
+   * rows.
+   */
+  acceptRepairs?: Readonly<Record<string, number>>;
 }
 
 export interface PendingAttachment {
@@ -160,7 +176,18 @@ export interface TransformPlan {
     mediaIds: string[];
     /** `active_storage_variant_records` ids reachable from a selected community. */
     variantIds: string[];
+    /**
+     * Attachments of a selected community that a rule archived or that only
+     * follow from an archived row. The media stage gives them to their blob.
+     */
+    archivedAttachments: Array<{ id: string; blobId: string }>;
   };
+  /** Every row a rule changed or left out, sorted by community, table, id and field. */
+  repairs: Repair[];
+  /** Communities over the limits, after the approved counts; the run stops on any. */
+  overLimit: OverLimit[];
+  /** Selected communities that had no active administrator in V1. */
+  communitiesWithoutAdmin: number[];
   flipper: Array<{ key: string; enabled: boolean; disposition: string }>;
   unknownTables: string[];
   unregisteredColumns: string[];
@@ -221,17 +248,16 @@ function parseTimestamp(
     );
   if (!match) return null;
   const [, y, mo, d, h, mi, s, frac = ''] = match;
-  const ms = Date.UTC(
-    Number(y),
-    Number(mo) - 1,
-    Number(d),
-    Number(h),
-    Number(mi),
-    Number(s)
+  const year = Number(y);
+  // PostgreSQL has no year 0, so no target of V2 could store this date.
+  if (year === 0) return null;
+  // Date.UTC reads a year below 100 as 1900 + year: the year is set apart.
+  const date = new Date(
+    Date.UTC(year, Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s))
   );
-  const date = new Date(ms);
+  date.setUTCFullYear(year);
   if (
-    date.getUTCFullYear() !== Number(y) ||
+    date.getUTCFullYear() !== year ||
     date.getUTCMonth() !== Number(mo) - 1 ||
     date.getUTCDate() !== Number(d) ||
     date.getUTCHours() !== Number(h)
@@ -240,7 +266,7 @@ function parseTimestamp(
   }
   const padded = frac.padEnd(6, '0');
   return {
-    ms: ms + Number(padded.slice(0, 3)),
+    ms: date.getTime() + Number(padded.slice(0, 3)),
     subMillisecond: /[1-9]/.test(padded.slice(3)),
   };
 }
@@ -350,15 +376,17 @@ type ScopeResult =
   | { kind: 'ok'; id: number }
   | { kind: 'skip'; status: Rejected; code: string | null };
 
-type RefKind = 'null' | 'ok' | 'missing' | 'cross' | 'excluded';
+type RefKind = 'null' | 'ok' | 'malformed' | 'missing' | 'cross' | 'excluded';
 
-function refOutcome(
-  kind: 'missing' | 'cross' | 'excluded'
-): [Rejected, string] {
-  if (kind === 'excluded') return ['excluded_dependency', 'reference_excluded'];
-  if (kind === 'cross') return ['manual', 'cross_community_reference'];
-  return ['manual', 'dangling_reference'];
-}
+const compareRepairs = (
+  a: Pick<Repair, 'communityId' | 'table' | 'id' | 'code' | 'field'>,
+  b: Pick<Repair, 'communityId' | 'table' | 'id' | 'code' | 'field'>
+): number =>
+  (a.communityId ?? 0) - (b.communityId ?? 0) ||
+  textCompare(a.table, b.table) ||
+  numericCompare(a.id, b.id) ||
+  textCompare(a.code, b.code) ||
+  textCompare(a.field ?? '', b.field ?? '');
 
 export { parseTimestamp };
 
@@ -396,6 +424,16 @@ export function planTransform(
   const events: Record<string, number> = {};
   const archivedRows: ArchivedRow[] = [];
   const archivedFields: ArchivedField[] = [];
+  const repairs: Repair[] = [];
+  /** Attachments a rule archived, or that follow from an archived row. */
+  const archivedAttachments: Array<{ id: string; blobId: string }> = [];
+  /**
+   * `table#id` of the rows that are left out by a rule (`root`) or only follow
+   * such a row (`follows`). The media of such an owner follows too: it is
+   * archived and never stops the run.
+   */
+  type ByRule = 'root' | 'follows';
+  const byRule = new Map<string, ByRule>();
 
   const event = (key: string): void => {
     events[key] = (events[key] ?? 0) + 1;
@@ -424,6 +462,68 @@ export function planTransform(
       archivedRows.push({ table, id, reason: code ?? status, row });
     }
   };
+  /**
+   * A rule changed a row that is imported: the original is archived, the row
+   * is reported and, like every default, it has a warning.
+   */
+  const repaired = (
+    table: string,
+    row: SourceRow,
+    code: string,
+    field: string | null,
+    communityId: number | null,
+    action: 'repaired' | 'inactive' = 'repaired',
+    columns: readonly string[] = []
+  ): void => {
+    for (const column of columns) archiveField(table, row, column, 'ARCHIVE');
+    repairs.push({
+      table,
+      id: row.id ?? '',
+      code,
+      action,
+      field,
+      communityId,
+      counted: true,
+    });
+    warn(code, table, row.id ?? null);
+  };
+  /**
+   * A rule left a row out. The row is archived and reported, and does not
+   * stop the run. A link is `left_out`; an account or a media row is
+   * `archived`. `follows`: the row only follows from another row.
+   */
+  const ARCHIVED_BY_RULE = new Set([
+    'users',
+    'media',
+    'active_storage_attachments',
+    'active_storage_variant_records',
+  ]);
+  const leftOut = (
+    table: string,
+    row: SourceRow,
+    code: string,
+    communityId: number | null,
+    field: string | null = null,
+    follows = false
+  ): void => {
+    const id = row.id ?? '';
+    setStatus(table, id, follows ? 'excluded_dependency' : 'archived');
+    archivedRows.push({ table, id, reason: code, row });
+    byRule.set(table + '#' + id, follows ? 'follows' : 'root');
+    if (table === 'active_storage_attachments' && row.blob_id != null) {
+      archivedAttachments.push({ id, blobId: row.blob_id });
+    }
+    repairs.push({
+      table,
+      id,
+      code,
+      action: ARCHIVED_BY_RULE.has(table) ? 'archived' : 'left_out',
+      field,
+      communityId,
+      counted: !follows,
+    });
+    warn(code, table, id);
+  };
   const archiveField = (
     table: string,
     row: SourceRow,
@@ -449,7 +549,6 @@ export function planTransform(
   for (const table of bundle.tableNames) {
     sourceCounts[table] = bundle.manifest.tables[table]?.rowCount ?? 0;
   }
-
   // ---- community selection ---------------------------------------------
   const communityRows = rows('communities');
   const selectors = [...new Set(options.communities ?? [])].sort();
@@ -482,8 +581,9 @@ export function planTransform(
     if (id !== null) selectedIds.add(id);
   }
   const allMode = selectors.length === 0;
-  // A partial (community_allowlist) capture is incomplete source data: a full
-  // run over it would silently look like a whole-instance migration.
+  // A partial (community_allowlist) capture has every row but only the blob
+  // bytes of its communities: a full run over it would silently look like a
+  // whole-instance migration.
   if (bundle.manifest.complete !== true) {
     if (allMode) {
       throw new Error(
@@ -507,14 +607,25 @@ export function planTransform(
   }
   const communityInfo = new Map<number, CommunityInfo>();
 
+  interface Description {
+    html: string | null;
+    plain: string | null;
+    /** The sanitizer could not process the markup: only the text is kept. */
+    unprocessable: boolean;
+  }
+  const descriptionOf = (html: string, unprocessable: boolean): Description => {
+    if (html === '') return { html: null, plain: null, unprocessable };
+    const plain = descriptionPlainText(html).trim();
+    return { html, plain: plain === '' ? null : plain, unprocessable };
+  };
   const describe = (
     table: string,
     row: SourceRow,
     column: string
-  ): { html: string | null; plain: string | null } | 'manual' | 'too_long' => {
+  ): Description | 'manual' | 'too_long' => {
     const raw = row[column];
     if (raw === null || raw === undefined || raw.trim() === '') {
-      return { html: null, plain: null };
+      return { html: null, plain: null, unprocessable: false };
     }
     try {
       const sanitized = sanitizeDescriptionForMigration(raw);
@@ -523,11 +634,40 @@ export function planTransform(
         event(table + '.' + column + ':sanitized');
       }
       if (sanitized.exceedsMaxLength) return 'too_long';
-      if (sanitized.html === '') return { html: null, plain: null };
-      const plain = descriptionPlainText(sanitized.html).trim();
-      return { html: sanitized.html, plain: plain === '' ? null : plain };
+      return descriptionOf(sanitized.html, false);
     } catch {
-      return 'manual';
+      // The sanitizer cannot process the markup (owner decision 2027-01-01):
+      // keep the text without any markup. When that cannot be read or is too
+      // long, the row stays MANUAL.
+      let text: string;
+      try {
+        text = descriptionTextWithoutMarkup(raw);
+      } catch (error) {
+        // The text alone is too long for V2: that has its own code.
+        if (
+          error instanceof InvalidDescriptionError &&
+          error.reason === 'MAX_LENGTH_EXCEEDED'
+        ) {
+          return 'too_long';
+        }
+        return 'manual';
+      }
+      const html = textAsDescription(text);
+      if ([...html].length > DESCRIPTION_MAX_LENGTH) return 'too_long';
+      archiveField(table, row, column, 'ARCHIVE');
+      return descriptionOf(html, true);
+    }
+  };
+  /** The row is imported with a description only its text could be kept of. */
+  const descriptionRepaired = (
+    table: string,
+    row: SourceRow,
+    column: string,
+    description: Description,
+    communityId: number
+  ): void => {
+    if (description.unprocessable) {
+      repaired(table, row, 'description_unprocessable', column, communityId);
     }
   };
 
@@ -558,6 +698,9 @@ export function planTransform(
       row: SourceRow;
       id: number;
       slug: string;
+      /** The Rails flag is neither true nor false. */
+      publicInvalid: boolean;
+      description: Description;
       out: CanonicalRow;
     }
     const candidates: Candidate[] = [];
@@ -586,11 +729,10 @@ export function planTransform(
         reject('communities', row, 'manual', 'slug_reserved');
         continue;
       }
-      const isPublic = parseBool(row.public);
-      if (isPublic === null) {
-        reject('communities', row, 'manual', 'public_invalid');
-        continue;
-      }
+      // A flag that is neither true nor false gives the stricter side:
+      // private (owner decision 2027-01-01).
+      const isPublic = parseBool(row.public) === true;
+      const publicInvalid = parseBool(row.public) === null;
       const stamps = timestamps('communities', row, [
         'created_at',
         'updated_at',
@@ -614,6 +756,8 @@ export function planTransform(
         row,
         id,
         slug,
+        publicInvalid,
+        description,
         out: {
           id,
           name: row.name,
@@ -648,6 +792,24 @@ export function planTransform(
       if (info) info.accepted = true;
       setStatus('communities', candidate.row.id ?? '', 'imported');
       canonical.communities.push(candidate.out);
+      if (candidate.publicInvalid) {
+        repaired(
+          'communities',
+          candidate.row,
+          'public_invalid',
+          'public',
+          candidate.id,
+          'repaired',
+          ['public']
+        );
+      }
+      descriptionRepaired(
+        'communities',
+        candidate.row,
+        'description',
+        candidate.description,
+        candidate.id
+      );
       if (generatedSlugs.has(candidate.row)) {
         event('communities.slug:TRANSFORM_DEFAULT');
         warn('slug_generated', 'communities', candidate.row.id ?? null);
@@ -724,15 +886,65 @@ export function planTransform(
   // The community every later step uses for a user: the source value, or the
   // owner's assignment. Nothing below may read users.community_id directly.
   const userCommunity = new Map<string, string | null>();
+  /** Communities that had an active administrator in V1. */
+  const hadAdmin = new Set<number>();
+  /** Of those, the ones with such an account that does not itself stop the run. */
+  const couldLoseAdmin = new Set<number>();
+  /** Communities where an imported administrator can sign in. */
+  const keepsAdmin = new Set<number>();
+  const communitiesWithoutAdmin: number[] = [];
   {
-    interface UserCandidate {
-      row: SourceRow;
+    /** An account as the collisions see it, imported by this run or not. */
+    interface Account {
+      /** null for a super_admin: the other accounts without one are left out. */
       communityId: number | null;
       emailNorm: string | null;
       usernameNorm: string | null;
+      /** The code that removes the identifier, when it is disputed. */
+      removedEmail?: string;
+      removedUsername?: string;
+    }
+    interface UserCandidate extends Account {
+      row: SourceRow;
+      /** It managed its community in V1. */
+      managed: boolean;
+      /** Why the account is imported inactive, as code and field. */
+      inactive: Array<{ code: string; field: string | null }>;
       out: CanonicalRow;
     }
+    const identifiersOf = (row: SourceRow) => {
+      const email = row.email?.trim() ? row.email : null;
+      const username = row.username?.trim() ? row.username : null;
+      return {
+        email,
+        username,
+        emailNorm: email === null ? null : normalizeSearchText(email),
+        usernameNorm: username === null ? null : normalizeSearchText(username),
+      };
+    };
     const candidates: UserCandidate[] = [];
+    /**
+     * Accounts of communities this run does not select. Their identifiers are
+     * compared too, as the slugs are, so that a --community run gives a
+     * community the same result as a full run.
+     */
+    const others: Account[] = [];
+    const compareOnly = (row: SourceRow, communityText: string | null) => {
+      const id = toId(communityText);
+      const role = ROLE_MAP[row.role ?? ''];
+      // Only accounts a full run would import.
+      if (
+        (communityText !== null && (id === null || !communityInfo.has(id))) ||
+        parseBool(row.super_admin) !== (role === 'super_admin') ||
+        (role === 'super_admin') !== (id === null) ||
+        !parseTimestamp(row.created_at) ||
+        !parseTimestamp(row.updated_at)
+      ) {
+        return;
+      }
+      const { emailNorm, usernameNorm } = identifiersOf(row);
+      others.push({ communityId: id, emailNorm, usernameNorm });
+    };
     for (const row of userRows) {
       const idText = row.id ?? '';
       const assigned = assignedCommunity.get(idText);
@@ -745,26 +957,10 @@ export function planTransform(
       }
       let communityId: number | null = null;
       if (communityText === null) {
-        if (!includeSystemUsers) {
-          if (!allMode) {
-            setStatus('users', idText, 'not_selected');
-            warn('system_user_not_selected', 'users', idText);
-            continue;
-          }
-          // Full run: never drop a null-community account. A super_admin is
-          // archived (restricted); anything else cannot be placed -> MANUAL.
-          if (row.role !== '100') {
-            reject('users', row, 'manual', 'null_community_user');
-          } else {
-            setStatus('users', idText, 'archived');
-            warn('system_user_archived', 'users', idText);
-            archivedRows.push({
-              table: 'users',
-              id: idText,
-              reason: 'system_user_not_imported',
-              row,
-            });
-          }
+        // A scoped run does not select system users without the option for them.
+        if (!allMode && !includeSystemUsers) {
+          setStatus('users', idText, 'not_selected');
+          warn('system_user_not_selected', 'users', idText);
           continue;
         }
       } else {
@@ -776,19 +972,39 @@ export function planTransform(
           } else {
             skipRow('users', row, result);
           }
+          if (result.status === 'not_selected') compareOnly(row, communityText);
           continue;
         }
         communityId = result.id;
       }
 
       const role = ROLE_MAP[row.role ?? ''];
-      if (role === undefined) {
-        reject(
-          'users',
+      const { email, username, emailNorm, usernameNorm } = identifiersOf(row);
+      // An administrator, or somebody whose role V2 does not know and who may
+      // have been one, with an identifier to sign in with. An assigned person
+      // had no community in V1, so only an admin role says they manage it.
+      const managed =
+        communityId !== null &&
+        (role === 'admin' || (role === undefined && assigned === undefined)) &&
+        (emailNorm !== null || usernameNorm !== null);
+      if (managed) hadAdmin.add(communityId as number);
+      if (
+        communityId === null &&
+        role === 'super_admin' &&
+        !includeSystemUsers
+      ) {
+        // Full run: never drop a null-community account. A super_admin is
+        // archived (restricted) unless system users are asked for.
+        setStatus('users', idText, 'archived');
+        warn('system_user_archived', 'users', idText);
+        archivedRows.push({
+          table: 'users',
+          id: idText,
+          reason: 'system_user_not_imported',
           row,
-          'manual',
-          row.role === null ? 'role_missing' : 'role_unknown'
-        );
+        });
+        // Its photo follows it, as that of any account that is left out.
+        byRule.set('users#' + idText, 'root');
         continue;
       }
       const superAdmin = parseBool(row.super_admin);
@@ -805,7 +1021,17 @@ export function planTransform(
         continue;
       }
       if (role !== 'super_admin' && communityId === null) {
-        reject('users', row, 'manual', 'role_requires_community');
+        // SPEC-V2 §6.2: a user without a community is imported only when the
+        // owner assigns one. The account stays in the archive (owner decision
+        // 2027-01-01).
+        leftOut(
+          'users',
+          row,
+          includeSystemUsers
+            ? 'role_requires_community'
+            : 'null_community_user',
+          null
+        );
         continue;
       }
 
@@ -814,6 +1040,10 @@ export function planTransform(
       let algorithm: string | null = null;
       let salt: string | null = null;
       let params: string | null = null;
+      // The stricter side (owner decision 2027-01-01): a hash V2 cannot wrap
+      // leaves the account without a password, inactive until an administrator
+      // issues a code.
+      let passwordMalformed = false;
       if (password === null || password === '') {
         warn('code_only_account', 'users', idText);
         event('users.encrypted_password:no_verifier');
@@ -821,21 +1051,20 @@ export function planTransform(
         const cost = Number(password.slice(4, 6));
         const bcryptSalt = password.slice(7, 29);
         if (!isCanonicalBcryptSalt(bcryptSalt) || !isStoredBcryptCost(cost)) {
-          reject('users', row, 'manual', 'password_hash_malformed');
-          continue;
+          passwordMalformed = true;
+        } else {
+          // Prelogin carries no bcrypt prefix, so the client always recomputes with the
+          // canonical $2b$ prefix ($2a$/$2b$/$2y$ hashes are byte-identical past it).
+          // Normalize the wrapped value accordingly; the raw hash stays in the archive.
+          if (!password.startsWith('$2b$'))
+            event('users.encrypted_password:prefix_normalized');
+          verifier = sha256Hex('$2b$' + password.slice(4));
+          algorithm = RAILS_BCRYPT_ALGORITHM;
+          salt = bcryptSalt;
+          params = JSON.stringify({ cost });
         }
-        // Prelogin carries no bcrypt prefix, so the client always recomputes with the
-        // canonical $2b$ prefix ($2a$/$2b$/$2y$ hashes are byte-identical past it).
-        // Normalize the wrapped value accordingly; the raw hash stays in the archive.
-        if (!password.startsWith('$2b$'))
-          event('users.encrypted_password:prefix_normalized');
-        verifier = sha256Hex('$2b$' + password.slice(4));
-        algorithm = RAILS_BCRYPT_ALGORITHM;
-        salt = bcryptSalt;
-        params = JSON.stringify({ cost });
       } else {
-        reject('users', row, 'manual', 'password_hash_malformed');
-        continue;
+        passwordMalformed = true;
       }
 
       const stamps = timestamps('users', row, ['created_at', 'updated_at']);
@@ -844,25 +1073,34 @@ export function planTransform(
         continue;
       }
 
-      let email: string | null = row.email;
-      if (email !== null && email.trim() === '') email = null;
       if (email === null) event('users.email:null');
-      let username: string | null = row.username;
-      if (username === null || username === '') {
-        username = null;
-        event('users.username:blank_to_null');
-      }
+      if (username === null) event('users.username:blank_to_null');
       const displayName =
         row.name !== null && row.name.trim() !== '' ? row.name : null;
-      const emailNorm = email === null ? null : normalizeSearchText(email);
-      const usernameNorm =
-        username === null ? null : normalizeSearchText(username);
+
+      // A role V2 does not know is the least the person could be: an inactive
+      // viewer, until an administrator of the community sets the role.
+      const inactive: UserCandidate['inactive'] = [];
+      if (role === undefined) {
+        inactive.push({
+          code: row.role === null ? 'role_missing' : 'role_unknown',
+          field: 'role',
+        });
+      }
+      if (passwordMalformed) {
+        inactive.push({
+          code: 'password_hash_malformed',
+          field: 'encrypted_password',
+        });
+      }
 
       candidates.push({
         row,
+        managed,
         communityId,
         emailNorm,
         usernameNorm,
+        inactive,
         out: {
           id,
           email,
@@ -879,7 +1117,7 @@ export function planTransform(
           email_normalized: emailNorm,
           first_name: '',
           last_name: '',
-          role,
+          role: role ?? 'viewer',
           community_id: communityId,
           is_active: 1,
           created_at: stamps[0] as number,
@@ -888,71 +1126,161 @@ export function planTransform(
       });
     }
 
-    // identity collisions (SPEC-V2 §10.2): never pick a winner
-    const flagged = new Map<string, string>();
-    const emailGroups = new Map<string, UserCandidate[]>();
-    const usernameGroups = new Map<string, UserCandidate[]>();
-    const emailOwners = new Map<string, UserCandidate[]>();
-    for (const candidate of candidates) {
-      if (candidate.emailNorm !== null) {
-        const key =
-          (candidate.communityId ?? 'null') + ':' + candidate.emailNorm;
-        emailGroups.set(key, [...(emailGroups.get(key) ?? []), candidate]);
-        emailOwners.set(candidate.emailNorm, [
-          ...(emailOwners.get(candidate.emailNorm) ?? []),
-          candidate,
-        ]);
-      }
-      if (candidate.usernameNorm !== null) {
-        usernameGroups.set(candidate.usernameNorm, [
-          ...(usernameGroups.get(candidate.usernameNorm) ?? []),
-          candidate,
-        ]);
+    const accounts: Account[] = [...candidates, ...others];
+    // Who holds each identifier, as email and as username; emails first.
+    const holders = new Map<
+      string,
+      Array<{ account: Account; kind: 'email' | 'username' }>
+    >();
+    for (const kind of ['email', 'username'] as const) {
+      for (const account of accounts) {
+        const norm =
+          kind === 'email' ? account.emailNorm : account.usernameNorm;
+        if (norm === null) continue;
+        const list = holders.get(norm);
+        if (list) list.push({ account, kind });
+        else holders.set(norm, [{ account, kind }]);
       }
     }
-    for (const group of emailGroups.values()) {
-      if (group.length > 1) {
-        for (const c of group) flagged.set(c.row.id ?? '', 'email_collision');
-      }
-    }
-    for (const group of usernameGroups.values()) {
-      if (group.length > 1) {
-        for (const c of group) {
-          flagged.set(c.row.id ?? '', 'username_collision');
+
+    // A super_admin shares the login namespace with every account at runtime
+    // (loginCandidates without a slug), so an identifier it shares, of either
+    // kind, would leave somebody unable to sign in. It stays MANUAL.
+    const flagged = new Map<Account, string>();
+    for (const list of holders.values()) {
+      for (const system of list) {
+        if (system.account.communityId !== null) continue;
+        for (const other of list) {
+          if (other.account === system.account) continue;
+          const code =
+            system.kind !== other.kind
+              ? 'super_admin_cross_kind_collision'
+              : system.kind === 'email'
+                ? 'super_admin_email_collision'
+                : 'super_admin_username_collision';
+          for (const account of [system.account, other.account]) {
+            if (!flagged.has(account)) flagged.set(account, code);
+          }
         }
       }
     }
-    // A null-community super_admin shares the login namespace with every
-    // community user at runtime (loginCandidates without a slug), so a shared
-    // email would leave the super_admin unable to log in.
-    for (const group of emailOwners.values()) {
-      const hasSystem = group.some((c) => c.communityId === null);
-      const hasCommunity = group.some((c) => c.communityId !== null);
-      if (hasSystem && hasCommunity) {
-        for (const c of group) {
-          flagged.set(c.row.id ?? '', 'super_admin_email_collision');
-        }
+
+    // identity collisions (SPEC-V2 §6.2, owner decision 2027-01-01): nobody
+    // wins. A disputed identifier is removed from every account of the
+    // conflict, the same kind among themselves and a username that is the
+    // email of another account. One pass is enough: removing an identifier
+    // never makes a new conflict, and the first code names it.
+    const emails = new Map<string, Account[]>();
+    const usernames = new Map<string, Account[]>();
+    /** A username is unique everywhere; an email inside one community. */
+    const sameEmail = new Map<string, Account[]>();
+    const join = (map: Map<string, Account[]>, key: string, to: Account) => {
+      const list = map.get(key);
+      if (list) list.push(to);
+      else map.set(key, [to]);
+    };
+    for (const account of accounts) {
+      if (flagged.has(account)) continue;
+      const { communityId, emailNorm, usernameNorm } = account;
+      if (emailNorm !== null) {
+        join(emails, emailNorm, account);
+        join(sameEmail, communityId + ':' + emailNorm, account);
+      }
+      if (usernameNorm !== null) join(usernames, usernameNorm, account);
+    }
+    for (const group of sameEmail.values()) {
+      if (group.length < 2) continue;
+      for (const account of group) account.removedEmail = 'email_collision';
+    }
+    for (const group of usernames.values()) {
+      if (group.length < 2) continue;
+      for (const account of group) {
+        account.removedUsername = 'username_collision';
       }
     }
-    for (const candidate of candidates) {
-      if (candidate.usernameNorm === null) continue;
-      const owners = (emailOwners.get(candidate.usernameNorm) ?? []).filter(
-        (owner) => owner !== candidate
-      );
-      if (owners.length > 0 && !flagged.has(candidate.row.id ?? '')) {
-        flagged.set(candidate.row.id ?? '', 'identifier_cross_kind_collision');
+    for (const [norm, byEmail] of emails) {
+      const byUsername = usernames.get(norm);
+      // Only when another account holds the other kind.
+      if (!byUsername || new Set([...byEmail, ...byUsername]).size < 2) {
+        continue;
+      }
+      for (const account of byEmail) {
+        account.removedEmail ??= 'identifier_cross_kind_collision';
+      }
+      for (const account of byUsername) {
+        account.removedUsername ??= 'identifier_cross_kind_collision';
       }
     }
 
     for (const candidate of candidates) {
       const idText = candidate.row.id ?? '';
-      const code = flagged.get(idText);
-      if (code !== undefined) {
-        reject('users', candidate.row, 'manual', code);
+      const flag = flagged.get(candidate);
+      if (flag !== undefined) {
+        reject('users', candidate.row, 'manual', flag);
         continue;
       }
+      const out = candidate.out;
+      const { communityId, removedEmail, removedUsername } = candidate;
+      if (candidate.managed) couldLoseAdmin.add(communityId as number);
+      if (removedEmail !== undefined) {
+        out.email = null;
+        out.email_normalized = null;
+        archiveField('users', candidate.row, 'email', 'ARCHIVE');
+      }
+      if (removedUsername !== undefined) {
+        out.username = null;
+        out.username_normalized = null;
+        archiveField('users', candidate.row, 'username', 'ARCHIVE');
+      }
+      // An account without an identifier cannot sign in until an administrator gives it one.
+      const noIdentifier = out.email === null && out.username === null;
+      // Nobody can repair an inactive super_admin: user management needs a
+      // community and the setup command refuses the account. So no rule makes
+      // one inactive; the run stops.
+      if (out.role === 'super_admin') {
+        const cause =
+          candidate.inactive[0]?.code ??
+          (noIdentifier ? 'no_identifier' : null);
+        if (cause !== null) {
+          reject('users', candidate.row, 'manual', 'super_admin_' + cause);
+          continue;
+        }
+      }
+      const action = noIdentifier ? 'inactive' : 'repaired';
+      out.is_active = noIdentifier || candidate.inactive.length > 0 ? 0 : 1;
       setStatus('users', idText, 'imported');
-      canonical.users.push(candidate.out);
+      canonical.users.push(out);
+      for (const [code, field] of [
+        [removedEmail, 'email'],
+        [removedUsername, 'username'],
+      ] as const) {
+        if (code !== undefined) {
+          repaired('users', candidate.row, code, field, communityId, action);
+        }
+      }
+      // It had none in V1, so no rule above says why it is inactive.
+      if (candidate.emailNorm === null && candidate.usernameNorm === null) {
+        repaired(
+          'users',
+          candidate.row,
+          'no_identifier',
+          'email,username',
+          communityId,
+          'inactive'
+        );
+      }
+      for (const { code, field } of candidate.inactive) {
+        repaired('users', candidate.row, code, field, communityId, 'inactive');
+      }
+      // One who can sign in: active, with an identifier and a password.
+      if (
+        out.role === 'admin' &&
+        communityId !== null &&
+        out.is_active === 1 &&
+        out.password_verifier !== null
+      ) {
+        keepsAdmin.add(communityId);
+      }
       if (assignedCommunity.has(idText)) {
         // Keep the raw row: the archive must show the source had no community.
         archivedRows.push({
@@ -978,6 +1306,25 @@ export function planTransform(
         archiveField('users', candidate.row, column, disposition);
       }
     }
+
+    // A community must keep an active administrator who can sign in. When it
+    // had one in V1 and the rules leave none, they would lock it out: that
+    // stops the run, to be corrected in V1. One that had none is reported.
+    // When every such account already stops the run for its own code, that
+    // code is enough.
+    for (const [communityId, { accepted }] of communityInfo) {
+      if (!accepted || keepsAdmin.has(communityId)) continue;
+      if (couldLoseAdmin.has(communityId)) {
+        manual.push({
+          table: 'communities',
+          id: String(communityId),
+          code: 'no_active_admin',
+        });
+      } else if (!hadAdmin.has(communityId)) {
+        communitiesWithoutAdmin.push(communityId);
+        warn('community_without_admin', 'communities', String(communityId));
+      }
+    }
   }
 
   // ---- reference check ---------------------------------------------------
@@ -991,25 +1338,65 @@ export function planTransform(
     const id = toId(refText);
     const entity = id === null ? undefined : map.get(id);
     // A row rejected as `invalid_id` exists in the source but not in the map.
-    if (!entity) return invalidIds?.has(refText) ? 'excluded' : 'missing';
+    if (!entity) {
+      if (invalidIds?.has(refText)) return 'excluded';
+      return id === null ? 'malformed' : 'missing';
+    }
     if (entity.community !== community) return 'cross';
     if (entity.status !== 'imported') return 'excluded';
     return 'ok';
   };
 
+  // A reference a rule left out of a row that is imported. The record stays;
+  // only the reference goes.
+  const referenceLeftOut = (
+    table: string,
+    row: SourceRow,
+    code: string,
+    column: string,
+    communityId: number
+  ): void => {
+    repairs.push({
+      table,
+      id: row.id ?? '',
+      code,
+      action: 'left_out',
+      field: column,
+      communityId,
+      counted: true,
+    });
+    warn(code, table, row.id ?? null);
+  };
   // Rails declares these references `optional: true` with no foreign key and
   // serves the row with the field nil when the target is gone, so the column is
   // imported as NULL and the source id is kept in the archive.
-  const clearMissing = (
+  const clearReference = (
     table: string,
     row: SourceRow,
-    columns: readonly string[]
+    column: string,
+    check: 'missing' | 'cross',
+    communityId: number
   ): void => {
-    for (const column of columns) {
-      archiveField(table, row, column, 'ARCHIVE');
-      event(table + '.' + column + ':reference_missing');
-      warn('optional_reference_missing:' + column, table, row.id ?? null);
+    archiveField(table, row, column, 'ARCHIVE');
+    if (check === 'cross') {
+      // A row of another community cannot be linked (SPEC-V2 §6.3). The
+      // reference is left out; the record and its audience stay (owner
+      // decision 2027-01-01).
+      event(table + '.' + column + ':reference_cross_community');
+      referenceLeftOut(
+        table,
+        row,
+        'cross_community_reference',
+        column,
+        communityId
+      );
+      return;
     }
+    event(table + '.' + column + ':reference_missing');
+    warn('optional_reference_missing:' + column, table, row.id ?? null);
+    // A well formed id that no row of the source has: the reference is surely
+    // absent (owner decision 2027-01-01).
+    referenceLeftOut(table, row, 'dangling_reference', column, communityId);
   };
 
   // ---- places ------------------------------------------------------------
@@ -1034,17 +1421,17 @@ export function planTransform(
     const stamps = timestamps('places', row, ['created_at', 'updated_at']);
     const lat = parseDecimal(row.lat);
     const long = parseDecimal(row.long);
-    let code: string | null = null;
-    if (!stamps) code = 'timestamp_invalid';
-    else if (lat === 'invalid' || long === 'invalid') {
-      code = 'coordinate_invalid';
-    } else if (
-      (lat !== null && (lat < -90 || lat > 90)) ||
-      (long !== null && (long < -180 || long > 180))
-    ) {
-      code = 'coordinate_out_of_range';
-    }
+    // A coordinate that is not a number or out of range leaves both empty:
+    // a pair is what the map needs (owner decision 2027-01-01).
+    const coordinateCode =
+      lat === 'invalid' || long === 'invalid'
+        ? 'coordinate_invalid'
+        : (lat !== null && (lat < -90 || lat > 90)) ||
+            (long !== null && (long < -180 || long > 180))
+          ? 'coordinate_out_of_range'
+          : null;
     const description = describe('places', row, 'description');
+    let code: string | null = stamps ? null : 'timestamp_invalid';
     if (code === null && typeof description === 'string') {
       code = descriptionCode(description);
     }
@@ -1067,14 +1454,26 @@ export function planTransform(
       description: description.html,
       description_plain: description.plain,
       community_id: result.id,
-      latitude: lat as number | null,
-      longitude: long as number | null,
+      latitude: coordinateCode === null ? (lat as number | null) : null,
+      longitude: coordinateCode === null ? (long as number | null) : null,
       type_of_place: row.type_of_place,
       region: row.region,
       is_restricted: 0,
       created_at: stamps[0] as number,
       updated_at: stamps[1] as number,
     });
+    if (coordinateCode !== null) {
+      repaired(
+        'places',
+        row,
+        coordinateCode,
+        'lat,long',
+        result.id,
+        'repaired',
+        ['lat', 'long']
+      );
+    }
+    descriptionRepaired('places', row, 'description', description, result.id);
   }
 
   // ---- speakers ----------------------------------------------------------
@@ -1098,14 +1497,16 @@ export function planTransform(
     }
     const stamps = timestamps('speakers', row, ['created_at', 'updated_at']);
     let birthDate: string | null = null;
-    let code: string | null = stamps ? null : 'timestamp_invalid';
-    if (code === null && row.birthdate !== null) {
+    // A date V2 cannot store as it is is left empty (owner decision 2027-01-01).
+    let birthInvalid = false;
+    if (stamps && row.birthdate !== null) {
       const parsed = parseTimestamp(row.birthdate);
-      if (!parsed) code = 'birthdate_invalid';
-      else birthDate = new Date(parsed.ms).toISOString().slice(0, 10);
+      if (parsed) birthDate = new Date(parsed.ms).toISOString().slice(0, 10);
+      else birthInvalid = true;
     }
     let status: Rejected = 'manual';
-    const cleared: string[] = [];
+    let code: string | null = stamps ? null : 'timestamp_invalid';
+    let cleared: 'missing' | 'cross' | null = null;
     if (code === null) {
       const check = refCheck(
         placeMap,
@@ -1113,9 +1514,10 @@ export function planTransform(
         result.id,
         invalidPlaceIds
       );
-      if (check === 'missing') cleared.push('birthplace_id');
-      else if (check === 'cross' || check === 'excluded') {
-        [status, code] = refOutcome(check);
+      if (check === 'missing' || check === 'cross') cleared = check;
+      else if (check === 'malformed') code = 'reference_invalid';
+      else if (check === 'excluded') {
+        [status, code] = ['excluded_dependency', 'reference_excluded'];
       }
     }
     if (code !== null || !stamps) {
@@ -1132,26 +1534,31 @@ export function planTransform(
     speakerMap.set(id, { community: result.id, status: 'imported' });
     setStatus('speakers', row.id ?? '', 'imported');
     archiveField('speakers', row, 'birthdate', 'ARCHIVE');
-    clearMissing('speakers', row, cleared);
+    if (cleared !== null) {
+      clearReference('speakers', row, 'birthplace_id', cleared, result.id);
+    }
     canonical.speakers.push({
       id,
       name,
       community_id: result.id,
       birth_date: birthDate,
-      birthplace_id: cleared.includes('birthplace_id')
-        ? null
-        : toId(row.birthplace_id),
+      birthplace_id: cleared !== null ? null : toId(row.birthplace_id),
       affiliation: row.speaker_community,
       created_at: stamps[0] as number,
       updated_at: stamps[1] as number,
     });
+    if (birthInvalid) {
+      repaired('speakers', row, 'birthdate_invalid', 'birthdate', result.id);
+    }
   }
 
   // ---- stories -----------------------------------------------------------
   const storyMap = new Map<number, Entity>();
+  const invalidStoryIds = new Set<string>();
   for (const row of rows('stories')) {
     const id = toId(row.id);
     if (id === null) {
+      invalidStoryIds.add(row.id ?? '');
       reject('stories', row, 'manual', 'invalid_id');
       continue;
     }
@@ -1174,23 +1581,30 @@ export function planTransform(
     const stamps = timestamps('stories', row, ['created_at', 'updated_at']);
     if (!stamps) code = 'timestamp_invalid';
     let interviewed: ParsedTimestamp | null = null;
+    // A date V2 cannot store as it is is left empty (owner decision
+    // 2027-01-01): a year of more than four digits, or no date at all.
+    let dateInvalid = false;
     if (code === null && row.date_interviewed !== null) {
       interviewed = parseTimestamp(row.date_interviewed);
-      if (!interviewed) code = 'date_interviewed_invalid';
+      if (!interviewed) dateInvalid = true;
       else if (interviewed.subMillisecond) {
         archiveField('stories', row, 'date_interviewed', 'ARCHIVE');
       }
     }
-    const cleared: string[] = [];
+    const cleared = new Map<string, 'missing' | 'cross'>();
     if (code === null) {
       for (const [map, column, invalidIds] of [
         [placeMap, 'interview_location_id', invalidPlaceIds],
         [speakerMap, 'interviewer_id', invalidSpeakerIds],
       ] as const) {
         const check = refCheck(map, row[column] ?? null, result.id, invalidIds);
-        if (check === 'missing') cleared.push(column);
-        else if (check === 'cross' || check === 'excluded') {
-          [status, code] = refOutcome(check);
+        if (check === 'missing' || check === 'cross')
+          cleared.set(column, check);
+        else if (check === 'malformed') {
+          code = 'reference_invalid';
+          break;
+        } else if (check === 'excluded') {
+          [status, code] = ['excluded_dependency', 'reference_excluded'];
           break;
         }
       }
@@ -1229,7 +1643,9 @@ export function planTransform(
       createdMs: stamps[0] as number,
     });
     setStatus('stories', row.id ?? '', 'imported');
-    clearMissing('stories', row, cleared);
+    for (const [column, check] of cleared) {
+      clearReference('stories', row, column, check, result.id);
+    }
     canonical.stories.push({
       id,
       title,
@@ -1246,38 +1662,69 @@ export function planTransform(
       language,
       tags: '[]',
       date_interviewed: interviewed ? interviewed.ms : null,
-      interview_location_id: cleared.includes('interview_location_id')
+      interview_location_id: cleared.has('interview_location_id')
         ? null
         : toId(row.interview_location_id),
-      interviewer_id: cleared.includes('interviewer_id')
+      interviewer_id: cleared.has('interviewer_id')
         ? null
         : toId(row.interviewer_id),
       created_at: stamps[0] as number,
       updated_at: stamps[1] as number,
     });
+    // After a rule repaired a story, its links, files and attachments are
+    // imported as usual: nothing else is done here.
+    if (dateInvalid) {
+      repaired(
+        'stories',
+        row,
+        'date_interviewed_invalid',
+        'date_interviewed',
+        result.id,
+        'repaired',
+        ['date_interviewed']
+      );
+    }
+    descriptionRepaired('stories', row, 'desc', description, result.id);
   }
 
   // ---- story edges -------------------------------------------------------
-  // Orphan rows (an endpoint without a source row) are MANUAL when their
-  // surviving endpoint belongs to a selected community, and in a full run
-  // (SPEC-V2 §10.2). In a scoped run an orphan unrelated to the selection is
-  // recorded as not_selected.
+  // A link whose story, or whose other endpoint, has no source row is left out
+  // when that row is surely absent: its id is well formed and no row of the
+  // source has it (owner decision 2027-01-01). Every row of every table is
+  // looked at, also of a community that is not selected: a partial capture has
+  // them all too, it limits only the blob bytes (rails/capture.ts). A malformed
+  // id, or the id of a row that was itself rejected, is not an orphan: the
+  // link stays MANUAL. In a scoped run an orphan without an endpoint in a
+  // selected community is not_selected.
+  const noSourceRow = (
+    map: ReadonlyMap<number, Entity>,
+    refText: string | null | undefined
+  ): boolean =>
+    toId(refText ?? null) !== null && !map.has(toId(refText ?? null) as number);
+  // Rails allows a media row or a link without a story: then it has none.
+  const storyAbsent = (refText: string | null | undefined): boolean =>
+    refText === null || noSourceRow(storyMap, refText);
   const orphan = (
     table: string,
     row: SourceRow,
     survivor: number | null | undefined,
-    code: string
+    code: string,
+    surelyAbsent: boolean
   ): void => {
     const related =
       survivor !== null &&
       survivor !== undefined &&
       communityInfo.get(survivor)?.selected === true;
-    if (allMode || related) {
-      reject(table, row, 'manual', code);
-    } else {
+    if (!(allMode || related)) {
       warn('orphan_row_not_selected', table, row.id ?? null);
       reject(table, row, 'not_selected', null);
+      return;
     }
+    if (surelyAbsent) {
+      leftOut(table, row, code, related ? (survivor as number) : null);
+      return;
+    }
+    reject(table, row, 'manual', code);
   };
   const resolveStory = (
     table: string,
@@ -1315,14 +1762,25 @@ export function planTransform(
       const otherId = toId(row[otherColumn]);
       const other = otherId === null ? undefined : otherMap.get(otherId);
       if (!story || !other || storyId === null) {
-        if (!story && !other) orphan(table, row, null, 'orphan_edge');
-        else if (!story) orphan(table, row, other?.community, 'story_missing');
-        else {
+        // Every endpoint that has no row must be surely absent.
+        const endpointsAbsent =
+          noSourceRow(storyMap, row.story_id) &&
+          (other !== undefined || noSourceRow(otherMap, row[otherColumn]));
+        if (!story) {
+          orphan(
+            table,
+            row,
+            other?.community,
+            other ? 'story_missing' : 'orphan_edge',
+            endpointsAbsent
+          );
+        } else {
           orphan(
             table,
             row,
             story.community,
-            otherColumn === 'place_id' ? 'place_missing' : 'speaker_missing'
+            otherColumn === 'place_id' ? 'place_missing' : 'speaker_missing',
+            noSourceRow(otherMap, row[otherColumn])
           );
         }
         continue;
@@ -1334,12 +1792,20 @@ export function planTransform(
         row[otherColumn] ?? null,
         resolved.community
       );
-      if (check !== 'ok') {
-        const [status, code] =
-          check === 'null'
-            ? (['manual', 'dangling_reference'] as const)
-            : refOutcome(check);
-        reject(table, row, status, code);
+      if (check === 'cross') {
+        // Both endpoints must belong to one community (SPEC-V2 §6.3): the
+        // edge is left out, and each record stays (owner decision 2027-01-01).
+        leftOut(
+          table,
+          row,
+          'cross_community_reference',
+          resolved.community,
+          otherColumn
+        );
+        continue;
+      }
+      if (check === 'excluded') {
+        reject(table, row, 'excluded_dependency', 'reference_excluded');
         continue;
       }
       const ordinal = perStory.get(resolved.storyId) ?? 0;
@@ -1370,17 +1836,24 @@ export function planTransform(
       const linkStory =
         linkStoryId === null ? undefined : storyMap.get(linkStoryId);
       if (!linkStory || linkStoryId === null) {
-        orphan('media_links', row, null, 'story_missing');
+        orphan(
+          'media_links',
+          row,
+          null,
+          'story_missing',
+          storyAbsent(row.story_id)
+        );
         continue;
       }
       const story = resolveStory('media_links', row, linkStory, linkStoryId);
       if (!story) continue;
+      // A link without a usable URL is left out (owner decision 2027-01-01).
       if (row.url === null || row.url.trim() === '') {
-        reject('media_links', row, 'manual', 'url_missing');
+        leftOut('media_links', row, 'url_missing', story.community);
         continue;
       }
       if (row.url.length > 2048 || !isSafeExternalMediaUrl(row.url)) {
-        reject('media_links', row, 'manual', 'url_invalid');
+        leftOut('media_links', row, 'url_invalid', story.community);
         continue;
       }
       const stamps = timestamps('media_links', row, ['created_at']);
@@ -1422,6 +1895,12 @@ export function planTransform(
       'pitch',
       'bearing',
     ] as const;
+    const BOUNDS = [
+      'sw_boundary_lat',
+      'sw_boundary_long',
+      'ne_boundary_lat',
+      'ne_boundary_long',
+    ] as const;
     for (const row of themeRows) {
       const id = toId(row.id);
       if (id === null) {
@@ -1442,33 +1921,73 @@ export function planTransform(
       for (const column of decimalColumns) {
         decimals[column] = parseDecimal(row[column]);
       }
-      let code: string | null = stamps ? null : 'timestamp_invalid';
-      if (code === null && Object.values(decimals).includes('invalid')) {
-        code = 'decimal_invalid';
-      }
+      // A setting that is not a number is left empty (owner decision
+      // 2027-01-01), with its whole group: a centre is a pair, and the bounds
+      // are four.
+      const invalidGroups = [
+        ['center_lat', 'center_long'] as const,
+        BOUNDS,
+        ['zoom'] as const,
+        ['pitch'] as const,
+        ['bearing'] as const,
+      ].filter((group) =>
+        group.some((column) => decimals[column] === 'invalid')
+      );
+      for (const column of invalidGroups.flat()) decimals[column] = null;
       const swLat = decimals.sw_boundary_lat;
       const neLat = decimals.ne_boundary_lat;
-      if (
-        code === null &&
-        typeof swLat === 'number' &&
-        typeof neLat === 'number' &&
-        swLat > neLat
-      ) {
-        code = 'bounds_inverted';
+      // Southwest above northeast is no area: the four bounds are left empty.
+      const boundsInverted =
+        typeof swLat === 'number' && typeof neLat === 'number' && swLat > neLat;
+      if (boundsInverted) {
+        for (const column of BOUNDS) decimals[column] = null;
       }
       let projection: string | null = null;
-      if (code === null && row.map_projection !== null) {
+      if (row.map_projection !== null) {
         const index = /^\d+$/.test(row.map_projection)
           ? Number(row.map_projection)
           : -1;
         projection = RAILS_MAP_PROJECTIONS[index] ?? null;
-        if (projection === null) code = 'projection_unknown';
       }
-      if (code !== null || !stamps) {
-        reject('themes', row, 'manual', code);
+      if (!stamps) {
+        reject('themes', row, 'manual', 'timestamp_invalid');
         continue;
       }
       setStatus('themes', row.id ?? '', 'imported');
+      for (const group of invalidGroups) {
+        repaired(
+          'themes',
+          row,
+          'decimal_invalid',
+          group.join(','),
+          result.id,
+          'repaired',
+          group
+        );
+      }
+      if (boundsInverted) {
+        repaired(
+          'themes',
+          row,
+          'bounds_inverted',
+          BOUNDS.join(','),
+          result.id,
+          'repaired',
+          BOUNDS
+        );
+      }
+      // A projection V2 does not know is left empty.
+      if (row.map_projection !== null && projection === null) {
+        repaired(
+          'themes',
+          row,
+          'projection_unknown',
+          'map_projection',
+          result.id,
+          'repaired',
+          ['map_projection']
+        );
+      }
       // Provider configuration (#277 canonical map-config): validated with the
       // same helpers the API uses. Anything not imported stays in the
       // restricted archive; credential values are never logged or warned.
@@ -1554,9 +2073,9 @@ export function planTransform(
         protomaps_basemap_style: basemapStyle,
         center_latitude: decimals.center_lat as number | null,
         center_longitude: decimals.center_long as number | null,
-        south_west_latitude: swLat as number | null,
+        south_west_latitude: decimals.sw_boundary_lat as number | null,
         south_west_longitude: decimals.sw_boundary_long as number | null,
-        north_east_latitude: neLat as number | null,
+        north_east_latitude: decimals.ne_boundary_lat as number | null,
         north_east_longitude: decimals.ne_boundary_long as number | null,
         zoom: decimals.zoom as number | null,
         pitch: decimals.pitch as number | null,
@@ -1672,6 +2191,7 @@ export function planTransform(
   const mediaStory = new Map(
     mediaRows.map((row) => [row.id ?? '', row.story_id] as const)
   );
+  const variantIds = new Set(variantRecords.map((row) => row.id ?? ''));
   type Owner = number | 'system' | null;
   const entityOwner = (map: Map<number, Entity>, idText: string): Owner => {
     const community = map.get(toId(idText) ?? -1)?.community ?? null;
@@ -1778,36 +2298,183 @@ export function planTransform(
     return first;
   };
   // pending_media_slice applies only to rows reachable from a selected
-  // community (the same reachability as the Stage-1 blob allowlist). Rows
-  // without an attributable owner are MANUAL in full runs, not_selected in
-  // scoped runs.
+  // community (the same reachability as the Stage-1 blob allowlist).
   const capturedBlobIds = new Set(
     bundle.manifest.blobs
       .filter((blob) => blob.disposition === 'captured')
       .map((blob) => blob.id)
   );
+  // What a rule does with media (owner decision 2027-01-01):
+  //   - a row without an attributable owner is archived, with its bytes, when
+  //     its owner is surely absent from the source: a well formed id
+  //     that no row has, or a blob or a variant record that nothing uses. A
+  //     malformed id, a rejected owner, or a record type V2 does not know (its
+  //     owner may well exist) is not an orphan: the row stays MANUAL;
+  //   - an attachment of a selected community whose role V2 does not know is
+  //     archived, with its bytes;
+  //   - media of an owner that a rule left out only follows from it: it is
+  //     archived and does not stop the run. Media of an owner that stopped
+  //     the run for another reason still does (media_owner_not_imported).
+  const ATTACHMENTS = 'active_storage_attachments';
+  const VARIANTS = 'active_storage_variant_records';
+  const attachmentsOfBlob = new Map<string, SourceRow[]>();
+  for (const attachment of attachments) {
+    const blobId = attachment.blob_id ?? '';
+    attachmentsOfBlob.set(blobId, [
+      ...(attachmentsOfBlob.get(blobId) ?? []),
+      attachment,
+    ]);
+  }
+  const isGone = (table: string, id: string | null | undefined): boolean =>
+    id !== null && id !== undefined && byRule.has(table + '#' + id);
+  /** Every attachment that uses the blob is left out by a rule. */
+  const blobRuled = (blobId: string): boolean => {
+    const users = attachmentsOfBlob.get(blobId) ?? [];
+    return (
+      users.length > 0 && users.every((row) => isGone(ATTACHMENTS, row.id))
+    );
+  };
+  /** The id is well formed and no row of the source has it. */
+  const validAndMissing = (
+    refText: string | null | undefined,
+    exists: (id: string) => boolean
+  ): boolean =>
+    refText !== null &&
+    refText !== undefined &&
+    toId(refText) !== null &&
+    !exists(refText);
+  const byRuleOf = (table: string, row: SourceRow): ByRule | null => {
+    if (table === 'media') {
+      // A story is never left out by a rule, so a media row only follows a
+      // story that stopped the run.
+      return storyAbsent(row.story_id) ? 'root' : null;
+    }
+    if (table === VARIANTS) {
+      // A variant belongs to its blob: it follows when everything on the
+      // blob was left out, and is an orphan when nothing uses the blob.
+      const users = attachmentsOfBlob.get(row.blob_id ?? '') ?? [];
+      return users.length === 0
+        ? toId(row.blob_id ?? null) !== null
+          ? 'root'
+          : null
+        : blobRuled(row.blob_id ?? '')
+          ? 'follows'
+          : null;
+    }
+    // A malformed blob id: nothing is sure about the row.
+    if (toId(row.blob_id ?? null) === null) return null;
+    const recordType = row.record_type ?? '';
+    const recordId = row.record_id ?? '';
+    switch (recordType) {
+      case 'Media':
+        return mediaStory.has(recordId)
+          ? isGone('media', recordId)
+            ? 'follows'
+            : null
+          : validAndMissing(recordId, (id) => mediaStory.has(id))
+            ? 'root'
+            : null;
+      case 'ActiveStorage::VariantRecord':
+        return variantIds.has(recordId)
+          ? isGone(VARIANTS, recordId)
+            ? 'follows'
+            : null
+          : validAndMissing(recordId, (id) => variantIds.has(id))
+            ? 'root'
+            : null;
+      case 'ActiveStorage::Blob':
+        return blobRuled(recordId)
+          ? 'follows'
+          : toId(recordId) !== null &&
+              (attachmentsOfBlob.get(recordId) ?? []).length === 0
+            ? 'root'
+            : null;
+      case 'Place':
+        return validAndMissing(recordId, (id) => placeMap.has(toId(id) ?? -1))
+          ? 'root'
+          : null;
+      case 'Speaker':
+        return validAndMissing(recordId, (id) => speakerMap.has(toId(id) ?? -1))
+          ? 'root'
+          : null;
+      case 'Community':
+        return validAndMissing(recordId, (id) =>
+          communityInfo.has(toId(id) ?? -1)
+        )
+          ? 'root'
+          : null;
+      case 'User':
+        return userCommunity.has(recordId)
+          ? isGone('users', recordId)
+            ? 'follows'
+            : null
+          : validAndMissing(recordId, (id) => userCommunity.has(id))
+            ? 'root'
+            : null;
+      case 'Theme':
+        // A theme that has no community is rejected itself: not an orphan.
+        return validAndMissing(recordId, (id) => themeCommunity.has(id))
+          ? 'root'
+          : null;
+      default:
+        return null;
+    }
+  };
+  const followsOwner = (
+    table: string,
+    row: SourceRow,
+    communityId: number | null,
+    follows: boolean
+  ): null => {
+    if (follows) {
+      leftOut(table, row, 'media_owner_not_imported', communityId, null, true);
+    } else {
+      reject(table, row, 'excluded_dependency', 'media_owner_not_imported');
+    }
+    return null;
+  };
   const settleMedia = (
     table: string,
     row: SourceRow,
     owner: Owner,
     unattributedCode: string,
     blobId?: string | null,
-    ownerIsImported = true
+    ownerIsImported = true,
+    verdict: ByRule | null = null
   ): 'pending_media_slice' | 'not_selected' | null => {
+    // Media of an owner that a rule left out follows that owner.
+    const follows = verdict === 'follows';
     if (owner === null) {
-      orphan(table, row, null, unattributedCode);
+      if (!follows) {
+        orphan(table, row, null, unattributedCode, verdict === 'root');
+      } else if (allMode) {
+        followsOwner(table, row, null, true);
+      } else {
+        // It follows a row without an owner of its own, which a scoped run
+        // leaves as not_selected: so is this one.
+        warn('orphan_row_not_selected', table, row.id ?? null);
+        reject(table, row, 'not_selected', null);
+      }
       return null;
     }
     // pending_media_slice promises the media slice has bytes to copy; a selected
     // owner whose blob bytes are not in the bundle needs a re-capture (MANUAL).
     const bytesMissing =
       blobId !== undefined && !capturedBlobIds.has(blobId ?? '');
+    // A file is never reported as archived when its bytes are not in the
+    // bundle: that row is MANUAL, also when it only follows another row.
+    const follow = (communityId: number | null, byARule: boolean): null => {
+      if (!byARule || !bytesMissing) {
+        return followsOwner(table, row, communityId, byARule);
+      }
+      reject(table, row, 'manual', 'media_bytes_not_captured');
+      return null;
+    };
     if (owner === 'system') {
+      // Also when system users are not selected: the account was left out.
+      if (follows) return follow(null, true);
       if (includeSystemUsers) {
-        if (!ownerIsImported) {
-          reject(table, row, 'excluded_dependency', 'media_owner_not_imported');
-          return null;
-        }
+        if (!ownerIsImported) return follow(null, follows);
         if (bytesMissing) {
           reject(table, row, 'manual', 'media_bytes_not_captured');
           return null;
@@ -1827,10 +2494,9 @@ export function planTransform(
       reject(table, row, 'excluded_dependency', 'community_excluded');
       return null;
     }
-    if (!ownerIsImported) {
-      reject(table, row, 'excluded_dependency', 'media_owner_not_imported');
-      return null;
-    }
+    // A variant or preview of an archived attachment follows it, although the
+    // record that owns both is imported.
+    if (follows || !ownerIsImported) return follow(owner, follows);
     if (bytesMissing) {
       reject(table, row, 'manual', 'media_bytes_not_captured');
       return null;
@@ -1838,64 +2504,118 @@ export function planTransform(
     setStatus(table, row.id ?? '', 'pending_media_slice');
     return 'pending_media_slice';
   };
+  // An attachment with a role V2 does not know is a root too, so it is found
+  // before what depends on it. Only one that would otherwise be imported: any
+  // other is settled like the rest of the media.
+  for (const row of attachments) {
+    const recordType = row.record_type ?? '';
+    const recordId = row.record_id ?? '';
+    if (classifyAttachment(recordType, row.name ?? '') !== null) continue;
+    const owner = ownerOf(recordType, recordId);
+    const selected =
+      owner === 'system'
+        ? includeSystemUsers
+        : owner !== null &&
+          communityInfo.get(owner)?.selected === true &&
+          communityInfo.get(owner)?.accepted === true;
+    if (
+      selected &&
+      ownerImported(recordType, recordId) &&
+      capturedBlobIds.has(row.blob_id ?? '')
+    ) {
+      byRule.set(ATTACHMENTS + '#' + (row.id ?? ''), 'root');
+    }
+  }
+  // What a rule leaves out, or what follows from it, is looked at again until
+  // nothing changes: an attachment follows a media row, and a variant record
+  // or a preview follows that attachment.
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const [table, row] of [
+      ...mediaRows.map((row) => ['media', row] as const),
+      ...attachments.map((row) => [ATTACHMENTS, row] as const),
+      ...variantRecords.map((row) => [VARIANTS, row] as const),
+    ]) {
+      const key = table + '#' + (row.id ?? '');
+      if (byRule.has(key)) continue;
+      const verdict = byRuleOf(table, row);
+      if (verdict === null) continue;
+      byRule.set(key, verdict);
+      changed = true;
+    }
+  }
+  const verdictOf = (table: string, row: SourceRow): ByRule | null =>
+    byRule.get(table + '#' + (row.id ?? '')) ?? null;
+  const pendingMediaIds: string[] = [];
+  for (const row of mediaRows) {
+    const storyId = row.story_id ?? null;
+    const settled = settleMedia(
+      'media',
+      row,
+      entityOwner(storyMap, storyId ?? ''),
+      'media_story_missing',
+      undefined,
+      imported('stories', storyId ?? ''),
+      verdictOf('media', row)
+    );
+    if (settled === 'pending_media_slice') pendingMediaIds.push(row.id ?? '');
+  }
   const pendingAttachments: PendingAttachment[] = [];
   for (const row of attachments) {
-    const owner = ownerOf(row.record_type ?? '', row.record_id ?? '');
+    const recordType = row.record_type ?? '';
+    const recordId = row.record_id ?? '';
+    const owner = ownerOf(recordType, recordId);
+    const ownerIsImported = ownerImported(recordType, recordId);
     const status = settleMedia(
-      'active_storage_attachments',
+      ATTACHMENTS,
       row,
       owner,
       'attachment_unattributable',
       row.blob_id,
-      ownerImported(row.record_type ?? '', row.record_id ?? '')
+      ownerIsImported,
+      verdictOf(ATTACHMENTS, row)
     );
     if (status === null) continue;
     if (
       status === 'pending_media_slice' &&
-      classifyAttachment(row.record_type ?? '', row.name ?? '') === null
+      classifyAttachment(recordType, row.name ?? '') === null
     ) {
-      reject(
-        'active_storage_attachments',
+      leftOut(
+        ATTACHMENTS,
         row,
-        'manual',
-        'attachment_role_unknown'
+        'attachment_role_unknown',
+        typeof owner === 'number' ? owner : null
       );
       continue;
     }
     pendingAttachments.push({
       id: row.id ?? '',
-      recordType: row.record_type ?? '',
+      recordType,
       name: row.name ?? '',
-      recordId: row.record_id ?? '',
+      recordId,
       blobId: row.blob_id ?? '',
       communityId: typeof owner === 'number' ? owner : null,
       status,
     });
   }
-  const pendingMediaIds: string[] = [];
   const pendingVariantIds: string[] = [];
-  for (const row of mediaRows) {
-    const settled = settleMedia(
-      'media',
-      row,
-      entityOwner(storyMap, row.story_id ?? ''),
-      'media_story_missing',
-      undefined,
-      imported('stories', row.story_id ?? '')
-    );
-    if (settled === 'pending_media_slice') pendingMediaIds.push(row.id ?? '');
-  }
   for (const row of variantRecords) {
+    const variantId = row.id ?? '';
+    const ownerIsImported = ownerImported(
+      'ActiveStorage::VariantRecord',
+      variantId
+    );
     const settled = settleMedia(
-      'active_storage_variant_records',
+      VARIANTS,
       row,
-      ownerOf('ActiveStorage::VariantRecord', row.id ?? ''),
+      ownerOf('ActiveStorage::VariantRecord', variantId),
       'variant_unattributable',
       undefined,
-      ownerImported('ActiveStorage::VariantRecord', row.id ?? '')
+      ownerIsImported,
+      verdictOf(VARIANTS, row)
     );
     if (settled === 'pending_media_slice') {
-      pendingVariantIds.push(row.id ?? '');
+      pendingVariantIds.push(variantId);
     }
   }
   // Blob dispositions follow the transform selection, not the capture
@@ -1978,6 +2698,74 @@ export function planTransform(
     statusCounts[table] = counts;
   }
 
+  // ---- limits --------------------------------------------------------------
+  // A community with more repaired or left-out rows than the limits allows
+  // stops the run (owner decision 2027-01-01): a sign that something is wrong
+  // in the source, to be corrected in V1. The owner can approve one exact
+  // count for one community with --accept-repairs; any other count stops.
+  const knownCommunity = (id: number | null): number | null =>
+    id !== null && communityInfo.has(id) ? id : null;
+  /** The community a source row of these tables belongs to. */
+  const sourceCommunity = (table: string, row: SourceRow): number | null => {
+    const byId = (map: ReadonlyMap<number, Entity>, text: string | null) =>
+      map.get(toId(text) ?? -1);
+    switch (table) {
+      case 'communities':
+        return knownCommunity(toId(row.id));
+      case 'users':
+        return knownCommunity(toId(userCommunity.get(row.id ?? '') ?? null));
+      case 'places':
+      case 'speakers':
+      case 'stories':
+      case 'themes':
+        return knownCommunity(toId(row.community_id));
+      case 'places_stories':
+      case 'speaker_stories': {
+        const story = byId(storyMap, row.story_id ?? null);
+        if (story) return knownCommunity(story.community);
+        const other =
+          table === 'places_stories'
+            ? byId(placeMap, row.place_id ?? null)
+            : byId(speakerMap, row.speaker_id ?? null);
+        return knownCommunity(other?.community ?? null);
+      }
+      case 'media_links':
+      case 'media':
+        return knownCommunity(
+          byId(storyMap, row.story_id ?? null)?.community ?? null
+        );
+      case 'active_storage_attachments': {
+        const owner = ownerOf(row.record_type ?? '', row.record_id ?? '');
+        return typeof owner === 'number' ? knownCommunity(owner) : null;
+      }
+      case 'active_storage_variant_records': {
+        const owner = ownerOf('ActiveStorage::VariantRecord', row.id ?? '');
+        return typeof owner === 'number' ? knownCommunity(owner) : null;
+      }
+      default:
+        return null;
+    }
+  };
+  // The 2 % rule compares with all the rows the community has in that table.
+  const sizes = new Map<number, Map<string, number>>();
+  for (const table of Object.keys(COLUMN_DISPOSITIONS)) {
+    for (const row of rows(table)) {
+      const community = sourceCommunity(table, row);
+      if (community === null) continue;
+      const byTable = sizes.get(community) ?? new Map<string, number>();
+      byTable.set(table, (byTable.get(table) ?? 0) + 1);
+      sizes.set(community, byTable);
+    }
+  }
+  const overLimit = checkLimits({
+    repairs,
+    sizes,
+    communities: communityInfo,
+    ...(options.acceptRepairs ? { acceptRepairs: options.acceptRepairs } : {}),
+  });
+
+  repairs.sort(compareRepairs);
+
   const sequenceFloors: Record<string, number> = {};
   for (const [canonicalTable, sourceTable] of [
     ['communities', 'communities'],
@@ -2049,7 +2837,11 @@ export function planTransform(
       attachments: pendingAttachments,
       mediaIds: pendingMediaIds,
       variantIds: pendingVariantIds,
+      archivedAttachments,
     },
+    repairs,
+    overLimit,
+    communitiesWithoutAdmin,
     flipper,
     unknownTables,
     unregisteredColumns,

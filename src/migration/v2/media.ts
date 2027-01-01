@@ -435,6 +435,16 @@ export function planMedia(
     finalStatus.active_storage_attachments.set(id, 'imported');
   }
 
+  // Attachments a rule archived, or that follow a row a rule left out, belong
+  // to their blob in the ledger too: the blob then has an attachment that was
+  // not accepted, and is not taken for an orphan.
+  for (const { id, blobId } of plan.pendingMedia.archivedAttachments) {
+    attachmentsByBlob.set(blobId, [
+      ...(attachmentsByBlob.get(blobId) ?? []),
+      id,
+    ]);
+  }
+
   // ---- ordinals: deterministic rank inside (destination, owner, role) -----
   const groups = new Map<string, CanonicalAttachment[]>();
   for (const attachment of canonicalAttachments) {

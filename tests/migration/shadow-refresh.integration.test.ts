@@ -871,6 +871,62 @@ describeWithPostgres('shadow refresh', () => {
         'refresh: --assign-users can be given only once; put every user in one list'
       );
     }, 120_000);
+
+    it('applies --accept-repairs to one community, and refuses a count it cannot read', async () => {
+      const manifestOf = async (name: string) =>
+        JSON.parse(
+          await readFile(
+            join(work, name, 'copies', B, 'transform', 'manifest.json'),
+            'utf8'
+          )
+        ) as {
+          options: { acceptRepairs: Record<string, number> };
+          repairs: {
+            communities: Array<{ communityId: number; counted: number }>;
+          };
+        };
+      const plain = await loadWith('counted');
+      expect(plain.code, plain.output).toBe(0);
+      const counted =
+        (await manifestOf('counted')).repairs.communities.find(
+          (part) => part.communityId === 10
+        )?.counted ?? 0;
+      // The exact count of community 10 passes, and the manifest says so.
+      const exact = await loadWith(
+        'exact',
+        ...['--accept-repairs', `10=${counted}`]
+      );
+      expect(exact.code, exact.output).toBe(0);
+      expect((await manifestOf('exact')).options.acceptRepairs).toEqual({
+        '10': counted,
+      });
+      // Any other count stops at transform. The console says how many
+      // communities; error.txt names the community, the count and the codes.
+      const other = await loadWith(
+        'other-count',
+        ...['--accept-repairs', `10=${counted + 1}`]
+      );
+      expect(other.code).toBe(1);
+      expect(other.output).toMatch(
+        /^refresh: stopped at transform: 1 communities have more rows repaired or left out by the rules than the limits allow\. /m
+      );
+      expect(other.output).not.toContain(`community 10: ${counted}`);
+      const copies = join(work, 'other-count', 'copies');
+      const [left] = await readdir(copies);
+      expect(await readFile(join(copies, left!, 'error.txt'), 'utf8')).toMatch(
+        new RegExp(
+          `community 10: ${counted} repaired or left-out rows, but ${counted + 1} approved`
+        )
+      );
+      const wrong = await loadWith(
+        'wrong-count',
+        ...['--accept-repairs', 'ten']
+      );
+      expect(wrong.code).toBe(1);
+      expect(wrong.output).toBe(
+        'refresh: --accept-repairs needs COMMUNITY_ID=COUNT, for example 12=7'
+      );
+    }, 360_000);
   });
 
   it('gives the name to one of two loads with the same capture time', async () => {

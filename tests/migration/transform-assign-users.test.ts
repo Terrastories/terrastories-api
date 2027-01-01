@@ -288,22 +288,38 @@ describe('assigned users', () => {
   it('leaves users who are not on the list as they were', () => {
     const before = planTransform(bundle());
     const after = planTransform(bundle(), assign(['20', '2']));
+    // The photo of user 20 follows the account, so it differs too.
+    const notTheirs = (r: { id: string | null; table?: string }) =>
+      r.id !== '20' && r.table !== 'active_storage_attachments';
     const other = (plan: ReturnType<typeof planTransform>) => ({
       manual: plan.manual.filter((m) => m.id !== '20'),
       users: plan.canonical.users.filter((u) => u.id !== 20),
-      rows: plan.archivedRows.filter((r) => r.id !== '20'),
-      warnings: plan.warnings,
+      rows: plan.archivedRows.filter(notTheirs),
+      warnings: plan.warnings.filter(notTheirs),
+      repairs: plan.repairs.filter(notTheirs),
     });
     expect(other(after)).toEqual(other(before));
-    expect(after.manual).toEqual([
-      { table: 'users', id: '21', code: 'null_community_user' },
+    // A user without a community whom the owner does not assign is archived
+    // by a rule (transform-rules.test.ts), not left MANUAL.
+    expect(after.manual).toEqual([]);
+    expect(after.repairs).toEqual([
+      {
+        table: 'users',
+        id: '21',
+        code: 'null_community_user',
+        action: 'archived',
+        field: null,
+        communityId: null,
+        counted: true,
+      },
     ]);
   });
 
   it('gives the profile photo to the assigned community', () => {
     const before = planTransform(bundle());
-    expect(before.pendingMedia.attachments).toMatchObject([
-      { communityId: null, status: 'not_selected' },
+    expect(before.pendingMedia.attachments).toEqual([]);
+    expect(before.pendingMedia.archivedAttachments).toEqual([
+      { id: '1', blobId: '100' },
     ]);
     const plan = planTransform(bundle(), assign(['20', '2']));
     expect(plan.pendingMedia.attachments).toMatchObject([
@@ -326,17 +342,8 @@ describe('assigned users', () => {
   });
 
   it.each<[string, Partial<SourceRow>, string]>([
-    ['email', { email: 'PERSON11@example.test' }, 'email_collision'],
-    ['username', { username: 'Person11' }, 'username_collision'],
-    [
-      'username equal to an email',
-      { username: 'person11@example.test' },
-      'identifier_cross_kind_collision',
-    ],
-    ['hash', { encrypted_password: 'broken' }, 'password_hash_malformed'],
-    ['unknown role', { role: '7' }, 'role_unknown'],
-    ['missing role', { role: null }, 'role_missing'],
     ['missing flag', { super_admin: null }, 'super_admin_invalid'],
+    ['timestamp', { created_at: 'yesterday' }, 'timestamp_invalid'],
   ])('still checks the %s', (_name, extra, code) => {
     const plan = planTransform(
       bundle({ users: [user('30', null, extra)] }),
@@ -352,44 +359,127 @@ describe('assigned users', () => {
     ).toEqual([code]);
   });
 
+  // The rules of transform-rules.test.ts apply to an assigned user like to any
+  // other: nobody wins a collision, and an account V2 cannot sign in is inactive.
+  it.each<[string, Partial<SourceRow>, string, Record<string, unknown>]>([
+    [
+      'email',
+      { email: 'PERSON11@example.test' },
+      'email_collision',
+      { email: null, email_normalized: null, is_active: 1 },
+    ],
+    [
+      'username',
+      { username: 'Person11' },
+      'username_collision',
+      { username: null, username_normalized: null, is_active: 1 },
+    ],
+    [
+      'username equal to an email',
+      { username: 'person11@example.test' },
+      'identifier_cross_kind_collision',
+      { username: null, username_normalized: null, is_active: 1 },
+    ],
+    [
+      'hash',
+      { encrypted_password: 'broken' },
+      'password_hash_malformed',
+      { is_active: 0, password_verifier: null },
+    ],
+    [
+      'unknown role',
+      { role: '7' },
+      'role_unknown',
+      { role: 'viewer', is_active: 0 },
+    ],
+    [
+      'missing role',
+      { role: null },
+      'role_missing',
+      { role: 'viewer', is_active: 0 },
+    ],
+  ])('applies the rules to the %s', (_name, extra, code, expected) => {
+    const plan = planTransform(
+      bundle({ users: [user('30', null, extra)] }),
+      assign(['30', '2'])
+    );
+    expect(userRow(plan, 30)).toMatchObject({ community_id: 2, ...expected });
+    expect(plan.manual).toEqual([]);
+    expect(plan.userAssignments).toEqual([
+      { userId: '30', communityId: '2', status: 'imported' },
+    ]);
+    expect(plan.repairs.find((r) => r.id === '30')).toMatchObject({ code });
+  });
+
   // person 11 already belongs to community 2 and is imported without the list
-  it.each<[string, Partial<SourceRow>, Partial<SourceRow>, string | null]>([
-    ['email', { email: 'PERSON11@example.test' }, {}, 'email_collision'],
-    ['username', { username: 'Person11' }, {}, 'username_collision'],
+  it.each<
+    [
+      string,
+      Partial<SourceRow>,
+      Partial<SourceRow>,
+      number,
+      string,
+      string,
+      string,
+    ]
+  >([
+    [
+      'email',
+      { email: 'PERSON11@example.test' },
+      {},
+      11,
+      'email',
+      'username',
+      'person11',
+    ],
+    [
+      'username',
+      { username: 'Person11' },
+      {},
+      11,
+      'username',
+      'email',
+      'person11@example.test',
+    ],
     [
       'email that is the existing username',
       { email: 'shared@example.test' },
       { username: 'shared@example.test' },
-      'identifier_cross_kind_collision',
+      40,
+      'username',
+      'email',
+      'person40@example.test',
     ],
-    // only the user whose username is an email is held back
     [
       'username that is the existing email',
       { username: 'person11@example.test' },
       {},
-      null,
+      11,
+      'email',
+      'username',
+      'person11',
     ],
   ])(
-    'collision by %s: status of the existing user',
-    (_n, mine, other, code) => {
+    'collision by %s: the existing user loses the disputed identifier',
+    (_n, mine, other, existing, lost, kept, value) => {
       const source = bundle({
         users: [
           user('30', null, mine),
           user('40', '2', { email: 'person40@example.test', ...other }),
         ],
       });
-      // a case that changes user 40 collides with 40; the others with 11
-      const existing = Object.keys(other).length > 0 ? 40 : 11;
       expect(userRow(planTransform(source), existing)).toBeDefined();
       const plan = planTransform(source, assign(['30', '2']));
-      const item = plan.manual.find((m) => m.id === String(existing));
-      if (code === null) {
-        expect(item).toBeUndefined();
-        expect(userRow(plan, existing)).toBeDefined();
-      } else {
-        expect(item).toEqual({ table: 'users', id: String(existing), code });
-        expect(userRow(plan, existing)).toBeUndefined();
-      }
+      expect(plan.manual).toEqual([]);
+      // The existing account stays; only the identifier that is disputed goes.
+      expect(userRow(plan, existing)).toMatchObject({
+        [lost]: null,
+        [kept]: value,
+        is_active: 1,
+      });
+      expect(plan.repairs.find((r) => r.id === String(existing))).toMatchObject(
+        { field: lost }
+      );
     }
   );
 

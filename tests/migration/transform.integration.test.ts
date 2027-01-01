@@ -117,7 +117,7 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
       'users#28 email_collision',
       'users#29 identifier_cross_kind_collision',
       'users#203 password_hash_malformed',
-      'stories#33 permission_missing',
+      'stories#33 cross_community_reference',
       'media_links#81 url_missing',
       'flipper_features#97 unknown_enabled_flag',
     ]) {
@@ -216,7 +216,7 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
       db.close();
     });
 
-    it('excludes contradictory roles, collisions, malformed hashes and unclassified rows', () => {
+    it('excludes contradictory roles, collisions, malformed hashes and a cross-community reference', () => {
       const codes = Object.fromEntries(
         run.manifest.manual.map((item) => [
           item.table + '#' + item.id,
@@ -228,7 +228,9 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
       expect(codes['users#28']).toBe('email_collision');
       expect(codes['users#29']).toBe('identifier_cross_kind_collision');
       expect(codes['users#203']).toBe('password_hash_malformed');
-      expect(codes['stories#33']).toBe('permission_missing');
+      // Its NULL permission_level alone would make it editors; the interviewer
+      // of another community keeps it out.
+      expect(codes['stories#33']).toBe('cross_community_reference');
       // private, but its Cyrillic name gives no usable slug
       expect(codes['communities#12']).toBe('slug_missing');
       expect(codes['media_links#81']).toBe('url_missing');
@@ -848,6 +850,57 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
     expect(manifestText).toContain('slug_generated');
     expect(manifestText).not.toContain('nova-aldeia');
     expect(manifestText).not.toContain('Nova Aldeia');
+  }, 120_000);
+
+  it('imports stories without a known audience as editors, with a warning and no MANUAL item', async () => {
+    const audienceBundle = join(workDir, 'bundle-unknown-audience');
+    await withIsolatedRailsDatabase(sourceUrl!, async (dbUrl, pool) => {
+      await loadFixtureSql(pool, '2024');
+      await pool.query(
+        'INSERT INTO stories (id, title, created_at, updated_at, permission_level, community_id) VALUES ' +
+          "(38, 'No audience', now(), now(), NULL, 10), (39, 'Unknown audience', now(), now(), 7, 10)"
+      );
+      await captureRailsToBundle({
+        sourceUrl: dbUrl,
+        outputDir: audienceBundle,
+        blobRoot: join(fixtureDir, 'blobs'),
+      });
+    });
+    const dir = nextOutput();
+    const manifest = await transformRailsBundle({
+      bundleDir: audienceBundle,
+      outputDir: dir,
+      allowManual: true,
+    });
+
+    const db = open({ dir, manifest });
+    const stories = db
+      .prepare(
+        'SELECT id, privacy_level, is_restricted FROM stories WHERE id IN (38, 39) ORDER BY id'
+      )
+      .all() as { id: number; privacy_level: string; is_restricted: number }[];
+    db.close();
+    expect(
+      stories.map((s) => [
+        s.id,
+        storyVisibilityFromPhysical(s.privacy_level, s.is_restricted === 1),
+      ])
+    ).toEqual([
+      [38, 'editors'],
+      [39, 'editors'],
+    ]);
+    const ids = ['38', '39'];
+    expect(
+      manifest.warnings
+        .filter((w) => w.code === 'audience_defaulted')
+        .map((w) => w.id)
+        .filter((id) => ids.includes(String(id)))
+    ).toEqual(ids);
+    expect(
+      manifest.manual.filter(
+        (item) => item.table === 'stories' && ids.includes(String(item.id))
+      )
+    ).toEqual([]);
   }, 120_000);
 
   it('refuses to overwrite an existing output path', async () => {

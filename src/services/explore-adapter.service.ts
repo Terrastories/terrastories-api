@@ -131,6 +131,10 @@ function baseMapConfig(theme: ExploreThemeRow | null, offlineMode = false) {
     mapboxAccessToken: exposedMapboxStyle !== null ? exposedToken : null,
     mapboxStyle:
       exposedMapboxStyle ?? sanitizePublicStyleUrl(theme?.styleUrl ?? null),
+    // The same pair under the names that V1 added on 2025-11-20. The Explore
+    // client reads these first.
+    mapboxStyleUrl: exposedMapboxStyle,
+    mapboxStyleAccessToken: exposedMapboxStyle !== null ? exposedToken : null,
     mapbox3dEnabled: theme ? theme.mapbox3d : false,
     // Rails parity: origin-restricted public protomaps key + basemap style.
     protomapsApiKey: offlineMode ? null : (theme?.protomapsApiKey ?? null),

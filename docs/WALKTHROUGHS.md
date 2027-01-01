@@ -91,6 +91,72 @@ npx wrangler r2 object put <bucket>/<key> --file ./photo.png --content-type imag
 `scripts/migrate-rails-load.ts --target r2` already sends `Content-Type` (from
 the file record) on every PUT and multipart create; a test asserts it.
 
+## One real account: `npm run walkthrough:user`
+
+One real migrated account uses V2 as a person with its role would. The
+owner types the V1 password once. The command then does everything that role
+can do in the interface, on a **V2 test copy** (Node + SQLite, Node +
+PostgreSQL, or a Workers staging copy). The persona walkthrough above keeps
+using made-up accounts.
+
+```sh
+npm run walkthrough:user -- --base-url http://127.0.0.1:3000 --community barbara
+
+npm run walkthrough:user -- --base-url https://terrastories-staging-api.<sub>.workers.dev \
+  --community barbara --refresh YYYYMMDD --codes-file recovery-codes.txt
+```
+
+| Option          | Meaning                                                                                                                                                                                                                     |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--base-url`    | An address on this machine (`http://127.0.0.1`, `http://localhost`, `http://[::1]`), or a staging Worker with `--refresh`. Anything else is refused before a password is asked for.                                         |
+| `--community`   | Slug of the community of the account. Default `barbara`. The run stops when the account is not in it.                                                                                                                       |
+| `--refresh DAY` | The Worker must pass the checks that `scripts/staging/redeem-super-admin.ts` and `smoke.sh --refresh` use: the deploy of that day named the address, and the active version binds the database and the bucket of that copy. |
+| `--codes-file`  | A new file for the recovery codes, when the account is an admin without codes. Mode `0600`. An existing file is refused.                                                                                                    |
+| `--read-only`   | Change nothing. The first sign-in of a migrated account still upgrades its stored password.                                                                                                                                 |
+
+The command asks for the login name and then the password on the terminal,
+without echo. Without a terminal it reads `WT_USER_IDENTIFIER` and
+`WT_USER_PASSWORD`. They are never arguments.
+
+For the role of the account (viewer, member, editor, admin) it:
+
+1. Signs in with the V1 password, signs out, signs in again. It tries one
+   wrong password, once. An admin without recovery codes gets
+   `403 recovery_codes_required`: the run makes a sheet and writes it only to
+   `--codes-file`. Without that option, or with `--read-only`, it stops with
+   exit 2 and makes no code.
+2. Reads: the community and map settings, map points, every page of the
+   story, place and speaker lists, the three sort orders, each filter
+   category with one option (every row must fit it), a search with a word
+   taken from a record, every story, place and speaker page, and every media
+   file in full and as a Range read (type and size must match the record).
+   An admin also reads the users, the imports and the audit log.
+3. Tries what the role may not do, once each. The API must refuse with the
+   documented status.
+4. Without `--read-only`, and only on records the run made (every name
+   starts with `qa-` and a random run id): creates, edits, reads back and
+   deletes a place with a photo and name audio, a speaker with a photo, and
+   a story with media, an external link and each audience; previews and
+   commits a places import. An admin also creates a user with a one-time
+   code, changes its role and disables it (users cannot be deleted), and
+   saves the map settings and the community settings with the values they
+   already have. The own display name and password are changed and put back.
+5. Cleans up in a `finally`, also after a failure or Ctrl+C, and compares
+   the counts of stories, places and speakers with the start.
+
+**The output is read by an agent, so it is privacy-critical.** It holds only
+interaction ids, fixed English text, routes with `:id`, HTTP statuses, error
+codes, counts, numeric ids, content types and yes/no. Never a name, a
+title, a login name, a search word, a file name, a coordinate, a password, a
+key, a cookie or a token, also not in an error. The client of the command
+refuses every route outside its allowlist (`real-user-client.ts`), among
+them withdrawal, erasure, steward, export, the admin routes, bootstrap, and
+any change of the visibility of the community.
+
+Exit code: `0` nothing failed, `1` a step failed or something is left
+behind, `2` it could not run (target refused, password not accepted,
+interrupted).
+
 ## Follow it
 
 Open `<out>/summary.md` first: the coverage table maps every handoff row (A01
@@ -169,6 +235,14 @@ story attachment without a URL fails the run.
 
 For PostgreSQL set `QA_POSTGRES_URL` (a dedicated `*_test` database, which is
 reset) and `ALLOW_POSTGRES_TEST_RESET=true`.
+
+`npm run walkthrough:user` is tested in `tests/scripts/walkthrough/real-user.test.ts`
+with the same in-process app and an account of each role that still has its
+V1 (bcrypt) password: every role, an admin with and without recovery codes, a
+planted server failure (exit 1, and the cleanup still runs), an interrupt, a
+refused target, the route allowlist, and that the whole output of each run
+holds none of the names, titles, login names, search words or secrets of the
+fixture. The Workers and PostgreSQL suites each run it once more as an admin.
 
 `npm run walkthrough:sqlite` runs every persona against an in-process app and
 asserts a complete coverage table, no failed step, no secret in any output,

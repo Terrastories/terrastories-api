@@ -5,6 +5,11 @@ import { describe, expect, it } from 'vitest';
 import { decidePostgresPersonaQa } from '../../../scripts/qa/qa-database.js';
 import { startLocalApp } from '../../../scripts/walkthrough/local-app.js';
 import { runWalkthrough } from '../../../scripts/walkthrough/run.js';
+import { runRealUser } from '../../../scripts/walkthrough/real-user-run.js';
+import {
+  expectNothingPrivate,
+  seedRealUser,
+} from '../walkthrough/real-user-fixture.js';
 import { expectAllMediaPlayed } from '../walkthrough/playback.js';
 import { expectNoSecrets } from '../walkthrough/transcript-scan.js';
 
@@ -82,6 +87,47 @@ describe(
           } finally {
             await app.close();
           }
+        }
+      },
+      540_000
+    );
+
+    it.skipIf(!decision.run)(
+      'walks one real account (an admin) through PostgreSQL as a person would, and prints nothing private',
+      async () => {
+        if (decision.target.status !== 'ready')
+          throw new Error(
+            `qa:personas:postgres requires a PostgreSQL target: ${decision.target.reason}`
+          );
+        const app = await startLocalApp({
+          adminRecoveryCode: true,
+          seedExtra: (db, put, seeded) => seedRealUser(db, put, seeded),
+        });
+        const lines: string[] = [];
+        try {
+          const account = app.extra.accounts.admin;
+          const run = await runRealUser({
+            baseUrl: app.baseUrl,
+            community: app.community,
+            identifier: account.identifier,
+            password: account.password,
+            readOnly: false,
+            onLine: (line) => lines.push(line),
+          });
+          const output = lines.join('\n');
+          expect(run.exitCode, output).toBe(0);
+          expect(run.failed).toBe(0);
+          expect(output).toContain(
+            'C31 commit the places import: ok (POST /v2/imports/:id/commit 200)'
+          );
+          expect(output).toContain('upgraded: yes');
+          expect(output).toMatch(/\nresult: done\n?$/);
+          expectNothingPrivate(output, app.extra, [
+            app.superAdmin.password,
+            app.bootstrapSecret,
+          ]);
+        } finally {
+          await app.close();
         }
       },
       540_000

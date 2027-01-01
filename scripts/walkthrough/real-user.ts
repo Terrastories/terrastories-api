@@ -356,7 +356,8 @@ export async function main(
         identifier: credentials.identifier,
         password: credentials.password,
         readOnly: args.readOnly,
-        codesFile: args.codesFile,
+        // The path that was checked is the one that is opened.
+        codesFile: args.codesFile && resolve(args.codesFile),
         fetch: deps.fetch,
         onLine: out,
         control,

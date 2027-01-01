@@ -135,11 +135,17 @@ function fitsFilter(story: Row, category: string, value: unknown): boolean {
   }
 }
 
-/** A word of a title or a name, as a person picks one to search for. */
-function searchWord(titles: string[]): string | undefined {
+/**
+ * A word of a title or a name, as a person picks one to search for. Marks
+ * stay with their letter (Guaraní "g̃"): the search does not find a word that
+ * is cut before one.
+ */
+export function searchWord(titles: string[]): string | undefined {
   let best: string | undefined;
   for (const title of titles.slice(0, 25)) {
-    for (const word of title.match(/[\p{L}\p{N}]{4,40}/gu) ?? []) {
+    for (const word of title.match(
+      /[\p{L}\p{N}][\p{L}\p{N}\p{M}]{3,39}(?!\p{M})/gu
+    ) ?? []) {
       if (/^\d+$/.test(word)) continue;
       if (!best || word.length > best.length) best = word;
     }

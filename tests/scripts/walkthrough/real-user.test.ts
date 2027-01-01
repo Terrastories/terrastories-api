@@ -24,6 +24,7 @@ import {
   knownType,
   type Step,
 } from '../../../scripts/walkthrough/real-user-report.js';
+import { searchWord } from '../../../scripts/walkthrough/real-user-read.js';
 import { runRealUser } from '../../../scripts/walkthrough/real-user-run.js';
 import {
   assertOutsideRepository,
@@ -736,6 +737,7 @@ const WRITE_LINES = [
   'C31 commit the places import: ok (POST /v2/imports/:id/commit 20',
   'C31 find the imported places: ok (2 of 2; GET /v2/places 200)',
   'C14 delete the imported places: ok (2 of 2; DELETE /v2/places/:id 204)',
+  'C32 open the import page: ok (',
   'C32 read the list of imports: ok (',
 ];
 
@@ -964,6 +966,9 @@ describe.each(['viewer', 'member', 'editor', 'admin'] as const)(
           'B04 change the password: not possible here (--read-only)'
         );
         expect(run.output).not.toContain('C10 create a place: ok');
+        expect(run.output.includes('C32 open the import page: ok (')).toBe(
+          role === 'editor' || role === 'admin'
+        );
         expect(run.output).toContain('password put back: not changed');
         expectNothingPrivate(run.output, app.extra);
         // Wrong once, in, out, in again, out at the end: every write, with the
@@ -1282,6 +1287,16 @@ describe('a run that does not end well', () => {
       await app.close();
     }
   }, 120_000);
+});
+
+describe('the word that the run searches for', () => {
+  it.each([
+    ['Marangatug\u0303ua', 'Marangatug\u0303ua'],
+    ['O Maranha\u0303o', 'Maranha\u0303o'],
+    ['1985 rio', undefined],
+  ])('of %s keeps each mark with its letter', (title, word) => {
+    expect(searchWord([title])).toBe(word);
+  });
 });
 
 describe('the place of the sheet of codes', () => {

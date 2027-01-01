@@ -95,7 +95,7 @@ jobs:
           fetch-depth: 0
 
       - name: Scan changed history for secrets
-        uses: trufflesecurity/trufflehog@1ea7fc1960b818e3c3ac3984f85922e3acba4061 # pinned main
+        uses: trufflesecurity/trufflehog@de08ba546b29b41af0a67d8eb5e2e85f60182a3c # pinned main
         with:
           # The action runs "${image}:${version}", so the tag plus index
           # digest pins the exact multi-arch image.

@@ -45,7 +45,9 @@ export function png(
   header.writeUInt32BE(height, 4);
   header[8] = 8; // bits for each of red, green and blue
   header[9] = 2; // colour type: red, green, blue
-  const row = Buffer.from([0, ...color]); // the filter byte, then one row
+  // The filter byte, then the colour of each pixel of the row.
+  const pixels = Array.from({ length: width }, () => color).flat();
+  const row = Buffer.from([0, ...pixels]);
   return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     chunk('IHDR', header),

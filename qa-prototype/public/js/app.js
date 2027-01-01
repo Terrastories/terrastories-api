@@ -222,9 +222,6 @@ function recoveryView() {
       async (v, node) => {
         const data = await recoveryCodes(v.password);
         node.reset();
-        // The community opens now; the codes stay in a dialog over the menu.
-        if (session.gated) await enter(session.user);
-        dispatchEvent(new Event('session'));
         dialog(
           'Your recovery codes',
           el(
@@ -247,6 +244,9 @@ function recoveryView() {
             'primary'
           )
         );
+        // The codes are on the screen, over the menu: now open the community.
+        if (session.gated) await enter(session.user);
+        dispatchEvent(new Event('session'));
       },
       'Show my codes'
     ),

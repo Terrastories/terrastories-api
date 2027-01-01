@@ -95,8 +95,8 @@ export function showError(error) {
       '×'
     )
   );
-  // An open dialog covers the header: the error goes into the dialog.
-  const open = view('dialog[open]');
+  // The open dialog covers the header: the error goes into the dialog.
+  const open = view('#dialog[open]');
   if (open) open.prepend(box);
   else view('#notice').before(box);
   box.hidden = false;
@@ -110,7 +110,12 @@ async function failed(error) {
     } catch (answer) {
       if (answer.status === 401) {
         view('#dialog').close();
-        dispatchEvent(new Event('signed-out'));
+        // A form with a text stays, so that nobody loses what they typed.
+        if (view('#view textarea'))
+          error = new Error(
+            'You are signed out. Copy your text, then load the page again and sign in.'
+          );
+        else dispatchEvent(new Event('signed-out'));
       }
     }
   showError(error);

@@ -305,7 +305,13 @@ export async function storyForm(id) {
     where.set(story.interviewLocation.id, story.interviewLocation.name);
   if (story?.interviewer) by.set(story.interviewer.id, story.interviewer.name);
 
+  const before = {
+    places: String(places.value()),
+    speakers: String(speakers.value()),
+  };
+
   const save = async (v) => {
+    nothingWaits();
     const fields = {
       title: v.title,
       description: v.description || null,
@@ -328,12 +334,15 @@ export async function storyForm(id) {
       return go(`/stories/${data.id}/edit`);
     }
     await api('PATCH', `/v2/stories/${story.id}`, fields);
-    await api('PUT', `/v2/stories/${story.id}/places`, {
-      placeIds: places.value(),
-    });
-    await api('PUT', `/v2/stories/${story.id}/speakers`, {
-      speakerIds: speakers.value(),
-    });
+    // Only when changed: writing the links again would drop repeated old ones.
+    if (String(places.value()) !== before.places)
+      await api('PUT', `/v2/stories/${story.id}/places`, {
+        placeIds: places.value(),
+      });
+    if (String(speakers.value()) !== before.speakers)
+      await api('PUT', `/v2/stories/${story.id}/speakers`, {
+        speakerIds: speakers.value(),
+      });
     notice('Saved.');
     return go();
   };
@@ -402,6 +411,13 @@ const ROLES = {
   speaker_photo: ['Photo of the speaker', 'image/*'],
 };
 const MAX_FILE = 90 * 1024 * 1024;
+
+/** Saving draws the form again, and chosen files that were not sent would go. */
+function nothingWaits() {
+  for (const input of document.querySelectorAll('#view input[type=file]'))
+    if (input.files.length)
+      throw new Error('You chose files: press "Upload" first, then save.');
+}
 
 /**
  * The files of a story, a place or a speaker: upload (the bytes to
@@ -494,16 +510,19 @@ export function mediaSection(owner, role) {
           ).data.id
         );
       } catch (error) {
-        error.message = `${file.name}: ${error.message}`;
-        refused.push(error);
+        refused.push({
+          status: error.status,
+          message: `${file.name}: ${error.message}`,
+        });
       }
     }
     input.value = '';
-    await refresh();
-    if (refused.length) {
-      refused[0].message = refused.map((error) => error.message).join(' | ');
-      throw refused[0];
-    }
+    await load(refresh);
+    if (refused.length)
+      throw Object.assign(
+        new Error(refused.map(({ message }) => message).join(' | ')),
+        { status: refused[0].status }
+      );
   }
 
   load(refresh);
@@ -622,6 +641,7 @@ const coordinates = ({ latitude, longitude }) =>
 export async function placeForm(id) {
   const place = id ? (await api('GET', `/v2/places/${id}`)).data : null;
   const save = async (v) => {
+    nothingWaits();
     const fields = {
       name: v.name,
       description: v.description || null,
@@ -765,6 +785,7 @@ export async function speakerForm(id) {
   if (speaker?.birthplace)
     birthplace.set(speaker.birthplace.id, speaker.birthplace.name);
   const save = async (v) => {
+    nothingWaits();
     const fields = {
       name: v.name,
       affiliation: v.affiliation || null,

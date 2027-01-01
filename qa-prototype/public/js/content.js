@@ -305,6 +305,7 @@ export async function storyForm(id) {
     where.set(story.interviewLocation.id, story.interviewLocation.name);
   if (story?.interviewer) by.set(story.interviewer.id, story.interviewer.name);
 
+  /** What the API has now; also right when a later request of a save fails. */
   const before = {
     places: String(places.value()),
     speakers: String(speakers.value()),
@@ -335,10 +336,12 @@ export async function storyForm(id) {
     }
     await api('PATCH', `/v2/stories/${story.id}`, fields);
     // Only when changed: writing the links again would drop repeated old ones.
-    if (String(places.value()) !== before.places)
+    if (String(places.value()) !== before.places) {
       await api('PUT', `/v2/stories/${story.id}/places`, {
         placeIds: places.value(),
       });
+      before.places = String(places.value());
+    }
     if (String(speakers.value()) !== before.speakers)
       await api('PUT', `/v2/stories/${story.id}/speakers`, {
         speakerIds: speakers.value(),

@@ -110,8 +110,8 @@ async function failed(error) {
     } catch (answer) {
       if (answer.status === 401) {
         view('#dialog').close();
-        // A form with a text stays, so that nobody loses what they typed.
-        if (view('#view textarea'))
+        // A form stays, so that nobody loses what they typed.
+        if (view('#view form'))
           error = new Error(
             'You are signed out. Copy your text, then load the page again and sign in.'
           );

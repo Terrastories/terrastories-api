@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Synthetic offline map and URL check for field-kit-compose-check.sh.
 
-fixture <dir> <tileserver config>  writes <dir>/tiles and <dir>/config.json, the
-    shipped config plus one synthetic data source and style. No real map data.
-check <origin> [--no-raster] [curl options...]   follows every URL tileserver
-    generates for that data through nginx, sending spoofed forwarding headers:
-    each must stay under <origin>/tiles/, answer 200 and carry the right cache
-    headers. --no-raster skips rendering a tile: a second render in the same
-    container can exceed the kit's tileserver memory limit.
+fixture <dir>  writes <dir>/tiles as an operator would fill it: one synthetic
+    map and style, plus broken and half-copied files that must not be served.
+    No real map data.
+check <origin> [curl options...]   follows every URL tileserver generates for
+    that data through nginx, sending spoofed forwarding headers: each must stay
+    under <origin>/tiles/, answer 200 and carry the right cache headers. Rendered
+    raster tiles, which exceed the kit's tileserver memory limit, must answer
+    404.
 """
 
 import base64
@@ -29,7 +30,7 @@ def write(path, data):
         file.write(data)
 
 
-def fixture(out, shipped):
+def fixture(out):
     tiles = os.path.join(out, "tiles")
     os.makedirs(os.path.join(tiles, "mbtiles"))
     db = sqlite3.connect(os.path.join(tiles, "mbtiles", "synthetic.mbtiles"))
@@ -55,6 +56,27 @@ def fixture(out, shipped):
     db.commit()
     db.close()
 
+    # Files that must be left out without stopping the map above.
+    mbtiles = os.path.join(tiles, "mbtiles")
+    write(os.path.join(mbtiles, "broken.mbtiles"), b"not a database" * 100)
+    half = os.path.join(mbtiles, "half.mbtiles")
+    with open(os.path.join(mbtiles, "synthetic.mbtiles"), "rb") as file:
+        write(half, file.read())
+    db = sqlite3.connect(half)
+    db.executemany(
+        "insert into tiles values (1, ?, 0, zeroblob(20000))", [(0,), (1,)]
+    )
+    db.commit()
+    db.close()
+    os.truncate(half, os.path.getsize(half) - 4096)
+    write(os.path.join(tiles, "styles", "broken", "style.json"), b'{"version": 8,')
+    orphan = {"version": 8, "sources": {"s": {"type": "vector"}}, "layers": []}
+    orphan["sources"]["s"]["url"] = "mbtiles://{half}"
+    write(
+        os.path.join(tiles, "styles", "orphan", "style.json"),
+        json.dumps(orphan).encode(),
+    )
+
     for name in ("syn", "syn@2x"):
         write(os.path.join(tiles, "sprites", name + ".png"), PNG)
         write(os.path.join(tiles, "sprites", name + ".json"), b"{}")
@@ -79,20 +101,12 @@ def fixture(out, shipped):
     }
     write(os.path.join(tiles, "styles", "syn", "style.json"), json.dumps(style).encode())
 
-    with open(shipped, encoding="utf-8") as file:
-        config = json.load(file)
-    config["data"] = {"synthetic": {"mbtiles": "synthetic.mbtiles"}}
-    config["styles"] = {"syn": {"style": "syn/style.json"}}
-    write(os.path.join(out, "config.json"), json.dumps(config).encode())
-
     # The container user is not the user who runs this.
     subprocess.run(["chmod", "-R", "a+rX", out], check=True)
 
 
 def check(origin, curl_options):
     prefix = origin + "/tiles/"
-    raster = "--no-raster" not in curl_options
-    curl_options = [option for option in curl_options if option != "--no-raster"]
     # nginx must not let a client choose the URLs tileserver generates.
     for header in (
         "X-Forwarded-Host: spoofed.invalid",
@@ -103,7 +117,7 @@ def check(origin, curl_options):
     ):
         curl_options += ["-H", header]
 
-    def get(url):
+    def get(url, expected_status=b"200"):
         if not url.startswith(prefix):
             sys.exit(f"tile URL check: {url} is not under {prefix}")
         for placeholder, value in (
@@ -120,10 +134,12 @@ def check(origin, curl_options):
         )
         response, _, status = result.stdout.rpartition(b"\n")
         head, _, body = response.partition(b"\r\n\r\n")
-        if result.returncode != 0 or status != b"200":
+        if result.returncode != 0 or status != expected_status:
             sys.exit(
                 f"tile URL check: {url} answered {status.decode()} {result.stderr.decode()}"
             )
+        if status != b"200":
+            return body
         headers = head.decode().lower()
         cache = "no-cache" if url.endswith(".json") else "max-age=2592000"
         for expected in ("cache-control: " + cache, "x-content-type-options: nosniff"):
@@ -132,13 +148,14 @@ def check(origin, curl_options):
         return body
 
     listed = json.loads(get(prefix + "styles.json"))
-    if not listed:
-        sys.exit("tile URL check: styles.json lists no style; map data not loaded")
+    sources = json.loads(get(prefix + "data.json"))
+    found = [sorted(item["id"] for item in items) for items in (listed, sources)]
+    if found != [["syn"], ["synthetic"]]:
+        sys.exit(f"tile URL check: served styles and data are {found}")
     style = json.loads(get(listed[0]["url"]))
     tilejsons = [
         json.loads(get(style["sources"]["s"]["url"])),
         json.loads(get(prefix + "data/synthetic.json")),
-        json.loads(get(prefix + "styles/syn.json")),
     ]
     urls = [url for tilejson in tilejsons for url in tilejson["tiles"]]
     urls += [
@@ -146,26 +163,18 @@ def check(origin, curl_options):
     ]
     urls.append(style["glyphs"])
 
-    def is_rendered(url):
-        return url.endswith(".png") and "{z}" in url
-
-    fetched = 0
-    # Rendering takes the most memory, so it comes last.
-    for url in sorted(urls, key=is_rendered):
-        if is_rendered(url) and not raster:
-            if not url.startswith(prefix):
-                sys.exit(f"tile URL check: {url} is not under {prefix}")
-            continue
+    for url in urls:
         get(url)
-        fetched += 1
+    for path in ("syn/0/0/0.png", "syn/0/0/0@2x.png", "syn.json"):
+        get(prefix + "styles/" + path, b"404")
     print(
-        f"tile URL check: {fetched} of {len(urls)} generated URLs resolve under {prefix}"
+        f"tile URL check: {len(urls)} generated URLs resolve under {prefix}, no raster"
     )
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "fixture":
-        fixture(sys.argv[2], sys.argv[3])
+        fixture(sys.argv[2])
     elif sys.argv[1] == "check":
         check(sys.argv[2], sys.argv[3:])
     else:

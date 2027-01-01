@@ -337,6 +337,62 @@ fi
     expect(ghCalls()).toEqual([]);
   });
 
+  // Paste a printed command into a real bash. The fake npm only records the
+  // arguments that survive, so the guard's own `allow` never runs.
+  const paste = (message) => {
+    const npmLog = join(dir, 'npm.log');
+    const npm = join(dir, 'npm');
+    writeFileSync(npm, `#!/bin/sh\nprintf '%s\\n' "$@" > "$FAKE_NPM_LOG"\n`);
+    chmodSync(npm, 0o755);
+    const command = message.slice(message.indexOf('npm run scope'));
+    const { status } = spawnSync('bash', ['-c', command], {
+      cwd: dir,
+      env: { ...env, FAKE_NPM_LOG: npmLog },
+      encoding: 'utf8',
+    });
+    const args = existsSync(npmLog)
+      ? readFileSync(npmLog, 'utf8').trim().split('\n')
+      : null;
+    return { status, args };
+  };
+
+  it('prints an allow command that keeps its issue and action when pasted', () => {
+    const result = run('close-issue', '--ref', '339');
+
+    expect(result.status).toBe(EXIT_BLOCKED);
+    expect(paste(result.stderr)).toEqual({
+      status: 0,
+      args: ['run', 'scope', '--', 'allow', '#339', '--action', 'close-issue'],
+    });
+  });
+
+  it.each(['merge', 'close-issue', 'push-main'])(
+    'keeps every issue in the pasted allow command for %s',
+    (action) => {
+      const { reason } = decide({ action, scope: scope328, refs: [338, 339] });
+
+      expect(paste(reason).args).toEqual([
+        'run',
+        'scope',
+        '--',
+        'allow',
+        '#338',
+        '#339',
+        '--action',
+        action,
+      ]);
+    }
+  );
+
+  it('prints a start command that runs nothing until it is filled in', () => {
+    const { reason } = decide({ action: 'merge', scope: null, refs: [338] });
+
+    expect(reason).toContain('npm run scope -- start --issue <number>');
+    const pasted = paste(reason);
+    expect(pasted.status).not.toBe(0);
+    expect(pasted.args).toBeNull();
+  });
+
   it('closes an issue without a head SHA', () => {
     const result = run('close-issue', '--ref', '338');
 

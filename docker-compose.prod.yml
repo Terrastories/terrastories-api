@@ -90,7 +90,7 @@ services:
   # =============================================================================
   db:
     # Remove public port exposure (security)
-    ports: []
+    ports: !reset []
     environment:
       # Use strong password from environment
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
@@ -182,7 +182,7 @@ services:
   # =============================================================================
   tileserver:
     # Remove public port (served through Nginx)
-    ports: []
+    ports: !reset []
     # Resource limits
     deploy:
       resources:

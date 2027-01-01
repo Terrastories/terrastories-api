@@ -79,7 +79,7 @@ describe('Production Infrastructure Validation - Phase 1', () => {
       const prodCompose = await fs.readFile('docker-compose.prod.yml', 'utf-8');
 
       // Security: no debug ports exposed
-      expect(prodCompose).toContain('ports: []');
+      expect(prodCompose).toContain('ports: !reset []');
 
       // Security: database not publicly exposed
       expect(prodCompose).not.toContain('5432:5432');

@@ -295,8 +295,10 @@ describe('Docker Configuration Tests', () => {
       const prodComposePath = path.join(projectRoot, 'docker-compose.prod.yml');
       const content = await fs.readFile(prodComposePath, 'utf-8');
 
-      // Check that db service has ports: [] (empty ports)
-      expect(content).toContain('ports: []');
+      // Compose merges lists: "ports: []" keeps the port of the base file. Only
+      // "!reset" removes it, for the API, the database and the tile server.
+      expect(content).not.toMatch(/ports: \[\]/);
+      expect(content.match(/ports: !reset \[\]/g)).toHaveLength(3);
     });
 
     it('should have security headers in nginx config', async () => {

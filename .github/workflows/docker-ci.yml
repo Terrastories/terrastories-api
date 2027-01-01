@@ -137,7 +137,9 @@ jobs:
               assert.equal(env.ERASURE_RECORDS_ROOT, "/app/erasure-records");
               assert.equal(env.DATABASE_SSL, "disable", "value comes from the operator, never a default");
               assert.ok(!readFileSync("docker-compose.prod.yml", "utf8").match(/DATABASE_SSL:-/), "no insecure TLS default");
-              assert.ok(!config.services.api.ports?.length, "API port is not published");
+              // Compose merges the lists of two files, so "ports: []" removes nothing.
+              const published = Object.keys(config.services).filter((name) => config.services[name].ports?.length);
+              assert.deepEqual(published, ["nginx"], "only nginx publishes ports");
               for (const v of config.services.nginx.volumes ?? []) {
                 assert.ok(!["uploads_data", "erasure_records"].includes(v.source), "nginx must not mount V2 media or erasure volumes");
               }

@@ -133,7 +133,8 @@ services:
       - -c
       - >-
         node /field-kit-start.mjs /data/config.json /tmp/config.json ||
-        cp /data/config.json /tmp/config.json;
+        { echo 'field-kit maps: listing failed, maps in tiles/ are not served';
+        cp /data/config.json /tmp/config.json; };
         exec /usr/src/app/docker-entrypoint.sh
         --config /tmp/config.json --ignore-missing-files
     # Field kit optimized tile configuration

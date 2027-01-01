@@ -51,20 +51,24 @@ function isWal(file) {
   );
 }
 
-// Throws unless SQLite can read tiles from it, which it cannot when the copy is
-// short.
+// Throws unless SQLite can read the MBTiles tables and a tile from it, which it
+// cannot when the copy is short.
 function inspect(file) {
   try {
     const db = new DatabaseSync(file, { readOnly: true });
     try {
-      if (!db.prepare('select 1 from tiles limit 1').get()) {
-        throw new Error('holds no tiles');
-      }
+      db.prepare('select name, value from metadata limit 1').get();
+      const tile = db.prepare(
+        'select zoom_level, tile_column, tile_row, tile_data from tiles limit 1'
+      );
+      if (!tile.get()) throw new Error('holds no tiles');
     } finally {
       db.close();
     }
   } catch (error) {
-    if (!isWal(file)) throw error;
+    if (!isWal(file)) {
+      throw new Error(`not a usable MBTiles file: ${error.message}`);
+    }
     throw new Error(
       'in SQLite WAL mode; run PRAGMA journal_mode=DELETE on the original and copy it again'
     );
@@ -92,6 +96,22 @@ function checkName(name) {
     throw new Error('rename it using only letters, digits, - and _');
   }
   if (name in {}) throw new Error('that name is reserved, rename it');
+}
+
+// The parts of a style that name an internet address.
+function online(style) {
+  const parts = {
+    sources: Object.values(style.sources).flatMap((source) => [
+      source.url,
+      source.data,
+      ...[source.tiles].flat(),
+    ]),
+    sprite: [style.sprite].flat().map((sprite) => sprite?.url ?? sprite),
+    glyphs: [style.glyphs],
+  };
+  return Object.keys(parts).filter((part) =>
+    parts[part].some((url) => /^(https?|mapbox):/i.test(url))
+  );
 }
 
 const folders = ['mbtiles', 'styles', 'fonts', 'sprites'].map(folder);
@@ -162,6 +182,14 @@ for (const entry of list(folder('styles'))) {
       serve_rendered: false,
     };
     log(`style ${name}`);
+    // Served all the same: what is on the kit still draws, and the address may
+    // be the kit's own.
+    const remote = online(style);
+    if (remote.length) {
+      log(
+        `warning styles/${name}: ${remote.join(', ')} use an internet address, which does not load offline`
+      );
+    }
   } catch (error) {
     skip(`styles/${name}`, error.message);
   }

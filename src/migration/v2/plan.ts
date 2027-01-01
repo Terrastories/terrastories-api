@@ -60,12 +60,7 @@ import {
   classifyAttachment,
   RAILS_MAP_PROJECTIONS,
 } from './dispositions.js';
-import {
-  checkLimits,
-  type AccountComparison,
-  type OverLimit,
-  type Repair,
-} from './report.js';
+import { checkLimits, type OverLimit, type Repair } from './report.js';
 
 export type RowStatus =
   | 'imported'
@@ -193,7 +188,6 @@ export interface TransformPlan {
   overLimit: OverLimit[];
   /** Selected communities that had no active administrator in V1. */
   communitiesWithoutAdmin: number[];
-  accountComparison: AccountComparison;
   flipper: Array<{ key: string; enabled: boolean; disposition: string }>;
   unknownTables: string[];
   unregisteredColumns: string[];
@@ -2464,11 +2458,20 @@ export function planTransform(
     // owner whose blob bytes are not in the bundle needs a re-capture (MANUAL).
     const bytesMissing =
       blobId !== undefined && !capturedBlobIds.has(blobId ?? '');
+    // A file is never reported as archived when its bytes are not in the
+    // bundle: that row is MANUAL, also when it only follows another row.
+    const follow = (communityId: number | null, byARule: boolean): null => {
+      if (!byARule || !bytesMissing) {
+        return followsOwner(table, row, communityId, byARule);
+      }
+      reject(table, row, 'manual', 'media_bytes_not_captured');
+      return null;
+    };
     if (owner === 'system') {
       // Also when system users are not selected: the account was left out.
-      if (follows) return followsOwner(table, row, null, true);
+      if (follows) return follow(null, true);
       if (includeSystemUsers) {
-        if (!ownerIsImported) return followsOwner(table, row, null, follows);
+        if (!ownerIsImported) return follow(null, follows);
         if (bytesMissing) {
           reject(table, row, 'manual', 'media_bytes_not_captured');
           return null;
@@ -2488,7 +2491,7 @@ export function planTransform(
       reject(table, row, 'excluded_dependency', 'community_excluded');
       return null;
     }
-    if (!ownerIsImported) return followsOwner(table, row, owner, follows);
+    if (!ownerIsImported) return follow(owner, follows);
     if (bytesMissing) {
       reject(table, row, 'manual', 'media_bytes_not_captured');
       return null;
@@ -2813,7 +2816,6 @@ export function planTransform(
     repairs,
     overLimit,
     communitiesWithoutAdmin,
-    accountComparison: completeSource ? 'complete' : 'incomplete',
     flipper,
     unknownTables,
     unregisteredColumns,

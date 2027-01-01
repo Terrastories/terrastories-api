@@ -102,10 +102,16 @@ describeWithPostgres('Stage-2 orphan rows and media attribution', () => {
 
   it('full run: a complete source leaves every orphan out by a rule, with its code', async () => {
     const result = await run(fullBundle, {});
-    // No orphan is MANUAL any more; only what no rule covers still stops the run.
+    // No orphan is MANUAL any more; only what no rule covers still stops the
+    // run. Attachment 121 is of a record type V2 does not know, whose owner may
+    // well exist: it is not an orphan.
     expect(
-      Object.keys(codes(result.manual)).filter((key) => ORPHAN_TABLES.test(key))
-    ).toEqual([]);
+      Object.entries(codes(result.manual)).filter(([key]) =>
+        ORPHAN_TABLES.test(key)
+      )
+    ).toEqual([
+      ['active_storage_attachments#121', 'attachment_unattributable'],
+    ]);
     const links = await reportLinks();
     const of = (communityId: number): string[] =>
       links.find(([id]) => id === communityId)?.[1] ?? [];
@@ -123,7 +129,6 @@ describeWithPostgres('Stage-2 orphan rows and media attribution', () => {
     // media 72 only follows that row, so it does not count.
     expect((await report()).operator.rows.map(line)).toEqual([
       'active_storage_attachments#120 media_owner_not_imported archived false',
-      'active_storage_attachments#121 attachment_unattributable archived true',
       'media#72 media_story_missing archived true',
       'media#73 media_story_missing archived true',
       'places_stories#92 orphan_edge left_out true',
@@ -144,19 +149,17 @@ describeWithPostgres('Stage-2 orphan rows and media attribution', () => {
     expect(result.dispositions.active_storage_attachments).toMatchObject({
       imported: 14,
       excluded_dependency: 1,
-      archived: 3,
+      archived: 2,
+      manual: 1,
     });
-    // The blob of the two attachments is archived with its bytes, and the
-    // ledger lists both: it is not taken for an orphan.
+    // The blob of the two attachments is archived with its bytes. The ledger
+    // lists the orphan; the MANUAL one is in the manual list, not in it.
     const blob = result.media.blobs.find((entry) => entry.blobId === '112');
     expect(blob).toMatchObject({
       disposition: 'archive',
       archiveReason: 'no_accepted_attachment',
       archiveObject: 'archive-media/orphanblob01',
-      attachments: [
-        { id: '120', status: 'archived', fileId: null },
-        { id: '121', status: 'archived', fileId: null },
-      ],
+      attachments: [{ id: '120', status: 'archived', fileId: null }],
     });
     await expect(
       stat(join(lastOutput, 'archive-media', 'orphanblob01'))

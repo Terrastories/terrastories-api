@@ -178,6 +178,34 @@ describeWithPostgres('the rules through the pipeline', () => {
   const reportOf = async (dir: string): Promise<Report> =>
     JSON.parse(await read(dir, 'migration-report.json'));
 
+  /**
+   * A stopped run leaves only `<output>.stopped-<random id>/` with the report;
+   * this is the path of that report.
+   */
+  const stoppedReport = async (name: string): Promise<string> => {
+    const left = (await readdir(work)).filter(
+      (entry) => entry === name || entry.startsWith(name + '.')
+    );
+    expect(left, name).toEqual([
+      expect.stringMatching(
+        new RegExp(
+          '^' + name + '\\.stopped-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+        )
+      ),
+    ]);
+    expect(await readdir(join(work, left[0]!)), name).toEqual([
+      'migration-report.json',
+    ]);
+    return join(work, left[0]!, 'migration-report.json');
+  };
+
+  /** What the fixture's MANUAL rows add to the message of a stop by limits. */
+  const ALSO_MANUAL =
+    '\nAlso 3 MANUAL item(s):\n' +
+    '  communities#12 slug_missing\n' +
+    '  flipper_features#97 unknown_enabled_flag\n' +
+    '  users#201 role_super_admin_contradiction';
+
   it('passes without --allow-manual where the fixture still stops, and only the rules differ', async () => {
     const { error } = await attempt(base, 'stops');
     // ids and codes only: no name, no address
@@ -186,7 +214,9 @@ describeWithPostgres('the rules through the pipeline', () => {
       'Transform found 3 MANUAL item(s); resolve them or pass --allow-manual to exclude them:\n' +
         '  communities#12 slug_missing\n' +
         '  flipper_features#97 unknown_enabled_flag\n' +
-        '  users#201 role_super_admin_contradiction'
+        '  users#201 role_super_admin_contradiction\n' +
+        'Every row: ' +
+        (await stoppedReport('stops'))
     );
     const manifest = JSON.parse(
       await read(output, 'manifest.json')
@@ -523,12 +553,12 @@ describeWithPostgres('the rules through the pipeline', () => {
         ]);
         expect(error.message, name).toBe(
           head +
-            '  community 10: 21 repaired or left-out rows, more than 20 [cross_community_reference 1, date_interviewed_invalid 15, email_collision 2, identifier_cross_kind_collision 2, url_missing 1]'
+            '  community 10: 21 repaired or left-out rows, more than 20 [cross_community_reference 1, date_interviewed_invalid 15, email_collision 2, identifier_cross_kind_collision 2, url_missing 1]' +
+            ALSO_MANUAL +
+            '\nEvery row: ' +
+            (await stoppedReport(name))
         );
         await expect(stat(join(work, name))).rejects.toThrow();
-        expect(
-          (await readdir(work)).filter((entry) => entry.startsWith(name))
-        ).toEqual([]);
       }
     }, 120_000);
 
@@ -546,7 +576,10 @@ describeWithPostgres('the rules through the pipeline', () => {
       ]);
       expect(error.message).toBe(
         head +
-          '  community 10: 11 repaired or left-out rows (6 of 9 in stories, more than 2 %) [cross_community_reference 1, date_interviewed_invalid 5, email_collision 2, identifier_cross_kind_collision 2, url_missing 1]'
+          '  community 10: 11 repaired or left-out rows (6 of 9 in stories, more than 2 %) [cross_community_reference 1, date_interviewed_invalid 5, email_collision 2, identifier_cross_kind_collision 2, url_missing 1]' +
+          ALSO_MANUAL +
+          '\nEvery row: ' +
+          (await stoppedReport('share-plain'))
       );
       await expect(stat(join(work, 'share-plain'))).rejects.toThrow();
     });
@@ -588,7 +621,10 @@ describeWithPostgres('the rules through the pipeline', () => {
         ]);
         expect(other.error.message).toBe(
           head +
-            `  community 10: 21 repaired or left-out rows, but ${approved} approved [cross_community_reference 1, date_interviewed_invalid 15, email_collision 2, identifier_cross_kind_collision 2, url_missing 1]`
+            `  community 10: 21 repaired or left-out rows, but ${approved} approved [cross_community_reference 1, date_interviewed_invalid 15, email_collision 2, identifier_cross_kind_collision 2, url_missing 1]` +
+            ALSO_MANUAL +
+            '\nEvery row: ' +
+            (await stoppedReport('other-' + approved))
         );
         await expect(stat(join(work, 'other-' + approved))).rejects.toThrow();
       }

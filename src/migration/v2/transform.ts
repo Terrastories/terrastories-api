@@ -493,18 +493,28 @@ export function repairSummaryLines(repairs: RepairCounts): string[] {
       .join(', ');
   const byCode = codes(repairs.byCode);
   const operatorByCode = codes(repairs.operatorByCode);
+  // The totals include the rows of no community, which the line gives apart.
+  const inCommunities = { ...repairs.totals };
+  for (const key of Object.keys(inCommunities) as Array<
+    keyof typeof inCommunities
+  >) {
+    inCommunities[key] -= repairs.operator[key];
+  }
+  const communities = repairs.communities.length;
   return [
     'Rows repaired or left out by the rules (migration-report.json): ' +
-      repairs.totals.rows +
-      ' source rows in ' +
-      repairs.communities.length +
-      ' communities (' +
-      byAction(repairs.totals) +
+      inCommunities.rows +
+      (inCommunities.rows === 1 ? ' source row in ' : ' source rows in ') +
+      communities +
+      (communities === 1 ? ' community (' : ' communities (') +
+      byAction(inCommunities) +
       '; ' +
-      repairs.totals.counted +
+      inCommunities.counted +
       ' counted toward the limits), and ' +
       repairs.operator.rows +
-      ' rows that belong to no community (' +
+      (repairs.operator.rows === 1
+        ? ' row that belongs to no community ('
+        : ' rows that belong to no community (') +
       byAction(repairs.operator) +
       ').',
     '  By code: ' + (byCode === '' ? 'none' : byCode),
@@ -516,11 +526,6 @@ export function repairSummaryLines(repairs: RepairCounts): string[] {
       : [
           'Communities that had no active administrator in V1 (community_without_admin): ' +
             repairs.communitiesWithoutAdmin,
-        ]),
-    ...(repairs.accountComparison === 'complete'
-      ? []
-      : [
-          'The source is not declared complete: the comparison of accounts is incomplete.',
         ]),
   ];
 }

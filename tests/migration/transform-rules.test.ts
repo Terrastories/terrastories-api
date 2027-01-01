@@ -1887,12 +1887,25 @@ describe('what a run prints and throws for the rules', () => {
     const report = buildMigrationReport(plan.repairs);
     const lines = repairSummaryLines(repairCounts(report));
     expect(lines).toEqual([
-      'Rows repaired or left out by the rules (migration-report.json): 6 source rows in 1 communities ' +
-        '(5 repaired, 0 made inactive, 0 left out, 1 archived; 6 counted toward the limits), ' +
-        'and 1 rows that belong to no community (0 repaired, 0 made inactive, 0 left out, 1 archived).',
+      'Rows repaired or left out by the rules (migration-report.json): 5 source rows in 1 community ' +
+        '(5 repaired, 0 made inactive, 0 left out, 0 archived; 5 counted toward the limits), ' +
+        'and 1 row that belongs to no community (0 repaired, 0 made inactive, 0 left out, 1 archived).',
       '  By code: coordinate_invalid 5, media_story_missing 1',
       '  No community, by code: media_story_missing 1',
     ]);
     expect(lines.join('\n')).not.toMatch(/secreto|comunidad/i);
+  });
+
+  it('counts a row of no community once', () => {
+    const plan = run({
+      places: [place('30', '1', { lat: 'x' })],
+      media: ['70', '71', '72'].map((id) => ({ id, story_id: '9999' })),
+    });
+    const report = buildMigrationReport(plan.repairs);
+    expect(repairSummaryLines(repairCounts(report))[0]).toBe(
+      'Rows repaired or left out by the rules (migration-report.json): 1 source row in 1 community ' +
+        '(1 repaired, 0 made inactive, 0 left out, 0 archived; 1 counted toward the limits), ' +
+        'and 3 rows that belong to no community (0 repaired, 0 made inactive, 0 left out, 3 archived).'
+    );
   });
 });

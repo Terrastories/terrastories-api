@@ -126,10 +126,20 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
     expect(message).not.toContain('example.org');
     expect(message).not.toContain('$2');
     await expect(stat(out)).rejects.toThrow();
+    // Only the report of the stopped run is left, in a folder of its own.
     const leftovers = (await readdir(workDir)).filter((name) =>
       name.startsWith('out-')
     );
-    expect(leftovers).toEqual([]);
+    expect(leftovers).toEqual([
+      expect.stringMatching(
+        /^out-0\.stopped-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+      ),
+    ]);
+    const stopped = join(workDir, leftovers[0]!);
+    expect(await readdir(stopped)).toEqual(['migration-report.json']);
+    expect(message).toContain(
+      'Every row: ' + join(stopped, 'migration-report.json')
+    );
   });
 
   describe('with --allow-manual (all communities)', () => {

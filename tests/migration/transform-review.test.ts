@@ -352,24 +352,6 @@ describe('M7: full and --community runs agree on accounts', () => {
       { table: 'users', id: '30', code: 'super_admin_username_collision' },
     ]);
   });
-
-  it('a partial capture says that the comparison is incomplete', () => {
-    const bundle = scene(twins);
-    (bundle.manifest as unknown as { complete: boolean }).complete = false;
-    (
-      bundle.manifest.blobSelection as unknown as { communities: unknown[] }
-    ).communities = [{ id: 1, slug: 'one' }];
-    const plan = planTransform(bundle, { communities: ['one'] });
-    const report = buildMigrationReport(plan.repairs, plan);
-    expect(report.accountComparison).toBe('incomplete');
-    expect(repairSummaryLines(repairCounts(report)).join('\n')).toContain(
-      'comparison of accounts is incomplete'
-    );
-    const whole = run(twins);
-    expect(buildMigrationReport(whole.repairs, whole).accountComparison).toBe(
-      'complete'
-    );
-  });
 });
 
 describe('M8: one count of source rows', () => {

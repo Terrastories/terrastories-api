@@ -625,6 +625,32 @@ describe('media bytes not captured', () => {
     expect(statuses).toEqual({ '1': 'pending_media_slice' });
   });
 
+  it('is MANUAL, never archived, for a photo of a person of no community whose bytes were not captured', () => {
+    const b = bundle();
+    const rows = b.rows.bind(b);
+    b.rows = (table: string) =>
+      table === 'users'
+        ? [
+            user('10', '1'),
+            user('12', null, { role: '2', super_admin: 'false' }),
+          ]
+        : rows(table);
+    const plan = planTransform(b, {
+      communities: ['one'],
+      includeSystemUsers: true,
+    });
+    expect(plan.manual).toEqual([
+      {
+        table: 'active_storage_attachments',
+        id: '2',
+        code: 'media_bytes_not_captured',
+      },
+    ]);
+    // the account is left out by the rule; its file is not claimed
+    expect(plan.repairs.map((r) => r.table + '#' + r.id)).toEqual(['users#12']);
+    expect(plan.pendingMedia.archivedAttachments).toEqual([]);
+  });
+
   it('stays not_selected without --include-system-users', () => {
     const plan = planTransform(bundle(), { communities: ['one'] });
     expect(plan.manual).toEqual([]);

@@ -47,17 +47,10 @@ export interface RepairTotals {
 
 export type RepairReportRow = Omit<Repair, 'communityId'>;
 
-/**
- * `incomplete`: the source is not declared complete, so accounts were compared
- * only with the accounts the capture holds.
- */
-export type AccountComparison = 'complete' | 'incomplete';
-
 /** What the report says beside the rows. */
 export interface ReportNotes {
   /** Selected communities that had no active administrator in V1. */
   communitiesWithoutAdmin: readonly number[];
-  accountComparison: AccountComparison;
 }
 
 /** `migration-report.json`: what the rules did, without any value or name. */
@@ -82,7 +75,6 @@ export interface MigrationReport {
     communityId: number;
     code: 'community_without_admin';
   }>;
-  accountComparison: AccountComparison;
 }
 
 /** The counts of the report, as the manifest and the console give them. */
@@ -94,7 +86,6 @@ export interface RepairCounts {
   /** For each community the rules touched: its rows and its counted rows. */
   communities: Array<{ communityId: number; rows: number; counted: number }>;
   communitiesWithoutAdmin: number;
-  accountComparison: AccountComparison;
 }
 
 /** A community with more repaired or left-out rows than the limits allow. */
@@ -197,10 +188,7 @@ const reportRow = ({
  */
 export function buildMigrationReport(
   repairs: readonly Repair[],
-  notes: ReportNotes = {
-    communitiesWithoutAdmin: [],
-    accountComparison: 'complete',
-  }
+  notes: ReportNotes = { communitiesWithoutAdmin: [] }
 ): MigrationReport {
   const operator = repairs.filter((entry) => entry.communityId === null);
   const operatorTally = tallyOf(operator);
@@ -221,7 +209,6 @@ export function buildMigrationReport(
     communitiesWithoutAdmin: notes.communitiesWithoutAdmin.map(
       (communityId) => ({ communityId, code: 'community_without_admin' })
     ),
-    accountComparison: notes.accountComparison,
   };
 }
 
@@ -237,7 +224,6 @@ export function repairCounts(report: MigrationReport): RepairCounts {
       counted: totals.counted,
     })),
     communitiesWithoutAdmin: report.communitiesWithoutAdmin.length,
-    accountComparison: report.accountComparison,
   };
 }
 

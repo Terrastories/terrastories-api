@@ -30,6 +30,7 @@ import {
   isCanonicalBcryptSalt,
   isStoredBcryptCost,
 } from '../../shared/auth-policy.js';
+import { InvalidDescriptionError } from '../../shared/errors/index.js';
 import { deriveTopicNormalized } from '../../shared/utils/derived-columns.js';
 import {
   DESCRIPTION_MAX_LENGTH,
@@ -709,6 +710,11 @@ export function planTransform(
   for (const table of bundle.tableNames) {
     sourceCounts[table] = bundle.manifest.tables[table]?.rowCount ?? 0;
   }
+  // A rule leaves a row out because another row is absent only when the source
+  // is complete (owner decision 2027-01-01). A partial capture
+  // (community_allowlist) is for staging and rehearsal only; there such a row
+  // stays MANUAL as before.
+  const completeSource = bundle.manifest.complete === true;
 
   // ---- community selection ---------------------------------------------
   const communityRows = rows('communities');
@@ -802,7 +808,14 @@ export function planTransform(
       let text: string;
       try {
         text = descriptionTextWithoutMarkup(raw);
-      } catch {
+      } catch (error) {
+        // The text alone is too long for V2: that has its own code.
+        if (
+          error instanceof InvalidDescriptionError &&
+          error.reason === 'MAX_LENGTH_EXCEEDED'
+        ) {
+          return 'too_long';
+        }
         return 'manual';
       }
       const html = textAsDescription(text);
@@ -1115,7 +1128,7 @@ export function planTransform(
         reject('users', row, 'manual', 'super_admin_has_community');
         continue;
       }
-      if (communityId === null) {
+      if (role !== 'super_admin' && communityId === null) {
         // SPEC-V2 §6.2: a user without a community is imported only when the
         // owner assigns one. The account stays in the archive (owner decision
         // 2027-01-01).
@@ -1454,6 +1467,26 @@ export function planTransform(
     return 'ok';
   };
 
+  // A reference a rule left out of a row that is imported. The record stays;
+  // only the reference goes.
+  const referenceLeftOut = (
+    table: string,
+    row: SourceRow,
+    code: string,
+    column: string,
+    communityId: number
+  ): void => {
+    repairs.push({
+      table,
+      id: row.id ?? '',
+      code,
+      action: 'left_out',
+      field: column,
+      communityId,
+      counted: true,
+    });
+    warn(code, table, row.id ?? null);
+  };
   // Rails declares these references `optional: true` with no foreign key and
   // serves the row with the field nil when the target is gone, so the column is
   // imported as NULL and the source id is kept in the archive.
@@ -1464,37 +1497,28 @@ export function planTransform(
     check: 'missing' | 'cross',
     communityId: number
   ): void => {
+    archiveField(table, row, column, 'ARCHIVE');
     if (check === 'cross') {
       // A row of another community cannot be linked (SPEC-V2 §6.3). The
       // reference is left out; the record and its audience stay (owner
       // decision 2027-01-01).
       event(table + '.' + column + ':reference_cross_community');
-      repaired(
+      referenceLeftOut(
         table,
         row,
         'cross_community_reference',
         column,
-        communityId,
-        'repaired',
-        [column]
+        communityId
       );
       return;
     }
-    archiveField(table, row, column, 'ARCHIVE');
     event(table + '.' + column + ':reference_missing');
     warn('optional_reference_missing:' + column, table, row.id ?? null);
-    // A well formed id that no row of the source has: the reference is surely
-    // absent (owner decision 2027-01-01).
-    if (toId(row[column] ?? null) !== null) {
-      repairs.push({
-        table,
-        id: row.id ?? '',
-        code: 'dangling_reference',
-        action: 'left_out',
-        field: column,
-        communityId,
-        counted: true,
-      });
+    // A well formed id that no row of the complete source has: the reference
+    // is surely absent (owner decision 2027-01-01). A malformed id, or one
+    // looked up in a partial capture, is cleared as before and only warned.
+    if (toId(row[column] ?? null) !== null && completeSource) {
+      referenceLeftOut(table, row, 'dangling_reference', column, communityId);
     }
   };
 
@@ -1638,7 +1662,7 @@ export function planTransform(
       name,
       community_id: result.id,
       birth_date: birthDate,
-      birthplace_id: cleared === null ? null : toId(row.birthplace_id),
+      birthplace_id: cleared !== null ? null : toId(row.birthplace_id),
       affiliation: row.speaker_community,
       created_at: stamps[0] as number,
       updated_at: stamps[1] as number,
@@ -1772,26 +1796,32 @@ export function planTransform(
         row,
         'date_interviewed_invalid',
         'date_interviewed',
-        result.id
+        result.id,
+        'repaired',
+        ['date_interviewed']
       );
     }
     descriptionRepaired('stories', row, 'desc', description, result.id);
   }
 
   // ---- story edges -------------------------------------------------------
-  // A link whose story, or whose other endpoint, has no source row is left
-  // out, when that row is surely absent: its id is well formed and no row of
-  // the source has it (owner decision 2027-01-01). Stage 1 captures every row
-  // of every table, also with --community, so the whole bundle is the source
-  // that is looked at. A malformed id, or the id of a row that was itself
-  // rejected, is not an orphan: the link stays MANUAL. In a scoped run an
-  // orphan without an endpoint in a selected community is not_selected.
-  const absent = (
+  // A link whose story, or whose other endpoint, has no source row is left out
+  // when that row is surely absent: its id is well formed and no row of the
+  // complete source has it (owner decision 2027-01-01). Every row of every
+  // table is looked at, also of a community that is not selected. A malformed
+  // id, or the id of a row that was itself rejected, is not an orphan: the
+  // link stays MANUAL. In a scoped run an orphan without an endpoint in a
+  // selected community is not_selected.
+  const noSourceRow = (
     map: ReadonlyMap<number, Entity>,
     refText: string | null | undefined
   ): boolean =>
-    refText === null ||
-    (toId(refText) !== null && !map.has(toId(refText) as number));
+    completeSource &&
+    toId(refText ?? null) !== null &&
+    !map.has(toId(refText ?? null) as number);
+  // Rails allows a media row or a link without a story: then it has none.
+  const storyAbsent = (refText: string | null | undefined): boolean =>
+    completeSource && (refText === null || noSourceRow(storyMap, refText));
   const orphan = (
     table: string,
     row: SourceRow,
@@ -1860,15 +1890,17 @@ export function planTransform(
       const otherId = toId(row[otherColumn]);
       const other = otherId === null ? undefined : otherMap.get(otherId);
       if (!story || !other || storyId === null) {
-        const storyAbsent = absent(storyMap, row.story_id);
-        const otherAbsent = absent(otherMap, row[otherColumn]);
+        // Every endpoint that has no row must be surely absent.
+        const endpointsAbsent =
+          noSourceRow(storyMap, row.story_id) &&
+          (other !== undefined || noSourceRow(otherMap, row[otherColumn]));
         if (!story) {
           orphan(
             table,
             row,
             other?.community,
             other ? 'story_missing' : 'orphan_edge',
-            storyAbsent && otherAbsent
+            endpointsAbsent
           );
         } else {
           orphan(
@@ -1876,7 +1908,7 @@ export function planTransform(
             row,
             story.community,
             otherColumn === 'place_id' ? 'place_missing' : 'speaker_missing',
-            otherAbsent
+            noSourceRow(otherMap, row[otherColumn])
           );
         }
         continue;
@@ -1937,7 +1969,7 @@ export function planTransform(
           row,
           null,
           'story_missing',
-          absent(storyMap, row.story_id)
+          storyAbsent(row.story_id)
         );
         continue;
       }
@@ -2028,6 +2060,9 @@ export function planTransform(
       // Southwest above northeast is no area: the four bounds are left empty.
       const boundsInverted =
         typeof swLat === 'number' && typeof neLat === 'number' && swLat > neLat;
+      if (boundsInverted) {
+        for (const column of BOUNDS) decimals[column] = null;
+      }
       let projection: string | null = null;
       if (row.map_projection !== null) {
         const index = /^\d+$/.test(row.map_projection)
@@ -2159,9 +2194,9 @@ export function planTransform(
         protomaps_basemap_style: basemapStyle,
         center_latitude: decimals.center_lat as number | null,
         center_longitude: decimals.center_long as number | null,
-        south_west_latitude: swLat as number | null,
+        south_west_latitude: decimals.sw_boundary_lat as number | null,
         south_west_longitude: decimals.sw_boundary_long as number | null,
-        north_east_latitude: neLat as number | null,
+        north_east_latitude: decimals.ne_boundary_lat as number | null,
         north_east_longitude: decimals.ne_boundary_long as number | null,
         zoom: decimals.zoom as number | null,
         pitch: decimals.pitch as number | null,
@@ -2391,15 +2426,17 @@ export function planTransform(
       .map((blob) => blob.id)
   );
   // What a rule does with media (owner decision 2027-01-01):
-  //   - a row without an attributable owner is archived when its owner is
-  //     surely absent (a well formed id that no row of the source has), with
-  //     its bytes; a malformed id or a rejected owner is not an orphan;
+  //   - a row without an attributable owner is archived, with its bytes, when
+  //     its owner is surely absent from the complete source: a well formed id
+  //     that no row has, a record type V2 does not know, or a blob or a
+  //     variant record that nothing uses. A malformed id, or a rejected owner,
+  //     is not an orphan: the row stays MANUAL;
   //   - an attachment of a selected community whose role V2 does not know is
   //     archived, with its bytes;
   //   - media of an owner that a rule left out only follows from it: it is
   //     archived and does not stop the run. Media of an owner that stopped
   //     the run for another reason still does (media_owner_not_imported).
-  /** null: not an orphan; the row stays MANUAL. */
+  /** `root`: left out by a rule; `follows`: only follows such a row; null: neither. */
   type ByRule = 'root' | 'follows' | null;
   const ATTACHMENTS = 'active_storage_attachments';
   const VARIANTS = 'active_storage_variant_records';
@@ -2431,21 +2468,12 @@ export function planTransform(
     refText !== undefined &&
     toId(refText) !== null &&
     !exists(refText);
-  const ownerGone = (recordType: string, recordId: string): boolean => {
-    switch (recordType) {
-      case 'Media':
-        return isGone('media', recordId);
-      case 'User':
-        return isGone('users', recordId);
-      case 'ActiveStorage::VariantRecord':
-        return isGone(VARIANTS, recordId);
-      case 'ActiveStorage::Blob':
-        return blobRuled(recordId);
-      default:
-        return false;
-    }
-  };
   const byRuleOf = (table: string, row: SourceRow): ByRule => {
+    if (table === 'media') {
+      // A story is never left out by a rule, so a media row only follows a
+      // story that stopped the run.
+      return storyAbsent(row.story_id) ? 'root' : null;
+    }
     if (table === VARIANTS) {
       // A variant belongs to its blob: it follows when everything on the
       // blob was left out, and is an orphan when nothing uses the blob.
@@ -2496,9 +2524,13 @@ export function planTransform(
           ? 'root'
           : null;
       case 'User':
-        return validAndMissing(recordId, (id) => userCommunity.has(id))
-          ? 'root'
-          : null;
+        return userCommunity.has(recordId)
+          ? isGone('users', recordId)
+            ? 'follows'
+            : null
+          : validAndMissing(recordId, (id) => userCommunity.has(id))
+            ? 'root'
+            : null;
       case 'Theme':
         // A theme that has no community is rejected itself: not an orphan.
         return validAndMissing(recordId, (id) => themeCommunity.has(id))
@@ -2537,19 +2569,13 @@ export function planTransform(
     unattributedCode: string,
     blobId?: string | null,
     ownerIsImported = true,
-    follows = false,
     byRule: ByRule = null
   ): 'pending_media_slice' | 'not_selected' | null => {
+    // Media of an owner that a rule left out follows that owner.
+    const follows = byRule === 'follows';
     if (owner === null) {
-      orphan(
-        table,
-        row,
-        null,
-        unattributedCode,
-        byRule !== null,
-        null,
-        byRule === 'follows'
-      );
+      if (follows) followsOwner(table, row, null, true);
+      else orphan(table, row, null, unattributedCode, byRule === 'root');
       return null;
     }
     // pending_media_slice promises the media slice has bytes to copy; a selected
@@ -2586,47 +2612,22 @@ export function planTransform(
     setStatus(table, row.id ?? '', 'pending_media_slice');
     return 'pending_media_slice';
   };
-  // Media rows come first: an attachment of a media row that the rule left out
-  // follows from it.
-  const pendingMediaIds: string[] = [];
-  for (const row of mediaRows) {
-    const storyId = row.story_id ?? '';
-    const settled = settleMedia(
-      'media',
-      row,
-      entityOwner(storyMap, storyId),
-      'media_story_missing',
-      undefined,
-      imported('stories', storyId),
-      false,
-      absent(storyMap, storyId) ? 'root' : null
-    );
-    if (settled === 'pending_media_slice') pendingMediaIds.push(row.id ?? '');
-  }
-  for (const key of gone) ruled.add(key);
-  // Rows without an attributable owner. What they are is looked at again
-  // until nothing changes: a variant follows an attachment that follows a
-  // media row.
-  const unattributed = [
-    ...attachments
-      .filter(
-        (row) => ownerOf(row.record_type ?? '', row.record_id ?? '') === null
-      )
-      .map((row) => [ATTACHMENTS, row] as const),
-    ...variantRecords
-      .filter(
-        (row) => ownerOf('ActiveStorage::VariantRecord', row.id ?? '') === null
-      )
-      .map((row) => [VARIANTS, row] as const),
-  ];
+  // What a rule leaves out, or what follows from it, is looked at again until
+  // nothing changes: an attachment follows a media row, and a variant record
+  // or a preview follows that attachment.
   const byRule = new Map<string, ByRule>();
   for (let changed = true; changed;) {
     changed = false;
-    for (const [table, row] of unattributed) {
+    for (const [table, row] of [
+      ...mediaRows.map((row) => ['media', row] as const),
+      ...attachments.map((row) => [ATTACHMENTS, row] as const),
+      ...variantRecords.map((row) => [VARIANTS, row] as const),
+    ]) {
       const key = table + '#' + (row.id ?? '');
       if (byRule.has(key)) continue;
       const verdict = byRuleOf(table, row);
-      if (verdict === null) continue;
+      // Without a complete source no row is surely absent.
+      if (verdict === null || (verdict === 'root' && !completeSource)) continue;
       byRule.set(key, verdict);
       ruled.add(key);
       changed = true;
@@ -2634,6 +2635,20 @@ export function planTransform(
   }
   const verdictOf = (table: string, row: SourceRow): ByRule =>
     byRule.get(table + '#' + (row.id ?? '')) ?? null;
+  const pendingMediaIds: string[] = [];
+  for (const row of mediaRows) {
+    const storyId = row.story_id ?? null;
+    const settled = settleMedia(
+      'media',
+      row,
+      entityOwner(storyMap, storyId ?? ''),
+      'media_story_missing',
+      undefined,
+      imported('stories', storyId ?? ''),
+      verdictOf('media', row)
+    );
+    if (settled === 'pending_media_slice') pendingMediaIds.push(row.id ?? '');
+  }
   const pendingAttachments: PendingAttachment[] = [];
   for (const row of attachments) {
     const recordType = row.record_type ?? '';
@@ -2647,7 +2662,6 @@ export function planTransform(
       'attachment_unattributable',
       row.blob_id,
       ownerIsImported,
-      !ownerIsImported && ownerGone(recordType, recordId),
       verdictOf(ATTACHMENTS, row)
     );
     if (status === null) continue;
@@ -2687,7 +2701,6 @@ export function planTransform(
       'variant_unattributable',
       undefined,
       ownerIsImported,
-      !ownerIsImported && blobRuled(row.blob_id ?? ''),
       verdictOf(VARIANTS, row)
     );
     if (settled === 'pending_media_slice') {

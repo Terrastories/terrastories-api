@@ -251,7 +251,9 @@ const lines = (plan: Plan, picks: Partial<Repair> = {}): string[] =>
         entry.action,
         entry.field,
         entry.counted,
-      ].join(' | ')
+      ]
+        .map(String)
+        .join(' | ')
     );
 
 const statuses = (plan: Plan, table: string): Record<string, number> =>
@@ -1473,7 +1475,10 @@ describe('limits', () => {
 
   it('count a row once, with every code it has', () => {
     const twice = (n: number): SourceRow => ({
-      ...place(String(3000 + n), '1', { lat: 'x', description: deep }),
+      ...place(String(3000 + n), '1', {
+        lat: 'x',
+        description: deep('Twice'),
+      }),
     });
     const plan = run({
       places: [

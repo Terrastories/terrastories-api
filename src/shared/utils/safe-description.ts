@@ -853,11 +853,43 @@ export function descriptionPlainText(html: string): PlainText {
     return '' as PlainText;
   }
 
+  return projectText(html, MAX_NESTING_DEPTH);
+}
+
+/**
+ * The text of a legacy description whose markup the sanitiser could not
+ * process, without any markup. The same projection as `descriptionPlainText`
+ * without the nesting limit: that limit is one reason the sanitiser refuses a
+ * description. The size bound on the input and the length cap stay, and the
+ * same errors are thrown.
+ */
+export function descriptionTextWithoutMarkup(raw: string): PlainText {
+  assertValidStringInput(raw);
+  if (raw === '') {
+    return '' as PlainText;
+  }
+
+  return projectText(raw, null);
+}
+
+/**
+ * Text as one sanitised description: a single text node, every markup
+ * character escaped. The reverse of `descriptionPlainText`, for text that must
+ * be stored as a description.
+ */
+export function textAsDescription(text: string): string {
+  return toHtml(
+    { type: 'root', children: [{ type: 'text', value: text }] },
+    TO_HTML_OPTIONS
+  );
+}
+
+function projectText(html: string, maxDepth: number | null): PlainText {
   let output = '';
 
   try {
     const tree = fromHtml(html, { fragment: true });
-    assertMaxDepth(tree, MAX_NESTING_DEPTH);
+    if (maxDepth !== null) assertMaxDepth(tree, maxDepth);
 
     let pendingSpace = false;
     let lastWasWhitespace = true;

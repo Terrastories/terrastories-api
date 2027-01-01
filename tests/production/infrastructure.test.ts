@@ -71,15 +71,15 @@ describe('Production Infrastructure Validation - Phase 1', () => {
       expect(prodCompose).toContain('deploy:');
       expect(prodCompose).toContain('resources:');
       expect(prodCompose).toContain('limits:');
-      expect(prodCompose).toContain('restart_policy:');
-      expect(prodCompose).toContain('unless-stopped');
+      expect(prodCompose).toContain('restart: unless-stopped');
     });
 
     test('production security measures are in place', async () => {
       const prodCompose = await fs.readFile('docker-compose.prod.yml', 'utf-8');
 
       // Security: no debug ports exposed
-      expect(prodCompose).toContain('ports: []');
+      // ("ports: []" would keep the ports of the base file)
+      expect(prodCompose).not.toMatch(/ports: \[\]/);
 
       // Security: database not publicly exposed
       expect(prodCompose).not.toContain('5432:5432');

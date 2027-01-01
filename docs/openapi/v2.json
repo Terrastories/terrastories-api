@@ -62,6 +62,12 @@
                               "mapboxStyle": {
                                 "type": ["string", "null"]
                               },
+                              "mapboxStyleUrl": {
+                                "type": ["string", "null"]
+                              },
+                              "mapboxStyleAccessToken": {
+                                "type": ["string", "null"]
+                              },
                               "mapbox3dEnabled": {
                                 "type": ["boolean", "null"]
                               },
@@ -104,6 +110,8 @@
                             "required": [
                               "mapboxAccessToken",
                               "mapboxStyle",
+                              "mapboxStyleUrl",
+                              "mapboxStyleAccessToken",
                               "mapbox3dEnabled",
                               "protomapsApiKey",
                               "protomapsBasemapStyle",
@@ -379,6 +387,12 @@
                             "mapboxStyle": {
                               "type": ["string", "null"]
                             },
+                            "mapboxStyleUrl": {
+                              "type": ["string", "null"]
+                            },
+                            "mapboxStyleAccessToken": {
+                              "type": ["string", "null"]
+                            },
                             "mapbox3dEnabled": {
                               "type": ["boolean", "null"]
                             },
@@ -482,6 +496,8 @@
                           "required": [
                             "mapboxAccessToken",
                             "mapboxStyle",
+                            "mapboxStyleUrl",
+                            "mapboxStyleAccessToken",
                             "mapbox3dEnabled",
                             "protomapsApiKey",
                             "protomapsBasemapStyle",

@@ -44,6 +44,9 @@ jobs:
           fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The released contract is read from its tag.
+          fetch-depth: 0
 
       - name: Use Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -53,6 +56,11 @@ jobs:
 
       - name: Install dependencies
         run: npm ci --legacy-peer-deps
+
+      # docs/CONTRACTS.md "Versioning and deprecation". Passes until the first
+      # v2.<minor>.<patch> tag exists.
+      - name: Compare the API contract with the latest V2 release
+        run: npm run openapi:compat -- --latest-release
 
       # The legacy media converter tests (tests/migration) need ffmpeg.
       - name: Install ffmpeg

@@ -2,7 +2,9 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   compareOpenApi,
+  contractDigest,
   gitSources,
+  latestRelease,
   run,
   type Finding,
 } from '../../scripts/openapi/compat.js';
@@ -1035,6 +1037,21 @@ describe('compareOpenApi', () => {
     ]);
   });
 
+  it('leaves the examples of a parameter alone, not how it is sent', () => {
+    const limit = { name: 'limit', in: 'query', schema: { type: 'integer' } };
+    const query = (extra: Json): Json =>
+      one(operation({ parameters: [{ ...limit, ...extra }] }));
+    expect(
+      changes([
+        query({ example: 5 }),
+        query({ examples: { few: { value: 10 } } }),
+      ])
+    ).toEqual([]);
+    expect(changes([query({}), query({ explode: false })])).toEqual([
+      'B parameter explode changed',
+    ]);
+  });
+
   it('reports a reference it does not follow, in a parameter, a body or a response', () => {
     // The same reference in both documents can name a changed definition.
     const baseline = one(
@@ -1444,6 +1461,162 @@ describe('openapi:compat', () => {
     expect(
       invoke(['--baseline', 'x'], documents(before, '{"paths": 1}')).code
     ).toBe(2);
+  });
+});
+
+describe('openapi:compat --latest-release', () => {
+  const before = JSON.stringify(one(operation()));
+  const after = JSON.stringify(one(operation(), '/v2/widgets'));
+  const entry = {
+    release: 'v2.1.0',
+    at: 'GET /v2/things',
+    change: 'operation removed',
+    contract: contractDigest('GET /v2/things', JSON.parse(after)),
+    approval: 'https://github.com/Terrastories/terrastories-api/issues/1',
+  };
+  const check = (approvals: unknown, tags = ['v2.0.0', 'v2.1.0']) => {
+    const lines: string[] = [];
+    const refs: string[] = [];
+    const code = run(
+      ['--latest-release'],
+      {
+        baseline: (ref) => (refs.push(ref), before),
+        current: () => after,
+        tags: () => tags,
+        approvals: () => JSON.stringify(approvals),
+      },
+      (line: string) => lines.push(line)
+    );
+    return { code, lines, refs };
+  };
+
+  it('takes the highest V2 release tag, by number', () => {
+    expect(
+      latestRelease([
+        'v2.9.0',
+        'v2.10.0',
+        'v2.10.1-rc.1',
+        'v3.0.0',
+        'archive/v2.99.0',
+      ])
+    ).toBe('v2.10.0');
+    expect(check([]).refs).toEqual(['refs/tags/v2.1.0']);
+  });
+
+  it('passes before the first release', () => {
+    expect(check([], ['archive/branch-x']).code).toBe(0);
+  });
+
+  it('refuses a breaking change that is not approved for this release', () => {
+    expect(check([]).code).toBe(1);
+    for (const other of [
+      { release: 'v2.0.0' },
+      { at: 'GET /v2/other' },
+      { change: 'caller changed' },
+      { contract: '0'.repeat(64) },
+    ])
+      expect(check([{ ...entry, ...other }]).code).toBe(1);
+  });
+
+  it('accepts an approved one and prints where it was approved', () => {
+    const { code, lines } = check([entry]);
+    expect(code).toBe(0);
+    expect(lines).toContain(
+      `approved  GET /v2/things: operation removed (${entry.approval})`
+    );
+    expect(lines.at(-1)).toBe(
+      'openapi compat: breaking=0 additive=1 approved=1'
+    );
+  });
+
+  it('approves the operation as it is, not a later change of the same sort', () => {
+    const attempt = (to: Json, approvals: unknown[]) => {
+      const lines: string[] = [];
+      const from = {
+        'x-registry-caller': 'super_admin',
+        ...body({ type: 'string', maxLength: 254 }, { type: 'integer' }),
+      };
+      const code = run(
+        ['--latest-release'],
+        {
+          baseline: () => JSON.stringify(one(operation(from))),
+          current: () => JSON.stringify(one(operation({ ...from, ...to }))),
+          tags: () => ['v2.0.0'],
+          approvals: () => JSON.stringify(approvals),
+        },
+        (line: string) => lines.push(line)
+      );
+      // The check prints the entries to add.
+      const wanted = lines
+        .filter((line) => line.startsWith('{'))
+        .map((line) => ({ ...JSON.parse(line), approval: entry.approval }));
+      return { code, wanted };
+    };
+    const body = (...anyOf: Json[]) => ({
+      requestBody: { content: { 'application/json': { schema: { anyOf } } } },
+    });
+    const cut = (maxLength: number) =>
+      body({ type: 'string', maxLength }, { type: 'integer' });
+    for (const [approved, later] of [
+      [{ 'x-registry-caller': 'own-admin' }, { 'x-registry-caller': 'nobody' }],
+      [cut(200), cut(10)],
+      [body({ type: 'integer' }), body({ type: 'boolean' })],
+    ] as Json[][]) {
+      const { code, wanted } = attempt(approved, []);
+      expect(code).toBe(1);
+      expect(attempt(approved, wanted).code).toBe(0);
+      expect(attempt(later, wanted).code).toBe(1);
+    }
+  });
+
+  it('digests a component that it does not read, and one scheme alone', () => {
+    const at = 'GET /v2/things';
+    const using = (response: Json): Json => ({
+      ...one(
+        operation({ responses: { 200: { $ref: '#/components/responses/T' } } })
+      ),
+      components: {
+        responses: { T: response },
+        securitySchemes: { a: { type: 'http' }, b: response },
+      },
+    });
+    const [old, now] = [using({ x: 1 }), using({ x: 2 })];
+    expect(contractDigest('/v2/things', old)).not.toBe(
+      contractDigest('/v2/things', now)
+    );
+    const scheme = (name: string, document: Json) =>
+      contractDigest(`components.securitySchemes.${name}`, document);
+    expect(scheme('a', old)).toBe(scheme('a', now));
+    expect(scheme('b', old)).not.toBe(scheme('b', now));
+    const unresolved = (response: Json) => {
+      const document = using(response);
+      document.paths['/v2/things'].get.x = { $ref: '#/components/responses/T' };
+      return contractDigest(at, document);
+    };
+    expect(unresolved({ x: 1 })).not.toBe(unresolved({ x: 2 }));
+  });
+
+  it('exits 2 when the approvals or the tags cannot be trusted', () => {
+    expect(check([{ ...entry, approval: 'yes' }]).code).toBe(2);
+    expect(check({}).code).toBe(2);
+    const sources = {
+      baseline: () => before,
+      current: () => before,
+      approvals: () => '[]',
+      tags: () => {
+        throw new Error('shallow clone');
+      },
+    };
+    expect(run(['--latest-release'], sources, () => {})).toBe(2);
+    expect(
+      run(['--latest-release', '--baseline', 'x'], sources, () => {})
+    ).toBe(2);
+  });
+
+  it('has a valid list of approvals in the repository', () => {
+    expect(
+      run(['--latest-release'], { ...gitSources(), tags: () => [] }, () => {})
+    ).toBe(0);
   });
 });
 

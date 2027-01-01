@@ -150,6 +150,8 @@ function expectations(fileIds: Map<number, string>) {
   const rioMap = {
     mapboxAccessToken: differs('withheldStyle', 'legacy-map-token', null),
     mapboxStyle: differs('withheldStyle', 'mapbox://styles/example', null),
+    mapboxStyleUrl: differs('withheldStyle', 'mapbox://styles/example', null),
+    mapboxStyleAccessToken: differs('withheldStyle', 'legacy-map-token', null),
     mapbox3dEnabled: true,
     mapProjection: 'globe',
     center: [decimal('-48.4902'), decimal('-1.4558')],
@@ -161,6 +163,8 @@ function expectations(fileIds: Map<number, string>) {
   const lagoMap = {
     mapboxAccessToken: null,
     mapboxStyle: differs('withheldStyle', 'rails:default-style', null),
+    mapboxStyleUrl: null,
+    mapboxStyleAccessToken: null,
     mapbox3dEnabled: false,
     mapProjection: 'mercator',
     center: [decimal('20.0'), decimal('10.0')],

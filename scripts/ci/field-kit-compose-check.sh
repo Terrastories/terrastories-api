@@ -124,15 +124,15 @@ request -o "$WORK/explore.json" "${BASE}/explore/communities"
 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$WORK/explore.json"
 
 # Offline map. As started, the kit has no map data and tiles still answer. Then
-# tileserver gets synthetic data, and every URL it generates must resolve.
+# synthetic files are put in its tiles folder, as an operator would, and every
+# URL tileserver generates for them must resolve.
 request -o /dev/null "${BASE}/tiles/styles.json"
-python3 scripts/ci/field-kit-tiles.py fixture "$WORK/map" config/tileserver/config.field-kit.json
+python3 scripts/ci/field-kit-tiles.py fixture "$WORK/map"
 cat >"$WORK/map.yml" <<YAML
 services:
   tileserver:
     volumes:
-      - $WORK/map/tiles:/data/tiles:ro
-      - $WORK/map/config.json:/data/config.json:ro
+      - $WORK/live:/data/tiles:ro
 YAML
 # Every later compose call keeps the map, or Compose recreates tileserver
 # without it.
@@ -147,7 +147,12 @@ wait_for_map() {
   done
   fail 'nginx did not reach tileserver with map data'
 }
+# The operator's steps: start with empty folders, copy the files in, restart.
+mkdir -p "$WORK"/live/{fonts,mbtiles,sprites,styles}
+chmod -R a+rX "$WORK/live"
 compose up -d --no-deps --wait --wait-timeout 240 tileserver
+cp -a "$WORK/map/tiles/." "$WORK/live/"
+compose restart tileserver
 wait_for_map request "${BASE}/tiles/styles.json"
 python3 scripts/ci/field-kit-tiles.py check "$BASE" --cacert "$WORK/ca.crt" \
   --resolve "${HOST}:${HTTPS_PORT}:127.0.0.1"
@@ -201,6 +206,6 @@ compose up -d --wait --wait-timeout 240
 # tileserver without it; the `up` above then recreated it again.
 wait_for_map curl -fsS --max-time 30 --resolve "${HOST}:80:127.0.0.1" \
   "http://${HOST}/tiles/styles.json"
-python3 scripts/ci/field-kit-tiles.py check "http://${HOST}" --no-raster --resolve "${HOST}:80:127.0.0.1"
+python3 scripts/ci/field-kit-tiles.py check "http://${HOST}" --resolve "${HOST}:80:127.0.0.1"
 
 echo 'field-kit compose check: HTTPS, redirect, login, Explore read, clock recovery, new api address, tile URLs and plain-HTTP opt-in passed'

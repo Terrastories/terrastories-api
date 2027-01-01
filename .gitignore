@@ -171,6 +171,11 @@ scripts/fix_database.ts
 
 graft/
 
+# A field kit's own maps, styles, fonts and sprites: community data
+tiles/**
+!tiles/*/
+!tiles/*/.gitkeep
+
 # Local agent/editor state (shared agent skills and configuration stay tracked)
 /.marscode/
 /.claude/context/issues/

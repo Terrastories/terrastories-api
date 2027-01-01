@@ -127,6 +127,7 @@ services:
     # Serves the maps found in ./tiles, listed at each start. Entries in
     # config.field-kit.json are kept. A file it cannot open is left out. If the
     # listing itself fails, that config is served as it is.
+    init: true # so a stop during the listing is not ignored by `sh` as PID 1
     entrypoint:
       - sh
       - -c

@@ -206,6 +206,6 @@ compose up -d --wait --wait-timeout 240
 # tileserver without it; the `up` above then recreated it again.
 wait_for_map curl -fsS --max-time 30 --resolve "${HOST}:80:127.0.0.1" \
   "http://${HOST}/tiles/styles.json"
-python3 scripts/ci/field-kit-tiles.py check "http://${HOST}" --no-raster --resolve "${HOST}:80:127.0.0.1"
+python3 scripts/ci/field-kit-tiles.py check "http://${HOST}" --resolve "${HOST}:80:127.0.0.1"
 
 echo 'field-kit compose check: HTTPS, redirect, login, Explore read, clock recovery, new api address, tile URLs and plain-HTTP opt-in passed'

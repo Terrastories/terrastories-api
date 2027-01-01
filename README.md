@@ -62,20 +62,24 @@ docker compose -f docker-compose.yml -f docker-compose.field-kit.yml up -d --rem
 
 Map files go in `tiles/` in the repository folder on the kit. No config file needs editing.
 
+**Anyone who can reach the kit can read everything served from `tiles/`, without signing in: the map contents and the file and style names.** Do not put sensitive places in a map file, a style or a name.
+
 | Copy                          | To                               | Served as                         |
 | ----------------------------- | -------------------------------- | --------------------------------- |
 | A map                         | `tiles/mbtiles/<name>.mbtiles`   | `/tiles/data/<name>.json`         |
 | A style, if the map has one   | `tiles/styles/<name>/style.json` | `/tiles/styles/<name>/style.json` |
 | The style's fonts and sprites | `tiles/fonts/`, `tiles/sprites/` | Where the style names them        |
 
-Use only letters, digits, `-` and `_` in `<name>`. A style names its map as `mbtiles://{<name>}`. Files must be readable by all users (`chmod -R a+rX tiles`). Then restart the tile server:
+Only `.mbtiles` maps are supported for now (lower case; not `.pmtiles`). Use only letters, digits, `-` and `_` in `<name>`. A style names its map as `mbtiles://{<name>}`. A half-copied file is not always detected: copy it as `<name>.mbtiles.part` and rename it when the copy is complete. Files must be readable by all users (`chmod -R a+rX tiles`). Then restart the tile server:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.field-kit.yml restart tileserver
 docker compose -f docker-compose.yml -f docker-compose.field-kit.yml logs tileserver | grep -E 'field-kit maps|WARN:|ERROR'
 ```
 
-Each map served is logged as `field-kit maps: data <name>` or `style <name>`. A broken or half-copied file is logged as `skipped` and the others are still served. `https://<kit>/tiles/data.json` and `/tiles/styles.json` list what is served. To show a style in a community, set its map style URL to `https://<kit>/tiles/styles/<name>/style.json`.
+Each map served is logged as `field-kit maps: data <name>` or `style <name>`. Anything left out is logged as `skipped` with the reason, and the others are still served. `https://<kit>/tiles/data.json` and `/tiles/styles.json` list what is served. To show a style in a community, set its map style URL to `https://<kit>/tiles/styles/<name>/style.json`.
+
+The kit serves vector tiles, which the browser draws. It does not render raster (`.png`) tiles from a style: that needs more memory than the tile server has. A style entry added to `config/tileserver/config.field-kit.json` turns rendering on for that style, and a few requests can then stop the tile server.
 
 ## Container deployment (V2)
 

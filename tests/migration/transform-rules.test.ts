@@ -581,6 +581,43 @@ describe('left out or archived, and reported', () => {
     expect(plan.manual).toEqual([]);
   });
 
+  it('attachment_role_unknown: its preview and variant only follow it', () => {
+    const plan = planTransform(
+      scene(
+        {
+          active_storage_attachments: [
+            attachment('1', 'Community', '1', '100', 'logo'),
+            attachment(
+              '2',
+              'ActiveStorage::VariantRecord',
+              '5',
+              '101',
+              'image'
+            ),
+          ],
+          active_storage_variant_records: [
+            { id: '5', blob_id: '100', variation_digest: 'd' },
+          ],
+        },
+        ['100', '101']
+      )
+    );
+    expect(lines(plan)).toEqual([
+      '1 | active_storage_attachments | 1 | attachment_role_unknown | archived | null | true',
+      '1 | active_storage_attachments | 2 | media_owner_not_imported | archived | null | false',
+      '1 | active_storage_variant_records | 5 | media_owner_not_imported | archived | null | false',
+    ]);
+    expect(statuses(plan, 'active_storage_attachments')).toEqual({
+      archived: 1,
+      excluded_dependency: 1,
+    });
+    expect(statuses(plan, 'active_storage_variant_records')).toEqual({
+      excluded_dependency: 1,
+    });
+    expect(plan.pendingMedia.attachments).toEqual([]);
+    expect(plan.manual).toEqual([]);
+  });
+
   it('variant_unattributable: archives the variant record', () => {
     const plan = planTransform(
       scene(
@@ -790,6 +827,22 @@ describe('left out or archived, and reported', () => {
     ]);
     expect(lines(plan)).toEqual([]);
   });
+
+  it.each([
+    ['super_admin_password_hash_malformed', { encrypted_password: 'broken' }],
+    ['super_admin_no_identifier', { email: null, username: ' ' }],
+  ])(
+    '%s: stops the run, since nobody could repair an inactive super_admin',
+    (code, extra) => {
+      const plan = planTransform(scene({ users: [user('21', null, extra)] }), {
+        includeSystemUsers: true,
+      });
+      expect(plan.manual).toEqual([{ table: 'users', id: '21', code }]);
+      expect(plan.canonical.users.map((u) => u.id)).toEqual([10, 11]);
+      expect(statuses(plan, 'users')).toEqual({ imported: 2, manual: 1 });
+      expect(lines(plan)).toEqual([]);
+    }
+  );
 
   it('a row that only follows from an archived one does not count', () => {
     const plan = planTransform(

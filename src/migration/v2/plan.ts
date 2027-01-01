@@ -1239,6 +1239,18 @@ export function planTransform(
       }
       // An account without an identifier cannot sign in until an administrator gives it one.
       const noIdentifier = out.email === null && out.username === null;
+      // Nobody can repair an inactive super_admin: user management needs a
+      // community and the setup command refuses the account. So no rule makes
+      // one inactive; the run stops.
+      if (out.role === 'super_admin') {
+        const cause =
+          candidate.inactive[0]?.code ??
+          (noIdentifier ? 'no_identifier' : null);
+        if (cause !== null) {
+          reject('users', candidate.row, 'manual', 'super_admin_' + cause);
+          continue;
+        }
+      }
       const action = noIdentifier ? 'inactive' : 'repaired';
       out.is_active = noIdentifier || candidate.inactive.length > 0 ? 0 : 1;
       setStatus('users', idText, 'imported');
@@ -2491,7 +2503,9 @@ export function planTransform(
       reject(table, row, 'excluded_dependency', 'community_excluded');
       return null;
     }
-    if (!ownerIsImported) return follow(owner, follows);
+    // A variant or preview of an archived attachment follows it, although the
+    // record that owns both is imported.
+    if (follows || !ownerIsImported) return follow(owner, follows);
     if (bytesMissing) {
       reject(table, row, 'manual', 'media_bytes_not_captured');
       return null;
@@ -2499,6 +2513,28 @@ export function planTransform(
     setStatus(table, row.id ?? '', 'pending_media_slice');
     return 'pending_media_slice';
   };
+  // An attachment with a role V2 does not know is a root too, so it is found
+  // before what depends on it. Only one that would otherwise be imported: any
+  // other is settled like the rest of the media.
+  for (const row of attachments) {
+    const recordType = row.record_type ?? '';
+    const recordId = row.record_id ?? '';
+    if (classifyAttachment(recordType, row.name ?? '') !== null) continue;
+    const owner = ownerOf(recordType, recordId);
+    const selected =
+      owner === 'system'
+        ? includeSystemUsers
+        : owner !== null &&
+          communityInfo.get(owner)?.selected === true &&
+          communityInfo.get(owner)?.accepted === true;
+    if (
+      selected &&
+      ownerImported(recordType, recordId) &&
+      capturedBlobIds.has(row.blob_id ?? '')
+    ) {
+      byRule.set(ATTACHMENTS + '#' + (row.id ?? ''), 'root');
+    }
+  }
   // What a rule leaves out, or what follows from it, is looked at again until
   // nothing changes: an attachment follows a media row, and a variant record
   // or a preview follows that attachment.

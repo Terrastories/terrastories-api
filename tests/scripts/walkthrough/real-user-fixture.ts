@@ -105,6 +105,12 @@ export interface SeedOptions {
    * ignores must not make a run take it for one of its own.
    */
   placeCalledImport?: boolean;
+  /**
+   * How many filler stories make the story list a second page (101, the
+   * most, by default). A test that looks at no list asks for 0: the run
+   * then reads a few pages instead of a hundred.
+   */
+  fillers?: number;
 }
 
 /** Every name a run gives starts with this. */
@@ -563,7 +569,7 @@ export async function seedRealUser(
     4_700
   );
   // A second page of the story list at 100 rows a page.
-  for (let index = 1; index <= 101; index += 1) {
+  for (let index = 1; index <= (options.fillers ?? 101); index += 1) {
     titles.push(`${tag} Fillerholm ${index}`);
     invented.push(`${tag} Fillerholm`);
     await db.insert(t.stories).values({

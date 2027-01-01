@@ -25,11 +25,18 @@ import {
   standIn,
   typedPasswordStillWorks,
   type Match,
+  type StandIn,
   type StandInOptions,
 } from './real-user-harness.js';
 
 const passwordChange = calling('POST', /^\/v2\/auth\/password$/);
 const profile = calling('PATCH', /^\/v2\/auth\/me$/);
+/**
+ * The stand-in of these tests, without the filler stories: no test here
+ * looks at a list, so a run reads a few pages and not a hundred.
+ */
+const light = (options: StandInOptions = {}): Promise<StandIn> =>
+  standIn({ ...options, fixture: { fillers: 0, ...options.fixture } });
 /** The import record of a run that was committed: it cannot be deleted. */
 const keptImport = /import \d+ \(an import record cannot be deleted\)/;
 /** A step over two uploads says which of the two lost its answer (not when no answer came: the step broke off). */
@@ -47,7 +54,7 @@ async function lostRun(
   options: StandInOptions = {}
 ) {
   const { server, run } = lose(status, when);
-  const app = await standIn({ ...options, ...server });
+  const app = await light({ ...options, ...server });
   return { app, run: await runAs(app, role, run) };
 }
 
@@ -125,7 +132,7 @@ describe.each(LOSSES)(
 
     it('the display name: the name is put back', async () => {
       const { server, run } = lose(status, nth(profile, 1));
-      const app = await standIn(server);
+      const app = await light(server);
       try {
         const before = await app.extra.account('viewer');
         const result = await runAs(app, 'viewer', run);
@@ -148,7 +155,7 @@ describe.each(LOSSES)(
 
     it('the put-back of the display name: the profile is read to see that it is back', async () => {
       const { server, run } = lose(status, nth(profile, 2));
-      const app = await standIn(server);
+      const app = await light(server);
       try {
         const before = await app.extra.account('viewer');
         const result = await runAs(app, 'viewer', run);
@@ -353,7 +360,7 @@ describe('the password of the account', () => {
   it('is not said to be back on the word of a put-back that answered 200 and was not stored', async () => {
     // The put-back answers 200; the sign-in with the typed password then
     // answers 401, because the account still has the random password.
-    const app = await standIn({
+    const app = await light({
       answer: instead(nth(passwordChange, 2), () =>
         Response.json({ user: {} }, { status: 200 })
       ),
@@ -386,7 +393,7 @@ describe('the password of the account', () => {
 
   it('is still the typed one when the change never reached the server: nothing is put back', async () => {
     // The session of the run stays alive, and with it the typed password.
-    const app = await standIn();
+    const app = await light();
     try {
       const run = await runAs(app, 'viewer', {
         fetch: neverSent(passwordChange),
@@ -414,7 +421,7 @@ describe('the password of the account', () => {
     async (_where, codesFile) => {
       const dir = await mkdtemp(join(tmpdir(), 'real-user-password-'));
       // Every request about the password after the first change answers 500.
-      const app = await standIn({ plant: from(passwordChange, 2) });
+      const app = await light({ plant: from(passwordChange, 2) });
       try {
         const run = await runAs(app, 'viewer', {
           ...(codesFile ? { codesFile: join(dir, 'codes.txt') } : {}),
@@ -449,7 +456,7 @@ describe('one record that cannot be handled never stops the rest of the cleanup'
   it('a delete without an answer: the other records are still removed, and the one that stays is named', async () => {
     // Ctrl+C after the story has its media: the cleanup does every delete.
     // The one of the story never reaches the server.
-    const app = await standIn();
+    const app = await light();
     try {
       const before = await app.extra.counts();
       const control = { stopping: false };
@@ -487,7 +494,7 @@ describe('one record that cannot be handled never stops the rest of the cleanup'
 
   it('a user that may still be active is named', async () => {
     const userPatched = calling('PATCH', /^\/v2\/users\/\d+$/);
-    const app = await standIn({
+    const app = await light({
       adminRecoveryCode: true,
       // The step of the run fails; the request of the cleanup never arrives.
       plant: nth(userPatched, 2),
@@ -518,7 +525,7 @@ describe('one record that cannot be handled never stops the rest of the cleanup'
 
 describe('what a run deletes', () => {
   it('is never a real record with "Import" in its name, even when the server ignores the search', async () => {
-    const app = await standIn({
+    const app = await light({
       adminRecoveryCode: true,
       fixture: { placeCalledImport: true },
       // The server ignores `search`: every list is the whole community.
@@ -560,7 +567,7 @@ describe('what a run deletes', () => {
     // Right after the run read its own place back, that place is given a
     // name that does not start with the run id.
     let own: number | undefined;
-    const app = await standIn({
+    const app = await light({
       adminRecoveryCode: true,
       answer: async (call, _request, through) => {
         const reply = await through();
@@ -613,7 +620,7 @@ describe('a run whose cleanup cannot sign in', () => {
     // Every step of the run passes; then the server is gone.
     let logins = 0;
     let away = false;
-    const app = await standIn({
+    const app = await light({
       adminRecoveryCode: true,
       answer: async (call, _request, through) => {
         if (away)
@@ -661,7 +668,7 @@ describe('recovery codes, which the api shows once', () => {
     /Sign in as this account and make recovery codes again: the api then gives a new sheet and sets the old one aside\. This command makes none on a next run, because the account has codes now\./;
 
   it('makes no code when the codes file cannot be made before', async () => {
-    const app = await standIn();
+    const app = await light();
     try {
       const dir = await mkdtemp(join(tmpdir(), 'real-user-codes-'));
       const before = await app.extra.counts();
@@ -684,7 +691,7 @@ describe('recovery codes, which the api shows once', () => {
     async (_name, status) => {
       const dir = await mkdtemp(join(tmpdir(), 'real-user-codes-'));
       const { server, run } = lose(status, makeCodes);
-      const app = await standIn(server);
+      const app = await light(server);
       try {
         const before = await app.extra.counts();
         const result = await runAs(app, 'admin', {
@@ -718,7 +725,7 @@ describe('recovery codes, which the api shows once', () => {
   it('says the same when the codes were made and could not be written to the file', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'real-user-codes-'));
     const codes: string[] = [];
-    const app = await standIn({
+    const app = await light({
       // Keeps the codes of the answer, to prove that they reach no output.
       answer: async (call, _request, through) => {
         const reply = await through();
@@ -758,7 +765,7 @@ describe('recovery codes, which the api shows once', () => {
 
   it('says that no code was made when the request never reached the server', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'real-user-codes-'));
-    const app = await standIn();
+    const app = await light();
     try {
       const before = await app.extra.counts();
       const run = await runAs(app, 'admin', {
@@ -785,7 +792,7 @@ describe('recovery codes, which the api shows once', () => {
 describe('what a run says about itself', () => {
   it('fails when the stored password was not upgraded', async () => {
     let signOuts = 0;
-    const app = await standIn({
+    const app = await light({
       answer: async (call, _request, through) => {
         const reply = await through();
         // After the first sign-in and its sign-out, what that sign-in stored
@@ -819,7 +826,7 @@ describe('what a run says about itself', () => {
 
   it('names an import whose status it could not read in the cleanup', async () => {
     const readImport = calling('GET', /^\/v2\/imports\/\d+$/);
-    const app = await standIn({
+    const app = await light({
       adminRecoveryCode: true,
       // The run reads the preview once; the read of the cleanup fails.
       answer: instead(nth(readImport, 2), () =>
@@ -850,7 +857,7 @@ describe('what a run says about itself', () => {
 
 describe('a display name the api would not store back as it is', () => {
   it('is not changed at all, and the step says why', async () => {
-    const app = await standIn();
+    const app = await light();
     try {
       // The migration keeps outer spaces; the api trims what it stores.
       const name = `${app.extra.privateValues.tag} Ana `;

@@ -170,14 +170,18 @@ export function assertNoProxyFor(
   target: string,
   env: Record<string, string | undefined>
 ): void {
-  if (!env.NODE_USE_ENV_PROXY || !(env.HTTP_PROXY ?? env.http_proxy)) return;
+  const asked =
+    env.NODE_USE_ENV_PROXY ||
+    [env.NODE_OPTIONS ?? '', ...process.execArgv].some((value) =>
+      value.includes('--use-env-proxy')
+    );
+  if (!asked || !(env.http_proxy ?? env.HTTP_PROXY)) return;
   const host = new URL(target).hostname.replace(/^\[|\]$/g, '');
-  const named = [env.NO_PROXY, env.no_proxy]
-    .filter((value): value is string => value !== undefined)
-    .flatMap((value) => value.split(/\s*,\s*/));
+  // As Node does: the lower-case name wins when both are set.
+  const named = (env.no_proxy ?? env.NO_PROXY ?? '').split(/\s*,\s*/);
   if (named.includes('*') || named.includes(host)) return;
   throw new GuardError(
-    'refused: with NODE_USE_ENV_PROXY set, this process would send every request through the proxy of its environment, in plain HTTP. Name the address of --base-url in NO_PROXY, or unset NODE_USE_ENV_PROXY'
+    'refused: this process would send every request through the proxy of its environment, in plain HTTP. Name the address of --base-url in NO_PROXY, or unset NODE_USE_ENV_PROXY and --use-env-proxy'
   );
 }
 
@@ -361,7 +365,8 @@ export async function main(
       // listeners stay until every stream has written everything.
       await Promise.all(
         streams.map(
-          (stream) => new Promise<void>((done) => stream.write('', done))
+          (stream) =>
+            new Promise<void>((done) => stream.write('', () => done()))
         )
       );
       for (const stream of streams) stream.off('error', dropped);

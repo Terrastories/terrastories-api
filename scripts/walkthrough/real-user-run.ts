@@ -618,7 +618,8 @@ interface Attempts {
 async function passwordBack(ctx: Ctx, attempts: Attempts): Promise<void> {
   const { report, state } = ctx;
   const typed = ctx.typedPassword;
-  for (let round = 0; round < 2 && state.passwordTouched; round += 1) {
+  // The third round only checks what the second put-back did.
+  for (let round = 0; round < 3 && state.passwordTouched; round += 1) {
     if (state.passwords.includes(typed)) {
       await report.task('check the typed password', async (s) => {
         if (attempts.count >= SIGN_IN_BUDGET) return s.end.failed();
@@ -631,6 +632,7 @@ async function passwordBack(ctx: Ctx, attempts: Attempts): Promise<void> {
       });
       if (!state.passwordTouched) return;
     }
+    if (round === 2) return;
     // A session with a password that is surely the one of the account.
     if (!(await liveSession(ctx, attempts, true)) || !state.passwordSure)
       return;
@@ -695,7 +697,6 @@ async function cleanup(
 ): Promise<void> {
   const { report, state } = ctx;
   // Ctrl+C asked for this: the cleanup is what it gets.
-  report.stopping = false;
   report.halted = undefined;
   const created = state.created;
   const something =
@@ -728,7 +729,8 @@ async function cleanup(
   // 1. the display name
   /** Whether the profile could be read at the end: else it is not known whether the name is back. */
   const name = { read: true };
-  for (let round = 0; round < 2 && state.displayNameChanged; round += 1) {
+  let sentBack = false;
+  for (let round = 0; round < 3 && state.displayNameChanged; round += 1) {
     await report.task('put the display name back', async (s) => {
       const now = await readDisplayName(ctx, s);
       name.read = now !== undefined;
@@ -736,9 +738,10 @@ async function cleanup(
       if (now === state.originalDisplayName) state.displayNameChanged = false;
       // Another name than the one of the run is somebody else's change: it
       // is left alone.
-      else if (round === 0 && now === named(ctx, 'name'))
+      else if (!sentBack && now === named(ctx, 'name')) {
+        sentBack = true;
         await sendDisplayNameBack(ctx, s);
-      else s.end.failed();
+      } else s.end.failed();
     });
   }
 
@@ -754,7 +757,7 @@ async function cleanup(
     const strike = (made: Made): void => {
       state.open = state.open.filter((entry) => entry.made !== made);
     };
-    for (const [kind, , field] of RECORDS) {
+    for (const [kind, noun, field] of RECORDS) {
       const all = await onItsOwn(s, () =>
         pagesOf(
           s,
@@ -774,7 +777,7 @@ async function cleanup(
         )
           created[kind].push(id);
       }
-      if (writer) strike(kind.slice(0, -1) as 'story' | 'place' | 'speaker');
+      if (writer) strike(noun);
     }
     const tally: Array<[Noun, number, number]> = [];
     for (const [kind, noun] of RECORDS) {
@@ -829,7 +832,15 @@ async function cleanup(
           ctx.session().request('DELETE', `/v2/imports/${id}`)
         );
         if (reply && s.expect(reply, [200, 204])) end('discarded');
-        else importsLeft += 1;
+        else {
+          // The answer does not say it: the record does.
+          const after = await onItsOwn(s, () =>
+            ctx.session().request('GET', `/v2/imports/${id}`)
+          );
+          if (text(at(after?.json, 'data', 'status')) === 'discarded')
+            end('discarded');
+          else importsLeft += 1;
+        }
       } else if ((status === 'discarded' || status === 'failed') && mine())
         end(status);
       else {
@@ -848,7 +859,10 @@ async function cleanup(
     state.open = state.open.filter(
       (entry) =>
         !entry.on ||
-        created[`${entry.on.owner}s` as keyof Created].includes(entry.on.id)
+        RECORDS.some(
+          ([kind, noun]) =>
+            noun === entry.on?.owner && created[kind].includes(entry.on.id)
+        )
     );
     if (
       tally.some(([, , failed]) => failed > 0) ||
@@ -979,15 +993,13 @@ function listLeft(ctx: Ctx, left: Left, learned: Learned = {}): void {
       )
     );
   for (const id of created.imports)
-    left.miss(
-      entry(`import ${id}`, why ?? 'not checked: its status could not be read')
-    );
+    left.miss(entry(`import ${id}`, why ?? 'its end is not known'));
   for (const [id, how] of learned.ended ?? [])
     if (how !== 'gone')
       left.keep(
         how === 'committed'
-          ? `import ${id} (an import record cannot be deleted)`
-          : `import ${id} (${how}; an import record cannot be deleted)`
+          ? `import ${id} (an import record and its csv file cannot be deleted)`
+          : `import ${id} (${how}; an import record and its csv file cannot be deleted)`
       );
   for (const user of created.users)
     if (user.disabled && !why)

@@ -119,7 +119,7 @@ npm run walkthrough:user -- --base-url https://terrastories-staging-api.<sub>.wo
 The command asks for the login name and then the password on the terminal,
 and shows neither; each prompt says so. Without a terminal it reads
 `WT_USER_IDENTIFIER` and `WT_USER_PASSWORD`. They are never arguments. With
-`NODE_USE_ENV_PROXY` set in the environment a run for an address on this
+`NODE_USE_ENV_PROXY` or `--use-env-proxy` set in the environment a run for an address on this
 machine is refused unless `NO_PROXY` names that address: Node would send the
 requests through the proxy in plain HTTP.
 

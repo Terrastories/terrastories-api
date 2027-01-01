@@ -54,15 +54,7 @@ export interface Created {
 
 /** What a request that changes something may leave on the API. */
 export type Made =
-  | 'password'
-  | 'display name'
-  | 'user'
-  | 'story'
-  | 'place'
-  | 'speaker'
-  | 'file'
-  | 'attachment'
-  | 'import';
+  'user' | 'story' | 'place' | 'speaker' | 'file' | 'attachment' | 'import';
 
 /** A request that was sent, and whose answer did not say whether what it may make is there. */
 export interface Open {
@@ -255,10 +247,10 @@ export async function change(
  * record only (the step says "no answer") and never stops the step, so the
  * next record is still tried. Undefined when no answer came.
  */
-export async function onItsOwn(
+export async function onItsOwn<T>(
   s: Step,
-  request: () => Promise<Reply>
-): Promise<Reply | undefined> {
+  request: () => Promise<T>
+): Promise<T | undefined> {
   try {
     return await request();
   } catch (error) {
@@ -522,7 +514,11 @@ export async function removeRecord(
         session.request('GET', `${RECORD[kind].page}/${id}`)
       );
       if (!reply) return 'unknown';
-      if (reply.status === 404) return 'gone';
+      // A viewer or member also gets a 404 for a record they may not see.
+      if (reply.status === 404) {
+        const { role } = ctx.state;
+        return role === 'editor' || role === 'admin' ? 'gone' : 'unknown';
+      }
       if (!s.expect(reply, 200)) return 'unknown';
       const name = at(reply.json, 'data', RECORD[kind].field);
       return typeof name === 'string' && name.startsWith(ctx.state.runId)

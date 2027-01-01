@@ -35,9 +35,9 @@ import {
   signInNew,
   upload,
   type Ctx,
-  type Reply,
   type Row,
 } from './real-user-shared.js';
+import type { Reply } from './client.js';
 
 type Kind = 'content' | 'admin' | 'own';
 
@@ -689,7 +689,13 @@ async function settingsGroup(
       const body: Record<string, string | null> = {};
       for (const key of ['name', 'description', 'locale', 'country'] as const) {
         const value = community[key];
-        if (typeof value === 'string' || value === null) body[key] = value;
+        // A migrated value with outer spaces is not sent: the API would trim
+        // it, and that is a change of real data.
+        if (
+          value === null ||
+          (typeof value === 'string' && value === value.trim())
+        )
+          body[key] = value;
       }
       if (Object.keys(body).length === 0) return s.mismatch();
       const reply = await ctx.session().request('PATCH', '/v2/community', {

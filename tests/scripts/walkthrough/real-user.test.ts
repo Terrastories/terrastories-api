@@ -89,11 +89,6 @@ describe('the route allowlist of walkthrough:user', () => {
         '/v2/stories/12/external-links',
         '/v2/stories/:id/external-links',
       ],
-      [
-        'DELETE',
-        '/v2/stories/12/external-links/7',
-        '/v2/stories/:id/external-links/:id',
-      ],
       ['GET', '/v2/places?near=1.5,2.5,5', '/v2/places'],
       ['POST', '/v2/places', '/v2/places'],
       ['PATCH', '/v2/places/3', '/v2/places/:id'],
@@ -601,7 +596,7 @@ describe('the line writer of walkthrough:user', () => {
 
   it('starts no step once an interrupt is pending', async () => {
     const stopping = new Report(() => undefined);
-    stopping.stopping = true;
+    stopping.halted = () => true;
     await expect(
       stopping.step('B09', 'read the story list', async () => {
         throw new Error('must not run');
@@ -827,7 +822,10 @@ describe.each(['viewer', 'member', 'editor', 'admin'] as const)(
     // has no delete.
     const leftBehind = [
       ...(writer
-        ? ['left behind: import ', ' (an import record cannot be deleted)']
+        ? [
+            'left behind: import ',
+            ' (an import record and its csv file cannot be deleted)',
+          ]
         : []),
       ...(role === 'admin'
         ? ['user ', ' (disabled; a user cannot be deleted)']
@@ -1188,8 +1186,8 @@ describe('a run that does not end well', () => {
         /cleanup delete what this run created: ok \(stories 0, places 0, speakers 0, files 0\)/
       );
       expectNothingPrivate(run.output, app.extra);
-      // The step of the run, and in the cleanup two proofs and two put-backs.
-      expect(run.output).toMatch(/^failed: 5$/m);
+      // The step of the run, and in the cleanup three proofs and two put-backs.
+      expect(run.output).toMatch(/^failed: 6$/m);
       expect(run.output).toMatch(/\nresult: failed\n?$/);
     } finally {
       await app.close();

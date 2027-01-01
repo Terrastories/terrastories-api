@@ -24,7 +24,6 @@ export const REASONS = [
   '--read-only',
   'a viewer cannot write',
   'a member cannot write',
-  'an editor cannot write',
   'only an admin may',
   'an earlier step failed',
   'an earlier step was not possible',
@@ -408,11 +407,8 @@ const COUNTED: Record<Outcome, keyof Totals> = {
 
 export class Report {
   readonly lines: string[] = [];
-  readonly results: Array<StepResult<unknown>> = [];
   readonly totals: Totals = { ok: 0, failed: 0, notAllowed: 0, notPossible: 0 };
-  /** Set by Ctrl+C or SIGTERM: no new step starts; the cleanup still runs. */
-  stopping = false;
-  /** Asked before each step too (the command keeps its own switch). */
+  /** Asked before each step: true after Ctrl+C or SIGTERM. The cleanup still runs. */
   halted?: () => boolean;
   private current?: Step;
   /** The request the client made last. */
@@ -428,7 +424,7 @@ export class Report {
 
   /** Throws Interrupted once Ctrl+C or SIGTERM is pending. */
   check(): void {
-    if (this.stopping || this.halted?.()) throw new Interrupted();
+    if (this.halted?.()) throw new Interrupted();
   }
 
   /** A fixed sentence of the summary or a refusal, on one line. */
@@ -520,7 +516,6 @@ export class Report {
       line: step.line(say),
       value,
     };
-    this.results.push(result);
     this.totals[COUNTED[step.outcome]] += 1;
     this.lines.push(result.line);
     this.write(result.line);

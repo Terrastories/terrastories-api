@@ -38,7 +38,8 @@ const profile = calling('PATCH', /^\/v2\/auth\/me$/);
 const light = (options: StandInOptions = {}): Promise<StandIn> =>
   standIn({ ...options, fixture: { fillers: 0, ...options.fixture } });
 /** The import record of a run that was committed: it cannot be deleted. */
-const keptImport = /import \d+ \(an import record cannot be deleted\)/;
+const keptImport =
+  /import \d+ \(an import record and its csv file cannot be deleted\)/;
 /** A step over two uploads says which of the two lost its answer (not when no answer came: the step broke off). */
 const oneOfTwo = (status: number | undefined): string =>
   status === undefined ? '' : '1 of 2; ';
@@ -282,7 +283,7 @@ describe.each(LOSSES)(
           )
         );
         expect(run.output).toMatch(
-          /^left behind: import \d+ \(discarded; an import record cannot be deleted\)$/m
+          /^left behind: import \d+ \(discarded; an import record and its csv file cannot be deleted\)$/m
         );
         expect(run.exitCode, run.output).toBe(1);
         expectNothingPrivate(run.output, app.extra);
@@ -355,6 +356,41 @@ describe.each(LOSSES)(
     }, 120_000);
   }
 );
+
+describe('a write of each kind that was stored, and whose answer never came', () => {
+  it.each([
+    ['a story', /^\/v2\/stories$/, 1],
+    ['a place', /^\/v2\/places$/, 1],
+    ['a speaker', /^\/v2\/speakers$/, 1],
+    ['the attachment of a speaker', /^\/v2\/attachments$/, 3],
+    ['the attachment of a story', /^\/v2\/attachments$/, 4],
+  ])(
+    '%s: it is removed, and the run does not say that it is left',
+    async (_name, path, which) => {
+      const { app, run } = await lostRun(
+        'editor',
+        undefined,
+        nth(calling('POST', path), which)
+      );
+      try {
+        expect(run.output).toContain('no answer');
+        expect(run.output).toMatch(
+          /^cleanup delete what this run created: ok/m
+        );
+        expect(run.output).not.toContain('internal error');
+        expect(run.output).toMatch(leftBehind(keptImport.source));
+        expect(run.exitCode, run.output).toBe(1);
+        expectNothingPrivate(run.output, app.extra);
+        const left = await app.extra.leftovers();
+        expect(left.files).toHaveLength(1);
+        expect(left).toMatchObject(noRecords);
+      } finally {
+        await app.close();
+      }
+    },
+    120_000
+  );
+});
 
 describe('the password of the account', () => {
   it('is not said to be back on the word of a put-back that answered 200 and was not stored', async () => {
@@ -839,7 +875,7 @@ describe('what a run says about itself', () => {
         'cleanup delete what this run created: failed (imports 1 of 1; GET /v2/imports/:id 500)'
       );
       expect(run.output).toMatch(
-        /^left behind: import \d+ \(not checked: its status could not be read\)$/m
+        /^left behind: import \d+ \(its end is not known\)$/m
       );
       expect(run.output).not.toContain('result: done');
       expect(run.exitCode, run.output).toBe(1);

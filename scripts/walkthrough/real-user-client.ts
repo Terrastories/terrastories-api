@@ -103,11 +103,6 @@ export const ROUTES: readonly RouteRule[] = [
     v2(`/stories/${ID}/external-links`),
     '/v2/stories/:id/external-links'
   ),
-  rule(
-    'DELETE',
-    v2(`/stories/${ID}/external-links/${ID}`),
-    '/v2/stories/:id/external-links/:id'
-  ),
   rule('GET', v2('/places'), '/v2/places'),
   rule('POST', v2('/places'), '/v2/places'),
   rule('GET', v2(`/places/${ID}`), '/v2/places/:id'),

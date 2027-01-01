@@ -283,7 +283,7 @@ describe.each(LOSSES)(
           )
         );
         expect(run.output).toMatch(
-          /^left behind: import \d+ \(discarded; an import record and its csv file cannot be deleted\)$/m
+          /^left behind: import \d+ \(discarded; an import record cannot be deleted\)$/m
         );
         expect(run.exitCode, run.output).toBe(1);
         expectNothingPrivate(run.output, app.extra);

@@ -999,7 +999,7 @@ function listLeft(ctx: Ctx, left: Left, learned: Learned = {}): void {
       left.keep(
         how === 'committed'
           ? `import ${id} (an import record and its csv file cannot be deleted)`
-          : `import ${id} (${how}; an import record and its csv file cannot be deleted)`
+          : `import ${id} (${how}; an import record cannot be deleted)`
       );
   for (const user of created.users)
     if (user.disabled && !why)

@@ -407,9 +407,7 @@ export async function run(
       try {
         acceptRepairs = parseAcceptRepairs(accepted);
       } catch (error) {
-        throw new RefusedError(
-          error instanceof Error ? error.message : USAGE
-        );
+        throw new RefusedError(error instanceof Error ? error.message : USAGE);
       }
     }
     let switched: (Switched & { copy: string }) | undefined;

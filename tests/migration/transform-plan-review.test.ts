@@ -659,10 +659,13 @@ describe('unknown attachment roles', () => {
     ];
     const plan = planTransform(b);
     expect(plan.manual).toEqual([]);
-    expect(
-      plan.repairs.map((r) => [r.table, r.id, r.code, r.action])
-    ).toEqual([
-      ['active_storage_attachments', '1', 'attachment_role_unknown', 'archived'],
+    expect(plan.repairs.map((r) => [r.table, r.id, r.code, r.action])).toEqual([
+      [
+        'active_storage_attachments',
+        '1',
+        'attachment_role_unknown',
+        'archived',
+      ],
     ]);
     expect(plan.pendingMedia.attachments).toEqual([]);
     expect(plan.pendingMedia.archivedAttachments).toEqual([
@@ -1104,11 +1107,7 @@ describe('optional references to deleted rows', () => {
   it('still rejects a reference to a rejected row, also next to a missing one', () => {
     const plan = run({
       places: [badPlace, place('32', '2')],
-      speakers: [
-        speaker('21', '2'),
-        badSpeaker,
-        speaker('23', '1', '31'),
-      ],
+      speakers: [speaker('21', '2'), badSpeaker, speaker('23', '1', '31')],
       stories: [
         {
           ...story('50', '1'),

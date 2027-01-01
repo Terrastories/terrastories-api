@@ -439,7 +439,10 @@ export function planMedia(
   // to their blob in the ledger too: the blob then has an attachment that was
   // not accepted, and is not taken for an orphan.
   for (const { id, blobId } of plan.pendingMedia.archivedAttachments) {
-    attachmentsByBlob.set(blobId, [...(attachmentsByBlob.get(blobId) ?? []), id]);
+    attachmentsByBlob.set(blobId, [
+      ...(attachmentsByBlob.get(blobId) ?? []),
+      id,
+    ]);
   }
 
   // ---- ordinals: deterministic rank inside (destination, owner, role) -----

@@ -16,9 +16,16 @@ import {
   parseTimestamp,
   planTransform,
   type Repair,
+  type RepairAction,
   type TransformOptions,
   type TransformPlan,
 } from '../../src/migration/v2/plan.js';
+import {
+  RepairsOverLimitError,
+  parseAcceptRepairs,
+  repairLimitLine,
+  repairSummaryLines,
+} from '../../src/migration/v2/transform.js';
 import { sha256Hex } from '../../src/shared/auth-crypto.js';
 
 const BCRYPT = '$2b$10$' + 'abcdefghijklmnopqrstuu' + 'A'.repeat(31);
@@ -1190,13 +1197,25 @@ describe('accounts: the stricter side', () => {
     expectNoConflict(plan);
   });
 
-  it('an email that two communities may share stays', () => {
+  it('an email that is allowed in two communities stays', () => {
     const plan = run({
-      users: [member('20', '1'), member('21', '2')],
+      users: [
+        member('20', '1', { email: 'shared@example.test' }),
+        member('21', '2', { email: 'Shared@example.test' }),
+      ],
     });
+    // The same address in another community disputes nothing.
     expect(plan.repairs).toEqual([]);
-    expect(rowOf(plan, 20)?.email).toBe('person20@example.test');
-    expect(rowOf(plan, 21)?.email).toBe('person21@example.test');
+    expect(rowOf(plan, 20)).toMatchObject({
+      email: 'shared@example.test',
+      username: 'person20',
+      is_active: 1,
+    });
+    expect(rowOf(plan, 21)).toMatchObject({
+      email: 'Shared@example.test',
+      username: 'person21',
+      is_active: 1,
+    });
   });
 
   it('identifier_cross_kind_collision: a username that is the email of another account', () => {
@@ -1448,6 +1467,7 @@ describe('limits', () => {
   });
 
   it.each([
+    [REPAIR_ROW_LIMIT - 1, false],
     [REPAIR_ROW_LIMIT, false],
     [REPAIR_ROW_LIMIT + 1, true],
   ] as const)('%i rows of one community: over the limit = %s', (bad, over) => {
@@ -1466,6 +1486,7 @@ describe('limits', () => {
   });
 
   it.each([
+    ['below 2 %', 5, 251, false],
     ['at 2 %', 5, 250, false],
     ['under five rows', 4, 10, false],
     ['above 2 %', 5, 249, true],
@@ -1824,5 +1845,283 @@ describe('the report', () => {
       );
       expect(output).not.toContain('example.test');
     }
+  });
+});
+
+describe('every code of the rules', () => {
+  /** What a rule does with a row that has the code. */
+  const ACTIONS: Record<string, RepairAction[]> = {
+    date_interviewed_invalid: ['repaired'],
+    birthdate_invalid: ['repaired'],
+    coordinate_invalid: ['repaired'],
+    coordinate_out_of_range: ['repaired'],
+    decimal_invalid: ['repaired'],
+    bounds_inverted: ['repaired'],
+    projection_unknown: ['repaired'],
+    public_invalid: ['repaired'],
+    description_unprocessable: ['repaired'],
+    orphan_edge: ['left_out'],
+    story_missing: ['left_out'],
+    place_missing: ['left_out'],
+    speaker_missing: ['left_out'],
+    dangling_reference: ['left_out'],
+    cross_community_reference: ['left_out'],
+    url_missing: ['left_out'],
+    url_invalid: ['left_out'],
+    media_story_missing: ['archived'],
+    attachment_unattributable: ['archived'],
+    attachment_role_unknown: ['archived'],
+    variant_unattributable: ['archived'],
+    null_community_user: ['archived'],
+    role_requires_community: ['archived'],
+    // repaired while the account keeps an identifier, inactive without one
+    email_collision: ['repaired', 'inactive'],
+    username_collision: ['repaired', 'inactive'],
+    identifier_cross_kind_collision: ['repaired', 'inactive'],
+    role_missing: ['inactive'],
+    role_unknown: ['inactive'],
+    password_hash_malformed: ['inactive'],
+  };
+
+  /** One source row for every code, in two communities and in no community. */
+  const sceneOfAll: Tables = {
+    communities: [community('2', { slug: 'two', public: 'maybe' })],
+    places: [
+      place('30', '1', { lat: 'north' }),
+      place('31', '1', { lat: '999' }),
+      place('32', '2'),
+    ],
+    speakers: [speaker('40', '1', { birthdate: 'spring' })],
+    stories: [
+      {
+        ...story('50', '1', { date_interviewed: '12019-01-01 00:00:00' }),
+        interviewer_id: '777',
+        interview_location_id: '32',
+      },
+      story('51', '1', { desc: deep('Kept <b>text</b>') }),
+    ],
+    themes: [
+      theme('60', '1', { zoom: 'ten' }),
+      theme('61', '2', {
+        sw_boundary_lat: '-1',
+        ne_boundary_lat: '-2',
+        map_projection: '99',
+      }),
+    ],
+    places_stories: [
+      { id: '9', story_id: '9000', place_id: '9001' },
+      { id: '10', story_id: '50', place_id: '9001' },
+      { id: '11', story_id: '9000', place_id: '32' },
+    ],
+    speaker_stories: [{ id: '12', story_id: '50', speaker_id: '9001' }],
+    media_links: [
+      { id: '7', story_id: '50', url: null },
+      { id: '8', story_id: '50', url: 'javascript:alert(1)' },
+    ],
+    media: [{ id: '71', story_id: '9999' }],
+    active_storage_attachments: [
+      attachment('1', 'Widget', '5', '100', 'file'),
+      attachment('2', 'Community', '1', '100', 'logo'),
+    ],
+    active_storage_variant_records: [
+      { id: '5', blob_id: '101', variation_digest: 'd' },
+    ],
+    users: [
+      member('22', '1', { email: 'twice@example.test' }),
+      member('23', '1', { email: 'Twice@example.test' }),
+      member('24', '1', { username: 'Twice' }),
+      member('25', '2', { username: 'twice' }),
+      member('26', '1', { username: 'person27@example.test' }),
+      member('27', '1'),
+      user('28', '1', { role: null }),
+      user('29', '1', { role: '7' }),
+      user('30', '1', { encrypted_password: 'broken' }),
+      user('20', null, { role: '1', super_admin: 'false' }),
+    ],
+  };
+
+  it('is found once in a scene that has a row for each, and stops nothing', () => {
+    const plan = planTransform(scene(sceneOfAll, ['100', '101']));
+    // The one code that needs --include-system-users.
+    const system = planTransform(
+      scene({ users: [user('21', null, { role: '1', super_admin: 'false' })] }),
+      { includeSystemUsers: true }
+    );
+    const found = [...plan.repairs, ...system.repairs];
+    expect([...new Set(found.map((entry) => entry.code))].sort()).toEqual(
+      Object.keys(ACTIONS).sort()
+    );
+    expect(plan.manual).toEqual([]);
+    expect(system.manual).toEqual([]);
+    for (const entry of found) {
+      expect(ACTIONS[entry.code], entry.code).toContain(entry.action);
+    }
+  });
+
+  it('has one report line per row and field, with its action', () => {
+    const plans = [
+      planTransform(scene(sceneOfAll, ['100', '101'])),
+      planTransform(
+        scene({
+          users: [user('21', null, { role: '1', super_admin: 'false' })],
+        }),
+        { includeSystemUsers: true }
+      ),
+    ];
+    const pick = ({
+      table,
+      id,
+      code,
+      action,
+      field,
+      counted,
+      communityId,
+    }: Repair) => ({
+      table,
+      id,
+      code,
+      action,
+      field,
+      counted,
+      communityId,
+    });
+    for (const plan of plans) {
+      const report = buildMigrationReport(plan.repairs);
+      // A community's rows under its id; the others as rows of no community.
+      const reported = [
+        ...report.communities.flatMap((part) =>
+          part.rows.map((row) => ({ ...row, communityId: part.communityId }))
+        ),
+        ...report.operator.rows.map((row) => ({
+          ...row,
+          communityId: null,
+        })),
+      ];
+      // A report puts the rows of no community last; the order is not the point.
+      const byKey = (a: {
+        communityId: number | null;
+        table: string;
+        id: string;
+        code: string;
+        field: string | null;
+      }) => JSON.stringify([a.communityId, a.table, a.id, a.code, a.field]);
+      const sorted = (rows: ReturnType<typeof pick>[]) =>
+        [...rows].sort((a, b) => (byKey(a) < byKey(b) ? -1 : 1));
+      expect(sorted(reported)).toEqual(sorted(plan.repairs.map(pick)));
+      // Where, which row, why and what was done: a report line holds nothing else.
+      for (const row of reported) {
+        expect(Object.keys(row).sort()).toEqual([
+          'action',
+          'code',
+          'communityId',
+          'counted',
+          'field',
+          'id',
+          'table',
+        ]);
+      }
+      for (const [code, count] of Object.entries(report.byCode)) {
+        expect(
+          plan.repairs.filter((entry) => entry.code === code),
+          code
+        ).toHaveLength(count);
+      }
+    }
+  });
+});
+
+describe('what a run prints and throws for the rules', () => {
+  const secret = 'Secreto de la comunidad';
+
+  it('--accept-repairs COMMUNITY_ID=COUNT: repeatable, one count for one community', () => {
+    expect(parseAcceptRepairs(['12=7', '3=0'])).toEqual({ '12': 7, '3': 0 });
+    expect(parseAcceptRepairs([])).toEqual({});
+    for (const value of ['12', '12=x', 'a=7', '12=7=8', '12=-1', '012=7']) {
+      expect(() => parseAcceptRepairs([value]), value).toThrow(
+        '--accept-repairs needs COMMUNITY_ID=COUNT, for example 12=7'
+      );
+    }
+    expect(() => parseAcceptRepairs(['12=7', '12=8'])).toThrow(
+      '--accept-repairs names one community twice; give one count for it'
+    );
+  });
+
+  it('one community over a limit: its id, its count and its codes', () => {
+    expect(
+      repairLimitLine({
+        communityId: 12,
+        count: 21,
+        codes: { date_interviewed_invalid: 21 },
+      })
+    ).toBe(
+      '  community 12: 21 repaired or left-out rows, more than 20 [date_interviewed_invalid 21]'
+    );
+    expect(
+      repairLimitLine({
+        communityId: 3,
+        count: 5,
+        codes: { coordinate_invalid: 5 },
+        table: { name: 'places', counted: 5, source: 90 },
+      })
+    ).toBe(
+      '  community 3: 5 repaired or left-out rows (5 of 90 in places, more than 2 %) [coordinate_invalid 5]'
+    );
+    expect(
+      repairLimitLine({
+        communityId: 4,
+        count: 2,
+        codes: { url_missing: 2 },
+        approved: 9,
+      })
+    ).toBe(
+      '  community 4: 2 repaired or left-out rows, but 9 approved [url_missing 2]'
+    );
+  });
+
+  it('stops the run with every such community, and no value', () => {
+    const plan = run({
+      places: Array.from({ length: REPAIR_ROW_LIMIT + 1 }, (_empty, n) =>
+        place(String(1000 + n), '1', { lat: secret, name: secret })
+      ),
+    });
+    const error = new RepairsOverLimitError(plan.overLimit);
+    expect(error.name).toBe('RepairsOverLimitError');
+    expect(error.message).toBe(
+      'Transform stopped: 1 community has more rows repaired or left out by the rules than the limits allow. ' +
+        'Correct the source in V1 and capture again. For a count the owner approved, ' +
+        'pass --accept-repairs COMMUNITY_ID=COUNT with exactly that count:\n' +
+        '  community 1: 21 repaired or left-out rows, more than 20 [coordinate_invalid 21]'
+    );
+    expect(error.communities).toEqual([
+      { communityId: 1, count: 21, codes: { coordinate_invalid: 21 } },
+    ]);
+    expect(error.message).not.toMatch(/secreto|comunidad/i);
+  });
+
+  it('prints counts by code on the console, and no row', () => {
+    const plan = run({
+      places: Array.from({ length: 5 }, (_empty, n) =>
+        place(String(1000 + n), '1', { lat: secret, name: secret })
+      ),
+      media: [{ id: '70', story_id: '9999' }],
+    });
+    const report = buildMigrationReport(plan.repairs);
+    const lines = repairSummaryLines({
+      totals: report.totals,
+      operator: report.operator.totals,
+      byCode: report.byCode,
+      communities: report.communities.map((part) => ({
+        communityId: part.communityId,
+        rows: part.totals.rows,
+        counted: part.totals.counted,
+      })),
+    });
+    expect(lines).toEqual([
+      'Rows repaired or left out by the rules (migration-report.json): 6 source rows in 1 communities ' +
+        '(5 repaired, 0 made inactive, 0 left out, 1 archived; 6 counted toward the limits), ' +
+        'and 1 rows that belong to no community (0 repaired, 0 made inactive, 0 left out, 1 archived).',
+      '  By code: coordinate_invalid 5, media_story_missing 1',
+    ]);
+    expect(lines.join('\n')).not.toMatch(/secreto|comunidad/i);
   });
 });

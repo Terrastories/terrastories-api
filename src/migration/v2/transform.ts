@@ -261,7 +261,9 @@ function sortedCounts(
   counts: Readonly<Record<string, number>> | undefined
 ): Record<string, number> {
   return Object.fromEntries(
-    Object.entries(counts ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    Object.entries(counts ?? {}).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0
+    )
   );
 }
 
@@ -682,7 +684,9 @@ export async function transformRailsBundle(
       );
       if (counted !== source) {
         throw new Error(
-          'Internal error: the dispositions of ' + table + ' do not add up to its source rows'
+          'Internal error: the dispositions of ' +
+            table +
+            ' do not add up to its source rows'
         );
       }
     }

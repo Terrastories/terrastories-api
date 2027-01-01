@@ -324,12 +324,42 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
           )
           .all()
       ).toEqual([
-        { id: 20, email: null, username: 'viewer_rio', is_active: 1, has_password: 1 },
-        { id: 22, email: null, username: 'editor_rio', is_active: 1, has_password: 1 },
-        { id: 28, email: null, username: 'viewer_dup_case', is_active: 1, has_password: 1 },
-        { id: 29, email: 'crosskind@example.org', username: null, is_active: 1, has_password: 1 },
+        {
+          id: 20,
+          email: null,
+          username: 'viewer_rio',
+          is_active: 1,
+          has_password: 1,
+        },
+        {
+          id: 22,
+          email: null,
+          username: 'editor_rio',
+          is_active: 1,
+          has_password: 1,
+        },
+        {
+          id: 28,
+          email: null,
+          username: 'viewer_dup_case',
+          is_active: 1,
+          has_password: 1,
+        },
+        {
+          id: 29,
+          email: 'crosskind@example.org',
+          username: null,
+          is_active: 1,
+          has_password: 1,
+        },
         // inactive until an administrator issues a code
-        { id: 203, email: 'cost15@example.org', username: 'cost15_user', is_active: 0, has_password: 0 },
+        {
+          id: 203,
+          email: 'cost15@example.org',
+          username: 'cost15_user',
+          is_active: 0,
+          has_password: 0,
+        },
       ]);
       // Its NULL permission_level makes it editors; the interviewer of another
       // community is left out and the record and its audience stay.
@@ -354,7 +384,11 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
         { source_id: '20', column_name: 'email', value: 'viewer@example.org' },
         { source_id: '22', column_name: 'email', value: 'editor@example.org' },
         { source_id: '28', column_name: 'email', value: 'VIEWER@EXAMPLE.ORG' },
-        { source_id: '29', column_name: 'username', value: 'editor@example.org' },
+        {
+          source_id: '29',
+          column_name: 'username',
+          value: 'editor@example.org',
+        },
       ]);
       archive.close();
     });
@@ -878,9 +912,9 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
     expect(await readFile(join(a.dir, 'manifest.json'), 'utf8')).toBe(
       await readFile(join(b.dir, 'manifest.json'), 'utf8')
     );
-    expect(
-      await readFile(join(a.dir, 'migration-report.json'), 'utf8')
-    ).toBe(await readFile(join(b.dir, 'migration-report.json'), 'utf8'));
+    expect(await readFile(join(a.dir, 'migration-report.json'), 'utf8')).toBe(
+      await readFile(join(b.dir, 'migration-report.json'), 'utf8')
+    );
     const dump = (run: Run, file: string, tables: string[]): unknown[] => {
       const db = open(run, file);
       const out = tables.map((t) =>

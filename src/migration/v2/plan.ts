@@ -457,7 +457,7 @@ type ScopeResult =
 
 type RefKind = 'null' | 'ok' | 'missing' | 'cross' | 'excluded';
 
-function refOutcome(kind: 'excluded'): [Rejected, string] {
+function refOutcome(): [Rejected, string] {
   return ['excluded_dependency', 'reference_excluded'];
 }
 
@@ -1637,7 +1637,7 @@ export function planTransform(
         invalidPlaceIds
       );
       if (check === 'missing' || check === 'cross') cleared = check;
-      else if (check === 'excluded') [status, code] = refOutcome(check);
+      else if (check === 'excluded') [status, code] = refOutcome();
     }
     if (code !== null || !stamps) {
       speakerMap.set(id, { community: result.id, status });
@@ -1720,7 +1720,7 @@ export function planTransform(
         if (check === 'missing' || check === 'cross')
           cleared.set(column, check);
         else if (check === 'excluded') {
-          [status, code] = refOutcome(check);
+          [status, code] = refOutcome();
           break;
         }
       }
@@ -1932,7 +1932,7 @@ export function planTransform(
         continue;
       }
       if (check === 'excluded') {
-        reject(table, row, ...refOutcome(check));
+        reject(table, row, ...refOutcome());
         continue;
       }
       const ordinal = perStory.get(resolved.storyId) ?? 0;

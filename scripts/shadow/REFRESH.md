@@ -166,7 +166,7 @@ local_pg() {
      --captured-at "$CAPTURED_AT" --community SLUG
    ```
 
-   This is the command when only some communities take part. **Do not add `--include-system-users` to it**: every V1 user without a community, also one who has nothing to do with the selected communities, then becomes a MANUAL row, and `load` stops. V2 gets no system administrator from V1 this way. If a test needs one, create it after the load, again at each refresh ([SUPER-ADMIN-SETUP.md](../../docs/SUPER-ADMIN-SETUP.md)).
+   This is the command when only some communities take part. **Do not add `--include-system-users` to it**: with it, every V1 user without a community belongs to the run, also one who has nothing to do with the selected communities, and the rule archives each of them (`role_requires_community`). Without the option V2 gets no system administrator from V1. If a test needs one, create it after the load, again at each refresh ([SUPER-ADMIN-SETUP.md](../../docs/SUPER-ADMIN-SETUP.md)).
 
    For all communities, leave out `--community` and add both of these:
 
@@ -174,11 +174,13 @@ local_pg() {
      --include-system-users --assign-users /srv/captures/assigned-users.csv
    ```
 
-   `--include-system-users` brings the V1 system administrators. The users without a community who are not on the list are still MANUAL.
+   `--include-system-users` brings the V1 system administrators. The users without a community who are not on the list are archived by the rule (`role_requires_community`); they are under the rows of no community in `transform/migration-report.json`, for the operator.
 
    `--assign-users` puts V1 users without a community in one, as the owner decided ([format and rules](../../docs/RAILS-MIGRATION.md#users-without-a-community---assign-users)). Leave it out when there is no such list. The list is private: keep it outside the repository, readable by the owner only, and never commit it. Use the same file every week; without it those users are missing from the new copy. It needs a full capture (step 3). A wrong entry stops `load`, and `error.txt` says which one.
 
    Pass the same `--community` options as in step 3. With a full capture and a list, pass them here only. If it stops on MANUAL rows, the owner decides what happens to each. `--allow-manual` leaves them out of V2, and the comparison then shows them as missing.
+
+   A row that a rule repaired or left out does not stop `load` ([RAILS-MIGRATION.md, Rows that a rule changed](../../docs/RAILS-MIGRATION.md#rows-that-a-rule-changed)). The counts by code are in `transform/validation-summary.txt` and the rows in `transform/migration-report.json`. `load` also stops when a community has more rows repaired or left out than the limits allow. Then correct V1 and capture again, or pass `--accept-repairs COMMUNITY_ID=COUNT` with exactly the count that `migration-report.json` gives for that community; any other count stops, and `--allow-manual` does not help there.
 
    The output holds counts and capture times, and may be shown to an agent. Everything inside `$WEEK` and `ROOT` is private, also `error.txt` and `transform/`.
 
@@ -221,7 +223,7 @@ local_pg() {
 
 ## If something goes wrong
 
-- **`load` stops.** V2 still serves the copy before. The command prints the stage, and the reason is in `error.txt` of the `.unverified-` directory. Correct the cause and run `load` again with the same capture. If it stops at `switch`, `current` did not change, but the new copy is already verified and has its final name, with `error.txt` in it, which harms nothing: switch to it with `use`. Run `status`, and `use` if the new copy is not `current`, if `load` was killed and a second `load` says that the copy exists already. After a full disk (`ENOSPC` or `SQLITE_FULL`), a person first makes room: the failed attempt also takes space.
+- **`load` stops.** V2 still serves the copy before. The command prints the stage, and the reason is in `error.txt` of the `.unverified-` directory. Correct the cause and run `load` again with the same capture. When communities have more rows repaired or left out than the limits allow, the command says how many, and `error.txt` names each community with its count and its codes, never a row. If it stops at `switch`, `current` did not change, but the new copy is already verified and has its final name, with `error.txt` in it, which harms nothing: switch to it with `use`. Run `status`, and `use` if the new copy is not `current`, if `load` was killed and a second `load` says that the copy exists already. After a full disk (`ENOSPC` or `SQLITE_FULL`), a person first makes room: the failed attempt also takes space.
 - **`load` or `use` prints `switched` and then a warning.** The switch happened, and the next start of V2 takes the new copy. If the warning says that the disk did not confirm the switch, a power failure can bring the old link back: check the disk, and run `status` before you restart V2.
 - **The new copy is not good.** Go back to the copy before, on both sides, then restart both:
 

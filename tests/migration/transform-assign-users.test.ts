@@ -382,8 +382,18 @@ describe('assigned users', () => {
       'password_hash_malformed',
       { is_active: 0, password_verifier: null },
     ],
-    ['unknown role', { role: '7' }, 'role_unknown', { role: 'viewer', is_active: 0 }],
-    ['missing role', { role: null }, 'role_missing', { role: 'viewer', is_active: 0 }],
+    [
+      'unknown role',
+      { role: '7' },
+      'role_unknown',
+      { role: 'viewer', is_active: 0 },
+    ],
+    [
+      'missing role',
+      { role: null },
+      'role_missing',
+      { role: 'viewer', is_active: 0 },
+    ],
   ])('applies the rules to the %s', (_name, extra, code, expected) => {
     const plan = planTransform(
       bundle({ users: [user('30', null, extra)] }),
@@ -463,9 +473,9 @@ describe('assigned users', () => {
         [kept]: value,
         is_active: 1,
       });
-      expect(
-        plan.repairs.find((r) => r.id === String(existing))
-      ).toMatchObject({ field: lost });
+      expect(plan.repairs.find((r) => r.id === String(existing))).toMatchObject(
+        { field: lost }
+      );
     }
   );
 

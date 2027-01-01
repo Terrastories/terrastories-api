@@ -58,6 +58,25 @@ export FIELD_KIT_CA_FINGERPRINT="$(docker compose -f docker-compose.yml -f docke
 docker compose -f docker-compose.yml -f docker-compose.field-kit.yml up -d --remove-orphans --wait --wait-timeout 240
 ```
 
+### Field kit: offline maps
+
+Map files go in `tiles/` in the repository folder on the kit. No config file needs editing.
+
+| Copy                          | To                               | Served as                         |
+| ----------------------------- | -------------------------------- | --------------------------------- |
+| A map                         | `tiles/mbtiles/<name>.mbtiles`   | `/tiles/data/<name>.json`         |
+| A style, if the map has one   | `tiles/styles/<name>/style.json` | `/tiles/styles/<name>/style.json` |
+| The style's fonts and sprites | `tiles/fonts/`, `tiles/sprites/` | Where the style names them        |
+
+Use only letters, digits, `-` and `_` in `<name>`. A style names its map as `mbtiles://{<name>}`. Files must be readable by all users (`chmod -R a+rX tiles`). Then restart the tile server:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.field-kit.yml restart tileserver
+docker compose -f docker-compose.yml -f docker-compose.field-kit.yml logs tileserver | grep -E 'field-kit maps|WARN:|ERROR'
+```
+
+Each map served is logged as `field-kit maps: data <name>` or `style <name>`. A broken or half-copied file is logged as `skipped` and the others are still served. `https://<kit>/tiles/data.json` and `/tiles/styles.json` list what is served. To show a style in a community, set its map style URL to `https://<kit>/tiles/styles/<name>/style.json`.
+
 ## Container deployment (V2)
 
 The `production` image target and the production and field-kit Compose profiles run the V2 Hono server (`dist/hono-server.js`), not Fastify:

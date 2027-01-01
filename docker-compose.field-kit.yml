@@ -124,10 +124,22 @@ services:
           cpus: '0.1'
           memory: 64M
     restart: unless-stopped
+    # Serves the maps found in ./tiles, listed at each start. Entries in
+    # config.field-kit.json are kept. A file it cannot open is left out. If the
+    # listing itself fails, that config is served as it is.
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        node /field-kit-start.mjs /data/config.json /tmp/config.json ||
+        cp /data/config.json /tmp/config.json;
+        exec /usr/src/app/docker-entrypoint.sh
+        --config /tmp/config.json --ignore-missing-files
     # Field kit optimized tile configuration
     volumes:
       - ./tiles:/data/tiles:ro
       - ./config/tileserver/config.field-kit.json:/data/config.json:ro
+      - ./config/tileserver/field-kit-start.mjs:/field-kit-start.mjs:ro
     environment:
       # Reduce file watching overhead
       - CHOKIDAR_USEPOLLING=false

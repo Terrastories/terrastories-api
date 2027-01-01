@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Synthetic offline map and URL check for field-kit-compose-check.sh.
 
-fixture <dir> <tileserver config>  writes <dir>/tiles and <dir>/config.json, the
-    shipped config plus one synthetic data source and style. No real map data.
+fixture <dir>  writes <dir>/tiles as an operator would fill it: one synthetic
+    map and style, plus broken and half-copied files that must not be served.
+    No real map data.
 check <origin> [--no-raster] [curl options...]   follows every URL tileserver
     generates for that data through nginx, sending spoofed forwarding headers:
     each must stay under <origin>/tiles/, answer 200 and carry the right cache
@@ -29,7 +30,7 @@ def write(path, data):
         file.write(data)
 
 
-def fixture(out, shipped):
+def fixture(out):
     tiles = os.path.join(out, "tiles")
     os.makedirs(os.path.join(tiles, "mbtiles"))
     db = sqlite3.connect(os.path.join(tiles, "mbtiles", "synthetic.mbtiles"))
@@ -55,6 +56,27 @@ def fixture(out, shipped):
     db.commit()
     db.close()
 
+    # Files that must be left out without stopping the map above.
+    mbtiles = os.path.join(tiles, "mbtiles")
+    write(os.path.join(mbtiles, "broken.mbtiles"), b"not a database" * 100)
+    half = os.path.join(mbtiles, "half.mbtiles")
+    with open(os.path.join(mbtiles, "synthetic.mbtiles"), "rb") as file:
+        write(half, file.read())
+    db = sqlite3.connect(half)
+    db.executemany(
+        "insert into tiles values (1, ?, 0, zeroblob(20000))", [(0,), (1,)]
+    )
+    db.commit()
+    db.close()
+    os.truncate(half, os.path.getsize(half) - 4096)
+    write(os.path.join(tiles, "styles", "broken", "style.json"), b'{"version": 8,')
+    orphan = {"version": 8, "sources": {"s": {"type": "vector"}}, "layers": []}
+    orphan["sources"]["s"]["url"] = "mbtiles://{half}"
+    write(
+        os.path.join(tiles, "styles", "orphan", "style.json"),
+        json.dumps(orphan).encode(),
+    )
+
     for name in ("syn", "syn@2x"):
         write(os.path.join(tiles, "sprites", name + ".png"), PNG)
         write(os.path.join(tiles, "sprites", name + ".json"), b"{}")
@@ -78,12 +100,6 @@ def fixture(out, shipped):
         ],
     }
     write(os.path.join(tiles, "styles", "syn", "style.json"), json.dumps(style).encode())
-
-    with open(shipped, encoding="utf-8") as file:
-        config = json.load(file)
-    config["data"] = {"synthetic": {"mbtiles": "synthetic.mbtiles"}}
-    config["styles"] = {"syn": {"style": "syn/style.json"}}
-    write(os.path.join(out, "config.json"), json.dumps(config).encode())
 
     # The container user is not the user who runs this.
     subprocess.run(["chmod", "-R", "a+rX", out], check=True)
@@ -132,8 +148,10 @@ def check(origin, curl_options):
         return body
 
     listed = json.loads(get(prefix + "styles.json"))
-    if not listed:
-        sys.exit("tile URL check: styles.json lists no style; map data not loaded")
+    sources = json.loads(get(prefix + "data.json"))
+    found = [sorted(item["id"] for item in items) for items in (listed, sources)]
+    if found != [["syn"], ["synthetic"]]:
+        sys.exit(f"tile URL check: served styles and data are {found}")
     style = json.loads(get(listed[0]["url"]))
     tilejsons = [
         json.loads(get(style["sources"]["s"]["url"])),
@@ -165,7 +183,7 @@ def check(origin, curl_options):
 
 if __name__ == "__main__":
     if sys.argv[1] == "fixture":
-        fixture(sys.argv[2], sys.argv[3])
+        fixture(sys.argv[2])
     elif sys.argv[1] == "check":
         check(sys.argv[2], sys.argv[3:])
     else:

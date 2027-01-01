@@ -296,6 +296,8 @@ export function checkV2(
         SECRET_TOKEN.test(value) ||
         (hidden &&
           (key === 'mapboxAccessToken' ||
+            key === 'mapboxStyleAccessToken' ||
+            key === 'mapboxStyleUrl' ||
             value.startsWith('mapbox://') ||
             PUBLIC_TOKEN.test(value)))
       )

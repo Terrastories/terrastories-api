@@ -61,7 +61,7 @@ export const COLUMN_DISPOSITIONS: Record<string, TableDispositions> = {
     desc: 'TRANSFORM>stories.description,stories.description_plain',
     created_at: 'TRANSFORM>stories.created_at',
     updated_at: 'TRANSFORM>stories.updated_at',
-    permission_level: 'TRANSFORM>stories.privacy_level',
+    permission_level: 'TRANSFORM+ARCHIVE>stories.privacy_level',
     date_interviewed: 'TRANSFORM>stories.date_interviewed',
     language: 'TRANSFORM>stories.language',
     interview_location_id: 'PRESERVE+ARCHIVE>stories.interview_location_id',

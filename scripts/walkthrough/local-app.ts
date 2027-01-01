@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { serve } from '@hono/node-server';
+import type { RequestHandler } from '../../src/hono-app.js';
 import { eq, getTableColumns } from 'drizzle-orm';
 import bcrypt from 'bcrypt';
 import { createHonoApp } from '../../src/hono-app.js';
@@ -202,14 +203,37 @@ export async function seedStandInMedia(
   await put(key, png);
 }
 
+export interface StandInOptions {
+  fresh?: boolean;
+  withSuperAdmin?: boolean;
+  /** See seedStandInMedia: let a --login-real-admin run past the gate. */
+  adminRecoveryCode?: boolean;
+  /** Wraps the handler the server answers with (a test plants a failure). */
+  wrapFetch?: (handle: RequestHandler) => RequestHandler;
+}
+
+/**
+ * More stand-in rows for a test (tests of scripts/walkthrough/real-user.ts):
+ * it gets the migrated database handle, the store of the media objects and
+ * the slug and admin account of the stand-in community. What it returns is
+ * the `extra` of the app.
+ */
+export type SeedExtra<T> = (
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  db: any,
+  put: (key: string, bytes: Uint8Array) => Promise<unknown>,
+  seeded: { slug: string; admin: { identifier: string; password: string } }
+) => Promise<T>;
+
 export async function startLocalApp(
-  options: {
-    fresh?: boolean;
-    withSuperAdmin?: boolean;
-    /** See seedStandInMedia: let a --login-real-admin run past the gate. */
-    adminRecoveryCode?: boolean;
-  } = {}
-): Promise<LocalApp> {
+  options?: StandInOptions & { seedExtra?: undefined }
+): Promise<LocalApp>;
+export async function startLocalApp<T>(
+  options: StandInOptions & { seedExtra: SeedExtra<T> }
+): Promise<LocalApp & { extra: T }>;
+export async function startLocalApp<T>(
+  options: StandInOptions & { seedExtra?: SeedExtra<T> } = {}
+): Promise<LocalApp & { extra: T | undefined }> {
   const qa = await openPersonaQaDatabase();
   const db = await qa.openFresh();
   const { slug, admin, superAdmin } = await seedStandIn(db, options);
@@ -225,6 +249,11 @@ export async function startLocalApp(
       (key, bytes) => storage.put!(key, bytes),
       { adminRecoveryCode: options.adminRecoveryCode }
     );
+  const extra = await options.seedExtra?.(
+    db,
+    (key, bytes) => storage.put!(key, bytes),
+    { slug, admin }
+  );
   const erasureStore = await createNodeErasureRecordStore(erasureDir);
   const bootstrapSecret = randomBytes(24).toString('hex');
   const app = createHonoApp({
@@ -236,8 +265,10 @@ export async function startLocalApp(
     storage,
     requireRecoveryCodes: true,
   });
+  const handle: RequestHandler = async (request) => app.fetch(request);
+  const serving = options.wrapFetch ? options.wrapFetch(handle) : handle;
   const server = serve({
-    fetch: (request) => app.fetch(request),
+    fetch: (request) => serving(request),
     hostname: '127.0.0.1',
     port: 0,
     overrideGlobalObjects: false,
@@ -252,6 +283,7 @@ export async function startLocalApp(
     bootstrapSecret,
     admin,
     superAdmin,
+    extra,
     env: {
       WT_ADMIN_IDENTIFIER: admin.identifier,
       WT_ADMIN_PASSWORD: admin.password,

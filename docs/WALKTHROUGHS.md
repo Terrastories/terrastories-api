@@ -91,6 +91,114 @@ npx wrangler r2 object put <bucket>/<key> --file ./photo.png --content-type imag
 `scripts/migrate-rails-load.ts --target r2` already sends `Content-Type` (from
 the file record) on every PUT and multipart create; a test asserts it.
 
+## One real account: `npm run walkthrough:user`
+
+One real migrated account uses V2 as a person with its role would. The
+owner types the V1 password once. The command then does everything that role
+can do in the interface, on a **V2 test copy** (Node + SQLite, Node +
+PostgreSQL, or a Workers staging copy). The persona walkthrough above keeps
+using made-up accounts.
+
+```sh
+npm run walkthrough:user -- --base-url http://127.0.0.1:3000 --community barbara
+
+# an admin without recovery codes: they go to a new file outside the repository
+mkdir -p ~/tsapi-private && chmod 700 ~/tsapi-private
+npm run walkthrough:user -- --base-url https://terrastories-staging-api.<sub>.workers.dev \
+  --community barbara --refresh YYYYMMDD --codes-file ~/tsapi-private/recovery-codes.txt
+```
+
+| Option          | Meaning                                                                                                                                                                                                                                                         |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--base-url`    | An address on this machine (`http://127.0.0.1`, `http://localhost`, `http://[::1]`), or a staging Worker with `--refresh`. Anything else is refused before a password is asked for.                                                                             |
+| `--community`   | Slug of the community of the account. Default `barbara`. The run stops when the account is not in it.                                                                                                                                                           |
+| `--refresh DAY` | The Worker must pass the checks that `scripts/staging/redeem-super-admin.ts` and `smoke.sh --refresh` use: the deploy of that day named the address, and the active version binds the database and the bucket of that copy.                                     |
+| `--codes-file`  | A new file outside the repository for the recovery codes, when the account is an admin without codes. Mode `0600`, in a folder that is there. An existing file is refused, and a path inside the repository too. The file is made before any code is asked for. |
+| `--read-only`   | Change nothing. The first sign-in of a migrated account still upgrades its stored password.                                                                                                                                                                     |
+
+The command asks for the login name and then the password on the terminal,
+and shows neither; each prompt says so. Without a terminal it reads
+`WT_USER_IDENTIFIER` and `WT_USER_PASSWORD`. They are never arguments. With
+`NODE_USE_ENV_PROXY` or `--use-env-proxy` set in the environment a run for an address on this
+machine is refused unless `NO_PROXY` names that address: Node would send the
+requests through the proxy in plain HTTP.
+
+For the role of the account (viewer, member, editor, admin) it:
+
+1. Signs in with the V1 password, signs out, signs in again. It tries one
+   wrong password, once. An admin without recovery codes gets
+   `403 recovery_codes_required`: the run makes a sheet and writes it only to
+   `--codes-file`. Without that option, or with `--read-only`, it stops with
+   exit 2 and makes no code.
+2. Reads: the community and map settings, map points, every page of the
+   story, place and speaker lists, the three sort orders, each filter
+   category with one option (every row must fit it), a search with a word
+   taken from a record, every story, place and speaker page, and every media
+   file in full and as a Range read (type and size must match the record).
+   An admin also reads the users and the audit log.
+3. Tries what the role may not do, once each. The API must refuse with the
+   documented status.
+4. Without `--read-only`, and only on records the run made (every name
+   starts with `qa-` and a random run id): creates, edits, reads back and
+   deletes a place with a photo and name audio, a speaker with a photo, and
+   a story with media, an external link and each audience; previews and
+   commits a places import, then reads the list of imports. An admin also
+   creates a user with a one-time code, changes its role and disables it
+   (users cannot be deleted), and saves the map settings and the community
+   settings with the values they already have. The own display name and
+   password are changed and put back. A display name that the API would not
+   store back as it is (it trims what it gets, and stores it composed) is
+   not changed at all: that step says it is not possible here.
+5. Cleans up in a `finally`, also after a failure, Ctrl+C or a terminal that
+   closes (SIGHUP), and compares the counts of stories, places and speakers
+   with the start.
+
+**When a request fails halfway, the run either repairs the copy or says
+exactly what is left.** Before every request that changes something the run
+writes down what it may make (a password, a display name, a user, a story, a
+place, a speaker, a file, an attachment, an import). Only a definite answer
+settles that: a 2xx says it is there, a 4xx says it is not, and a 5xx, a
+line that drops or an answer that cannot be read leaves it open. The cleanup
+then finds out: it searches the lists for what carries the run id (users and
+imports too, where the role may list them), reads the profile, and signs in
+with the typed password first and then the random one. Each record is
+handled on its own, so one request without an answer never stops the rest. A
+record is deleted only when its own name starts with the run id, read on the
+record itself just before the delete. The API lists no files, so a file whose
+upload answer was lost is reported as unknown.
+
+- **Password.** `password put back: yes` is printed only after a new
+  sign-in with the typed password passed in the cleanup. When that did not
+  happen, the run prints `PASSWORD NOT CONFIRMED`, keeps the random password
+  in a new file (mode `0600`) next to the codes file or in a new folder of
+  its own, names that folder and never the password, and exits 1.
+- **Recovery codes.** When codes were made and not kept, the run says that
+  they are active and lost. The person signs in and makes recovery codes
+  again: `POST /v2/auth/recovery-codes` gives a new sheet and sets the old
+  one aside. A next run of this command makes no sheet then, because the
+  account has codes.
+- **What is left.** `left behind:` names every record that was not confirmed
+  gone, by kind and id, or as `unknown, name starts with the run id` when no
+  answer gave its id.
+
+**The output is read by an agent, so it is privacy-critical.** It holds only
+interaction ids, fixed English text, routes with `:id`, HTTP statuses, error
+codes, counts, numeric ids, content types and yes/no. Never a name, a
+title, a login name, a search word, a file name, a coordinate, a password, a
+key, a cookie or a token, also not in an error. The client of the command
+refuses every route outside its allowlist (`real-user-client.ts`), among
+them withdrawal, erasure, steward, export, the admin routes, bootstrap, and
+any change of the visibility of the community.
+
+The run ends with `result: done` only when every step is ok or says why it
+could not run, the cleanup signed in, the counts were compared and are
+equal, and nothing is left open.
+
+Exit code: `0` nothing failed and nothing is left open, `1` a step failed or
+something is left behind (also a password that was not confirmed to be put
+back), `2` it could not run (target refused, password not accepted,
+interrupted).
+
 ## Follow it
 
 Open `<out>/summary.md` first: the coverage table maps every handoff row (A01
@@ -169,6 +277,19 @@ story attachment without a URL fails the run.
 
 For PostgreSQL set `QA_POSTGRES_URL` (a dedicated `*_test` database, which is
 reset) and `ALLOW_POSTGRES_TEST_RESET=true`.
+
+`npm run walkthrough:user` is tested in
+`tests/scripts/walkthrough/real-user.test.ts` with the same in-process app
+and an account of each role that still has its V1 (bcrypt) password: every
+role, an admin with and without recovery codes, a planted server failure
+(exit 1, and the cleanup still runs), an interrupt, a refused target, the
+route allowlist, and that the whole output of each run holds none of the
+names, titles, login names, search words or secrets of the fixture.
+`real-user-cleanup.test.ts` makes a write reach the server and then takes
+its answer away (no answer, a 500, a 502 page) for every kind of write, and
+reads the real final state in the database: what is left, and whether the
+typed password still signs in. The Workers and PostgreSQL suites each run it
+once more as an admin.
 
 `npm run walkthrough:sqlite` runs every persona against an in-process app and
 asserts a complete coverage table, no failed step, no secret in any output,

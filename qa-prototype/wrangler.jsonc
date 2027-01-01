@@ -1,0 +1,12 @@
+{
+  // The QA page only: the static files of ./public, no Worker code, no
+  // secret, no account. The address of the API is in public/config.js, and
+  // the API must allow the address this Worker gets. Deploying is a person's
+  // decision: see README.md.
+  "name": "terrastories-staging",
+  "compatibility_date": "2026-11-12",
+  "assets": {
+    "directory": "./public",
+  },
+  "workers_dev": true,
+}

@@ -1,0 +1,13 @@
+# The headers a Worker sends with every file of the page (Cloudflare reads
+# this file at the root of the assets). The local start sends the same ones.
+# The page needs only its own files and, for the map, OpenFreeMap. The
+# stretching of the passwords (hash-wasm) compiles WebAssembly: that is what
+# 'wasm-unsafe-eval' allows, and nothing else (no script is evaluated).
+# The API of the staging page is on another address (public/config.js), so
+# img-src, media-src and connect-src name it.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' https://terrastories-staging-api.luandro.workers.dev data: blob: https://tiles.openfreemap.org; media-src 'self' https://terrastories-staging-api.luandro.workers.dev; font-src 'self'; connect-src 'self' https://terrastories-staging-api.luandro.workers.dev https://tiles.openfreemap.org; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  X-Frame-Options: DENY
+  X-Robots-Tag: noindex

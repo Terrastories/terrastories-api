@@ -1,0 +1,15 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "..",
+    "incremental": false,
+    "declaration": false,
+    "sourceMap": false,
+    "types": ["node"],
+    // The page test drives a browser, and the proxy speaks the fetch API.
+    "lib": ["ES2022", "DOM", "DOM.Iterable"]
+  },
+  "include": ["*.ts", "test/**/*.ts"],
+  "exclude": ["node_modules", "public"]
+}

@@ -47,6 +47,8 @@
     "compatibility:report": "node scripts/api-comparison.js report --output api-comparison-report.html",
     "compatibility:full": "npm run test:compatibility && npm run compatibility:report",
     "qa:personas": "tsx scripts/qa/run-personas.ts",
+    "qa:prototype": "tsx qa-prototype/serve.ts",
+    "test:prototype": "vitest run --config qa-prototype/vitest.config.ts",
     "walkthrough": "tsx scripts/walkthrough/run.ts",
     "walkthrough:user": "tsx scripts/walkthrough/real-user.ts",
     "walkthrough:sqlite": "vitest run tests/scripts/walkthrough/ --maxWorkers=1",

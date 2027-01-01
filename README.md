@@ -74,7 +74,7 @@ Only `.mbtiles` maps are supported for now (lower case; not `.pmtiles`). Use onl
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.field-kit.yml restart tileserver
-docker compose -f docker-compose.yml -f docker-compose.field-kit.yml logs tileserver | grep -E 'field-kit maps|WARN:|ERROR'
+docker compose -f docker-compose.yml -f docker-compose.field-kit.yml logs tileserver | grep -E 'field-kit maps|WARN:|ERROR|not a valid'
 ```
 
 Each map served is logged as `field-kit maps: data <name>` or `style <name>`. Anything left out is logged as `skipped` with the reason, and the others are still served. `https://<kit>/tiles/data.json` and `/tiles/styles.json` list what is served. To show a style in a community, set its map style URL to `https://<kit>/tiles/styles/<name>/style.json`.

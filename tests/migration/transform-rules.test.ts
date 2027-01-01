@@ -756,25 +756,119 @@ describe('left out or archived, and reported', () => {
     expect(plan.manual).toEqual([]);
   });
 
-  it('a partial capture is not a complete source: there an orphan stays MANUAL', () => {
-    const tables = linked({ places_stories: [edge('9', '9000', '30')] });
-    const bundle = scene(tables);
-    // What a --community capture of community 1 looks like.
-    (bundle.manifest as unknown as { complete: boolean }).complete = false;
-    (bundle.manifest.blobSelection as unknown as { mode: string }).mode =
-      'community_allowlist';
-    (
-      bundle.manifest.blobSelection as unknown as { communities: unknown[] }
-    ).communities = [{ id: 1, slug: 'one' }];
-    const plan = planTransform(bundle, { communities: ['one'] });
-    expect(plan.manual).toEqual([
-      { table: 'places_stories', id: '9', code: 'story_missing' },
-    ]);
-    expect(lines(plan)).toEqual([]);
-    // The same rows in a complete source are left out by the rule.
+  /** What a --community capture of community 1 looks like: every row, fewer bytes. */
+  const asPartial = (
+    bundle: ReturnType<typeof scene>,
+    capturedBlobs: string[] = []
+  ): ReturnType<typeof scene> => {
+    const manifest = bundle.manifest as unknown as {
+      complete: boolean;
+      blobSelection: { mode: string; communities: unknown[] };
+      blobs: Array<{ id: string; sha256: string | null; disposition: string }>;
+    };
+    manifest.complete = false;
+    manifest.blobSelection.mode = 'community_allowlist';
+    manifest.blobSelection.communities = [{ id: 1, slug: 'one' }];
+    for (const blob of manifest.blobs) {
+      if (capturedBlobs.includes(blob.id)) continue;
+      blob.disposition = 'not_selected';
+      blob.sha256 = null;
+    }
+    return bundle;
+  };
+
+  it('a partial capture has every row: a complete and a partial bundle give the same result', () => {
+    const tables = linked({
+      stories: [
+        { ...story('50', '1'), interviewer_id: '9001' },
+        story('51', '2'),
+      ],
+      places_stories: [edge('9', '9000', '30'), edge('8', '50', '9001')],
+      speaker_stories: [
+        edge('7', '50', '9001'),
+        edge('6', '9000', '40'),
+        edge('5', '9000', '9001'),
+      ],
+      media: [
+        { id: '71', story_id: '50' },
+        { id: '72', story_id: '9999' },
+        { id: '73', story_id: '51' },
+      ],
+      active_storage_attachments: [
+        attachment('1', 'Media', '71', '100', 'media'),
+        attachment('2', 'Media', '72', '101', 'media'),
+        attachment('3', 'Media', '73', '102', 'media'),
+        attachment('4', 'Place', '9001', '103'),
+        attachment('5', 'Community', '1', '104', 'unknown'),
+      ],
+    });
+    const blobs = ['100', '101', '102', '103', '104'];
+    const result = (bundle: ReturnType<typeof scene>) => {
+      const plan = planTransform(bundle, { communities: ['one'] });
+      return {
+        repairs: plan.repairs,
+        counts: plan.statusCounts,
+        imported: plan.canonical,
+        manual: plan.manual,
+        warnings: plan.warnings,
+        archivedRows: plan.archivedRows,
+        archivedFields: plan.archivedFields,
+        attachments: plan.pendingMedia.attachments,
+        archivedAttachments: plan.pendingMedia.archivedAttachments,
+        blobs: plan.pendingMedia.blobs.map((b) => [b.id, b.status]),
+      };
+    };
+    const complete = result(scene(tables, blobs));
     expect(
-      planTransform(scene(tables), { communities: ['one'] }).repairs
-    ).toHaveLength(1);
+      complete.repairs.map((r) => r.table + '#' + r.id + ' ' + r.code)
+    ).toEqual([
+      'active_storage_attachments#5 attachment_role_unknown',
+      'places_stories#8 place_missing',
+      'places_stories#9 story_missing',
+      'speaker_stories#6 story_missing',
+      'speaker_stories#7 speaker_missing',
+      'stories#50 dangling_reference',
+    ]);
+    expect(complete.manual).toEqual([]);
+    // Blobs of community 1 only, as Stage 1 captures them.
+    expect(result(asPartial(scene(tables, blobs), ['100', '104']))).toEqual(
+      complete
+    );
+  });
+
+  it('a partial capture lacks bytes only: a file that is needed and not in it stops the run', () => {
+    const plan = planTransform(
+      asPartial(
+        scene(
+          {
+            active_storage_attachments: [
+              attachment('1', 'Community', '1', '100', 'unknown'),
+              attachment('2', 'Community', '1', '101', 'static_map'),
+              attachment('3', 'Community', '2', '102', 'unknown'),
+            ],
+          },
+          ['100', '101', '102']
+        )
+      ),
+      { communities: ['one'] }
+    );
+    expect(plan.manual).toEqual([
+      {
+        table: 'active_storage_attachments',
+        id: '1',
+        code: 'media_bytes_not_captured',
+      },
+      {
+        table: 'active_storage_attachments',
+        id: '2',
+        code: 'media_bytes_not_captured',
+      },
+    ]);
+    expect(statuses(plan, 'active_storage_attachments')).toEqual({
+      manual: 2,
+      not_selected: 1,
+    });
+    expect(lines(plan)).toEqual([]);
   });
 
   it('null_community_user: archives the account', () => {

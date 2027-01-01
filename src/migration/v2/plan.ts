@@ -549,12 +549,6 @@ export function planTransform(
   for (const table of bundle.tableNames) {
     sourceCounts[table] = bundle.manifest.tables[table]?.rowCount ?? 0;
   }
-  // A rule leaves a row out because another row is absent only when the source
-  // is complete (owner decision 2027-01-01). A partial capture
-  // (community_allowlist) is for staging and rehearsal only; there such a row
-  // stays MANUAL as before.
-  const completeSource = bundle.manifest.complete === true;
-
   // ---- community selection ---------------------------------------------
   const communityRows = rows('communities');
   const selectors = [...new Set(options.communities ?? [])].sort();
@@ -587,8 +581,9 @@ export function planTransform(
     if (id !== null) selectedIds.add(id);
   }
   const allMode = selectors.length === 0;
-  // A partial (community_allowlist) capture is incomplete source data: a full
-  // run over it would silently look like a whole-instance migration.
+  // A partial (community_allowlist) capture has every row but only the blob
+  // bytes of its communities: a full run over it would silently look like a
+  // whole-instance migration.
   if (bundle.manifest.complete !== true) {
     if (allMode) {
       throw new Error(
@@ -1399,12 +1394,9 @@ export function planTransform(
     }
     event(table + '.' + column + ':reference_missing');
     warn('optional_reference_missing:' + column, table, row.id ?? null);
-    // A well formed id that no row of the complete source has: the reference
-    // is surely absent (owner decision 2027-01-01). One looked up in a partial
-    // capture is cleared and only warned.
-    if (completeSource) {
-      referenceLeftOut(table, row, 'dangling_reference', column, communityId);
-    }
+    // A well formed id that no row of the source has: the reference is surely
+    // absent (owner decision 2027-01-01).
+    referenceLeftOut(table, row, 'dangling_reference', column, communityId);
   };
 
   // ---- places ------------------------------------------------------------
@@ -1698,8 +1690,9 @@ export function planTransform(
   // ---- story edges -------------------------------------------------------
   // A link whose story, or whose other endpoint, has no source row is left out
   // when that row is surely absent: its id is well formed and no row of the
-  // complete source has it (owner decision 2027-01-01). Every row of every
-  // table is looked at, also of a community that is not selected. A malformed
+  // source has it (owner decision 2027-01-01). Every row of every table is
+  // looked at, also of a community that is not selected: a partial capture has
+  // them all too, it limits only the blob bytes (rails/capture.ts). A malformed
   // id, or the id of a row that was itself rejected, is not an orphan: the
   // link stays MANUAL. In a scoped run an orphan without an endpoint in a
   // selected community is not_selected.
@@ -1707,12 +1700,10 @@ export function planTransform(
     map: ReadonlyMap<number, Entity>,
     refText: string | null | undefined
   ): boolean =>
-    completeSource &&
-    toId(refText ?? null) !== null &&
-    !map.has(toId(refText ?? null) as number);
+    toId(refText ?? null) !== null && !map.has(toId(refText ?? null) as number);
   // Rails allows a media row or a link without a story: then it has none.
   const storyAbsent = (refText: string | null | undefined): boolean =>
-    completeSource && (refText === null || noSourceRow(storyMap, refText));
+    refText === null || noSourceRow(storyMap, refText);
   const orphan = (
     table: string,
     row: SourceRow,
@@ -2315,7 +2306,7 @@ export function planTransform(
   );
   // What a rule does with media (owner decision 2027-01-01):
   //   - a row without an attributable owner is archived, with its bytes, when
-  //     its owner is surely absent from the complete source: a well formed id
+  //     its owner is surely absent from the source: a well formed id
   //     that no row has, or a blob or a variant record that nothing uses. A
   //     malformed id, a rejected owner, or a record type V2 does not know (its
   //     owner may well exist) is not an orphan: the row stays MANUAL;
@@ -2548,8 +2539,7 @@ export function planTransform(
       const key = table + '#' + (row.id ?? '');
       if (byRule.has(key)) continue;
       const verdict = byRuleOf(table, row);
-      // Without a complete source no row is surely absent.
-      if (verdict === null || (verdict === 'root' && !completeSource)) continue;
+      if (verdict === null) continue;
       byRule.set(key, verdict);
       changed = true;
     }

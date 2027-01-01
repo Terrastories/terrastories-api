@@ -40,6 +40,8 @@ describeWithPostgres('Stage-2 orphan rows and media attribution', () => {
   let workDir: string;
   let fullBundle: string;
   let scopedBundle: string;
+  /** The source of `scopedBundle`, captured completely. */
+  let trimmedBundle: string;
   let counter = 0;
   let lastOutput = '';
 
@@ -78,6 +80,7 @@ describeWithPostgres('Stage-2 orphan rows and media attribution', () => {
     workDir = await mkdtemp(join(tmpdir(), 'rails-orphans-'));
     fullBundle = join(workDir, 'full');
     scopedBundle = join(workDir, 'scoped');
+    trimmedBundle = join(workDir, 'trimmed');
     await withIsolatedRailsDatabase(sourceUrl!, async (dbUrl, pool) => {
       await loadFixtureSql(pool, '2024');
       await pool.query(
@@ -91,6 +94,11 @@ describeWithPostgres('Stage-2 orphan rows and media attribution', () => {
       // Stage 1 rejects scoped captures with unknown attachment record types, so
       // the unknown-type attachment only exists in the full bundle.
       await pool.query('DELETE FROM active_storage_attachments WHERE id = 121');
+      await captureRailsToBundle({
+        sourceUrl: dbUrl,
+        outputDir: trimmedBundle,
+        blobRoot: join(fixtureDir, 'blobs'),
+      });
       await captureRailsToBundle({
         sourceUrl: dbUrl,
         outputDir: scopedBundle,
@@ -222,30 +230,39 @@ describeWithPostgres('Stage-2 orphan rows and media attribution', () => {
     ]);
   });
 
-  it('scoped run on a partial capture: orphans are MANUAL only when the surviving endpoint is selected', async () => {
-    // A partial capture is not a complete source, so no row is surely absent
-    // there and the rule does not apply.
-    const result = await run(scopedBundle, { communities: ['rio_verde'] });
-    const byId = codes(result.manual);
-    for (const table of ['places_stories', 'speaker_stories']) {
-      expect(byId[table + '#90']).toBe('story_missing'); // survivor in community 10
-      expect(byId[table + '#92']).toBeUndefined(); // both endpoints missing
-      expect(byId[table + '#93']).toBeUndefined(); // survivor in community 11
-    }
-    expect(byId['places_stories#91']).toBe('place_missing');
-    expect(byId['speaker_stories#91']).toBe('speaker_missing');
-    expect(result.dispositions.speaker_stories).toMatchObject({
-      not_selected: 3,
-      manual: 2,
-    });
-    for (const id of [
-      'media#72',
-      'media#73',
-      'active_storage_attachments#120',
-      'active_storage_attachments#121',
-    ]) {
-      expect(byId[id], id).toBeUndefined();
-    }
+  it('scoped run on a partial capture: the same result as on the complete capture', async () => {
+    const result = async (bundleDir: string) => {
+      const manifest = await run(bundleDir, { communities: ['rio_verde'] });
+      return {
+        report: await report(),
+        links: await reportLinks(),
+        repairs: manifest.repairs,
+        manual: manifest.manual,
+        sourceCounts: manifest.sourceCounts,
+        dispositions: manifest.dispositions,
+        canonicalCounts: manifest.canonicalCounts,
+        imported: manifest.checksums.canonicalRows,
+      };
+    };
+    const complete = await result(trimmedBundle);
+    const partial = await result(scopedBundle);
+    expect(partial).toEqual(complete);
+    expect(partial.links).toEqual([
+      [
+        10,
+        [
+          'places_stories#90 story_missing left_out true',
+          'places_stories#91 place_missing left_out true',
+          'speaker_stories#90 story_missing left_out true',
+          'speaker_stories#91 speaker_missing left_out true',
+        ],
+      ],
+    ]);
+    expect(
+      Object.keys(codes(partial.manual)).filter((key) =>
+        ORPHAN_TABLES.test(key)
+      )
+    ).toEqual([]);
   });
 
   it('scoped run: pending media is limited to rows reachable from selected communities and reconciles with Stage 1', async () => {

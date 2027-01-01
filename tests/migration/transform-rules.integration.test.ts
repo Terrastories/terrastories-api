@@ -124,6 +124,8 @@ describeWithPostgres('the rules through the pipeline', () => {
   let repaired: string;
   /** The transform output of `repaired`, made without --allow-manual. */
   let output: string;
+  /** The real case, captured with --community (a partial bundle). */
+  let partial: string;
   /** 21 repaired rows in community 10. */
   let rowLimit: string;
   /** 6 of the 9 stories of community 10, and 6 of its 300. */
@@ -135,7 +137,11 @@ describeWithPostgres('the rules through the pipeline', () => {
 
   beforeAll(async () => {
     work = await mkdtemp(join(tmpdir(), 'rails-rules-'));
-    const capture = async (name: string, sql: string[] = []) => {
+    const capture = async (
+      name: string,
+      sql: string[] = [],
+      communities?: string[]
+    ) => {
       const bundleDir = join(work, name);
       await withIsolatedRailsDatabase(sourceUrl!, async (dbUrl, pool) => {
         await loadFixtureSql(pool, '2024');
@@ -144,12 +150,23 @@ describeWithPostgres('the rules through the pipeline', () => {
           sourceUrl: dbUrl,
           outputDir: bundleDir,
           blobRoot: join(fixtureDir, 'blobs'),
+          ...(communities ? { communities } : {}),
         });
       });
       return bundleDir;
     };
     base = await capture('base');
     repaired = await capture('repaired', [...WITHOUT_STOPS, REAL_CASE]);
+    partial = await capture(
+      'partial',
+      [
+        ...WITHOUT_STOPS,
+        REAL_CASE,
+        // with speaker_stories 11: three links to a speaker or story of no row
+        'INSERT INTO speaker_stories(id, speaker_id, story_id) VALUES (13, 9995, 39), (14, 41, 9994)',
+      ],
+      ['rio_verde']
+    );
     rowLimit = await capture('row-limit', [dated(15)]);
     shareAbove = await capture('share-above', [dated(5)]);
     shareAt = await capture('share-at', [dated(5, 291)]);
@@ -267,6 +284,39 @@ describeWithPostgres('the rules through the pipeline', () => {
         table
       ).toBe(source);
     }
+  });
+
+  it('passes the real case on a partial capture without --allow-manual', async () => {
+    expect(JSON.parse(await read(partial, 'manifest.json'))).toMatchObject({
+      complete: false,
+    });
+    const { manifest, error } = await attempt(partial, 'partial-output', {
+      communities: ['rio_verde'],
+    });
+    expect(error).toBeUndefined();
+    expect(manifest.manual).toEqual([]);
+    const dir = join(work, 'partial-output');
+    const db = new Database(join(dir, 'v2.sqlite'), { readonly: true });
+    try {
+      expect(
+        db.prepare('SELECT date_interviewed FROM stories WHERE id = 39').get()
+      ).toEqual({ date_interviewed: null });
+    } finally {
+      db.close();
+    }
+    const rows = (await reportOf(dir)).communities.flatMap((part) => part.rows);
+    expect(rows).toEqual(
+      expect.arrayContaining(
+        [
+          ['stories', '39', 'date_interviewed_invalid', 'repaired'],
+          ['speaker_stories', '11', 'speaker_missing', 'left_out'],
+          ['speaker_stories', '13', 'speaker_missing', 'left_out'],
+          ['speaker_stories', '14', 'story_missing', 'left_out'],
+        ].map(([table, id, code, action]) =>
+          expect.objectContaining({ table, id, code, action })
+        )
+      )
+    );
   });
 
   it('keeps the original of each repaired or left-out row in the restricted archive', async () => {

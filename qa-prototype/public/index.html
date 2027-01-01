@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta name="referrer" content="no-referrer" />
+    <title>QA page</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="js/app.js"></script>
+  </head>
+  <body>
+    <a id="skip" class="skip" href="#view">Skip to the content</a>
+    <header class="top">
+      <div class="bar">
+        <p id="community" class="community"></p>
+        <nav id="nav" aria-label="Main"></nav>
+        <div id="me" class="me"></div>
+        <button id="checklist-open" type="button">Checklist</button>
+      </div>
+      <div id="error" role="alert" hidden></div>
+      <p id="notice" role="status"></p>
+    </header>
+    <main id="view" tabindex="-1"></main>
+    <dialog id="dialog" aria-label="Dialog"></dialog>
+    <dialog id="checklist" aria-label="Checklist"></dialog>
+  </body>
+</html>

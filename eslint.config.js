@@ -124,6 +124,39 @@ export default [
       '@typescript-eslint/explicit-module-boundary-types': 'off',
     },
   },
+  // The QA prototype: its plain browser modules, its local server and its
+  // tests. The vendored libraries under qa-prototype/public/vendor stay out.
+  {
+    files: ['qa-prototype/**/*.js', 'qa-prototype/**/*.ts'],
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: 'module',
+      parser: tsParser,
+      // No project config: the browser modules are plain JavaScript.
+    },
+    plugins: {
+      '@typescript-eslint': tsPlugin,
+    },
+    rules: {
+      'prefer-const': 'error',
+      'no-var': 'error',
+      'no-console': 'off', // the local start prints its address and accounts
+      'no-debugger': 'error',
+      'no-duplicate-imports': 'error',
+      'no-unused-vars': 'off',
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        {
+          argsIgnorePattern: '^_',
+          varsIgnorePattern: '^_',
+          ignoreRestSiblings: true,
+        },
+      ],
+      '@typescript-eslint/no-explicit-any': 'off',
+      '@typescript-eslint/explicit-function-return-type': 'off',
+      '@typescript-eslint/explicit-module-boundary-types': 'off',
+    },
+  },
   {
     ignores: [
       'dist/',
@@ -132,6 +165,7 @@ export default [
       '*.js',
       'eslint.config.js',
       'rails-source/',
+      'qa-prototype/public/vendor/',
       // Leftover probe dirs from dotenv-hardening tests (hard kills skip cleanup)
       '.dotenv-setup-probe-*/',
     ],

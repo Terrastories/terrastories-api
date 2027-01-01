@@ -1,0 +1,3 @@
+# Prettier reads this file at the root only. The libraries of the QA page
+# stay as they came (minified).
+qa-prototype/public/vendor/

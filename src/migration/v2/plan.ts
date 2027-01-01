@@ -7,10 +7,11 @@
  *
  * Rules: MANUAL never guesses (the row stays out of the canonical set and the
  * run fails unless the operator passes allow-manual); nothing is dropped
- * silently (every source row has exactly one status); display text defaults
- * are recorded (TRANSFORM_DEFAULT) with a warning, identifiers are never
- * invented. One exception (owner decision 2026-12-24): a private community
- * without a slug gets one derived from its name.
+ * silently (every source row has exactly one status); defaults are recorded
+ * (TRANSFORM_DEFAULT) with a warning, identifiers are never invented. Two
+ * owner decisions are exceptions: a private community without a slug gets one
+ * derived from its name (2026-12-24), and a story without a known audience is
+ * imported as `editors`, which is who saw it in Rails (2026-12-31).
  */
 import { createHash } from 'node:crypto';
 import {
@@ -1165,18 +1166,13 @@ export function planTransform(
     }
     let status: Rejected = 'manual';
     let code: string | null = null;
-    const visibility = PERMISSION[row.permission_level ?? ''];
-    if (visibility === undefined) {
-      code =
-        row.permission_level === null
-          ? 'permission_missing'
-          : 'permission_unknown';
-    }
-    const stamps =
-      code === null
-        ? timestamps('stories', row, ['created_at', 'updated_at'])
-        : null;
-    if (code === null && !stamps) code = 'timestamp_invalid';
+    // Rails reads a NULL or out-of-range permission_level as empty: the story
+    // is shown to the editors and admins of its community and to nobody else.
+    // That is `editors` (owner decision 2026-12-31), never public or community.
+    const mapped = PERMISSION[row.permission_level ?? ''];
+    const visibility = mapped ?? 'editors';
+    const stamps = timestamps('stories', row, ['created_at', 'updated_at']);
+    if (!stamps) code = 'timestamp_invalid';
     let interviewed: ParsedTimestamp | null = null;
     if (code === null && row.date_interviewed !== null) {
       interviewed = parseTimestamp(row.date_interviewed);
@@ -1203,12 +1199,7 @@ export function planTransform(
     if (code === null && typeof description === 'string') {
       code = descriptionCode(description);
     }
-    if (
-      code !== null ||
-      !stamps ||
-      typeof description === 'string' ||
-      visibility === undefined
-    ) {
+    if (code !== null || !stamps || typeof description === 'string') {
       storyMap.set(id, { community: result.id, status });
       reject('stories', row, status, code);
       continue;
@@ -1224,6 +1215,12 @@ export function planTransform(
       language = '';
       event('stories.language:TRANSFORM_DEFAULT');
       warn('language_defaulted', 'stories', row.id ?? null);
+    }
+    if (mapped === undefined) {
+      event('stories.permission_level:TRANSFORM_DEFAULT');
+      warn('audience_defaulted', 'stories', row.id ?? null);
+      // An unknown number is data; a NULL one has nothing to keep.
+      archiveField('stories', row, 'permission_level', 'ARCHIVE');
     }
     const physical = storyVisibilityToPhysical(visibility);
     storyMap.set(id, {

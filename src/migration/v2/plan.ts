@@ -899,6 +899,8 @@ export function planTransform(
   const userCommunity = new Map<string, string | null>();
   /** Communities that had an active administrator in V1. */
   const hadAdmin = new Set<number>();
+  /** Of those, the ones with such an account that does not itself stop the run. */
+  const couldLoseAdmin = new Set<number>();
   /** Communities where an imported administrator can sign in. */
   const keepsAdmin = new Set<number>();
   const communitiesWithoutAdmin: number[] = [];
@@ -915,6 +917,8 @@ export function planTransform(
     }
     interface UserCandidate extends Account {
       row: SourceRow;
+      /** It managed its community in V1. */
+      managed: boolean;
       /** Why the account is imported inactive, as code and field. */
       inactive: Array<{ code: string; field: string | null }>;
       out: CanonicalRow;
@@ -926,8 +930,7 @@ export function planTransform(
         email,
         username,
         emailNorm: email === null ? null : normalizeSearchText(email),
-        usernameNorm:
-          username === null ? null : normalizeSearchText(username),
+        usernameNorm: username === null ? null : normalizeSearchText(username),
       };
     };
     const candidates: UserCandidate[] = [];
@@ -989,14 +992,13 @@ export function planTransform(
       const role = ROLE_MAP[row.role ?? ''];
       const { email, username, emailNorm, usernameNorm } = identifiersOf(row);
       // An administrator, or somebody whose role V2 does not know and who may
-      // have been one, with an identifier to sign in with.
-      if (
+      // have been one, with an identifier to sign in with. An assigned person
+      // had no community in V1, so only an admin role says they manage it.
+      const managed =
         communityId !== null &&
-        (role === 'admin' || role === undefined) &&
-        (emailNorm !== null || usernameNorm !== null)
-      ) {
-        hadAdmin.add(communityId);
-      }
+        (role === 'admin' || (role === undefined && assigned === undefined)) &&
+        (emailNorm !== null || usernameNorm !== null);
+      if (managed) hadAdmin.add(communityId as number);
       if (
         communityId === null &&
         role === 'super_admin' &&
@@ -1105,6 +1107,7 @@ export function planTransform(
 
       candidates.push({
         row,
+        managed,
         communityId,
         emailNorm,
         usernameNorm,
@@ -1159,7 +1162,8 @@ export function planTransform(
       for (const system of list) {
         if (system.account.communityId !== null) continue;
         for (const other of list) {
-          if (other.account === system.account) continue;          const code =
+          if (other.account === system.account) continue;
+          const code =
             system.kind !== other.kind
               ? 'super_admin_cross_kind_collision'
               : system.kind === 'email'
@@ -1228,6 +1232,7 @@ export function planTransform(
       }
       const out = candidate.out;
       const { communityId, removedEmail, removedUsername } = candidate;
+      if (candidate.managed) couldLoseAdmin.add(communityId as number);
       if (removedEmail !== undefined) {
         out.email = null;
         out.email_normalized = null;
@@ -1304,15 +1309,17 @@ export function planTransform(
     // A community must keep an active administrator who can sign in. When it
     // had one in V1 and the rules leave none, they would lock it out: that
     // stops the run, to be corrected in V1. One that had none is reported.
+    // When every such account already stops the run for its own code, that
+    // code is enough.
     for (const [communityId, { accepted }] of communityInfo) {
       if (!accepted || keepsAdmin.has(communityId)) continue;
-      if (hadAdmin.has(communityId)) {
+      if (couldLoseAdmin.has(communityId)) {
         manual.push({
           table: 'communities',
           id: String(communityId),
           code: 'no_active_admin',
         });
-      } else {
+      } else if (!hadAdmin.has(communityId)) {
         communitiesWithoutAdmin.push(communityId);
         warn('community_without_admin', 'communities', String(communityId));
       }
@@ -2423,14 +2430,7 @@ export function planTransform(
     follows: boolean
   ): null => {
     if (follows) {
-      leftOut(
-        table,
-        row,
-        'media_owner_not_imported',
-        communityId,
-        null,
-        true
-      );
+      leftOut(table, row, 'media_owner_not_imported', communityId, null, true);
     } else {
       reject(table, row, 'excluded_dependency', 'media_owner_not_imported');
     }
@@ -2732,9 +2732,7 @@ export function planTransform(
     repairs,
     sizes,
     communities: communityInfo,
-    ...(options.acceptRepairs
-      ? { acceptRepairs: options.acceptRepairs }
-      : {}),
+    ...(options.acceptRepairs ? { acceptRepairs: options.acceptRepairs } : {}),
   });
 
   repairs.sort(compareRepairs);

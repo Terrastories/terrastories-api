@@ -288,12 +288,15 @@ describe('assigned users', () => {
   it('leaves users who are not on the list as they were', () => {
     const before = planTransform(bundle());
     const after = planTransform(bundle(), assign(['20', '2']));
+    // The photo of user 20 follows the account, so it differs too.
+    const notTheirs = (r: { id: string | null; table?: string }) =>
+      r.id !== '20' && r.table !== 'active_storage_attachments';
     const other = (plan: ReturnType<typeof planTransform>) => ({
       manual: plan.manual.filter((m) => m.id !== '20'),
       users: plan.canonical.users.filter((u) => u.id !== 20),
-      rows: plan.archivedRows.filter((r) => r.id !== '20'),
-      warnings: plan.warnings.filter((w) => w.id !== '20'),
-      repairs: plan.repairs.filter((r) => r.id !== '20'),
+      rows: plan.archivedRows.filter(notTheirs),
+      warnings: plan.warnings.filter(notTheirs),
+      repairs: plan.repairs.filter(notTheirs),
     });
     expect(other(after)).toEqual(other(before));
     // A user without a community whom the owner does not assign is archived
@@ -314,8 +317,9 @@ describe('assigned users', () => {
 
   it('gives the profile photo to the assigned community', () => {
     const before = planTransform(bundle());
-    expect(before.pendingMedia.attachments).toMatchObject([
-      { communityId: null, status: 'not_selected' },
+    expect(before.pendingMedia.attachments).toEqual([]);
+    expect(before.pendingMedia.archivedAttachments).toEqual([
+      { id: '1', blobId: '100' },
     ]);
     const plan = planTransform(bundle(), assign(['20', '2']));
     expect(plan.pendingMedia.attachments).toMatchObject([

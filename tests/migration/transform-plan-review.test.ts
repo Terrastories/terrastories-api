@@ -1155,16 +1155,13 @@ describe('optional references to deleted rows', () => {
         { table: 'stories', id: '51', code: 'reference_excluded' },
       ])
     );
-    // No source row has id -2, so that reference is missing, not rejected.
-    expect(plan.canonical.stories).toMatchObject([
-      { id: 52, interviewer_id: null },
-    ]);
-    expect(cleared(plan)).toEqual([
-      {
-        code: 'optional_reference_missing:interviewer_id',
-        table: 'stories',
-        id: '52',
-      },
-    ]);
+    // -2 is a malformed id: not surely absent, so it stays MANUAL.
+    expect(plan.manual).toContainEqual({
+      table: 'stories',
+      id: '52',
+      code: 'reference_invalid',
+    });
+    expect(plan.canonical.stories).toEqual([]);
+    expect(cleared(plan)).toEqual([]);
   });
 });

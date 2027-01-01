@@ -53,7 +53,8 @@ Options:
                           left-out rows, or more than 2 % of a table (from 5
                           rows), stops the run. This passes the exact count
                           the owner approved for that community; any other
-                          count stops. See migration-report.json.
+                          count stops. See migration-report.json; a stopped
+                          run writes it to <output>.stopped-<id>/.
   --require-media-conversion
                           Fail if an SVG or MPEG attachment cannot be converted
                           (default: keep it archive-only and report it).

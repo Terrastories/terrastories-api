@@ -6,10 +6,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { SourceRow } from '../../src/migration/v2/bundle-reader.js';
-import {
-  parseTimestamp,
-  planTransform,
-} from '../../src/migration/v2/plan.js';
+import { parseTimestamp, planTransform } from '../../src/migration/v2/plan.js';
 import {
   REPAIR_ROW_LIMIT,
   REPAIR_SHARE_MINIMUM,

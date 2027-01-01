@@ -291,7 +291,9 @@ export function checkLimits(input: {
   }
   // The approved count is exact, also for a selected community the rules did
   // not touch. An id the source does not have is a mistake on the command line.
-  for (const id of Object.keys(accepted).sort((a, b) => Number(a) - Number(b))) {
+  for (const id of Object.keys(accepted).sort(
+    (a, b) => Number(a) - Number(b)
+  )) {
     const communityId = Number(id);
     const approved = accepted[id] as number;
     const community = communities.get(communityId);

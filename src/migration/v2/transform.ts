@@ -686,10 +686,7 @@ export async function transformRailsBundle(
     const report = buildMigrationReport(plan.repairs, plan);
     // Nothing lets a community over the limits through, also not --allow-manual.
     const overLimit = plan.overLimit.length > 0;
-    if (
-      overLimit ||
-      (plan.manual.length > 0 && options.allowManual !== true)
-    ) {
+    if (overLimit || (plan.manual.length > 0 && options.allowManual !== true)) {
       const reportPath = await writeStoppedReport(outputDir, {
         ...report,
         manual: plan.manual,

@@ -171,7 +171,7 @@ export function decide({ action, scope, refs, agentAck, humanGrant }) {
       allowed: false,
       code: EXIT_BLOCKED,
       reason:
-        'no active scope (git scope.json missing). Start a scope from a terminal: npm run scope -- start',
+        'no active scope (git scope.json missing). Start a scope from a terminal: npm run scope -- start --issue <number> --goal "<text>"',
     };
   }
 
@@ -205,12 +205,13 @@ export function decide({ action, scope, refs, agentAck, humanGrant }) {
     if (humanGrant === true || (grants[key] && grants[key].by === 'human')) {
       return { allowed: true, code: EXIT_OK, reason: 'human grant present' };
     }
+    // A person pastes this command: an unquoted #N would start a comment.
     return {
       allowed: false,
       code: EXIT_BLOCKED,
       needsGrant: true,
       reason: `${action} is irreversible; needs a human grant from a terminal: npm run scope -- allow ${refs
-        .map((n) => `#${n}`)
+        .map((n) => `'#${n}'`)
         .join(' ')} --action ${action}`,
     };
   }

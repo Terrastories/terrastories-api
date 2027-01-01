@@ -110,7 +110,7 @@ function online(style) {
     glyphs: [style.glyphs],
   };
   return Object.keys(parts).filter((part) =>
-    parts[part].some((url) => /^(https?|mapbox):/i.test(url))
+    parts[part].some((url) => /^(pmtiles:\/\/)?(https?|mapbox):/i.test(url))
   );
 }
 

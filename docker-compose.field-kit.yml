@@ -126,7 +126,7 @@ services:
     restart: unless-stopped
     # Serves the maps found in ./tiles, listed at each start. Entries in
     # config.field-kit.json are kept. A file it cannot open is left out. If the
-    # listing itself fails, that config is served as it is.
+    # listing itself fails, only the maps named in that config are served.
     init: true # so a stop during the listing is not ignored by `sh` as PID 1
     entrypoint:
       - sh

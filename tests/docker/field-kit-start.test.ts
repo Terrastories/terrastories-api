@@ -126,6 +126,7 @@ describe('field-kit map listing', () => {
       'create table metadata (name text, value text); create table tiles (id int)'
     );
     sql('nometadata.mbtiles', MBTILES + 'drop table metadata;');
+    sql('empty.mbtiles', MBTILES + 'delete from tiles;');
     fs.writeFileSync(at('broken.mbtiles'), 'not a database'.repeat(100));
     sql('short.mbtiles', MBTILES);
     sql('short.mbtiles', 'insert into tiles values (1, 0, 0, zeroblob(20000))');
@@ -145,6 +146,7 @@ describe('field-kit map listing', () => {
       ['other.mbtiles', 'no such table: metadata'],
       ['columns.mbtiles', 'no such column: zoom_level'],
       ['nometadata.mbtiles', 'no such table: metadata'],
+      ['empty.mbtiles', 'holds no tiles'],
       ['broken.mbtiles', 'not a usable MBTiles file'],
       ['short.mbtiles', 'database disk image is malformed'],
     ]) {
@@ -192,10 +194,22 @@ describe('field-kit map listing', () => {
     });
     style('linked', { sources: { s: { url: 'https://example.test/t.json' } } });
     style('local', { sprite: 'local', glyphs: '{fontstack}/{range}.pbf' });
+    style('mapbox', { sources: { s: { url: 'mapbox://example.tiles' } } });
+    style('pmtiles', {
+      sources: { s: { url: 'pmtiles://https://example.test/a.pmtiles' } },
+    });
 
     const result = start();
 
-    expect(Object.keys(result.styles)).toEqual(['linked', 'local', 'remote']);
+    expect(Object.keys(result.styles)).toEqual([
+      'linked',
+      'local',
+      'mapbox',
+      'pmtiles',
+      'remote',
+    ]);
+    expect(result.log).toContain('warning styles/mapbox: sources use');
+    expect(result.log).toContain('warning styles/pmtiles: sources use');
     expect(result.log).toContain(
       'warning styles/remote: sources, sprite, glyphs use an internet address'
     );

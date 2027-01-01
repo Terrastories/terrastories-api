@@ -301,6 +301,16 @@ describe('Docker Configuration Tests', () => {
       expect(content.match(/ports: !reset \[\]/g)).toHaveLength(3);
     });
 
+    it('should restart production services by the restart key alone', async () => {
+      const prodComposePath = path.join(projectRoot, 'docker-compose.prod.yml');
+      const content = await fs.readFile(prodComposePath, 'utf-8');
+
+      // A deploy.restart_policy takes precedence, and Docker refuses to create
+      // a container with "unless-stopped" and a maximum number of attempts.
+      expect(content).not.toContain('restart_policy');
+      expect(content).toContain('restart: unless-stopped');
+    });
+
     it('should have security headers in nginx config', async () => {
       const nginxPath = path.join(projectRoot, 'config/nginx/nginx.conf');
       const content = await fs.readFile(nginxPath, 'utf-8');

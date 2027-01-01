@@ -140,6 +140,10 @@ jobs:
               // Compose merges the lists of two files, so "ports: []" removes nothing.
               const published = Object.keys(config.services).filter((name) => config.services[name].ports?.length);
               assert.deepEqual(published, ["nginx"], "only nginx publishes ports");
+              // Docker refuses to create a container with "unless-stopped" and a maximum of attempts.
+              for (const [name, service] of Object.entries(config.services)) {
+                assert.ok(!service.deploy?.restart_policy, name + " restarts by its restart key alone");
+              }
               for (const v of config.services.nginx.volumes ?? []) {
                 assert.ok(!["uploads_data", "erasure_records"].includes(v.source), "nginx must not mount V2 media or erasure volumes");
               }

@@ -56,10 +56,6 @@ services:
         reservations:
           cpus: '0.5'
           memory: 256M
-      restart_policy:
-        condition: unless-stopped
-        delay: 5s
-        max_attempts: 3
     # Production health check
     healthcheck:
       test:
@@ -103,10 +99,6 @@ services:
         reservations:
           cpus: '0.25'
           memory: 128M
-      restart_policy:
-        condition: unless-stopped
-        delay: 10s
-        max_attempts: 3
     restart: unless-stopped
     # Production-optimized PostgreSQL configuration
     command: >

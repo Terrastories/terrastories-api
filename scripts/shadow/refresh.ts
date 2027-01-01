@@ -38,7 +38,9 @@ import {
 import { sha256OfFile } from '../../src/migration/v2/media.js';
 import {
   ManualReviewRequiredError,
+  RepairsOverLimitError,
   V2_DATABASE_FILENAME,
+  parseAcceptRepairs,
   transformRailsBundle,
   type TransformRailsOptions,
 } from '../../src/migration/v2/transform.js';
@@ -47,7 +49,8 @@ import { RefusedError } from './crawl.js';
 const USAGE = `usage:
   shadow:refresh load --root DIR --bundle DIR --captured-at 2026-12-01T03:02:11Z
     [--community ID_OR_SLUG ...] [--include-system-users] [--allow-manual]
-    [--assign-users FILE] [--require-media-conversion]
+    [--accept-repairs COMMUNITY_ID=COUNT ...] [--assign-users FILE]
+    [--require-media-conversion]
   shadow:refresh use --root DIR --copy 20261201T030211Z
   shadow:refresh status --root DIR`;
 
@@ -207,7 +210,10 @@ class StageError extends Error {
       `stopped at ${stage}` +
         (cause instanceof ManualReviewRequiredError
           ? `: ${cause.items.length} MANUAL rows; correct them in V1 or pass --allow-manual to leave them out`
-          : codeOf(cause)),
+          : cause instanceof RepairsOverLimitError
+            ? // Community ids, counts and codes only: the same lines as error.txt.
+              `: ${cause.communities.length} communities have more rows repaired or left out by the rules than the limits allow. Correct them in V1, or pass --accept-repairs COMMUNITY_ID=COUNT with the count the owner approved. The communities and codes are in error.txt`
+            : codeOf(cause)),
       { cause }
     );
   }
@@ -379,6 +385,7 @@ export async function run(
         community: { type: 'string', multiple: true },
         'include-system-users': { type: 'boolean' },
         'allow-manual': { type: 'boolean' },
+        'accept-repairs': { type: 'string', multiple: true },
         'assign-users': { type: 'string', multiple: true },
         'require-media-conversion': { type: 'boolean' },
       },
@@ -394,6 +401,17 @@ export async function run(
       throw new RefusedError(
         '--assign-users can be given only once; put every user in one list'
       );
+    const accepted = values['accept-repairs'] ?? [];
+    let acceptRepairs: Record<string, number> = {};
+    if (accepted.length > 0) {
+      try {
+        acceptRepairs = parseAcceptRepairs(accepted);
+      } catch (error) {
+        throw new RefusedError(
+          error instanceof Error ? error.message : USAGE
+        );
+      }
+    }
     let switched: (Switched & { copy: string }) | undefined;
     if (command === 'load' && values.bundle && values['captured-at']) {
       const copy = copyName(values['captured-at']);
@@ -404,6 +422,7 @@ export async function run(
         communities: values.community,
         includeSystemUsers: values['include-system-users'],
         allowManual: values['allow-manual'],
+        ...(accepted.length > 0 ? { acceptRepairs } : {}),
         ...(assignUsers ? { assignUsersFile: file(assignUsers[0]!) } : {}),
         requireMediaConversion: values['require-media-conversion'],
       });

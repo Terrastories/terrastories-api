@@ -1210,15 +1210,6 @@ export function planTransform(
           field: 'encrypted_password',
         });
       }
-      if (role === 'admin') {
-        const admins = signingAdmins.get(communityId) ?? {
-          before: 0,
-          after: 0,
-        };
-        // An administrator with an identifier is one the community had.
-        if (emailNorm !== null || usernameNorm !== null) admins.before += 1;
-        signingAdmins.set(communityId, admins);
-      }
 
       candidates.push({
         row,
@@ -1401,13 +1392,21 @@ export function planTransform(
       for (const { code, field } of candidate.inactive) {
         repaired('users', candidate.row, code, field, communityId, 'inactive');
       }
-      // An administrator who can sign in: active, with an identifier and a password.
-      const signingIn =
-        out.role === 'admin' &&
-        out.is_active === 1 &&
-        out.password_verifier !== null;
-      if (signingIn && communityId !== null) {
-        signingAdmins.get(communityId)!.after += 1;
+      if (out.role === 'admin' && communityId !== null) {
+        const admins = signingAdmins.get(communityId) ?? {
+          before: 0,
+          after: 0,
+        };
+        // An administrator with an identifier is one the community had. An
+        // administrator that stops the run for another code is not counted.
+        if (candidate.emailNorm !== null || candidate.usernameNorm !== null) {
+          admins.before += 1;
+        }
+        // One who can sign in: active, with an identifier and a password.
+        if (out.is_active === 1 && out.password_verifier !== null) {
+          admins.after += 1;
+        }
+        signingAdmins.set(communityId, admins);
       }
       if (assignedCommunity.has(idText)) {
         // Keep the raw row: the archive must show the source had no community.
@@ -2874,12 +2873,14 @@ export function planTransform(
       rows.add(rowKey);
       tally.codes.set(entry.code, rows);
     }
-    for (const [communityId, tally] of [...tallies].sort(([a], [b]) => a - b)) {
-      const codes = Object.fromEntries(
+    const codesOf = (tally: Tally): Record<string, number> =>
+      Object.fromEntries(
         [...tally.codes]
           .sort(([a], [b]) => textCompare(a, b))
           .map(([code, rows]) => [code, rows.size])
       );
+    for (const [communityId, tally] of [...tallies].sort(([a], [b]) => a - b)) {
+      const codes = codesOf(tally);
       const approved = options.acceptRepairs?.[String(communityId)];
       if (approved !== undefined) {
         if (approved !== tally.count) {
@@ -2913,6 +2914,29 @@ export function planTransform(
           table: share,
         });
     }
+    // The approved count is exact, also for a selected community the rules did
+    // not touch. An id the source does not have is a mistake on the command line.
+    for (const id of Object.keys(options.acceptRepairs ?? {}).sort((a, b) =>
+      numericCompare(a, b)
+    )) {
+      const communityId = Number(id);
+      const approved = options.acceptRepairs![id] as number;
+      if (!communityInfo.has(communityId)) {
+        throw new Error(
+          '--accept-repairs names community ' +
+            id +
+            ', which the source does not have'
+        );
+      }
+      if (
+        communityInfo.get(communityId)?.selected === true &&
+        !tallies.has(communityId) &&
+        approved !== 0
+      ) {
+        overLimit.push({ communityId, count: 0, codes: {}, approved });
+      }
+    }
+    overLimit.sort((a, b) => a.communityId - b.communityId);
   }
 
   repairs.sort(compareRepairs);

@@ -110,19 +110,18 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
     }).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(ManualReviewRequiredError);
     const message = (error as Error).message;
+    // The collisions, the malformed hash, the cross-community reference and the
+    // link without a URL are handled by the rules now (transform-rules.test.ts).
     for (const expected of [
       'communities#12 slug_missing',
       'users#201 role_super_admin_contradiction',
-      'users#20 email_collision',
-      'users#28 email_collision',
-      'users#29 identifier_cross_kind_collision',
-      'users#203 password_hash_malformed',
-      'stories#33 cross_community_reference',
-      'media_links#81 url_missing',
       'flipper_features#97 unknown_enabled_flag',
     ]) {
       expect(message).toContain(expected);
     }
+    expect(message.match(/users#\d+ \S+/g)).toEqual([
+      'users#201 role_super_admin_contradiction',
+    ]);
     // never any contents
     expect(message).not.toContain('example.org');
     expect(message).not.toContain('$2');
@@ -146,6 +145,7 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
         'legacy-archive.sqlite',
         'manifest.json',
         'manual-review.json',
+        'migration-report.json',
         'v2-media',
         'v2.sqlite',
         'validation-summary.txt',
@@ -167,10 +167,10 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
       }
       expect(run.manifest.canonicalCounts).toEqual({
         communities: 2,
-        users: 6,
+        users: 10,
         places: 4,
         speakers: 3,
-        stories: 4,
+        stories: 5,
         story_places: 5,
         story_speakers: 4,
         external_media_links: 1,
@@ -179,10 +179,11 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
         attachments: 14,
       });
       expect(run.manifest.dispositions.users).toMatchObject({
-        imported: 6,
+        imported: 10,
         not_selected: 0,
+        // the super_admin (not asked for) and the user without a community
         archived: 2,
-        manual: 5,
+        manual: 1,
       });
       expect(run.manifest.idRemaps.users).toEqual([]);
     });
@@ -195,12 +196,16 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
         )
         .all() as Array<Record<string, unknown>>;
       expect(rows.map((r) => [r.id, r.role])).toEqual([
+        [20, 'viewer'],
         [21, 'member'],
         [22, 'editor'],
         [23, 'admin'],
         [25, 'member'],
         [26, 'member'],
         [27, 'viewer'],
+        [28, 'viewer'],
+        [29, 'member'],
+        [203, 'member'],
       ]);
       const blank = rows.find((r) => r.id === 26)!;
       expect(blank.username).toBeNull();
@@ -216,39 +221,141 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
       db.close();
     });
 
-    it('excludes contradictory roles, collisions, malformed hashes and a cross-community reference', () => {
-      const codes = Object.fromEntries(
-        run.manifest.manual.map((item) => [
-          item.table + '#' + item.id,
-          item.code,
-        ])
-      );
-      expect(codes['users#201']).toBe('role_super_admin_contradiction');
-      expect(codes['users#20']).toBe('email_collision');
-      expect(codes['users#28']).toBe('email_collision');
-      expect(codes['users#29']).toBe('identifier_cross_kind_collision');
-      expect(codes['users#203']).toBe('password_hash_malformed');
-      // Its NULL permission_level alone would make it editors; the interviewer
-      // of another community keeps it out.
-      expect(codes['stories#33']).toBe('cross_community_reference');
-      // private, but its Cyrillic name gives no usable slug
-      expect(codes['communities#12']).toBe('slug_missing');
-      expect(codes['media_links#81']).toBe('url_missing');
-      const db = open(run);
-      const ids = (
-        db.prepare('SELECT id FROM users').all() as Array<{ id: number }>
-      ).map((r) => r.id);
-      for (const excluded of [20, 28, 29, 201, 203]) {
-        expect(ids).not.toContain(excluded);
-      }
-      db.close();
-      const archive = open(run, 'legacy-archive.sqlite');
-      const archived = archive
-        .prepare(
-          "SELECT source_id FROM archived_rows WHERE table_name = 'users' AND reason = 'email_collision' ORDER BY source_id"
+    it('keeps out only the contradictory role; the rules repair the collisions, the malformed hash, a cross-community reference and a link without a URL', async () => {
+      expect(
+        run.manifest.manual.map(
+          (item) => item.table + '#' + item.id + ' ' + item.code
         )
-        .all();
-      expect(archived).toEqual([{ source_id: '20' }, { source_id: '28' }]);
+      ).toEqual([
+        'communities#12 slug_missing',
+        'flipper_features#97 unknown_enabled_flag',
+        'users#201 role_super_admin_contradiction',
+      ]);
+      // migration-report.json holds ids and codes only
+      const text = await readFile(
+        join(run.dir, 'migration-report.json'),
+        'utf8'
+      );
+      const report = JSON.parse(text) as {
+        communities: Array<{
+          communityId: number;
+          rows: Array<{
+            table: string;
+            id: string;
+            code: string;
+            action: string;
+            field: string | null;
+          }>;
+        }>;
+        byCode: Record<string, number>;
+        operator: { rows: unknown[] };
+      };
+      expect(
+        report.communities.flatMap((part) =>
+          part.rows.map((row) => [
+            part.communityId,
+            row.table,
+            row.id,
+            row.code,
+            row.action,
+            row.field,
+          ])
+        )
+      ).toEqual([
+        [10, 'media_links', '81', 'url_missing', 'left_out', null],
+        [
+          10,
+          'stories',
+          '33',
+          'cross_community_reference',
+          'left_out',
+          'interviewer_id',
+        ],
+        [10, 'users', '20', 'email_collision', 'repaired', 'email'],
+        [
+          10,
+          'users',
+          '22',
+          'identifier_cross_kind_collision',
+          'repaired',
+          'email',
+        ],
+        [10, 'users', '28', 'email_collision', 'repaired', 'email'],
+        [
+          10,
+          'users',
+          '29',
+          'identifier_cross_kind_collision',
+          'repaired',
+          'username',
+        ],
+        [
+          11,
+          'users',
+          '203',
+          'password_hash_malformed',
+          'inactive',
+          'encrypted_password',
+        ],
+      ]);
+      expect(report.byCode).toEqual({
+        cross_community_reference: 1,
+        email_collision: 2,
+        identifier_cross_kind_collision: 2,
+        password_hash_malformed: 1,
+        url_missing: 1,
+      });
+      expect(report.operator.rows).toEqual([]);
+      for (const forbidden of [
+        'example.org',
+        'viewer_rio',
+        'editor_rio',
+        'Unclassified',
+      ]) {
+        expect(text).not.toContain(forbidden);
+      }
+
+      const db = open(run);
+      // Nobody wins a collision: each account keeps only what nothing disputes.
+      expect(
+        db
+          .prepare(
+            'SELECT id, email, username, is_active, password_verifier IS NOT NULL AS has_password FROM users WHERE id IN (20, 22, 28, 29, 201, 203) ORDER BY id'
+          )
+          .all()
+      ).toEqual([
+        { id: 20, email: null, username: 'viewer_rio', is_active: 1, has_password: 1 },
+        { id: 22, email: null, username: 'editor_rio', is_active: 1, has_password: 1 },
+        { id: 28, email: null, username: 'viewer_dup_case', is_active: 1, has_password: 1 },
+        { id: 29, email: 'crosskind@example.org', username: null, is_active: 1, has_password: 1 },
+        // inactive until an administrator issues a code
+        { id: 203, email: 'cost15@example.org', username: 'cost15_user', is_active: 0, has_password: 0 },
+      ]);
+      // Its NULL permission_level makes it editors; the interviewer of another
+      // community is left out and the record and its audience stay.
+      expect(
+        db
+          .prepare(
+            'SELECT privacy_level, interviewer_id FROM stories WHERE id = 33'
+          )
+          .get()
+      ).toEqual({ privacy_level: 'editors', interviewer_id: null });
+      db.close();
+      // The disputed identifiers and the reference stay in the archive.
+      const archive = open(run, 'legacy-archive.sqlite');
+      expect(
+        archive
+          .prepare(
+            "SELECT source_id, column_name, value FROM archived_fields WHERE (table_name = 'users' AND column_name IN ('email', 'username') AND source_id IN ('20', '22', '28', '29')) OR (table_name = 'stories' AND source_id = '33' AND column_name = 'interviewer_id') ORDER BY table_name, source_id, column_name"
+          )
+          .all()
+      ).toEqual([
+        { source_id: '33', column_name: 'interviewer_id', value: '42' },
+        { source_id: '20', column_name: 'email', value: 'viewer@example.org' },
+        { source_id: '22', column_name: 'email', value: 'editor@example.org' },
+        { source_id: '28', column_name: 'email', value: 'VIEWER@EXAMPLE.ORG' },
+        { source_id: '29', column_name: 'username', value: 'editor@example.org' },
+      ]);
       archive.close();
     });
 
@@ -305,13 +412,14 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
         [30, 'public'],
         [31, 'members_only'],
         [32, 'editors'],
+        [33, 'editors'],
         [34, 'public'],
       ]);
       expect(
         stories.map((s) =>
           storyVisibilityFromPhysical(s.privacy_level, s.is_restricted === 1)
         )
-      ).toEqual(['public', 'community', 'editors', 'public']);
+      ).toEqual(['public', 'community', 'editors', 'editors', 'public']);
       const communities = db
         .prepare(
           'SELECT id, slug, public_stories, is_active, locale FROM communities ORDER BY id'
@@ -770,6 +878,9 @@ describeWithPostgres('Rails -> V2 SQLite transform (Stage 2)', () => {
     expect(await readFile(join(a.dir, 'manifest.json'), 'utf8')).toBe(
       await readFile(join(b.dir, 'manifest.json'), 'utf8')
     );
+    expect(
+      await readFile(join(a.dir, 'migration-report.json'), 'utf8')
+    ).toBe(await readFile(join(b.dir, 'migration-report.json'), 'utf8'));
     const dump = (run: Run, file: string, tables: string[]): unknown[] => {
       const db = open(run, file);
       const out = tables.map((t) =>

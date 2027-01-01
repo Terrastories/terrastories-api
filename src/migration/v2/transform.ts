@@ -46,14 +46,18 @@ import {
 import { COLUMN_DISPOSITIONS } from './dispositions.js';
 import {
   CANONICAL_TABLES,
-  buildMigrationReport,
   planTransform,
   type CanonicalRow,
   type CanonicalTable,
-  type MigrationReport,
-  type OverLimit,
   type TransformPlan,
 } from './plan.js';
+import {
+  buildMigrationReport,
+  repairCounts,
+  type MigrationReport,
+  type OverLimit,
+  type RepairCounts,
+} from './report.js';
 import { readUserAssignments } from './user-assignments.js';
 
 export const TRANSFORM_FORMAT_VERSION = 1;
@@ -111,13 +115,7 @@ export interface TransformManifest {
    * What the rules did, counted: the numbers of `migration-report.json`
    * without its rows. `dispositions` says where every source row went.
    */
-  repairs: {
-    totals: MigrationReport['totals'];
-    operator: MigrationReport['totals'];
-    byCode: MigrationReport['byCode'];
-    /** For each community the rules touched: its counted rows and all its rows. */
-    communities: Array<{ communityId: number; rows: number; counted: number }>;
-  };
+  repairs: RepairCounts;
   selection: TransformPlan['selection'];
   sourceCounts: Record<string, number>;
   dispositions: TransformPlan['statusCounts'];
@@ -146,22 +144,30 @@ export interface TransformManifest {
   };
 }
 
+const manualLine = (item: TransformPlan['manual'][number]): string =>
+  '  ' + item.table + '#' + item.id + ' ' + item.code;
+
 export class ManualReviewRequiredError extends Error {
   readonly items: TransformPlan['manual'];
-  constructor(items: TransformPlan['manual']) {
-    const lines = items.map(
-      (item) => '  ' + item.table + '#' + item.id + ' ' + item.code
-    );
+  readonly reportPath: string | undefined;
+  constructor(items: TransformPlan['manual'], reportPath?: string) {
+    const lines = items.map(manualLine);
     super(
       'Transform found ' +
         items.length +
         ' MANUAL item(s); resolve them or pass --allow-manual to exclude them:\n' +
-        lines.join('\n')
+        lines.join('\n') +
+        reportLine(reportPath)
     );
     this.name = 'ManualReviewRequiredError';
     this.items = items;
+    this.reportPath = reportPath;
   }
 }
+
+/** Where a stopped run left its report. */
+const reportLine = (path: string | undefined): string =>
+  path === undefined ? '' : '\nEvery row: ' + path;
 
 /** One community over the limits: its id, its count and its codes, never a value. */
 export function repairLimitLine(limit: OverLimit): string {
@@ -197,7 +203,12 @@ export function repairLimitLine(limit: OverLimit): string {
  */
 export class RepairsOverLimitError extends Error {
   readonly communities: OverLimit[];
-  constructor(communities: OverLimit[]) {
+  readonly reportPath: string | undefined;
+  constructor(
+    communities: OverLimit[],
+    manual: TransformPlan['manual'] = [],
+    reportPath?: string
+  ) {
     super(
       'Transform stopped: ' +
         communities.length +
@@ -205,10 +216,18 @@ export class RepairsOverLimitError extends Error {
         ' more rows repaired or left out by the rules than the limits allow. ' +
         'Correct the source in V1 and capture again. For a count the owner approved, ' +
         'pass --accept-repairs COMMUNITY_ID=COUNT with exactly that count:\n' +
-        communities.map(repairLimitLine).join('\n')
+        communities.map(repairLimitLine).join('\n') +
+        (manual.length === 0
+          ? ''
+          : '\nAlso ' +
+            manual.length +
+            ' MANUAL item(s):\n' +
+            manual.map(manualLine).join('\n')) +
+        reportLine(reportPath)
     );
     this.name = 'RepairsOverLimitError';
     this.communities = communities;
+    this.reportPath = reportPath;
   }
 }
 
@@ -458,10 +477,8 @@ function conversionLines(events: Record<string, number>): string[] {
 }
 
 /** What the rules did: source rows by action and counts by code, never a row. */
-export function repairSummaryLines(
-  repairs: TransformManifest['repairs']
-): string[] {
-  const byAction = (counts: TransformManifest['repairs']['totals']): string =>
+export function repairSummaryLines(repairs: RepairCounts): string[] {
+  const byAction = (counts: RepairCounts['totals']): string =>
     counts.repaired +
     ' repaired, ' +
     counts.inactive +
@@ -470,9 +487,12 @@ export function repairSummaryLines(
     ' left out, ' +
     counts.archived +
     ' archived';
-  const byCode = Object.entries(repairs.byCode)
-    .map(([code, count]) => code + ' ' + count)
-    .join(', ');
+  const codes = (counts: Record<string, number>): string =>
+    Object.entries(counts)
+      .map(([code, count]) => code + ' ' + count)
+      .join(', ');
+  const byCode = codes(repairs.byCode);
+  const operatorByCode = codes(repairs.operatorByCode);
   return [
     'Rows repaired or left out by the rules (migration-report.json): ' +
       repairs.totals.rows +
@@ -488,6 +508,20 @@ export function repairSummaryLines(
       byAction(repairs.operator) +
       ').',
     '  By code: ' + (byCode === '' ? 'none' : byCode),
+    ...(operatorByCode === ''
+      ? []
+      : ['  No community, by code: ' + operatorByCode]),
+    ...(repairs.communitiesWithoutAdmin === 0
+      ? []
+      : [
+          'Communities that had no active administrator in V1 (community_without_admin): ' +
+            repairs.communitiesWithoutAdmin,
+        ]),
+    ...(repairs.accountComparison === 'complete'
+      ? []
+      : [
+          'The source is not declared complete: the comparison of accounts is incomplete.',
+        ]),
   ];
 }
 
@@ -593,6 +627,36 @@ async function quarantinePublishedOutput(
   );
 }
 
+/** Ids, codes and counts only: no value and no name of any source row. */
+async function writeReport(
+  directory: string,
+  report: MigrationReport
+): Promise<string> {
+  const path = join(directory, MIGRATION_REPORT_FILENAME);
+  await writeFile(
+    path,
+    JSON.stringify({ formatVersion: 1, ...report }, null, 2) + '\n',
+    { encoding: 'utf8', mode: 0o600 }
+  );
+  return path;
+}
+
+/**
+ * The report of a run that stops, in its own folder beside the output, which
+ * is not created: the same command can run again.
+ */
+async function writeStoppedReport(
+  outputDir: string,
+  report: MigrationReport & {
+    manual: TransformPlan['manual'];
+    overLimit: OverLimit[];
+  }
+): Promise<string> {
+  const directory = outputDir + '.stopped-' + randomUUID();
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  return writeReport(directory, report);
+}
+
 export async function transformRailsBundle(
   options: TransformRailsOptions
 ): Promise<TransformManifest> {
@@ -619,14 +683,22 @@ export async function transformRailsBundle(
         ? { acceptRepairs: options.acceptRepairs }
         : {}),
     });
+    const report = buildMigrationReport(plan.repairs, plan);
     // Nothing lets a community over the limits through, also not --allow-manual.
-    if (plan.overLimit.length > 0) {
-      throw new RepairsOverLimitError(plan.overLimit);
+    const overLimit = plan.overLimit.length > 0;
+    if (
+      overLimit ||
+      (plan.manual.length > 0 && options.allowManual !== true)
+    ) {
+      const reportPath = await writeStoppedReport(outputDir, {
+        ...report,
+        manual: plan.manual,
+        overLimit: plan.overLimit,
+      });
+      throw overLimit
+        ? new RepairsOverLimitError(plan.overLimit, plan.manual, reportPath)
+        : new ManualReviewRequiredError(plan.manual, reportPath);
     }
-    if (plan.manual.length > 0 && options.allowManual !== true) {
-      throw new ManualReviewRequiredError(plan.manual);
-    }
-    const report = buildMigrationReport(plan.repairs);
 
     const candidates = conversionCandidates(bundle, plan);
     let conversions = new Map<string, ConversionOutcome>();
@@ -744,16 +816,7 @@ export async function transformRailsBundle(
         acceptRepairs: sortedCounts(options.acceptRepairs),
         requireMediaConversion: options.requireMediaConversion === true,
       },
-      repairs: {
-        totals: report.totals,
-        operator: report.operator.totals,
-        byCode: report.byCode,
-        communities: report.communities.map((part) => ({
-          communityId: part.communityId,
-          rows: part.totals.rows,
-          counted: part.totals.counted,
-        })),
-      },
+      repairs: repairCounts(report),
       ...(assignmentList && plan.userAssignments
         ? {
             userAssignments: {
@@ -828,12 +891,7 @@ export async function transformRailsBundle(
       JSON.stringify(manifest, null, 2) + '\n',
       { encoding: 'utf8', mode: 0o600 }
     );
-    // Ids, codes and counts only: no value and no name of any source row.
-    await writeFile(
-      join(temporaryDir, MIGRATION_REPORT_FILENAME),
-      JSON.stringify({ formatVersion: 1, ...report }, null, 2) + '\n',
-      { encoding: 'utf8', mode: 0o600 }
-    );
+    await writeReport(temporaryDir, report);
     if (plan.manual.length > 0) {
       await writeFile(
         join(temporaryDir, 'manual-review.json'),

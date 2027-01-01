@@ -5,270 +5,49 @@
  * transform-rules.integration.test.ts.
  */
 import { describe, expect, it } from 'vitest';
-import type {
-  SourceRow,
-  VerifiedBundle,
-} from '../../src/migration/v2/bundle-reader.js';
+import type { SourceRow } from '../../src/migration/v2/bundle-reader.js';
+import {
+  parseTimestamp,
+  planTransform,
+} from '../../src/migration/v2/plan.js';
 import {
   REPAIR_ROW_LIMIT,
   REPAIR_SHARE_MINIMUM,
   buildMigrationReport,
-  parseTimestamp,
-  planTransform,
+  repairCounts,
   type Repair,
   type RepairAction,
-  type TransformOptions,
-  type TransformPlan,
-} from '../../src/migration/v2/plan.js';
+} from '../../src/migration/v2/report.js';
 import {
   RepairsOverLimitError,
   parseAcceptRepairs,
   repairLimitLine,
   repairSummaryLines,
 } from '../../src/migration/v2/transform.js';
+
+import {
+  STAMP,
+  YEAR_19,
+  BCRYPT,
+  attachment,
+  bundleOf,
+  community,
+  deep,
+  lines,
+  member,
+  msOf19,
+  place,
+  run,
+  scene,
+  speaker,
+  statuses,
+  story,
+  theme,
+  user,
+  type Plan,
+  type Tables,
+} from './rules-scene.js';
 import { sha256Hex } from '../../src/shared/auth-crypto.js';
-
-const BCRYPT = '$2b$10$' + 'abcdefghijklmnopqrstuu' + 'A'.repeat(31);
-const STAMP = '2024-01-02 03:04:05';
-const YEAR_19 = '0019-05-06 10:20:30';
-const msOf19 = Date.parse(YEAR_19.replace(' ', 'T') + 'Z');
-
-type Tables = Record<string, SourceRow[]>;
-
-function bundleOf(
-  tables: Tables,
-  manifest: { complete?: boolean } = {}
-): VerifiedBundle {
-  const complete = manifest.complete ?? true;
-  return {
-    dir: '/nonexistent',
-    manifestSha256: 'x',
-    manifest: {
-      complete,
-      blobSelection: {
-        mode: complete ? 'all' : 'community_allowlist',
-        selectors: [],
-        communities: [],
-      },
-      tables: {},
-      blobs: [],
-    },
-    tableNames: Object.keys(tables).sort(),
-    rows: (table: string) => tables[table] ?? [],
-    close: () => undefined,
-  } as unknown as VerifiedBundle;
-}
-
-const community = (id: string, extra: Partial<SourceRow> = {}): SourceRow => ({
-  id,
-  name: 'Community ' + id,
-  slug: 'community-' + id,
-  description: null,
-  public: 'true',
-  locale: 'en',
-  country: null,
-  beta: 'false',
-  created_at: STAMP,
-  updated_at: STAMP,
-  ...extra,
-});
-
-/** An administrator with a working password, unless `extra` says otherwise. */
-const user = (
-  id: string,
-  communityId: string | null,
-  extra: Partial<SourceRow> = {}
-): SourceRow => ({
-  id,
-  email: 'person' + id + '@example.test',
-  username: 'person' + id,
-  name: null,
-  role: communityId === null ? '100' : '2',
-  super_admin: communityId === null ? 'true' : 'false',
-  community_id: communityId,
-  encrypted_password: BCRYPT,
-  created_at: STAMP,
-  updated_at: STAMP,
-  ...extra,
-});
-
-const member = (id: string, communityId: string, extra = {}): SourceRow =>
-  user(id, communityId, { role: '0', ...extra });
-
-const story = (
-  id: string,
-  communityId: string,
-  extra: Partial<SourceRow> = {}
-): SourceRow => ({
-  id,
-  title: 'Story ' + id,
-  desc: null,
-  language: 'en',
-  permission_level: '0',
-  community_id: communityId,
-  date_interviewed: null,
-  interview_location_id: null,
-  interviewer_id: null,
-  topic: null,
-  created_at: STAMP,
-  updated_at: STAMP,
-  ...extra,
-});
-
-const place = (
-  id: string,
-  communityId: string,
-  extra: Partial<SourceRow> = {}
-): SourceRow => ({
-  id,
-  name: 'Place ' + id,
-  description: null,
-  community_id: communityId,
-  lat: null,
-  long: null,
-  type_of_place: null,
-  region: null,
-  created_at: STAMP,
-  updated_at: STAMP,
-  ...extra,
-});
-
-const speaker = (
-  id: string,
-  communityId: string,
-  extra: Partial<SourceRow> = {}
-): SourceRow => ({
-  id,
-  name: 'Speaker ' + id,
-  community_id: communityId,
-  birthdate: null,
-  birthplace_id: null,
-  speaker_community: null,
-  created_at: STAMP,
-  updated_at: STAMP,
-  ...extra,
-});
-
-const theme = (
-  id: string,
-  communityId: string,
-  extra: Partial<SourceRow> = {}
-): SourceRow => ({
-  id,
-  active: 'true',
-  mapbox_style_url: null,
-  mapbox_access_token: null,
-  center_lat: null,
-  center_long: null,
-  sw_boundary_lat: null,
-  sw_boundary_long: null,
-  ne_boundary_lat: null,
-  ne_boundary_long: null,
-  zoom: null,
-  pitch: null,
-  bearing: null,
-  mapbox_3d: null,
-  map_projection: null,
-  community_id: communityId,
-  protomaps_api_key: null,
-  protomaps_basemap_style: null,
-  expose_mapbox_credentials: 'false',
-  created_at: STAMP,
-  updated_at: STAMP,
-  ...extra,
-});
-
-const attachment = (
-  id: string,
-  recordType: string,
-  recordId: string,
-  blobId: string,
-  name = 'photo'
-): SourceRow => ({
-  id,
-  record_type: recordType,
-  record_id: recordId,
-  blob_id: blobId,
-  name,
-  created_at: STAMP,
-});
-
-/** Markup nested deeper than the sanitizer accepts. */
-const deep = (text: string): string =>
-  '<div>'.repeat(129) + text + '</div>'.repeat(129);
-
-/**
- * Two public communities with an administrator each. A row given for a table
- * replaces that table; extra users and communities are added, and so are the
- * blobs named by their ids.
- */
-function scene(tables: Tables, blobs: string[] = []): VerifiedBundle {
-  const users = tables.users ?? [];
-  const defaults = [
-    community('1', { slug: 'one' }),
-    community('2', { slug: 'two' }),
-  ];
-  const bundle = bundleOf({
-    ...tables,
-    communities: [
-      ...defaults.map(
-        (row) => tables.communities?.find((given) => given.id === row.id) ?? row
-      ),
-      ...(tables.communities ?? []).filter(
-        (row) => row.id !== '1' && row.id !== '2'
-      ),
-    ],
-    users: [
-      ...[user('10', '1'), user('11', '2')].filter(
-        (row) => !users.some((given) => given.id === row.id)
-      ),
-      ...users,
-    ],
-  });
-  (bundle.manifest as unknown as { blobs: unknown[] }).blobs = blobs.map(
-    (id) => ({
-      id,
-      key: 'k' + id,
-      byteSize: '1',
-      sha256: 'x',
-      disposition: 'captured',
-    })
-  );
-  return bundle;
-}
-
-type Plan = TransformPlan;
-const run = (tables: Tables, options?: TransformOptions): Plan =>
-  planTransform(scene(tables), options);
-
-/** community | table | id | code | action | field | counted */
-const lines = (plan: Plan, picks: Partial<Repair> = {}): string[] =>
-  plan.repairs
-    .filter((entry) =>
-      Object.entries(picks).every(
-        ([key, value]) => entry[key as keyof Repair] === value
-      )
-    )
-    .map((entry) =>
-      [
-        entry.communityId,
-        entry.table,
-        entry.id,
-        entry.code,
-        entry.action,
-        entry.field,
-        entry.counted,
-      ]
-        .map(String)
-        .join(' | ')
-    );
-
-const statuses = (plan: Plan, table: string): Record<string, number> =>
-  Object.fromEntries(
-    Object.entries(plan.statusCounts[table] ?? {}).filter(
-      ([, count]) => count !== 0
-    )
-  );
 
 describe('parseTimestamp: years below 100', () => {
   it.each(['0001-01-01 00:00:00', YEAR_19, '0099-12-31 23:59:59'])(
@@ -769,7 +548,7 @@ describe('left out or archived, and reported', () => {
       scene(
         {
           active_storage_attachments: [
-            attachment('1', 'Widget', '5', '100', 'file'),
+            attachment('1', 'Place', '9999', '100', 'file'),
           ],
         },
         ['100']
@@ -1702,6 +1481,7 @@ describe('the report', () => {
         leftOut: 1,
         archived: 1,
       },
+      byCode: { media_story_missing: 1, orphan_edge: 1 },
       rows: [
         {
           table: 'media',
@@ -1874,6 +1654,7 @@ describe('every code of the rules', () => {
     variant_unattributable: ['archived'],
     null_community_user: ['archived'],
     role_requires_community: ['archived'],
+    no_identifier: ['inactive'],
     // repaired while the account keeps an identifier, inactive without one
     email_collision: ['repaired', 'inactive'],
     username_collision: ['repaired', 'inactive'],
@@ -1920,7 +1701,7 @@ describe('every code of the rules', () => {
     ],
     media: [{ id: '71', story_id: '9999' }],
     active_storage_attachments: [
-      attachment('1', 'Widget', '5', '100', 'file'),
+      attachment('1', 'Place', '9999', '100', 'file'),
       attachment('2', 'Community', '1', '100', 'logo'),
     ],
     active_storage_variant_records: [
@@ -1933,6 +1714,7 @@ describe('every code of the rules', () => {
       member('25', '2', { username: 'twice' }),
       member('26', '1', { username: 'person27@example.test' }),
       member('27', '1'),
+      member('31', '1', { email: null, username: null }),
       user('28', '1', { role: null }),
       user('29', '1', { role: '7' }),
       user('30', '1', { encrypted_password: 'broken' }),
@@ -2106,21 +1888,13 @@ describe('what a run prints and throws for the rules', () => {
       media: [{ id: '70', story_id: '9999' }],
     });
     const report = buildMigrationReport(plan.repairs);
-    const lines = repairSummaryLines({
-      totals: report.totals,
-      operator: report.operator.totals,
-      byCode: report.byCode,
-      communities: report.communities.map((part) => ({
-        communityId: part.communityId,
-        rows: part.totals.rows,
-        counted: part.totals.counted,
-      })),
-    });
+    const lines = repairSummaryLines(repairCounts(report));
     expect(lines).toEqual([
       'Rows repaired or left out by the rules (migration-report.json): 6 source rows in 1 communities ' +
         '(5 repaired, 0 made inactive, 0 left out, 1 archived; 6 counted toward the limits), ' +
         'and 1 rows that belong to no community (0 repaired, 0 made inactive, 0 left out, 1 archived).',
       '  By code: coordinate_invalid 5, media_story_missing 1',
+      '  No community, by code: media_story_missing 1',
     ]);
     expect(lines.join('\n')).not.toMatch(/secreto|comunidad/i);
   });

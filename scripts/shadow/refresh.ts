@@ -206,6 +206,13 @@ class StageError extends Error {
     readonly stage: Stage,
     cause: unknown
   ) {
+    // A path of the operator's own folder: ids, codes and counts are in it.
+    const report =
+      (cause instanceof ManualReviewRequiredError ||
+        cause instanceof RepairsOverLimitError) &&
+      cause.reportPath
+        ? `. Every row is in ${cause.reportPath}`
+        : '';
     super(
       `stopped at ${stage}` +
         (cause instanceof ManualReviewRequiredError
@@ -213,7 +220,8 @@ class StageError extends Error {
           : cause instanceof RepairsOverLimitError
             ? // Community ids, counts and codes only: the same lines as error.txt.
               `: ${cause.communities.length} communities have more rows repaired or left out by the rules than the limits allow. Correct them in V1, or pass --accept-repairs COMMUNITY_ID=COUNT with the count the owner approved. The communities and codes are in error.txt`
-            : codeOf(cause)),
+            : codeOf(cause)) +
+        report,
       { cause }
     );
   }

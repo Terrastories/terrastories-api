@@ -60,6 +60,12 @@ import {
   classifyAttachment,
   RAILS_MAP_PROJECTIONS,
 } from './dispositions.js';
+import {
+  checkLimits,
+  type AccountComparison,
+  type OverLimit,
+  type Repair,
+} from './report.js';
 
 export type RowStatus =
   | 'imported'
@@ -123,88 +129,6 @@ export interface ArchivedField {
   value: string;
 }
 
-/**
- * What a rule did with a source row that could not be mapped as it was.
- *
- * - `repaired`: imported with the field changed or left empty;
- * - `inactive`: an account that is imported, but cannot sign in until an
- *   administrator gives it an identifier, a role or a code;
- * - `left_out`: a link or a reference is not imported; nothing else follows;
- * - `archived`: the row is not imported and stays in the restricted archive.
- */
-export type RepairAction = 'repaired' | 'inactive' | 'left_out' | 'archived';
-
-export interface Repair {
-  table: string;
-  id: string;
-  code: string;
-  action: RepairAction;
-  /** The source column that was changed or left out; null for a whole row. */
-  field: string | null;
-  /** The community the row belongs to; null when it belongs to none. */
-  communityId: number | null;
-  /**
-   * false when the row only follows from another row that a rule left out.
-   * Such a row is reported, but does not count toward the limits.
-   */
-  counted: boolean;
-}
-
-/** The rows of one part of the report, by what the rule did. */
-export interface RepairTotals {
-  /** Source rows, each counted once. */
-  rows: number;
-  /** Rows that count toward the limits; the others only follow from another row. */
-  counted: number;
-  repaired: number;
-  inactive: number;
-  leftOut: number;
-  archived: number;
-}
-
-export interface RepairReportRow {
-  table: string;
-  id: string;
-  code: string;
-  action: RepairAction;
-  field: string | null;
-  counted: boolean;
-}
-
-/** `migration-report.json`: what the rules did, without any value or name. */
-export interface MigrationReport {
-  /** One entry per community that has rows, by community id. */
-  communities: Array<{
-    communityId: number;
-    rows: RepairReportRow[];
-    totals: RepairTotals;
-  }>;
-  /** Rows that belong to no community; for the operator. */
-  operator: { rows: RepairReportRow[]; totals: RepairTotals };
-  /** Rows by code, over both parts. */
-  byCode: Record<string, number>;
-  totals: RepairTotals;
-}
-
-/** A community with more repaired or left-out rows than the limits allow. */
-export interface OverLimit {
-  communityId: number;
-  /** Source rows of the community that a rule repaired or left out. */
-  count: number;
-  /** Its counted rows by code. */
-  codes: Record<string, number>;
-  /** The 2 % rule: the table, its counted rows and all its rows of the community. */
-  table?: { name: string; counted: number; source: number };
-  /** The count approved for the community, when that is not the count found. */
-  approved?: number;
-}
-
-/** More repaired or left-out source rows of one community than this stops the run. */
-export const REPAIR_ROW_LIMIT = 20;
-/** From this many counted rows of one table, more than 2 % of the table stops the run. */
-export const REPAIR_SHARE_MINIMUM = 5;
-const REPAIR_SHARE_PERCENT = 2;
-
 export interface TransformOptions {
   communities?: readonly string[];
   includeSystemUsers?: boolean;
@@ -267,6 +191,9 @@ export interface TransformPlan {
   repairs: Repair[];
   /** Communities over the limits, after the approved counts; the run stops on any. */
   overLimit: OverLimit[];
+  /** Selected communities that had no active administrator in V1. */
+  communitiesWithoutAdmin: number[];
+  accountComparison: AccountComparison;
   flipper: Array<{ key: string; enabled: boolean; disposition: string }>;
   unknownTables: string[];
   unregisteredColumns: string[];
@@ -455,11 +382,7 @@ type ScopeResult =
   | { kind: 'ok'; id: number }
   | { kind: 'skip'; status: Rejected; code: string | null };
 
-type RefKind = 'null' | 'ok' | 'missing' | 'cross' | 'excluded';
-
-function refOutcome(): [Rejected, string] {
-  return ['excluded_dependency', 'reference_excluded'];
-}
+type RefKind = 'null' | 'ok' | 'malformed' | 'missing' | 'cross' | 'excluded';
 
 const compareRepairs = (
   a: Pick<Repair, 'communityId' | 'table' | 'id' | 'code' | 'field'>,
@@ -470,84 +393,6 @@ const compareRepairs = (
   numericCompare(a.id, b.id) ||
   textCompare(a.code, b.code) ||
   textCompare(a.field ?? '', b.field ?? '');
-
-/**
- * `migration-report.json`: the rows of the rules, per community, and those of
- * no community for the operator. Ids and codes only.
- */
-export function buildMigrationReport(
-  repairs: readonly Repair[]
-): MigrationReport {
-  interface Part {
-    rows: RepairReportRow[];
-    /** `table#id` of every row, so a row with several codes is counted once. */
-    seen: Set<string>;
-    totals: RepairTotals;
-  }
-  const part = (): Part => ({
-    rows: [],
-    seen: new Set(),
-    totals: {
-      rows: 0,
-      counted: 0,
-      repaired: 0,
-      inactive: 0,
-      leftOut: 0,
-      archived: 0,
-    },
-  });
-  const add = (to: Part, entry: Repair): void => {
-    to.rows.push({
-      table: entry.table,
-      id: entry.id,
-      code: entry.code,
-      action: entry.action,
-      field: entry.field,
-      counted: entry.counted,
-    });
-    if (!to.seen.has(entry.table + '#' + entry.id)) {
-      to.seen.add(entry.table + '#' + entry.id);
-      to.totals.rows += 1;
-      if (entry.counted) to.totals.counted += 1;
-    }
-    to.totals[entry.action === 'left_out' ? 'leftOut' : entry.action] += 1;
-  };
-  const communities = new Map<number, Part>();
-  const operator = part();
-  const byCode: Record<string, number> = {};
-  for (const entry of repairs) {
-    if (entry.communityId === null) add(operator, entry);
-    else {
-      let partOf = communities.get(entry.communityId);
-      if (!partOf) {
-        partOf = part();
-        communities.set(entry.communityId, partOf);
-      }
-      add(partOf, entry);
-    }
-    byCode[entry.code] = (byCode[entry.code] ?? 0) + 1;
-  }
-  const totals = part().totals;
-  for (const { totals: counts } of [operator, ...communities.values()]) {
-    for (const key of Object.keys(counts) as Array<keyof RepairTotals>) {
-      totals[key] += counts[key];
-    }
-  }
-  return {
-    communities: [...communities]
-      .sort(([a], [b]) => a - b)
-      .map(([communityId, { rows, totals: counts }]) => ({
-        communityId,
-        rows,
-        totals: counts,
-      })),
-    operator: { rows: operator.rows, totals: operator.totals },
-    byCode: Object.fromEntries(
-      Object.entries(byCode).sort(([a], [b]) => textCompare(a, b))
-    ),
-    totals,
-  };
-}
 
 export { parseTimestamp };
 
@@ -589,11 +434,12 @@ export function planTransform(
   /** Attachments a rule archived, or that follow from an archived row. */
   const archivedAttachments: Array<{ id: string; blobId: string }> = [];
   /**
-   * `table#id` of the rows a rule left out, and of the rows that only follow
-   * from them. The media of such an owner follows too: it is archived and
-   * never stops the run.
+   * `table#id` of the rows that are left out by a rule (`root`) or only follow
+   * such a row (`follows`). The media of such an owner follows too: it is
+   * archived and never stops the run.
    */
-  const gone = new Set<string>();
+  type ByRule = 'root' | 'follows';
+  const byRule = new Map<string, ByRule>();
 
   const event = (key: string): void => {
     events[key] = (events[key] ?? 0) + 1;
@@ -664,13 +510,12 @@ export function planTransform(
     code: string,
     communityId: number | null,
     field: string | null = null,
-    status: 'archived' | 'excluded_dependency' = 'archived',
     follows = false
   ): void => {
     const id = row.id ?? '';
-    setStatus(table, id, status);
+    setStatus(table, id, follows ? 'excluded_dependency' : 'archived');
     archivedRows.push({ table, id, reason: code, row });
-    gone.add(table + '#' + id);
+    byRule.set(table + '#' + id, follows ? 'follows' : 'root');
     if (table === 'active_storage_attachments' && row.blob_id != null) {
       archivedAttachments.push({ id, blobId: row.blob_id });
     }
@@ -1052,19 +897,62 @@ export function planTransform(
   // The community every later step uses for a user: the source value, or the
   // owner's assignment. Nothing below may read users.community_id directly.
   const userCommunity = new Map<string, string | null>();
-  /** Accounts the plan imports as they are: the administrators among them are the ones a community must keep. */
-  const signingAdmins = new Map<number, { before: number; after: number }>();
+  /** Communities that had an active administrator in V1. */
+  const hadAdmin = new Set<number>();
+  /** Communities where an imported administrator can sign in. */
+  const keepsAdmin = new Set<number>();
+  const communitiesWithoutAdmin: number[] = [];
   {
-    interface UserCandidate {
-      row: SourceRow;
+    /** An account as the collisions see it, imported by this run or not. */
+    interface Account {
+      /** null for a super_admin: the other accounts without one are left out. */
       communityId: number | null;
       emailNorm: string | null;
       usernameNorm: string | null;
+      /** The code that removes the identifier, when it is disputed. */
+      removedEmail?: string;
+      removedUsername?: string;
+    }
+    interface UserCandidate extends Account {
+      row: SourceRow;
       /** Why the account is imported inactive, as code and field. */
       inactive: Array<{ code: string; field: string | null }>;
       out: CanonicalRow;
     }
+    const identifiersOf = (row: SourceRow) => {
+      const email = row.email?.trim() ? row.email : null;
+      const username = row.username?.trim() ? row.username : null;
+      return {
+        email,
+        username,
+        emailNorm: email === null ? null : normalizeSearchText(email),
+        usernameNorm:
+          username === null ? null : normalizeSearchText(username),
+      };
+    };
     const candidates: UserCandidate[] = [];
+    /**
+     * Accounts of communities this run does not select. Their identifiers are
+     * compared too, as the slugs are, so that a --community run gives a
+     * community the same result as a full run.
+     */
+    const others: Account[] = [];
+    const compareOnly = (row: SourceRow, communityText: string | null) => {
+      const id = toId(communityText);
+      const role = ROLE_MAP[row.role ?? ''];
+      // Only accounts a full run would import.
+      if (
+        (communityText !== null && (id === null || !communityInfo.has(id))) ||
+        parseBool(row.super_admin) !== (role === 'super_admin') ||
+        (role === 'super_admin') !== (id === null) ||
+        !parseTimestamp(row.created_at) ||
+        !parseTimestamp(row.updated_at)
+      ) {
+        return;
+      }
+      const { emailNorm, usernameNorm } = identifiersOf(row);
+      others.push({ communityId: id, emailNorm, usernameNorm });
+    };
     for (const row of userRows) {
       const idText = row.id ?? '';
       const assigned = assignedCommunity.get(idText);
@@ -1092,12 +980,23 @@ export function planTransform(
           } else {
             skipRow('users', row, result);
           }
+          if (result.status === 'not_selected') compareOnly(row, communityText);
           continue;
         }
         communityId = result.id;
       }
 
       const role = ROLE_MAP[row.role ?? ''];
+      const { email, username, emailNorm, usernameNorm } = identifiersOf(row);
+      // An administrator, or somebody whose role V2 does not know and who may
+      // have been one, with an identifier to sign in with.
+      if (
+        communityId !== null &&
+        (role === 'admin' || role === undefined) &&
+        (emailNorm !== null || usernameNorm !== null)
+      ) {
+        hadAdmin.add(communityId);
+      }
       if (
         communityId === null &&
         role === 'super_admin' &&
@@ -1113,6 +1012,8 @@ export function planTransform(
           reason: 'system_user_not_imported',
           row,
         });
+        // Its photo follows it, as that of any account that is left out.
+        byRule.set('users#' + idText, 'root');
         continue;
       }
       const superAdmin = parseBool(row.super_admin);
@@ -1181,19 +1082,10 @@ export function planTransform(
         continue;
       }
 
-      let email: string | null = row.email;
-      if (email !== null && email.trim() === '') email = null;
       if (email === null) event('users.email:null');
-      let username: string | null = row.username;
-      if (username === null || username === '') {
-        username = null;
-        event('users.username:blank_to_null');
-      }
+      if (username === null) event('users.username:blank_to_null');
       const displayName =
         row.name !== null && row.name.trim() !== '' ? row.name : null;
-      const emailNorm = email === null ? null : normalizeSearchText(email);
-      const usernameNorm =
-        username === null ? null : normalizeSearchText(username);
 
       // A role V2 does not know is the least the person could be: an inactive
       // viewer, until an administrator of the community sets the role.
@@ -1242,25 +1134,40 @@ export function planTransform(
       });
     }
 
-    // A null-community super_admin shares the login namespace with every
-    // community user at runtime (loginCandidates without a slug), so a shared
-    // email would leave the super_admin unable to log in. It stays MANUAL.
-    const flagged = new Map<string, string>();
-    const emailOwners = new Map<string, UserCandidate[]>();
-    for (const candidate of candidates) {
-      if (candidate.emailNorm !== null) {
-        emailOwners.set(candidate.emailNorm, [
-          ...(emailOwners.get(candidate.emailNorm) ?? []),
-          candidate,
-        ]);
+    const accounts: Account[] = [...candidates, ...others];
+    // Who holds each identifier, as email and as username; emails first.
+    const holders = new Map<
+      string,
+      Array<{ account: Account; kind: 'email' | 'username' }>
+    >();
+    for (const kind of ['email', 'username'] as const) {
+      for (const account of accounts) {
+        const norm =
+          kind === 'email' ? account.emailNorm : account.usernameNorm;
+        if (norm === null) continue;
+        const list = holders.get(norm);
+        if (list) list.push({ account, kind });
+        else holders.set(norm, [{ account, kind }]);
       }
     }
-    for (const group of emailOwners.values()) {
-      const hasSystem = group.some((c) => c.communityId === null);
-      const hasCommunity = group.some((c) => c.communityId !== null);
-      if (hasSystem && hasCommunity) {
-        for (const c of group) {
-          flagged.set(c.row.id ?? '', 'super_admin_email_collision');
+
+    // A super_admin shares the login namespace with every account at runtime
+    // (loginCandidates without a slug), so an identifier it shares, of either
+    // kind, would leave somebody unable to sign in. It stays MANUAL.
+    const flagged = new Map<Account, string>();
+    for (const list of holders.values()) {
+      for (const system of list) {
+        if (system.account.communityId !== null) continue;
+        for (const other of list) {
+          if (other.account === system.account) continue;          const code =
+            system.kind !== other.kind
+              ? 'super_admin_cross_kind_collision'
+              : system.kind === 'email'
+                ? 'super_admin_email_collision'
+                : 'super_admin_username_collision';
+          for (const account of [system.account, other.account]) {
+            if (!flagged.has(account)) flagged.set(account, code);
+          }
         }
       }
     }
@@ -1268,145 +1175,105 @@ export function planTransform(
     // identity collisions (SPEC-V2 §6.2, owner decision 2027-01-01): nobody
     // wins. A disputed identifier is removed from every account of the
     // conflict, the same kind among themselves and a username that is the
-    // email of another account. What is left is looked at again, until
-    // nothing changes: removing one identifier never leaves a conflict.
-    const importable = candidates.filter(
-      (candidate) => !flagged.has(candidate.row.id ?? '')
-    );
-    const email = importable.map((candidate) => candidate.emailNorm);
-    const username = importable.map((candidate) => candidate.usernameNorm);
-    /** The code that removed the identifier, per account. */
-    const emailRemoved: Array<string | null> = email.map(() => null);
-    const usernameRemoved: Array<string | null> = username.map(() => null);
-    for (;;) {
-      const disputes: Array<[number, 'email' | 'username', string]> = [];
-      const sameEmail = new Map<string, number[]>();
-      const sameUsername = new Map<string, number[]>();
-      const emailHolders = new Map<string, number[]>();
-      const usernameHolders = new Map<string, number[]>();
-      const join = (map: Map<string, number[]>, key: string, index: number) =>
-        map.set(key, [...(map.get(key) ?? []), index]);
-      importable.forEach((_candidate, index) => {
-        // A username is unique everywhere; an email inside one community.
-        if (email[index] !== null) {
-          const key = email[index] as string;
-          join(
-            sameEmail,
-            String(importable[index]!.communityId) + ':' + key,
-            index
-          );
-          join(emailHolders, key, index);
-        }
-        if (username[index] !== null) {
-          const key = username[index] as string;
-          join(sameUsername, key, index);
-          join(usernameHolders, key, index);
-        }
-      });
-      const dispute = (
-        index: number,
-        kind: 'email' | 'username',
-        code: string
-      ): void => {
-        const removed = kind === 'email' ? emailRemoved : usernameRemoved;
-        // The code that disputed the identifier first names it.
-        if (removed[index] === null) removed[index] = code;
-        else if (removed[index] !== code) return;
-        disputes.push([index, kind, code]);
-      };
-      for (const group of sameEmail.values()) {
-        if (group.length > 1) {
-          for (const index of group) dispute(index, 'email', 'email_collision');
-        }
+    // email of another account. One pass is enough: removing an identifier
+    // never makes a new conflict, and the first code names it.
+    const emails = new Map<string, Account[]>();
+    const usernames = new Map<string, Account[]>();
+    /** A username is unique everywhere; an email inside one community. */
+    const sameEmail = new Map<string, Account[]>();
+    const join = (map: Map<string, Account[]>, key: string, to: Account) => {
+      const list = map.get(key);
+      if (list) list.push(to);
+      else map.set(key, [to]);
+    };
+    for (const account of accounts) {
+      if (flagged.has(account)) continue;
+      const { communityId, emailNorm, usernameNorm } = account;
+      if (emailNorm !== null) {
+        join(emails, emailNorm, account);
+        join(sameEmail, communityId + ':' + emailNorm, account);
       }
-      for (const group of sameUsername.values()) {
-        if (group.length > 1) {
-          for (const index of group)
-            dispute(index, 'username', 'username_collision');
-        }
+      if (usernameNorm !== null) join(usernames, usernameNorm, account);
+    }
+    for (const group of sameEmail.values()) {
+      if (group.length < 2) continue;
+      for (const account of group) account.removedEmail = 'email_collision';
+    }
+    for (const group of usernames.values()) {
+      if (group.length < 2) continue;
+      for (const account of group) {
+        account.removedUsername = 'username_collision';
       }
-      for (const [norm, emails] of emailHolders) {
-        const usernames = usernameHolders.get(norm);
-        // Only when another account holds the other kind.
-        if (!usernames || new Set([...emails, ...usernames]).size < 2) continue;
-        for (const index of emails) {
-          dispute(index, 'email', 'identifier_cross_kind_collision');
-        }
-        for (const index of usernames) {
-          dispute(index, 'username', 'identifier_cross_kind_collision');
-        }
+    }
+    for (const [norm, byEmail] of emails) {
+      const byUsername = usernames.get(norm);
+      // Only when another account holds the other kind.
+      if (!byUsername || new Set([...byEmail, ...byUsername]).size < 2) {
+        continue;
       }
-      if (disputes.length === 0) break;
-      for (const [index, kind] of disputes) {
-        if (kind === 'email') email[index] = null;
-        else username[index] = null;
+      for (const account of byEmail) {
+        account.removedEmail ??= 'identifier_cross_kind_collision';
+      }
+      for (const account of byUsername) {
+        account.removedUsername ??= 'identifier_cross_kind_collision';
       }
     }
 
     for (const candidate of candidates) {
-      const code = flagged.get(candidate.row.id ?? '');
-      if (code !== undefined) reject('users', candidate.row, 'manual', code);
-    }
-    for (const [index, candidate] of importable.entries()) {
       const idText = candidate.row.id ?? '';
+      const flag = flagged.get(candidate);
+      if (flag !== undefined) {
+        reject('users', candidate.row, 'manual', flag);
+        continue;
+      }
       const out = candidate.out;
-      const { communityId } = candidate;
-      const removedEmail = emailRemoved[index];
-      const removedUsername = usernameRemoved[index];
-      if (removedEmail !== null) {
+      const { communityId, removedEmail, removedUsername } = candidate;
+      if (removedEmail !== undefined) {
         out.email = null;
         out.email_normalized = null;
         archiveField('users', candidate.row, 'email', 'ARCHIVE');
       }
-      if (removedUsername !== null) {
+      if (removedUsername !== undefined) {
         out.username = null;
         out.username_normalized = null;
         archiveField('users', candidate.row, 'username', 'ARCHIVE');
       }
       // An account without an identifier cannot sign in until an administrator gives it one.
-      const noIdentifier = email[index] === null && username[index] === null;
+      const noIdentifier = out.email === null && out.username === null;
       const action = noIdentifier ? 'inactive' : 'repaired';
       out.is_active = noIdentifier || candidate.inactive.length > 0 ? 0 : 1;
       setStatus('users', idText, 'imported');
       canonical.users.push(out);
-      if (removedEmail !== null) {
-        repaired(
-          'users',
-          candidate.row,
-          removedEmail,
-          'email',
-          communityId,
-          action
-        );
+      for (const [code, field] of [
+        [removedEmail, 'email'],
+        [removedUsername, 'username'],
+      ] as const) {
+        if (code !== undefined) {
+          repaired('users', candidate.row, code, field, communityId, action);
+        }
       }
-      if (removedUsername !== null) {
+      // It had none in V1, so no rule above says why it is inactive.
+      if (candidate.emailNorm === null && candidate.usernameNorm === null) {
         repaired(
           'users',
           candidate.row,
-          removedUsername,
-          'username',
+          'no_identifier',
+          'email,username',
           communityId,
-          action
+          'inactive'
         );
       }
       for (const { code, field } of candidate.inactive) {
         repaired('users', candidate.row, code, field, communityId, 'inactive');
       }
-      if (out.role === 'admin' && communityId !== null) {
-        const admins = signingAdmins.get(communityId) ?? {
-          before: 0,
-          after: 0,
-        };
-        // An administrator with an identifier is one the community had. An
-        // administrator that stops the run for another code is not counted.
-        if (candidate.emailNorm !== null || candidate.usernameNorm !== null) {
-          admins.before += 1;
-        }
-        // One who can sign in: active, with an identifier and a password.
-        if (out.is_active === 1 && out.password_verifier !== null) {
-          admins.after += 1;
-        }
-        signingAdmins.set(communityId, admins);
+      // One who can sign in: active, with an identifier and a password.
+      if (
+        out.role === 'admin' &&
+        communityId !== null &&
+        out.is_active === 1 &&
+        out.password_verifier !== null
+      ) {
+        keepsAdmin.add(communityId);
       }
       if (assignedCommunity.has(idText)) {
         // Keep the raw row: the archive must show the source had no community.
@@ -1434,17 +1301,20 @@ export function planTransform(
       }
     }
 
-    // A community must keep an active administrator who can sign in. When its
-    // administrators had an identifier and none of them can, the rules would
-    // lock the community out: that stops the run, to be corrected in V1.
-    for (const [communityId, { before, after }] of signingAdmins) {
-      const info = communityInfo.get(communityId);
-      if (before > 0 && after === 0 && info?.accepted) {
+    // A community must keep an active administrator who can sign in. When it
+    // had one in V1 and the rules leave none, they would lock it out: that
+    // stops the run, to be corrected in V1. One that had none is reported.
+    for (const [communityId, { accepted }] of communityInfo) {
+      if (!accepted || keepsAdmin.has(communityId)) continue;
+      if (hadAdmin.has(communityId)) {
         manual.push({
           table: 'communities',
           id: String(communityId),
           code: 'no_active_admin',
         });
+      } else {
+        communitiesWithoutAdmin.push(communityId);
+        warn('community_without_admin', 'communities', String(communityId));
       }
     }
   }
@@ -1460,7 +1330,10 @@ export function planTransform(
     const id = toId(refText);
     const entity = id === null ? undefined : map.get(id);
     // A row rejected as `invalid_id` exists in the source but not in the map.
-    if (!entity) return invalidIds?.has(refText) ? 'excluded' : 'missing';
+    if (!entity) {
+      if (invalidIds?.has(refText)) return 'excluded';
+      return id === null ? 'malformed' : 'missing';
+    }
     if (entity.community !== community) return 'cross';
     if (entity.status !== 'imported') return 'excluded';
     return 'ok';
@@ -1514,9 +1387,9 @@ export function planTransform(
     event(table + '.' + column + ':reference_missing');
     warn('optional_reference_missing:' + column, table, row.id ?? null);
     // A well formed id that no row of the complete source has: the reference
-    // is surely absent (owner decision 2027-01-01). A malformed id, or one
-    // looked up in a partial capture, is cleared as before and only warned.
-    if (toId(row[column] ?? null) !== null && completeSource) {
+    // is surely absent (owner decision 2027-01-01). One looked up in a partial
+    // capture is cleared and only warned.
+    if (completeSource) {
       referenceLeftOut(table, row, 'dangling_reference', column, communityId);
     }
   };
@@ -1637,7 +1510,10 @@ export function planTransform(
         invalidPlaceIds
       );
       if (check === 'missing' || check === 'cross') cleared = check;
-      else if (check === 'excluded') [status, code] = refOutcome();
+      else if (check === 'malformed') code = 'reference_invalid';
+      else if (check === 'excluded') {
+        [status, code] = ['excluded_dependency', 'reference_excluded'];
+      }
     }
     if (code !== null || !stamps) {
       speakerMap.set(id, { community: result.id, status });
@@ -1719,8 +1595,11 @@ export function planTransform(
         const check = refCheck(map, row[column] ?? null, result.id, invalidIds);
         if (check === 'missing' || check === 'cross')
           cleared.set(column, check);
-        else if (check === 'excluded') {
-          [status, code] = refOutcome();
+        else if (check === 'malformed') {
+          code = 'reference_invalid';
+          break;
+        } else if (check === 'excluded') {
+          [status, code] = ['excluded_dependency', 'reference_excluded'];
           break;
         }
       }
@@ -1826,9 +1705,7 @@ export function planTransform(
     row: SourceRow,
     survivor: number | null | undefined,
     code: string,
-    surelyAbsent: boolean,
-    field: string | null = null,
-    follows = false
+    surelyAbsent: boolean
   ): void => {
     const related =
       survivor !== null &&
@@ -1840,15 +1717,7 @@ export function planTransform(
       return;
     }
     if (surelyAbsent) {
-      leftOut(
-        table,
-        row,
-        code,
-        related ? (survivor as number) : null,
-        field,
-        'archived',
-        follows
-      );
+      leftOut(table, row, code, related ? (survivor as number) : null);
       return;
     }
     reject(table, row, 'manual', code);
@@ -1932,7 +1801,7 @@ export function planTransform(
         continue;
       }
       if (check === 'excluded') {
-        reject(table, row, ...refOutcome());
+        reject(table, row, 'excluded_dependency', 'reference_excluded');
         continue;
       }
       const ordinal = perStory.get(resolved.storyId) ?? 0;
@@ -2049,11 +1918,18 @@ export function planTransform(
         decimals[column] = parseDecimal(row[column]);
       }
       // A setting that is not a number is left empty (owner decision
-      // 2027-01-01).
-      const invalidDecimals = decimalColumns.filter(
-        (column) => decimals[column] === 'invalid'
+      // 2027-01-01), with its whole group: a centre is a pair, and the bounds
+      // are four.
+      const invalidGroups = [
+        ['center_lat', 'center_long'] as const,
+        BOUNDS,
+        ['zoom'] as const,
+        ['pitch'] as const,
+        ['bearing'] as const,
+      ].filter((group) =>
+        group.some((column) => decimals[column] === 'invalid')
       );
-      for (const column of invalidDecimals) decimals[column] = null;
+      for (const column of invalidGroups.flat()) decimals[column] = null;
       const swLat = decimals.sw_boundary_lat;
       const neLat = decimals.ne_boundary_lat;
       // Southwest above northeast is no area: the four bounds are left empty.
@@ -2074,15 +1950,15 @@ export function planTransform(
         continue;
       }
       setStatus('themes', row.id ?? '', 'imported');
-      for (const column of invalidDecimals) {
+      for (const group of invalidGroups) {
         repaired(
           'themes',
           row,
           'decimal_invalid',
-          column,
+          group.join(','),
           result.id,
           'repaired',
-          [column]
+          group
         );
       }
       if (boundsInverted) {
@@ -2427,16 +2303,14 @@ export function planTransform(
   // What a rule does with media (owner decision 2027-01-01):
   //   - a row without an attributable owner is archived, with its bytes, when
   //     its owner is surely absent from the complete source: a well formed id
-  //     that no row has, a record type V2 does not know, or a blob or a
-  //     variant record that nothing uses. A malformed id, or a rejected owner,
-  //     is not an orphan: the row stays MANUAL;
+  //     that no row has, or a blob or a variant record that nothing uses. A
+  //     malformed id, a rejected owner, or a record type V2 does not know (its
+  //     owner may well exist) is not an orphan: the row stays MANUAL;
   //   - an attachment of a selected community whose role V2 does not know is
   //     archived, with its bytes;
   //   - media of an owner that a rule left out only follows from it: it is
   //     archived and does not stop the run. Media of an owner that stopped
   //     the run for another reason still does (media_owner_not_imported).
-  /** `root`: left out by a rule; `follows`: only follows such a row; null: neither. */
-  type ByRule = 'root' | 'follows' | null;
   const ATTACHMENTS = 'active_storage_attachments';
   const VARIANTS = 'active_storage_variant_records';
   const attachmentsOfBlob = new Map<string, SourceRow[]>();
@@ -2447,10 +2321,8 @@ export function planTransform(
       attachment,
     ]);
   }
-  // Rows a rule left out, and those found to follow from one.
-  const ruled = new Set(gone);
   const isGone = (table: string, id: string | null | undefined): boolean =>
-    id !== null && id !== undefined && ruled.has(table + '#' + id);
+    id !== null && id !== undefined && byRule.has(table + '#' + id);
   /** Every attachment that uses the blob is left out by a rule. */
   const blobRuled = (blobId: string): boolean => {
     const users = attachmentsOfBlob.get(blobId) ?? [];
@@ -2467,7 +2339,7 @@ export function planTransform(
     refText !== undefined &&
     toId(refText) !== null &&
     !exists(refText);
-  const byRuleOf = (table: string, row: SourceRow): ByRule => {
+  const byRuleOf = (table: string, row: SourceRow): ByRule | null => {
     if (table === 'media') {
       // A story is never left out by a rule, so a media row only follows a
       // story that stopped the run.
@@ -2478,11 +2350,15 @@ export function planTransform(
       // blob was left out, and is an orphan when nothing uses the blob.
       const users = attachmentsOfBlob.get(row.blob_id ?? '') ?? [];
       return users.length === 0
-        ? 'root'
+        ? toId(row.blob_id ?? null) !== null
+          ? 'root'
+          : null
         : blobRuled(row.blob_id ?? '')
           ? 'follows'
           : null;
     }
+    // A malformed blob id: nothing is sure about the row.
+    if (toId(row.blob_id ?? null) === null) return null;
     const recordType = row.record_type ?? '';
     const recordId = row.record_id ?? '';
     switch (recordType) {
@@ -2505,7 +2381,8 @@ export function planTransform(
       case 'ActiveStorage::Blob':
         return blobRuled(recordId)
           ? 'follows'
-          : (attachmentsOfBlob.get(recordId) ?? []).length === 0
+          : toId(recordId) !== null &&
+              (attachmentsOfBlob.get(recordId) ?? []).length === 0
             ? 'root'
             : null;
       case 'Place':
@@ -2536,8 +2413,7 @@ export function planTransform(
           ? 'root'
           : null;
       default:
-        // A record type V2 does not know.
-        return 'root';
+        return null;
     }
   };
   const followsOwner = (
@@ -2553,7 +2429,6 @@ export function planTransform(
         'media_owner_not_imported',
         communityId,
         null,
-        'excluded_dependency',
         true
       );
     } else {
@@ -2568,13 +2443,13 @@ export function planTransform(
     unattributedCode: string,
     blobId?: string | null,
     ownerIsImported = true,
-    byRule: ByRule = null
+    verdict: ByRule | null = null
   ): 'pending_media_slice' | 'not_selected' | null => {
     // Media of an owner that a rule left out follows that owner.
-    const follows = byRule === 'follows';
+    const follows = verdict === 'follows';
     if (owner === null) {
       if (!follows) {
-        orphan(table, row, null, unattributedCode, byRule === 'root');
+        orphan(table, row, null, unattributedCode, verdict === 'root');
       } else if (allMode) {
         followsOwner(table, row, null, true);
       } else {
@@ -2590,6 +2465,8 @@ export function planTransform(
     const bytesMissing =
       blobId !== undefined && !capturedBlobIds.has(blobId ?? '');
     if (owner === 'system') {
+      // Also when system users are not selected: the account was left out.
+      if (follows) return followsOwner(table, row, null, true);
       if (includeSystemUsers) {
         if (!ownerIsImported) return followsOwner(table, row, null, follows);
         if (bytesMissing) {
@@ -2622,7 +2499,6 @@ export function planTransform(
   // What a rule leaves out, or what follows from it, is looked at again until
   // nothing changes: an attachment follows a media row, and a variant record
   // or a preview follows that attachment.
-  const byRule = new Map<string, ByRule>();
   for (let changed = true; changed;) {
     changed = false;
     for (const [table, row] of [
@@ -2636,11 +2512,10 @@ export function planTransform(
       // Without a complete source no row is surely absent.
       if (verdict === null || (verdict === 'root' && !completeSource)) continue;
       byRule.set(key, verdict);
-      ruled.add(key);
       changed = true;
     }
   }
-  const verdictOf = (table: string, row: SourceRow): ByRule =>
+  const verdictOf = (table: string, row: SourceRow): ByRule | null =>
     byRule.get(table + '#' + (row.id ?? '')) ?? null;
   const pendingMediaIds: string[] = [];
   for (const row of mediaRows) {
@@ -2853,99 +2728,14 @@ export function planTransform(
       sizes.set(community, byTable);
     }
   }
-  const overLimit: OverLimit[] = [];
-  {
-    interface Tally {
-      count: number;
-      /** `table#id` of the counted rows that have the code. */
-      codes: Map<string, Set<string>>;
-      tables: Map<string, number>;
-    }
-    const tallies = new Map<number, Tally>();
-    const seen = new Set<string>();
-    for (const entry of repairs) {
-      if (!entry.counted || entry.communityId === null) continue;
-      let tally = tallies.get(entry.communityId);
-      if (!tally) {
-        tally = { count: 0, codes: new Map(), tables: new Map() };
-        tallies.set(entry.communityId, tally);
-      }
-      const rowKey = entry.table + '#' + entry.id;
-      // A row with several codes is one row.
-      if (!seen.has(entry.communityId + '#' + rowKey)) {
-        seen.add(entry.communityId + '#' + rowKey);
-        tally.count += 1;
-        tally.tables.set(entry.table, (tally.tables.get(entry.table) ?? 0) + 1);
-      }
-      const rows = tally.codes.get(entry.code) ?? new Set<string>();
-      rows.add(rowKey);
-      tally.codes.set(entry.code, rows);
-    }
-    const codesOf = (tally: Tally): Record<string, number> =>
-      Object.fromEntries(
-        [...tally.codes]
-          .sort(([a], [b]) => textCompare(a, b))
-          .map(([code, rows]) => [code, rows.size])
-      );
-    for (const [communityId, tally] of [...tallies].sort(([a], [b]) => a - b)) {
-      const codes = codesOf(tally);
-      const approved = options.acceptRepairs?.[String(communityId)];
-      if (approved !== undefined) {
-        if (approved !== tally.count) {
-          overLimit.push({ communityId, count: tally.count, codes, approved });
-        }
-        continue;
-      }
-      if (tally.count > REPAIR_ROW_LIMIT) {
-        overLimit.push({ communityId, count: tally.count, codes });
-        continue;
-      }
-      const share = [...tally.tables]
-        .sort(([a], [b]) => textCompare(a, b))
-        .map(([table, counted]) => {
-          const source = Math.max(
-            sizes.get(communityId)?.get(table) ?? 0,
-            counted
-          );
-          return { name: table, counted, source };
-        })
-        .find(
-          ({ counted, source }) =>
-            counted >= REPAIR_SHARE_MINIMUM &&
-            counted * 100 > source * REPAIR_SHARE_PERCENT
-        );
-      if (share)
-        overLimit.push({
-          communityId,
-          count: tally.count,
-          codes,
-          table: share,
-        });
-    }
-    // The approved count is exact, also for a selected community the rules did
-    // not touch. An id the source does not have is a mistake on the command line.
-    for (const id of Object.keys(options.acceptRepairs ?? {}).sort((a, b) =>
-      numericCompare(a, b)
-    )) {
-      const communityId = Number(id);
-      const approved = options.acceptRepairs![id] as number;
-      if (!communityInfo.has(communityId)) {
-        throw new Error(
-          '--accept-repairs names community ' +
-            id +
-            ', which the source does not have'
-        );
-      }
-      if (
-        communityInfo.get(communityId)?.selected === true &&
-        !tallies.has(communityId) &&
-        approved !== 0
-      ) {
-        overLimit.push({ communityId, count: 0, codes: {}, approved });
-      }
-    }
-    overLimit.sort((a, b) => a.communityId - b.communityId);
-  }
+  const overLimit = checkLimits({
+    repairs,
+    sizes,
+    communities: communityInfo,
+    ...(options.acceptRepairs
+      ? { acceptRepairs: options.acceptRepairs }
+      : {}),
+  });
 
   repairs.sort(compareRepairs);
 
@@ -3024,6 +2814,8 @@ export function planTransform(
     },
     repairs,
     overLimit,
+    communitiesWithoutAdmin,
+    accountComparison: completeSource ? 'complete' : 'incomplete',
     flipper,
     unknownTables,
     unregisteredColumns,

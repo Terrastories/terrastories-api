@@ -689,11 +689,11 @@ async function settingsGroup(
       const body: Record<string, string | null> = {};
       for (const key of ['name', 'description', 'locale', 'country'] as const) {
         const value = community[key];
-        // A migrated value with outer spaces is not sent: the API would trim
-        // it, and that is a change of real data.
+        // A migrated value that is empty or has outer spaces is not sent: the
+        // API would store it in another form, which is a change of real data.
         if (
           value === null ||
-          (typeof value === 'string' && value === value.trim())
+          (typeof value === 'string' && value !== '' && value === value.trim())
         )
           body[key] = value;
       }

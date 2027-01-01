@@ -30,6 +30,10 @@ import {
   type Row,
 } from './real-user-shared.js';
 import { descriptionPlainText } from '../../src/shared/utils/safe-description.js';
+import {
+  containsNormalizedKey,
+  normalizeSearchText,
+} from '../../src/shared/utils/search-normalize.js';
 
 export interface Reads {
   /** What the lists held before anything was written. */
@@ -53,12 +57,10 @@ interface Media {
 const finite = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value);
 
-/** Case and composition folded, as a search box folds them. */
-const fold = (value: string): string =>
-  value.normalize('NFC').toLowerCase().normalize('NFC');
-
+/** Whether the text holds the word, by the rule of the search of the API. */
 const holds = (haystack: unknown, word: string): boolean =>
-  typeof haystack === 'string' && fold(haystack).includes(fold(word));
+  typeof haystack === 'string' &&
+  containsNormalizedKey(haystack, normalizeSearchText(word));
 
 /** The words of a rich-text description, for a search. */
 function plain(html: unknown): string {
@@ -123,7 +125,8 @@ function fitsFilter(story: Row, category: string, value: unknown): boolean {
     case 'topic':
       return (
         typeof story.topic === 'string' &&
-        fold(story.topic.trim()) === fold(String(value).trim())
+        normalizeSearchText(story.topic.trim()) ===
+          normalizeSearchText(String(value).trim())
       );
     case 'language':
       return story.language === value;
@@ -783,6 +786,13 @@ export async function readPhase(ctx: Ctx, community: Row): Promise<Reads> {
       else s.count(good, files.length);
     }
   );
+
+  if (writer)
+    await report.step('C32', 'open the import page', async (s) => {
+      const all = await pagesOf(s, client(), '/v2/imports');
+      if (!all.ok) return s.end.failed();
+      s.list('import', all.rows.length, all.pages);
+    });
 
   // ---- the own sessions, and the lists only an admin sees -----------------
   await report.step('V11', 'list the own sessions', async (s) => {

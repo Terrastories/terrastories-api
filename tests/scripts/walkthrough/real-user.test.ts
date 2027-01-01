@@ -5,7 +5,7 @@
  * names, search words or secrets of the stand-in community.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, symlinkSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -26,6 +26,7 @@ import {
 } from '../../../scripts/walkthrough/real-user-report.js';
 import { runRealUser } from '../../../scripts/walkthrough/real-user-run.js';
 import {
+  assertOutsideRepository,
   askOnTerminal,
   assertTarget,
   main,
@@ -1281,6 +1282,29 @@ describe('a run that does not end well', () => {
       await app.close();
     }
   }, 120_000);
+});
+
+describe('the place of the sheet of codes', () => {
+  const inside = resolve(import.meta.dirname);
+  const outside = mkdtempSync(join(tmpdir(), 'walkthrough-place-'));
+  const root = resolve(import.meta.dirname, '../../..');
+  symlinkSync(inside, join(outside, 'link'));
+
+  it.each([
+    ['a folder of the repository', join(inside, 'codes.html')],
+    ['a link into the repository', join(outside, 'link', 'codes.html')],
+    ['a name that begins with two dots', join(root, '..codes', 'codes.html')],
+  ])('refuses %s', (_name, path) => {
+    expect(() => assertOutsideRepository(path, root)).toThrow(
+      /inside the repository/
+    );
+  });
+
+  it('accepts a folder outside', () => {
+    expect(() =>
+      assertOutsideRepository(join(outside, 'codes.html'), root)
+    ).not.toThrow();
+  });
 });
 
 describe('the command without a terminal', () => {

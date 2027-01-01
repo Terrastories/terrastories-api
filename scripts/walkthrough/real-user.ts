@@ -32,7 +32,8 @@
  * then kept in a file only that person can read); 2 when it could not run.
  * See docs/WALKTHROUGHS.md.
  */
-import { isAbsolute, relative, resolve } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
 import { GuardError, assertStagingUrl } from '../staging/guards.js';
@@ -186,9 +187,12 @@ export function assertNoProxyFor(
 }
 
 /** A sheet of live codes has no place in a repository: it would end up in a copy of it. */
-function assertOutsideRepository(path: string, root: string): void {
-  const within = relative(resolve(root), resolve(path));
-  if (within === '' || (!within.startsWith('..') && !isAbsolute(within)))
+export function assertOutsideRepository(path: string, root: string): void {
+  // The folder may be a link into the repository; the file is always new.
+  let folder = dirname(resolve(path));
+  if (existsSync(folder)) folder = realpathSync(folder);
+  const within = relative(realpathSync(root), folder);
+  if (within !== '..' && !within.startsWith(`..${sep}`) && !isAbsolute(within))
     throw new GuardError(
       'refused: --codes-file is inside the repository, where a file ends up in a copy of it. Give a path outside the repository'
     );

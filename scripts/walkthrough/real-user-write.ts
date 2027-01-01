@@ -5,24 +5,37 @@
  * "qa-" and the run id. Each change is read back, field by field. The two
  * exceptions are the own profile and the own password, which are put back,
  * and the settings an admin saves with the values they already have.
+ *
+ * What a request may make is written down before it is sent (change(),
+ * real-user-shared.ts). A request whose answer leaves that open is left to
+ * the cleanup, which repairs the copy or says what is left.
  */
 import { PNG_BYTES, multipart, wavBytes } from './client.js';
-import { newVerifier, randomPassword } from './kdf.js';
+import { randomPassword } from './kdf.js';
 import type { Reason, Step, StepResult } from './real-user-report.js';
 import {
   Chain,
   attach,
   at,
-  currentKey,
+  change,
+  changePassword,
+  disableUser,
   idOf,
+  keepsDisplayName,
   named,
   object,
   pagesOf,
-  passwordMoved,
+  passwordUnknown,
+  readDisplayName,
+  removeFile,
+  removeRecord,
   same,
-  signIn,
+  sendDisplayNameBack,
+  sendPasswordBack,
+  signInNew,
   upload,
   type Ctx,
+  type Reply,
   type Row,
 } from './real-user-shared.js';
 
@@ -58,18 +71,29 @@ async function head<T>(
   });
 }
 
-/** Deletes a record of this run; one that is gone already counts. */
-async function remove(
+/**
+ * A request that makes one record with an id. The step fails when the
+ * answer is not the wanted one or holds no id; then undefined comes back.
+ * What the request may make is written down first (see change()).
+ */
+async function create(
   ctx: Ctx,
   s: Step,
-  kind: 'stories' | 'places' | 'speakers',
-  id: number
-): Promise<boolean> {
-  const reply = await ctx.session().request('DELETE', `/v2/${kind}/${id}`);
-  const gone = s.expect(reply, [204, 404]);
-  if (gone)
-    ctx.state.created[kind] = ctx.state.created[kind].filter((x) => x !== id);
-  return gone;
+  made: 'story' | 'place' | 'speaker' | 'user' | 'import',
+  wanted: number,
+  send: () => Promise<Reply>
+): Promise<number | undefined> {
+  let id: number | undefined;
+  const reply = await change(ctx, made, send, (answer) => {
+    id = idOf(at(answer.json, 'data', 'id'));
+    return id !== undefined;
+  });
+  if (!s.expect(reply, wanted)) return undefined;
+  if (id === undefined) {
+    s.mismatch();
+    return undefined;
+  }
+  return id;
 }
 
 /** What a run made before the story: the story needs them. */
@@ -87,13 +111,13 @@ async function placeGroup(ctx: Ctx, built: Built): Promise<void> {
     'C10',
     'create a place',
     async (s) => {
-      const reply = await ctx.session().request('POST', '/v2/places', {
-        // No coordinates yet: the place is in no list on the map.
-        json: { name: named(ctx, 'Place'), latitude: null, longitude: null },
-      });
-      if (!s.expect(reply, 201)) return;
-      const id = idOf(at(reply.json, 'data', 'id'));
-      if (id === undefined) return s.mismatch();
+      const id = await create(ctx, s, 'place', 201, () =>
+        ctx.session().request('POST', '/v2/places', {
+          // No coordinates yet: the place is in no list on the map.
+          json: { name: named(ctx, 'Place'), latitude: null, longitude: null },
+        })
+      );
+      if (id === undefined) return;
       state.created.places.push(id);
       built.place = { id };
     }
@@ -174,15 +198,15 @@ async function speakerGroup(ctx: Ctx, built: Built): Promise<void> {
     'C20',
     'create a speaker',
     async (s) => {
-      const reply = await ctx.session().request('POST', '/v2/speakers', {
-        json: {
-          name: named(ctx, 'Speaker'),
-          affiliation: `${state.runId} community`,
-        },
-      });
-      if (!s.expect(reply, 201)) return;
-      const id = idOf(at(reply.json, 'data', 'id'));
-      if (id === undefined) return s.mismatch();
+      const id = await create(ctx, s, 'speaker', 201, () =>
+        ctx.session().request('POST', '/v2/speakers', {
+          json: {
+            name: named(ctx, 'Speaker'),
+            affiliation: `${state.runId} community`,
+          },
+        })
+      );
+      if (id === undefined) return;
       state.created.speakers.push(id);
       built.speaker = { id };
     }
@@ -236,20 +260,20 @@ async function storyGroup(ctx: Ctx, built: Built): Promise<void> {
     'C02',
     'create a story',
     async (s) => {
-      const reply = await ctx.session().request('POST', '/v2/stories', {
-        json: {
-          title: named(ctx, 'Story'),
-          description: `<p>${state.runId} story</p>`,
-          // Editors only: nobody else sees the story until its audience changes.
-          visibility: 'editors',
-          topic: `${state.runId} topic`,
-          language: 'en',
-          dateInterviewed: '2024-05-01T00:00:00.000Z',
-        },
-      });
-      if (!s.expect(reply, 201)) return;
-      const id = idOf(at(reply.json, 'data', 'id'));
-      if (id === undefined) return s.mismatch();
+      const id = await create(ctx, s, 'story', 201, () =>
+        ctx.session().request('POST', '/v2/stories', {
+          json: {
+            title: named(ctx, 'Story'),
+            description: `<p>${state.runId} story</p>`,
+            // Editors only: nobody else sees the story until its audience changes.
+            visibility: 'editors',
+            topic: `${state.runId} topic`,
+            language: 'en',
+            dateInterviewed: '2024-05-01T00:00:00.000Z',
+          },
+        })
+      );
+      if (id === undefined) return;
       state.created.stories.push(id);
       built.story = { id };
     }
@@ -410,15 +434,15 @@ async function storyGroup(ctx: Ctx, built: Built): Promise<void> {
 
   // The end of the day: the person deletes what they made.
   await chain.step('C06', 'delete the story', async (s) => {
-    await remove(ctx, s, 'stories', story.id);
+    await removeRecord(ctx, s, 'stories', story.id);
   });
   if (built.speaker)
     await chain.step('C22', 'delete the speaker', async (s) => {
-      await remove(ctx, s, 'speakers', built.speaker!.id);
+      await removeRecord(ctx, s, 'speakers', built.speaker!.id);
     });
   if (built.place)
     await chain.step('C14', 'delete the place', async (s) => {
-      await remove(ctx, s, 'places', built.place!.id);
+      await removeRecord(ctx, s, 'places', built.place!.id);
     });
   await chain.step(
     'V18',
@@ -429,15 +453,7 @@ async function storyGroup(ctx: Ctx, built: Built): Promise<void> {
       let good = 0;
       for (const fileId of files) {
         s.check();
-        const reply = await ctx
-          .session()
-          .request('DELETE', `/v2/media/${fileId}`);
-        if (s.expect(reply, [204, 404])) {
-          good += 1;
-          state.created.files = state.created.files.filter(
-            (id) => id !== fileId
-          );
-        }
+        if (await removeFile(ctx, s, fileId)) good += 1;
       }
       if (good < files.length) s.end.failed(files.length - good);
       else s.count(good, files.length);
@@ -459,18 +475,31 @@ async function importGroup(ctx: Ctx): Promise<void> {
       const csv = new TextEncoder().encode(
         `name,region\n${state.runId} Import one,${state.runId} region\n${state.runId} Import two,\n`
       );
-      const reply = await ctx.session().request('POST', '/v2/imports/preview', {
-        form: multipart(
-          { kind: 'places' },
-          { name: `${state.runId}.csv`, type: 'text/csv', bytes: csv }
-        ),
-      });
+      let id: number | undefined;
+      const reply = await change(
+        ctx,
+        'import',
+        () =>
+          ctx.session().request('POST', '/v2/imports/preview', {
+            form: multipart(
+              { kind: 'places' },
+              { name: `${state.runId}.csv`, type: 'text/csv', bytes: csv }
+            ),
+          }),
+        (answer) => {
+          id = idOf(at(answer.json, 'data', 'id'));
+          return id !== undefined;
+        }
+      );
       // D1 allows one committed import a day for the whole database.
       if (dailyLimit(reply))
         return s.end.notPossible('the daily import limit of this target');
       if (!s.expect(reply, [200, 201])) return;
-      manifest = idOf(at(reply.json, 'data', 'id'));
-      if (manifest === undefined) return s.mismatch();
+      if (id === undefined) {
+        s.mismatch();
+        return;
+      }
+      manifest = id;
       state.created.imports.push(manifest);
     }
   );
@@ -483,9 +512,15 @@ async function importGroup(ctx: Ctx): Promise<void> {
       s.that(at(reply.json, 'data', 'status') === 'previewed');
   });
   await chain.step('C31', 'commit the places import', async (s) => {
-    const reply = await ctx
-      .session()
-      .request('POST', `/v2/imports/${manifest}/commit`, {});
+    // The places the import makes carry the run id, and they may be there
+    // after any answer but a refusal: what this may make stays open until
+    // the places were found, or the cleanup has looked for them.
+    const reply = await change(
+      ctx,
+      'place',
+      () => ctx.session().request('POST', `/v2/imports/${manifest}/commit`, {}),
+      () => false
+    );
     if (dailyLimit(reply))
       return s.end.notPossible('the daily import limit of this target');
     s.expect(reply, [200, 201]);
@@ -498,14 +533,23 @@ async function importGroup(ctx: Ctx): Promise<void> {
       `/v2/places?search=${encodeURIComponent(state.runId)}`
     );
     if (!all.ok) return s.end.failed();
-    imported = all.rows
+    // Only what carries the run id is this run's: a search may answer more.
+    const known = new Set(state.created.places);
+    const found = all.rows
       .filter(
-        (row) => typeof row.name === 'string' && row.name.includes('Import')
+        (row) =>
+          typeof row.name === 'string' && row.name.startsWith(state.runId)
       )
       .map((row) => row.id)
       .filter((id): id is number => idOf(id) !== undefined);
-    for (const id of imported)
+    for (const id of found)
       if (!state.created.places.includes(id)) state.created.places.push(id);
+    // The import made two. A place of the run itself that is still there
+    // (a step before failed) is not one of them.
+    imported = found.filter((id) => !known.has(id));
+    // The list answered to the end, and a writer sees every place: what the
+    // commit may have made is found here, or is not there.
+    state.open = state.open.filter((entry) => entry.made !== 'place');
     s.count(imported.length, 2);
     if (imported.length !== 2) s.end.failed();
   });
@@ -514,7 +558,7 @@ async function importGroup(ctx: Ctx): Promise<void> {
     let good = 0;
     for (const id of imported) {
       s.check();
-      if (await remove(ctx, s, 'places', id)) good += 1;
+      if (await removeRecord(ctx, s, 'places', id)) good += 1;
     }
     if (good < imported.length) s.end.failed(imported.length - good);
     else s.count(good, imported.length);
@@ -530,16 +574,16 @@ async function userGroup(ctx: Ctx): Promise<void> {
   const { report, state } = ctx;
   let user: { id: number; disabled: boolean } | undefined;
   const made = await head(ctx, 'admin', 'D02', 'create a user', async (s) => {
-    const reply = await ctx.session().request('POST', '/v2/users', {
-      json: {
-        username: `${state.runId}-user`,
-        displayName: named(ctx, 'user'),
-        role: 'viewer',
-      },
-    });
-    if (!s.expect(reply, 201)) return;
-    const id = idOf(at(reply.json, 'data', 'id'));
-    if (id === undefined) return s.mismatch();
+    const id = await create(ctx, s, 'user', 201, () =>
+      ctx.session().request('POST', '/v2/users', {
+        json: {
+          username: `${state.runId}-user`,
+          displayName: named(ctx, 'user'),
+          role: 'viewer',
+        },
+      })
+    );
+    if (id === undefined) return;
     user = { id, disabled: false };
     state.created.users.push(user);
   });
@@ -569,15 +613,7 @@ async function userGroup(ctx: Ctx): Promise<void> {
     s.expect(reply, 200) && s.that(at(reply.json, 'data', 'role') === 'editor');
   });
   await chain.step('D05', 'disable the user', async (s) => {
-    const reply = await ctx
-      .session()
-      .request('PATCH', `/v2/users/${account.id}`, {
-        json: { status: 'disabled' },
-      });
-    const done =
-      s.expect(reply, 200) &&
-      s.that(at(reply.json, 'data', 'status') === 'disabled');
-    if (done) account.disabled = true;
+    if (await disableUser(ctx, s, account)) account.disabled = true;
   });
 }
 
@@ -685,16 +721,24 @@ async function profileGroup(ctx: Ctx): Promise<void> {
     'B02',
     'change the display name',
     async (s) => {
-      const me = await ctx.session().request('GET', '/v2/auth/me');
-      if (!s.expect(me, 200)) return;
-      const original = at(me.json, 'user', 'displayName');
+      const now = await readDisplayName(ctx, s);
+      if (now === undefined) return;
+      // A name the API would not give back as it is is not changed at all.
+      if (!keepsDisplayName(now))
+        return s.end.notPossible(
+          'the api would not store the display name back as it is'
+        );
+      state.originalDisplayName = now;
+      // From here the name may be the one of the run, whatever comes back.
+      state.displayNameChanged = true;
       const reply = await ctx.session().request('PATCH', '/v2/auth/me', {
         json: { displayName: changed },
       });
+      // A refusal says the name is not changed; any other answer is not the
+      // last word (a 5xx, or no answer: the request may have been stored).
+      if (reply.status >= 400 && reply.status < 500)
+        state.displayNameChanged = false;
       if (!s.expect(reply, 200)) return;
-      state.originalDisplayName =
-        typeof original === 'string' ? original : null;
-      state.displayNameChanged = true;
     }
   );
   if (made.outcome !== 'ok') return;
@@ -706,15 +750,7 @@ async function profileGroup(ctx: Ctx): Promise<void> {
       s.that(at(reply.json, 'user', 'displayName') === changed);
   });
   await chain.step('B02', 'put the display name back', async (s) => {
-    const reply = await ctx.session().request('PATCH', '/v2/auth/me', {
-      json: { displayName: state.originalDisplayName },
-    });
-    const done =
-      s.expect(reply, 200) &&
-      s.that(
-        at(reply.json, 'user', 'displayName') === state.originalDisplayName
-      );
-    if (done) state.displayNameChanged = false;
+    await sendDisplayNameBack(ctx, s);
   });
 }
 
@@ -726,58 +762,28 @@ async function passwordGroup(ctx: Ctx): Promise<void> {
     'B04',
     'change the password',
     async (s) => {
-      const key = await currentKey(s, ctx, state.password);
-      if (key === undefined) return;
-      const next = randomPassword();
-      let reply: { status: number } | undefined;
-      try {
-        reply = await ctx.session().request('POST', '/v2/auth/password', {
-          json: { currentDerivedKey: key, ...(await newVerifier(next)) },
-        });
-      } finally {
-        // Without an answer the change may have been stored: from here on the
-        // new password is the one to try first, and the run puts it back.
-        if (!reply) {
-          state.password = next;
-          passwordMoved(state);
-        }
-      }
-      if (!s.expect(reply, 200)) return;
-      state.password = next;
-      passwordMoved(state);
+      // Kept before the request goes out: the account may get this one,
+      // whatever comes back, and it is the only way in then.
+      state.random = randomPassword();
+      await changePassword(ctx, s, state.random);
     }
   );
   if (made.outcome !== 'ok') return;
   const chain = new Chain(report);
 
   await chain.step('A06', 'sign in with the new password', async (s) => {
-    const fresh = ctx.newClient();
-    const attempt = await signIn(s, fresh, ctx, state.password);
-    if (attempt && s.expect(attempt.reply, 200)) {
-      state.client = fresh;
-      state.signedIn = true;
-    }
+    if ((await signInNew(ctx, s, state.password)) === 'in') return;
+    // The new password did not sign in: which one the account has is open.
+    passwordUnknown(ctx);
   });
   await chain.step('B04', 'put the password back', async (s) => {
-    const key = await currentKey(s, ctx, state.password);
-    if (key === undefined) return;
-    const reply = await ctx.session().request('POST', '/v2/auth/password', {
-      json: {
-        currentDerivedKey: key,
-        ...(await newVerifier(ctx.typedPassword)),
-      },
-    });
-    if (!s.expect(reply, 200)) return;
-    state.password = ctx.typedPassword;
+    await sendPasswordBack(ctx, s);
   });
   await chain.step('A06', 'sign in with the typed password', async (s) => {
-    const fresh = ctx.newClient();
-    const attempt = await signIn(s, fresh, ctx, ctx.typedPassword);
-    if (attempt && s.expect(attempt.reply, 200)) {
-      state.client = fresh;
-      state.signedIn = true;
-      state.passwordTouched = false;
-    }
+    if ((await signInNew(ctx, s, ctx.typedPassword)) === 'in') return;
+    // The typed password did not sign in: the account may still have the
+    // random one. The cleanup finds out (passwordTouched stays).
+    passwordUnknown(ctx);
   });
 }
 

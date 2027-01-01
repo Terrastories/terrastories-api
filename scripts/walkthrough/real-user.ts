@@ -5,14 +5,16 @@
  *     [--refresh YYYYMMDD] [--codes-file PATH] [--read-only]
  *
  * The person types the login name and then the V1 password on the terminal,
- * the password without echo. Without a terminal they come from
- * WT_USER_IDENTIFIER and WT_USER_PASSWORD. They are never arguments.
+ * and neither is shown (each prompt says so). Without a terminal they come
+ * from WT_USER_IDENTIFIER and WT_USER_PASSWORD. They are never arguments.
  *
  * The command does everything the role of the account can do in the
  * interface, on a V2 test copy: it signs in with the migrated password,
  * reads, tries what the role may not do, changes only what it made itself
  * (every name starts with "qa-" and a random run id) and cleans up, also
- * after a failure or Ctrl+C. The run is in real-user-run.ts.
+ * after a failure, Ctrl+C or a terminal that closes. When a request fails
+ * halfway it either repairs the copy or says exactly what is left. The run
+ * is in real-user-run.ts.
  *
  * The output is read by an agent. It holds only interaction ids, fixed
  * English text, routes with ":id", HTTP statuses, error codes, counts,
@@ -25,10 +27,12 @@
  * address, and the copy of that day). Everything else is refused before a
  * password is asked for.
  *
- * Exit 0 when nothing failed; 1 when a step failed or something is left
- * behind; 2 when it could not run. See docs/WALKTHROUGHS.md.
+ * Exit 0 when nothing failed and nothing is left open; 1 when a step failed
+ * or something is left behind (a password that could not be put back is
+ * then kept in a file only that person can read); 2 when it could not run.
+ * See docs/WALKTHROUGHS.md.
  */
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { pathToFileURL } from 'node:url';
 import { GuardError, assertStagingUrl } from '../staging/guards.js';
@@ -57,9 +61,9 @@ const USAGE = `usage: npm run walkthrough:user -- --base-url URL [--community SL
   --base-url URL       a V2 test copy: http://127.0.0.1, http://localhost or http://[::1], or a staging Worker (with --refresh)
   --community SLUG     the community of the account (default barbara)
   --refresh YYYYMMDD   the Worker at the address must serve the copy of that day
-  --codes-file PATH    a new file for the recovery codes of an admin without codes (mode 0600)
+  --codes-file PATH    a new file outside the repository for the recovery codes of an admin without codes (mode 0600)
   --read-only          change nothing (the first sign-in of a migrated account still upgrades its stored password)
-The login name and the password are typed on the terminal, or come from WT_USER_IDENTIFIER and WT_USER_PASSWORD. They are never arguments.`;
+The login name and the password are typed on the terminal, and neither is shown; without a terminal they come from WT_USER_IDENTIFIER and WT_USER_PASSWORD. They are never arguments.`;
 
 export function parseArgs(argv: string[]): ParsedArgs {
   const parsed: ParsedArgs = {
@@ -117,7 +121,10 @@ export function assertTarget(input: TargetInput): string {
   };
   const local = onThisMachine();
   if (day === undefined) {
-    if (local) return local;
+    if (local) {
+      assertNoProxyFor(url, env);
+      return local;
+    }
     throw new GuardError(
       'refused: without --refresh YYYYMMDD this command sends a password only to a rehearsal on this machine (http://127.0.0.1, http://localhost or http://[::1])'
     );
@@ -147,12 +154,40 @@ export function assertTarget(input: TargetInput): string {
   }
 }
 
-/** A terminal to type on. */
+/** A terminal to type on. Nothing that is typed on it is shown. */
 export interface Terminal {
-  /** Asks something that is shown while it is typed. */
-  ask(question: string): Promise<string>;
   /** Asks something that is not shown while it is typed. */
   askSecret(question: string): Promise<string>;
+}
+
+/**
+ * With NODE_USE_ENV_PROXY set, the fetch of Node sends a request for a
+ * loopback address through HTTP_PROXY too, in plain HTTP: the proxy would
+ * then hold the derived key, which is enough to sign in. So such a run is
+ * refused unless NO_PROXY names the address of the target.
+ */
+export function assertNoProxyFor(
+  target: string,
+  env: Record<string, string | undefined>
+): void {
+  if (!env.NODE_USE_ENV_PROXY || !(env.HTTP_PROXY ?? env.http_proxy)) return;
+  const host = new URL(target).hostname.replace(/^\[|\]$/g, '');
+  const named = [env.NO_PROXY, env.no_proxy]
+    .filter((value): value is string => value !== undefined)
+    .flatMap((value) => value.split(/\s*,\s*/));
+  if (named.includes('*') || named.includes(host)) return;
+  throw new GuardError(
+    'refused: with NODE_USE_ENV_PROXY set, this process would send every request through the proxy of its environment, in plain HTTP. Name the address of --base-url in NO_PROXY, or unset NODE_USE_ENV_PROXY'
+  );
+}
+
+/** A sheet of live codes has no place in a repository: it would end up in a copy of it. */
+function assertOutsideRepository(path: string, root: string): void {
+  const within = relative(resolve(root), resolve(path));
+  if (within === '' || (!within.startsWith('..') && !isAbsolute(within)))
+    throw new GuardError(
+      'refused: --codes-file is inside the repository, where a file ends up in a copy of it. Give a path outside the repository'
+    );
 }
 
 export interface TerminalIo {
@@ -169,14 +204,15 @@ export interface TerminalIo {
 
 /**
  * The terminal of this process. Each answer is one line read character by
- * character, so a secret is never echoed and never buffered by a library.
- * Ctrl+C interrupts.
+ * character, and nothing of it is shown: not a secret, not a login name,
+ * not one character and not a length. A secret is never buffered by a
+ * library. Ctrl+C interrupts.
  */
 export function terminalOf(
   input: TerminalIo['input'],
   output: TerminalIo['output']
 ): Terminal {
-  const readLine = (echo: boolean): Promise<string> =>
+  const readLine = (): Promise<string> =>
     new Promise((resolve, reject) => {
       const decoder = new StringDecoder('utf8');
       let value = '';
@@ -203,12 +239,10 @@ export function terminalOf(
           }
           if (typed === '\b' || typed === '\u007f') {
             value = value.slice(0, -1);
-            if (echo) output.write('\b \b');
             continue;
           }
           if (typed < ' ') continue;
           value += typed;
-          if (echo) output.write(typed);
         }
       };
       input.setRawMode?.(true);
@@ -216,25 +250,21 @@ export function terminalOf(
       input.resume();
     });
   return {
-    ask: async (question) => {
-      output.write(question);
-      return (await readLine(true)).trim();
-    },
     askSecret: async (question) => {
       output.write(question);
-      return readLine(false);
+      return readLine();
     },
   };
 }
 
-/** The login name and then the password, typed on the terminal. */
+/** The login name and then the password, typed on the terminal: neither is shown. */
 export async function askOnTerminal(terminal: Terminal): Promise<{
   identifier: string;
   password: string;
 }> {
-  const identifier = await terminal.ask('Login name: ');
+  const identifier = await terminal.askSecret('Login name (not shown): ');
   const password = await terminal.askSecret('Password: ');
-  return { identifier, password };
+  return { identifier: identifier.trim(), password };
 }
 
 export interface MainDeps {
@@ -271,6 +301,7 @@ export async function main(
       root,
       wrangler: deps.wrangler ?? wranglerIn(root, env),
     });
+    if (args.codesFile) assertOutsideRepository(args.codesFile, root);
     const tty =
       deps.tty ??
       (Boolean(process.stdin.isTTY) && Boolean(process.stderr.isTTY));
@@ -302,8 +333,14 @@ export async function main(
       control.stopping = true;
       err(`${signal}: no new step starts, the cleanup runs next`);
     };
-    process.on('SIGINT', onSignal);
-    process.on('SIGTERM', onSignal);
+    // SIGHUP is a terminal that closed. After it nothing can be written to
+    // the terminal any more: a line that cannot be written is dropped here,
+    // because that must not stop the cleanup.
+    const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+    const streams = [process.stdout, process.stderr];
+    const dropped = (): void => undefined;
+    for (const signal of signals) process.on(signal, onSignal);
+    for (const stream of streams) stream.on('error', dropped);
     try {
       const result = await runRealUser({
         baseUrl,
@@ -318,8 +355,16 @@ export async function main(
       });
       return result.exitCode;
     } finally {
-      process.off('SIGINT', onSignal);
-      process.off('SIGTERM', onSignal);
+      for (const signal of signals) process.off(signal, onSignal);
+      // The last lines may still be on their way to a terminal that is
+      // gone: a stream says that it could not write them only then, so the
+      // listeners stay until every stream has written everything.
+      await Promise.all(
+        streams.map(
+          (stream) => new Promise<void>((done) => stream.write('', done))
+        )
+      );
+      for (const stream of streams) stream.off('error', dropped);
     }
   } catch (error) {
     // A refusal is one fixed sentence without a value. Any other error is

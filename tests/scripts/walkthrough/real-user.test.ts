@@ -4,18 +4,14 @@
  * also checks that the whole output holds none of the names, titles, login
  * names, search words or secrets of the stand-in community.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
-import type { RequestHandler } from '../../../src/hono-app.js';
-import {
-  startLocalApp,
-  type LocalApp,
-} from '../../../scripts/walkthrough/local-app.js';
 import {
   RouteRefused,
   SafeClient,
@@ -28,12 +24,7 @@ import {
   knownType,
   type Step,
 } from '../../../scripts/walkthrough/real-user-report.js';
-import {
-  runRealUser,
-  type Role,
-  type RunOptions,
-  type RunResult,
-} from '../../../scripts/walkthrough/real-user-run.js';
+import { runRealUser } from '../../../scripts/walkthrough/real-user-run.js';
 import {
   askOnTerminal,
   assertTarget,
@@ -48,10 +39,12 @@ import {
   writeCopy,
 } from '../staging-served-copy.fixtures.js';
 import {
-  expectNothingPrivate,
-  seedRealUser,
-  type RealUserFixture,
-} from './real-user-fixture.js';
+  runAs,
+  standIn,
+  typedPasswordStillWorks,
+  type StandIn,
+} from './real-user-harness.js';
+import { expectNothingPrivate } from './real-user-fixture.js';
 
 const ROOT = resolve(__dirname, '../../..');
 const DAY = '20270115';
@@ -629,7 +622,7 @@ describe('the terminal prompt of walkthrough:user', () => {
   };
   const tick = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
-  it('asks for the login name and then the password, and never echoes the password', async () => {
+  it('asks for the login name and then the password, and echoes neither', async () => {
     const input = fakeInput();
     const written: string[] = [];
     const terminal = terminalOf(input, { write: (text) => written.push(text) });
@@ -648,11 +641,9 @@ describe('the terminal prompt of walkthrough:user', () => {
       password: 'ZZ-password-2',
     });
     const shown = written.join('');
-    expect(shown).toContain('Login name');
-    expect(shown).toContain('Password');
-    // The login name is echoed; of the password nothing is, not one character
-    // and not its length.
-    expect(shown).toBe('Login name: zeta-login\nPassword: \n');
+    // The prompt of the login name says that it is not shown, and of neither
+    // is one character echoed, nor the length.
+    expect(shown).toBe('Login name (not shown): \nPassword: \n');
     expect(input.isPaused()).toBe(true);
   });
 
@@ -670,31 +661,6 @@ describe('the terminal prompt of walkthrough:user', () => {
 
 // ---- whole runs ---------------------------------------------------------
 
-type StandIn = LocalApp & { extra: RealUserFixture };
-
-/** The stand-in community with an account of each role. */
-async function standIn(
-  options: {
-    adminRecoveryCode?: boolean;
-    /** A planted server failure. */
-    plant?: (method: string, path: string) => boolean;
-    seen?: (method: string, path: string) => void;
-  } = {}
-): Promise<StandIn> {
-  return startLocalApp({
-    adminRecoveryCode: options.adminRecoveryCode,
-    seedExtra: (db, put, seeded) => seedRealUser(db, put, seeded),
-    wrapFetch: (handle: RequestHandler) => async (request) => {
-      const method = request.method;
-      const path = new URL(request.url).pathname;
-      options.seen?.(method, path);
-      if (options.plant?.(method, path))
-        return Response.json({ error: 'Service unavailable' }, { status: 500 });
-      return handle(request);
-    },
-  });
-}
-
 const CONTENT_TABLES = [
   'stories',
   'places',
@@ -705,25 +671,6 @@ const CONTENT_TABLES = [
   'storySpeakers',
   'externalMediaLinks',
 ] as const;
-
-async function runAs(
-  app: StandIn,
-  role: Role,
-  more: Partial<RunOptions> = {}
-): Promise<RunResult & { output: string }> {
-  const lines: string[] = [];
-  const account = app.extra.accounts[role];
-  const result = await runRealUser({
-    baseUrl: app.baseUrl,
-    community: app.community,
-    identifier: account.identifier,
-    password: account.password,
-    readOnly: false,
-    onLine: (line) => lines.push(line),
-    ...more,
-  });
-  return { ...result, output: lines.join('\n') };
-}
 
 const READ_LINES = [
   'M02 read the map settings: ok (GET /v2/community/map-config 200)',
@@ -757,6 +704,8 @@ const READ_LINES = [
   'A06 sign in with the new password: ok (POST /v2/auth/login 200)',
   'B04 put the password back: ok (POST /v2/auth/password 200)',
   'A06 sign in with the typed password: ok (POST /v2/auth/login 200)',
+  // The proof, in a new session, that the typed password is back.
+  'cleanup check the typed password: ok (POST /v2/auth/login 200)',
   'cleanup delete what this run created: ok (stories 0, places 0, speakers 0, files 0)',
   'cleanup sign out: ok (POST /v2/auth/logout 204)',
 ];
@@ -783,8 +732,9 @@ const WRITE_LINES = [
   'C06 delete the story: ok (DELETE /v2/stories/:id 204)',
   'C22 delete the speaker: ok (DELETE /v2/speakers/:id 204)',
   'C14 delete the place: ok (DELETE /v2/places/:id 204)',
-  // A file is gone (404) already when its record was removed with its owner.
-  'V18 clear the files of this run out of storage: ok (5 of 5; DELETE /v2/media/:id ',
+  // A file is gone already when its record was removed with its owner: the
+  // record of the last one says so (404), so it is not deleted any more.
+  'V18 clear the files of this run out of storage: ok (5 of 5; GET /v2/media/:id/metadata 404)',
   'C30 import places from a csv file: ok (POST /v2/imports/preview 201)',
   'C32 read the preview: ok (GET /v2/imports/:id 200)',
   'C31 commit the places import: ok (POST /v2/imports/:id/commit 20',
@@ -806,7 +756,8 @@ const ADMIN_LINES = [
   'D06 read the map settings back: ok (GET /v2/community/map-config 200)',
   'D08 save the community settings: ok (PATCH /v2/community 200)',
   'D08 read the community settings back: ok (GET /v2/community 200)',
-  'cleanup disable the users this run created: ok (1 of 1; PATCH /v2/users/:id 200)',
+  // The cleanup reads the account first: the record itself says it is disabled.
+  'cleanup disable the users this run created: ok (1 of 1; GET /v2/users/:id 200)',
 ];
 
 /** "1 speaker, 1 page" or "104 stories, 2 pages". */
@@ -887,8 +838,9 @@ describe.each(['viewer', 'member', 'editor', 'admin'] as const)(
       const logins: string[] = [];
       const app = await standIn({
         adminRecoveryCode: role === 'admin',
-        seen: (method, path) => {
-          if (method === 'POST' && path === '/v2/auth/login') logins.push(path);
+        seen: (call) => {
+          if (call.method === 'POST' && call.path === '/v2/auth/login')
+            logins.push(call.path);
         },
       });
       try {
@@ -920,8 +872,9 @@ describe.each(['viewer', 'member', 'editor', 'admin'] as const)(
         ]);
 
         // Wrong once, in, out, in again, in with the new password, in with
-        // the typed one: one deliberate failure and no more.
-        expect(logins).toHaveLength(5);
+        // the typed one, and in the cleanup once more with the typed one
+        // (the proof that it is back): one deliberate failure and no more.
+        expect(logins).toHaveLength(6);
         expect(run.output).toContain(
           'A06 submit a wrong password once: ok (POST /v2/auth/login 401)'
         );
@@ -990,10 +943,11 @@ describe.each(['viewer', 'member', 'editor', 'admin'] as const)(
       const writes: string[] = [];
       const app = await standIn({
         adminRecoveryCode: role === 'admin',
-        seen: (method, path) => {
-          if (method === 'POST' && path === '/v2/auth/login') logins.push(path);
-          if (method !== 'GET' && path !== '/v2/auth/prelogin')
-            writes.push(`${method} ${path}`);
+        seen: (call) => {
+          if (call.method === 'POST' && call.path === '/v2/auth/login')
+            logins.push(call.path);
+          if (call.method !== 'GET' && call.path !== '/v2/auth/prelogin')
+            writes.push(`${call.method} ${call.path}`);
         },
       });
       try {
@@ -1065,8 +1019,12 @@ describe('an admin without recovery codes', () => {
         'V07 make recovery codes: ok (POST /v2/auth/recovery-codes 201)'
       );
       expect(run.output).toContain(
-        `recovery codes written to: ${codesFile}; keep this file, it is the only copy`
+        'recovery codes written to a new file (mode 0600); keep it, it is the only copy'
       );
+      // The output names neither the file nor its folder.
+      expect(run.output).not.toContain(codesFile);
+      expect(run.output).not.toContain(dir);
+      expect(run.output).not.toContain('recovery-codes.txt');
       const info = await stat(codesFile);
       expect(info.mode & 0o777).toBe(0o600);
       const codes = (await readFile(codesFile, 'utf8')).trim().split('\n');
@@ -1134,8 +1092,8 @@ describe('a run that does not end well', () => {
     // place and the files, and restore the display name and the password.
     const app = await standIn({
       adminRecoveryCode: true,
-      plant: (method, path) =>
-        method === 'PATCH' && /^\/v2\/stories\/\d+$/.test(path),
+      plant: (call) =>
+        call.method === 'PATCH' && /^\/v2\/stories\/\d+$/.test(call.path),
     });
     try {
       const before = await app.extra.counts();
@@ -1174,8 +1132,9 @@ describe('a run that does not end well', () => {
     // The fourth sign-in is the one with the new password.
     const app = await standIn({
       adminRecoveryCode: true,
-      plant: (method, path) => {
-        if (method !== 'POST' || path !== '/v2/auth/login') return false;
+      plant: (call) => {
+        if (call.method !== 'POST' || call.path !== '/v2/auth/login')
+          return false;
         logins += 1;
         return logins === 4;
       },
@@ -1200,13 +1159,14 @@ describe('a run that does not end well', () => {
     }
   }, 240_000);
 
-  it('says it clearly when the password could not be put back', async () => {
+  it('says it clearly, and keeps the random password in a file, when it could not be put back', async () => {
     let changes = 0;
-    // Every change after the first (so also the one of the cleanup) answers 500.
+    // Every change after the first (so also the ones of the cleanup) answers 500.
     const app = await standIn({
       adminRecoveryCode: true,
-      plant: (method, path) => {
-        if (method !== 'POST' || path !== '/v2/auth/password') return false;
+      plant: (call) => {
+        if (call.method !== 'POST' || call.path !== '/v2/auth/password')
+          return false;
         changes += 1;
         return changes >= 2;
       },
@@ -1215,16 +1175,21 @@ describe('a run that does not end well', () => {
       const run = await runAs(app, 'editor');
       expect(run.exitCode, run.output).toBe(1);
       expect(run.output).toContain(
-        'PASSWORD NOT RESTORED: this account now has a password that was not kept'
+        'PASSWORD NOT CONFIRMED: the typed password did not sign in at the end of this run. Try the typed password first, then the random one; a recovery code also works.'
       );
       expect(run.output).toContain('password put back: NO');
+      expect(run.output).not.toContain('PASSWORD NOT RESTORED');
+      // The random password is in a file only that person can read.
+      expect(run.output).toMatch(
+        /^the random password is in a new file \(mode 0600\) in the folder \/.*\/walkthrough-user-[A-Za-z0-9]+$/m
+      );
       // The run then still removes what it created in its own steps.
       expect(run.output).toMatch(
         /cleanup delete what this run created: ok \(stories 0, places 0, speakers 0, files 0\)/
       );
       expectNothingPrivate(run.output, app.extra);
-      // The step and the cleanup both failed to put it back.
-      expect(run.output).toMatch(/^failed: 2$/m);
+      // The step of the run, and in the cleanup two proofs and two put-backs.
+      expect(run.output).toMatch(/^failed: 5$/m);
       expect(run.output).toMatch(/\nresult: failed\n?$/);
     } finally {
       await app.close();
@@ -1267,8 +1232,8 @@ describe('a run that does not end well', () => {
   it('leaves nothing behind when the server refuses a delete, and says what', async () => {
     const app = await standIn({
       adminRecoveryCode: true,
-      plant: (method, path) =>
-        method === 'DELETE' && /^\/v2\/speakers\/\d+$/.test(path),
+      plant: (call) =>
+        call.method === 'DELETE' && /^\/v2\/speakers\/\d+$/.test(call.path),
     });
     try {
       const run = await runAs(app, 'editor');
@@ -1426,4 +1391,161 @@ describe('the command without a terminal', () => {
     expect(run.stderr).not.toContain('ZZ-password');
     expect(run.stderr).not.toContain('api.example.org');
   });
+
+  it('refuses a codes file inside the repository before it asks for anything', async () => {
+    const fetchSpy = vi.fn(mustNotFetch);
+    for (const codesFile of [
+      join(ROOT, 'recovery-codes.txt'),
+      join(ROOT, 'scripts', '..', 'recovery-codes.txt'),
+    ]) {
+      // With a terminal the command would wait for the login name: it must
+      // refuse before that.
+      const r = await cli(
+        ['--base-url', 'http://127.0.0.1:9', '--codes-file', codesFile],
+        { WT_USER_IDENTIFIER: 'zz-login', WT_USER_PASSWORD: 'ZZ-password' },
+        { tty: true, fetch: fetchSpy }
+      );
+      expect(r.code, codesFile).toBe(2);
+      expect(r.text).toBe(
+        'refused: --codes-file is inside the repository, where a file ends up in a copy of it. Give a path outside the repository'
+      );
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  }, 30_000);
+});
+
+describe('the command as a process', () => {
+  const script = join(ROOT, 'scripts/walkthrough/real-user.ts');
+  /** One Node process (with what it printed, and when it ended). */
+  const started = (
+    args: string[],
+    env: Record<string, string | undefined> = {}
+  ) => {
+    // The proxy settings of the machine running the tests stay out of it.
+    const clean = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => !/proxy/i.test(name))
+    );
+    const child = spawn(process.execPath, ['--import', 'tsx', ...args], {
+      cwd: ROOT,
+      env: { ...clean, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      out += chunk.toString();
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      err += chunk.toString();
+    });
+    const exited = new Promise<[number | null, NodeJS.Signals | null]>((done) =>
+      child.on('exit', (code, signal) => done([code, signal]))
+    );
+    return { child, exited, printed: () => ({ out, err }) };
+  };
+  /** The command for the editor of a stand-in: its arguments and its variables. */
+  const editorOf = (app: StandIn) => ({
+    args: [script, '--base-url', app.baseUrl, '--community', app.community],
+    env: {
+      WT_USER_IDENTIFIER: app.extra.accounts.editor.identifier,
+      WT_USER_PASSWORD: app.extra.accounts.editor.password,
+    },
+  });
+
+  it('cleans up after SIGHUP, also when nothing can reach the terminal any more', async () => {
+    let hangUp = (): void => undefined;
+    const app = await standIn({
+      adminRecoveryCode: true,
+      answer: async (call, _request, through) => {
+        const reply = await through();
+        // The terminal closes right after the story is there.
+        if (call.method === 'POST' && call.path === '/v2/stories') hangUp();
+        return reply;
+      },
+    });
+    try {
+      const before = await app.extra.counts();
+      const editor = editorOf(app);
+      const process_ = started(editor.args, editor.env);
+      // The terminal is gone: nothing the run prints can be read.
+      process_.child.stdout.destroy();
+      process_.child.stderr.destroy();
+      hangUp = () => process_.child.kill('SIGHUP');
+      const [code, signal] = await process_.exited;
+      expect([code, signal], process_.printed().err).toEqual([2, null]);
+      // The cleanup ran: the story, the speaker, the place and their files
+      // are gone, and the password is still the typed one.
+      const after = await app.extra.counts();
+      for (const table of CONTENT_TABLES)
+        expect(after[table], table).toBe(before[table]);
+      expect(await app.extra.leftovers()).toMatchObject({
+        stories: [],
+        places: [],
+        speakers: [],
+        files: [],
+      });
+      expect(await typedPasswordStillWorks(app, 'editor')).toBe(true);
+    } finally {
+      await app.close();
+    }
+  }, 120_000);
+
+  it('never sends a request for this machine through a proxy', async () => {
+    // A stand-in for the proxy of the environment: it counts the
+    // connections that would reach it, and answers none.
+    let reached = 0;
+    const proxy = createServer();
+    proxy.on('connection', (socket) => {
+      reached += 1;
+      socket.destroy();
+    });
+    await new Promise<void>((done) => proxy.listen(0, '127.0.0.1', done));
+    const address = proxy.address();
+    if (!address || typeof address === 'string') throw new Error('no port');
+    const via = {
+      NODE_USE_ENV_PROXY: '1',
+      HTTP_PROXY: `http://127.0.0.1:${address.port}`,
+    };
+    const app = await standIn();
+    try {
+      const editor = editorOf(app);
+      // A plain fetch of this Node, with a deadline: it always ends.
+      const probe = `fetch('${app.baseUrl}/health', { signal: AbortSignal.timeout(5000) }).catch(() => {}).then(() => process.exit(0))`;
+
+      // What this Node makes of a proxy in its environment: a plain fetch
+      // goes through it, unless the address is named in NO_PROXY. (A Node
+      // that ignores the variable lets none through: the rest then holds
+      // by the refusal of the command alone.)
+      await started(['-e', probe], via).exited;
+      if (reached > 0) {
+        reached = 0;
+        await started(['-e', probe], { ...via, NO_PROXY: '127.0.0.1' }).exited;
+        expect(reached, 'NO_PROXY must hold the proxy back').toBe(0);
+      }
+
+      // Without NO_PROXY the command refuses before it sends anything.
+      const refused = started(editor.args, { ...editor.env, ...via });
+      const [code] = await refused.exited;
+      const shown = refused.printed();
+      expect([code, shown.out], shown.err).toEqual([2, '']);
+      expect(shown.err).toMatch(/^refused: .*NODE_USE_ENV_PROXY/m);
+      expect(shown.err).not.toContain(app.baseUrl);
+      expect(shown.err).not.toContain(editor.env.WT_USER_IDENTIFIER);
+      expect(reached).toBe(0);
+
+      // With NO_PROXY the run goes through, and still not by the proxy.
+      const through = started(editor.args, {
+        ...editor.env,
+        ...via,
+        NO_PROXY: '127.0.0.1',
+      });
+      const [done] = await through.exited;
+      const end = through.printed();
+      expect(done, end.out + end.err).toBe(0);
+      expect(reached).toBe(0);
+    } finally {
+      await new Promise<void>((done) => proxy.close(() => done()));
+      await app.close();
+    }
+  }, 120_000);
 });

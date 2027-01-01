@@ -15,6 +15,7 @@ import { knownType, type Noun } from './real-user-report.js';
 import {
   STORIES,
   at,
+  change,
   dataRows,
   idOf,
   num,
@@ -24,6 +25,8 @@ import {
   str,
   text,
   type Ctx,
+  type Created,
+  type Made,
   type Row,
 } from './real-user-shared.js';
 import { descriptionPlainText } from '../../src/shared/utils/safe-description.js';
@@ -826,36 +829,42 @@ export async function notAllowedPhase(ctx: Ctx): Promise<void> {
   const role = state.role ?? 'viewer';
   const client = ctx.session;
   const never = (what: string) => `${state.runId} never ${what}`;
+  // What a request may make when the API does not refuse it, and whether
+  // its answer held the id of that (then it is what the run made, and the
+  // cleanup removes it). Without an id, or without an answer, it stays open.
+  type MayMake = [made: Made, holds: (reply: Reply) => boolean];
+  const taken = (
+    kind: keyof Created,
+    id: number | string | undefined
+  ): boolean => {
+    if (id === undefined) return false;
+    (state.created[kind] as unknown[]).push(id);
+    return true;
+  };
+  const story = (reply: Reply): boolean =>
+    taken('stories', idOf(at(reply.json, 'data', 'id')));
+  const place = (reply: Reply): boolean =>
+    taken('places', idOf(at(reply.json, 'data', 'id')));
+  const speaker = (reply: Reply): boolean =>
+    taken('speakers', idOf(at(reply.json, 'data', 'id')));
+  const file = (reply: Reply): boolean =>
+    taken('files', str(at(reply.json, 'data', 'id')));
   const probe = async (
     id: string,
     say: string,
     method: string,
     path: string,
     options: CallOptions,
-    // What to hold on to if the API does not refuse (so the cleanup knows).
-    made?: (reply: Reply) => void
+    mayMake?: MayMake
   ): Promise<void> => {
     await report.step(id, say, async (s) => {
-      const reply = await client().request(method, path, options);
+      const send = (): Promise<Reply> =>
+        client().request(method, path, options);
+      const reply = mayMake
+        ? await change(ctx, mayMake[0], send, mayMake[1])
+        : await send();
       if (s.expect(reply, 403)) return s.end.notAllowed();
-      made?.(reply);
     });
-  };
-  const story = (reply: Reply) => {
-    const id = idOf(at(reply.json, 'data', 'id'));
-    if (id !== undefined) state.created.stories.push(id);
-  };
-  const place = (reply: Reply) => {
-    const id = idOf(at(reply.json, 'data', 'id'));
-    if (id !== undefined) state.created.places.push(id);
-  };
-  const speaker = (reply: Reply) => {
-    const id = idOf(at(reply.json, 'data', 'id'));
-    if (id !== undefined) state.created.speakers.push(id);
-  };
-  const file = (reply: Reply) => {
-    const id = str(at(reply.json, 'data', 'id'));
-    if (id !== undefined) state.created.files.push(id);
   };
 
   if (role === 'viewer' || role === 'member') {
@@ -865,7 +874,7 @@ export async function notAllowedPhase(ctx: Ctx): Promise<void> {
       'POST',
       '/v2/stories',
       { json: { title: never('a story') } },
-      story
+      ['story', story]
     );
     await probe(
       'C10',
@@ -873,7 +882,7 @@ export async function notAllowedPhase(ctx: Ctx): Promise<void> {
       'POST',
       '/v2/places',
       { json: { name: never('a place') } },
-      place
+      ['place', place]
     );
     await probe(
       'C20',
@@ -881,7 +890,7 @@ export async function notAllowedPhase(ctx: Ctx): Promise<void> {
       'POST',
       '/v2/speakers',
       { json: { name: never('a speaker') } },
-      speaker
+      ['speaker', speaker]
     );
     const upload = rawUpload(
       {},
@@ -893,7 +902,7 @@ export async function notAllowedPhase(ctx: Ctx): Promise<void> {
       'POST',
       upload.path,
       { rawBody: upload.rawBody, headers: upload.headers },
-      file
+      ['file', file]
     );
     await probe('C30', 'try to open the import page', 'GET', '/v2/imports', {});
   }

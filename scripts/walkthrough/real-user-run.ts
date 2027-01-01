@@ -6,14 +6,27 @@
  * records of this run only), and cleans up in a finally: also after a
  * failure or Ctrl+C. What it prints goes through the line writer
  * (real-user-report.ts), so the output holds no community content.
+ *
+ * The run ends with "done" only when every step is ok or says why it could
+ * not run, the cleanup signed in, the counts were compared and are equal,
+ * and nothing is left open: no password that was not proven to be the
+ * typed one again, no display name, and no record that no answer settled.
  */
-import { existsSync } from 'node:fs';
+import {
+  closeSync,
+  fchmodSync,
+  mkdtempSync,
+  openSync,
+  writeSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import type { Reply } from './client.js';
-import { newVerifier } from './kdf.js';
 import { SafeClient } from './real-user-client.js';
 import {
   Interrupted,
   Report,
+  counted,
   type Noun,
   type Step,
   type Totals,
@@ -23,20 +36,32 @@ import { writePhase } from './real-user-write.js';
 import {
   ROLES,
   STORIES,
+  CodesSheet,
   at,
   currentKey,
+  disableUser,
   idOf,
+  named,
   newRunId,
   num,
   object,
+  onItsOwn,
   otherPassword,
   pagesOf,
-  saveCodes,
+  readDisplayName,
+  removeFile,
+  removeRecord,
+  sendDisplayNameBack,
+  sendPasswordBack,
   signIn,
+  signInNew,
   text,
+  type Created,
   type Ctx,
+  type Made,
   type Role,
   type Row,
+  type SignIn,
   type State,
 } from './real-user-shared.js';
 
@@ -50,6 +75,8 @@ export interface RunOptions {
   readOnly: boolean;
   /** Where the recovery codes of an admin without codes go: a new file. */
   codesFile?: string;
+  /** Puts the codes in the file opened for them (the default writes them there). */
+  writeCodes?: (fd: number, text: string) => void;
   onLine?: (line: string) => void;
   /** Set to true to stop (Ctrl+C): no new step starts, the cleanup still runs. */
   control?: { stopping: boolean };
@@ -81,6 +108,21 @@ class Left {
   }
 }
 
+/** How the counts ended, against the ones before the run. */
+type Counts = 'not compared' | 'equal' | 'different';
+
+/** How many sign-ins of the cleanup may fail: the API blocks an address after ten. */
+const SIGN_IN_BUDGET = 4;
+
+/** The file the random password of a run goes in when it could not be put back. */
+const PASSWORD_FILE = 'walkthrough-user-password.txt';
+
+const RECORDS = [
+  ['stories', 'story', 'title'],
+  ['places', 'place', 'name'],
+  ['speakers', 'speaker', 'name'],
+] as const;
+
 /** A step for a request that was already made: the line shows that answer. */
 const declared =
   (report: Report, reply: Reply | undefined, statuses: number | number[]) =>
@@ -97,6 +139,8 @@ export async function runRealUser(options: RunOptions): Promise<RunResult> {
     runId: newRunId(),
     signedIn: false,
     password: options.password,
+    passwordSure: true,
+    passwords: [options.password],
     originalDisplayName: null,
     displayNameChanged: false,
     passwordTouched: false,
@@ -109,6 +153,7 @@ export async function runRealUser(options: RunOptions): Promise<RunResult> {
       imports: [],
       users: [],
     },
+    open: [],
   };
   const ctx: Ctx = {
     report,
@@ -132,6 +177,8 @@ export async function runRealUser(options: RunOptions): Promise<RunResult> {
     migrated: false,
     upgraded: false,
   };
+  /** What the cleanup reached: "done" asks for all of it. */
+  const reached = { signedIn: false, counts: 'not compared' as Counts };
 
   let couldNotRun = false;
   let interrupted = false;
@@ -161,8 +208,8 @@ export async function runRealUser(options: RunOptions): Promise<RunResult> {
     }
   } finally {
     try {
-      await cleanup(ctx, left);
-    } catch (error) {
+      await cleanup(ctx, left, reached);
+    } catch {
       broken = true;
       report.fixed('the cleanup stopped: a step broke inside this command');
     }
@@ -178,14 +225,22 @@ export async function runRealUser(options: RunOptions): Promise<RunResult> {
     report.fixed(
       `upgraded: ${facts.upgraded ? 'yes' : facts.migrated ? 'no' : 'already'}`
     );
+  // "yes" only after a new sign-in with the typed password passed in the
+  // cleanup: until then the account may have the random password.
   report.fixed(
     `password put back: ${state.passwordTouched ? 'NO' : state.passwordEverChanged ? 'yes' : 'not changed'}`
   );
   if (state.passwordTouched) {
+    const folder = state.random
+      ? keepRandomPassword(options, state.random)
+      : undefined;
     report.fixed(
-      state.password === options.password
-        ? 'PASSWORD NOT CONFIRMED: the password was put back but the sign-in check did not pass. Try the typed password first; then use a recovery code.'
-        : 'PASSWORD NOT RESTORED: this account now has a password that was not kept. Use a recovery code, or wait for the next refresh of this copy.'
+      'PASSWORD NOT CONFIRMED: the typed password did not sign in at the end of this run. Try the typed password first, then the random one; a recovery code also works.'
+    );
+    report.fixed(
+      folder
+        ? `the random password is in a new file (mode 0600) in the folder ${folder}`
+        : 'the random password could not be written to a file, so it is lost: use a recovery code, or wait for the next refresh of this copy'
     );
   }
   const { totals } = report;
@@ -198,16 +253,32 @@ export async function runRealUser(options: RunOptions): Promise<RunResult> {
     behind.length ? `left behind: ${behind.join(', ')}` : 'left behind: nothing'
   );
   if (interrupted) report.fixed('stopped: interrupted');
-  const failed = totals.failed > 0 || left.unexpected.length > 0;
+  const done =
+    !broken &&
+    !couldNotRun &&
+    !interrupted &&
+    totals.failed === 0 &&
+    left.unexpected.length === 0 &&
+    !state.passwordTouched &&
+    !state.displayNameChanged &&
+    state.open.length === 0 &&
+    reached.signedIn &&
+    reached.counts === 'equal';
   report.fixed(
-    `result: ${broken || couldNotRun ? 'could not run' : interrupted ? 'interrupted' : failed || state.passwordTouched ? 'failed' : 'done'}`
+    `result: ${broken || couldNotRun ? 'could not run' : interrupted ? 'interrupted' : done ? 'done' : 'failed'}`
   );
+  // A password that was not put back is something left behind, also in a
+  // run that was interrupted: it says so with 1.
   const exitCode =
-    broken || couldNotRun || interrupted
+    broken || couldNotRun
       ? 2
-      : failed || state.passwordTouched
-        ? 1
-        : 0;
+      : done
+        ? 0
+        : state.passwordTouched
+          ? 1
+          : interrupted
+            ? 2
+            : 1;
   return {
     exitCode,
     failed: totals.failed,
@@ -215,6 +286,38 @@ export async function runRealUser(options: RunOptions): Promise<RunResult> {
     role: state.role,
     totals,
   };
+}
+
+/**
+ * The random password of the run, in a new file only that person can read:
+ * next to the codes file when one was given, else in a new folder of its
+ * own. The folder, or undefined when it could not be written.
+ */
+function keepRandomPassword(
+  options: RunOptions,
+  random: string
+): string | undefined {
+  const folders = options.codesFile ? [dirname(options.codesFile)] : [];
+  try {
+    folders.push(mkdtempSync(join(tmpdir(), 'walkthrough-user-')));
+  } catch {
+    // Then only the folder of the codes file is left to try.
+  }
+  for (const folder of folders) {
+    try {
+      const fd = openSync(join(folder, PASSWORD_FILE), 'wx', 0o600);
+      try {
+        fchmodSync(fd, 0o600);
+        writeSync(fd, `${random}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      return folder;
+    } catch {
+      // Full, not there, or a file of that name is in the way: the next one.
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -289,19 +392,26 @@ async function begin(
   // Again, with "remember this device": the second sign-in proves the first
   // one stored what it had to (an upgraded password is no longer bcrypt).
   const second = ctx.newClient();
+  let again: SignIn | undefined;
   await report.step('A06', 'sign in again', async (s) => {
-    const attempt = await signIn(s, second, ctx, state.password, {
+    again = await signIn(s, second, ctx, state.password, {
       deviceSession: true,
     });
-    if (!attempt || !s.expect(attempt.reply, 200)) return;
-    facts.upgraded = facts.migrated && !attempt.migrated;
+    if (!again || !s.expect(again.reply, 200)) return;
+    facts.upgraded = facts.migrated && !again.migrated;
     state.client = second;
     state.signedIn = true;
+    // A V1 password accepted twice says the first sign-in stored nothing.
+    s.that(!facts.migrated || !again.migrated);
   });
   if (!state.signedIn) {
     report.fixed('could not sign in a second time');
     return undefined;
   }
+  if (facts.migrated && again?.migrated)
+    report.fixed(
+      'the stored password was not upgraded: the second sign-in was still with the V1 password'
+    );
 
   await report.step('B01', 'read the own profile', async (s) => {
     const me = await ctx.session().request('GET', '/v2/auth/me');
@@ -343,14 +453,14 @@ async function begin(
       declared(report, firstPage, 403)
     );
     if ((await recoveryCodes(ctx, options)) !== 'ok') return undefined;
-    const again = await open();
+    const onceMore = await open();
     await report.step(
       'M01',
       'open the community page',
-      declared(report, again, 200)
+      declared(report, onceMore, 200)
     );
     community =
-      again?.status === 200 ? object(at(again.json, 'data')) : undefined;
+      onceMore?.status === 200 ? object(at(onceMore.json, 'data')) : undefined;
   } else {
     await report.step(
       'M01',
@@ -377,10 +487,19 @@ async function begin(
   return community;
 }
 
+/** The codes of the account are shown once: what the run knows about them when no sheet was kept. */
+const CODES_LOST =
+  'recovery codes LOST: the api made them, and nobody has them. Sign in as this account and make recovery codes again: the api then gives a new sheet and sets the old one aside. This command makes none on a next run, because the account has codes now.';
+const CODES_NONE =
+  'no recovery code was made: the account holds none. Run again with --codes-file and a path for a new file.';
+const CODES_UNKNOWN =
+  'recovery codes NOT KNOWN: the api gave no definite answer, so the account may hold codes that nobody has. Sign in as this account and make recovery codes, and keep that sheet: the api gives a new one and sets the old one aside.';
+
 /**
  * An admin without recovery codes is gated on every route but the auth one:
- * the run makes a sheet and writes it to the codes file. The codes are shown
- * once, so every check comes before the request that makes them.
+ * the run makes a sheet and writes it to the codes file. The codes are
+ * shown once, so the file is made before they are asked for, and when a
+ * sheet was made and not kept the run says so and how a new one is got.
  */
 async function recoveryCodes(
   ctx: Ctx,
@@ -402,83 +521,178 @@ async function recoveryCodes(
     );
     return 'stopped';
   }
-  if (existsSync(options.codesFile)) {
+  // The file first: nothing is asked for that has no place to go.
+  let sheet: CodesSheet;
+  try {
+    sheet = new CodesSheet(options.codesFile);
+  } catch (error) {
     report.fixed(
-      'refused: the codes file already exists. The codes are shown once, so this run makes no code and overwrites nothing. Run again with --codes-file and a path for a new file.'
+      (error as NodeJS.ErrnoException).code === 'EEXIST'
+        ? 'refused: the codes file already exists. The codes are shown once, so this run makes no code and overwrites nothing. Run again with --codes-file and a path for a new file.'
+        : 'refused: the codes file could not be made. The codes are shown once, so this run makes no code before it has a file for them. Run again with --codes-file and a path for a new file, in a folder that is there.'
     );
     return 'stopped';
   }
   let kept = false;
-  await report.step('V07', 'make recovery codes', async (s) => {
-    const key = await currentKey(s, ctx, state.password);
-    if (key === undefined) return;
-    const reply = await ctx
+  // `asked`: the request went out. `held`: the api said it made codes, or
+  // the answer did not say that it made none.
+  const known = { asked: false, held: false };
+  try {
+    await report.step('V07', 'make recovery codes', async (s) => {
+      const key = await onItsOwn(s, () => currentKey(s, ctx, state.password));
+      if (key === undefined) return;
+      known.asked = true;
+      const reply = await onItsOwn(s, () =>
+        ctx.session().request('POST', '/v2/auth/recovery-codes', {
+          json: { currentDerivedKey: key },
+        })
+      );
+      if (!reply) return;
+      // A refusal says that no code was made. Any other answer does not.
+      if (reply.status >= 400 && reply.status < 500) {
+        known.asked = false;
+        return s.expect(reply, 201);
+      }
+      if (!s.expect(reply, 201)) return;
+      known.held = true;
+      const codes = at(reply.json, 'data', 'codes');
+      if (
+        !Array.isArray(codes) ||
+        codes.length === 0 ||
+        !codes.every((code) => typeof code === 'string' && code.length >= 20)
+      )
+        return s.mismatch();
+      sheet.write(`${(codes as string[]).join('\n')}\n`, options.writeCodes);
+      kept = true;
+    });
+    if (kept) {
+      report.fixed(
+        'recovery codes written to a new file (mode 0600); keep it, it is the only copy'
+      );
+      return 'ok';
+    }
+  } finally {
+    // The file is of no use without the codes.
+    if (!kept) sheet.drop();
+  }
+  if (!known.asked) {
+    report.fixed(CODES_NONE);
+    return 'stopped';
+  }
+  // The api may hold codes now. When the answer did not say, the profile does.
+  if (!known.held) {
+    const me = await ctx
       .session()
-      .request('POST', '/v2/auth/recovery-codes', {
-        json: { currentDerivedKey: key },
-      });
-    if (!s.expect(reply, 201)) return;
-    const codes = at(reply.json, 'data', 'codes');
-    if (
-      !Array.isArray(codes) ||
-      codes.length === 0 ||
-      !codes.every((code) => typeof code === 'string' && code.length >= 20)
-    )
-      return s.mismatch();
-    saveCodes(options.codesFile!, codes as string[]);
-    kept = true;
-  });
-  if (!kept) {
+      .request('GET', '/v2/auth/me')
+      .catch(() => undefined);
+    const active =
+      me?.status === 200
+        ? at(me.json, 'user', 'recoveryCodesConfirmed')
+        : undefined;
     report.fixed(
-      'no recovery code was kept: the account may now hold codes that were not written. Run again with --codes-file and a path for a new file: that makes a new sheet.'
+      active === true
+        ? CODES_LOST
+        : active === false
+          ? CODES_NONE
+          : CODES_UNKNOWN
     );
     return 'stopped';
   }
-  report.fixed(
-    `recovery codes written to: ${options.codesFile}; keep this file, it is the only copy`
-  );
-  return 'ok';
+  report.fixed(CODES_LOST);
+  return 'stopped';
 }
 
-/** A session that works now, or false. It tries the typed password too. */
-async function liveSession(ctx: Ctx): Promise<boolean> {
-  const { state } = ctx;
-  if (state.client && state.signedIn) {
-    try {
-      const me = await state.client.request('GET', '/v2/auth/me');
-      if (me.status === 200) return true;
-    } catch {
-      // Fall through: sign in again.
-    }
-    state.signedIn = false;
-  }
-  const passwords =
-    state.password === ctx.typedPassword
-      ? [state.password]
-      : [state.password, ctx.typedPassword];
-  for (const password of passwords) {
-    const client = ctx.newClient();
-    let attempt: { reply: Reply } | undefined;
-    try {
-      attempt = await signIn(undefined, client, ctx, password);
-    } catch {
-      continue;
-    }
-    if (attempt?.reply.status !== 200) continue;
-    state.client = client;
-    state.signedIn = true;
-    state.password = password;
-    return true;
-  }
-  return false;
+/** The failed sign-ins of the cleanup. `over`: one gave the answer that there is no session. */
+interface Attempts {
+  count: number;
+  over: boolean;
 }
 
 /**
- * Everything the run has to undo, each part on its own (one failure never
- * stops the rest): the profile and the password first, then what the run
- * created, then the users (they are disabled, not deleted), then the counts.
+ * The typed password is back only when a new session with it signed in.
+ * When it did not: the account may have the typed password or the random
+ * one, so that is found out first (the typed one first), and then the typed
+ * one is sent back. Two rounds: the second is one more try after an answer
+ * that said nothing.
  */
-async function cleanup(ctx: Ctx, left: Left): Promise<void> {
+async function passwordBack(ctx: Ctx, attempts: Attempts): Promise<void> {
+  const { report, state } = ctx;
+  const typed = ctx.typedPassword;
+  for (let round = 0; round < 2 && state.passwordTouched; round += 1) {
+    if (state.passwords.includes(typed)) {
+      await report.task('check the typed password', async (s) => {
+        if (attempts.count >= SIGN_IN_BUDGET) return s.end.failed();
+        if ((await signInNew(ctx, s, typed)) === 'in') {
+          state.passwordTouched = false;
+          return;
+        }
+        attempts.count += 1;
+        s.end.failed();
+      });
+      if (!state.passwordTouched) return;
+    }
+    // A session with a password that is surely the one of the account.
+    if (!(await liveSession(ctx, attempts, true)) || !state.passwordSure)
+      return;
+    await report.task('put the password back', async (s) => {
+      await sendPasswordBack(ctx, s);
+    });
+  }
+}
+
+/**
+ * A session for the cleanup: the one of the run when it still answers, else
+ * a new sign-in, with the typed password first when the state is open. A
+ * step-up with the password (`forStepUp`) also asks for a password that is
+ * sure; reading and deleting do not. False when there is no session.
+ */
+async function liveSession(
+  ctx: Ctx,
+  attempts: Attempts,
+  forStepUp = false
+): Promise<boolean> {
+  const { report, state } = ctx;
+  let alive = false;
+  if (state.signedIn && state.client) {
+    try {
+      alive = (await state.client.request('GET', '/v2/auth/me')).status === 200;
+    } catch {
+      // Gone: sign in again.
+    }
+    state.signedIn = alive;
+  }
+  if (alive && (!forStepUp || state.passwordSure)) return true;
+  // No password is left to try, or one sign-in already said there is none:
+  // the session of the run is all there is.
+  if (state.passwords.length === 0 || attempts.over) return alive;
+  // The password of the session is not sure (or the session is gone): a
+  // new sign-in says which one the account has.
+  const signed = await report.task('sign in again', async (s) => {
+    for (const password of [...state.passwords]) {
+      if (attempts.count >= SIGN_IN_BUDGET) break;
+      s.check();
+      if ((await signInNew(ctx, s, password)) === 'in') return true;
+      attempts.count += 1;
+    }
+    s.end.failed();
+  });
+  attempts.over ||= signed.value !== true;
+  // Without a sure password the session of the run still reads and deletes.
+  return signed.value === true || alive;
+}
+
+/**
+ * Everything the run has to undo, each record on its own (one failure or
+ * one request without an answer never stops the rest): the password first,
+ * then the display name, then what the run made (and what it may have made:
+ * a request whose answer was lost), then the users (they are disabled, not
+ * deleted), then the counts.
+ */
+async function cleanup(
+  ctx: Ctx,
+  left: Left,
+  reached: { signedIn: boolean; counts: Counts }
+): Promise<void> {
   const { report, state } = ctx;
   // Ctrl+C asked for this: the cleanup is what it gets.
   report.stopping = false;
@@ -486,184 +700,168 @@ async function cleanup(ctx: Ctx, left: Left): Promise<void> {
   const created = state.created;
   const something =
     state.signedIn ||
-    state.displayNameChanged ||
     state.passwordTouched ||
+    state.displayNameChanged ||
+    state.open.length > 0 ||
     created.stories.length > 0 ||
     created.places.length > 0 ||
     created.speakers.length > 0 ||
     created.files.length > 0 ||
     created.imports.length > 0 ||
     created.users.length > 0;
+  // Nothing was ever signed in: nothing of this run is on the copy.
   if (!something) return;
-  if (!(await liveSession(ctx))) {
+  const attempts: Attempts = { count: 0, over: false };
+  if (state.passwordTouched) await passwordBack(ctx, attempts);
+  if (!(await liveSession(ctx, attempts))) {
     report.fixed(
       'cleanup could not sign in: nothing of this run was removed, and nothing was put back'
     );
-    for (const id of [
-      ...created.stories,
-      ...created.places,
-      ...created.speakers,
-    ])
-      left.miss(`record ${id} (the cleanup could not sign in)`);
-    if (created.files.length > 0)
-      left.miss(
-        `${created.files.length} file${created.files.length === 1 ? '' : 's'} of this run (the cleanup could not sign in)`
-      );
-    for (const user of created.users)
-      left.miss(
-        `user ${user.id} (${user.disabled ? 'disabled' : 'STILL ACTIVE'}; the cleanup could not sign in)`
-      );
+    await report.task('compare the counts', async (s) => {
+      s.end.notPossible('the cleanup could not sign in');
+    });
+    listLeft(ctx, left, { why: 'the cleanup could not sign in' });
     return;
   }
+  reached.signedIn = true;
 
-  // 1. the profile and the password, first
-  if (state.displayNameChanged) {
+  // 1. the display name
+  /** Whether the profile could be read at the end: else it is not known whether the name is back. */
+  const name = { read: true };
+  for (let round = 0; round < 2 && state.displayNameChanged; round += 1) {
     await report.task('put the display name back', async (s) => {
-      const reply = await ctx.session().request('PATCH', '/v2/auth/me', {
-        json: { displayName: state.originalDisplayName },
-      });
-      const back =
-        s.expect(reply, 200) &&
-        s.that(
-          at(reply.json, 'user', 'displayName') === state.originalDisplayName
-        );
-      if (back) state.displayNameChanged = false;
+      const now = await readDisplayName(ctx, s);
+      name.read = now !== undefined;
+      if (now === undefined) return s.end.failed();
+      if (now === state.originalDisplayName) state.displayNameChanged = false;
+      // Another name than the one of the run is somebody else's change: it
+      // is left alone.
+      else if (round === 0 && now === named(ctx, 'name'))
+        await sendDisplayNameBack(ctx, s);
+      else s.end.failed();
     });
-    if (state.displayNameChanged)
-      left.miss(
-        'the display name of the account (it now starts with the run id)'
-      );
-  }
-  // The typed password signed in just now: it is the one on the account.
-  if (state.passwordTouched && state.password === ctx.typedPassword)
-    state.passwordTouched = false;
-  if (state.passwordTouched) {
-    const put = await report.task('put the password back', async (s) => {
-      const key = await currentKey(s, ctx, state.password);
-      if (key === undefined) return false;
-      let reply: Reply | undefined;
-      try {
-        reply = await ctx.session().request('POST', '/v2/auth/password', {
-          json: {
-            currentDerivedKey: key,
-            ...(await newVerifier(ctx.typedPassword)),
-          },
-        });
-      } finally {
-        // Without an answer the change may have been stored.
-        if (!reply) state.password = ctx.typedPassword;
-      }
-      if (!s.expect(reply, 200)) return false;
-      state.password = ctx.typedPassword;
-      return true;
-    });
-    if (put.value === true || state.password === ctx.typedPassword) {
-      await report.task('check the typed password', async (s) => {
-        const fresh = ctx.newClient();
-        const attempt = await signIn(s, fresh, ctx, ctx.typedPassword);
-        if (attempt && s.expect(attempt.reply, 200)) {
-          state.client = fresh;
-          state.signedIn = true;
-          state.passwordTouched = false;
-        }
-      });
-    }
   }
 
-  // 2. what the run created
+  // 2. what the run made, and may have made
+  /** How each import record of this run ended, by id. */
+  const ended = new Map<number, string>();
   await report.task('delete what this run created', async (s) => {
-    // A create may have succeeded before its step failed: what carries the
-    // run id is this run's, whoever asks for it.
     const writer = state.role === 'editor' || state.role === 'admin';
-    const byName = async (
-      kind: 'stories' | 'places' | 'speakers',
-      field: 'title' | 'name'
-    ): Promise<void> => {
-      const all = await pagesOf(
-        s,
-        ctx.session(),
-        `/v2/${kind}?search=${encodeURIComponent(state.runId)}`,
-        kind === 'stories' ? STORIES : 'data'
+    // What carries the run id is this run's, whoever asks for it: a create
+    // may have been stored before its answer was lost. A role that cannot
+    // write does not see every record, so only a writer's search settles
+    // what was left open.
+    const strike = (made: Made): void => {
+      state.open = state.open.filter((entry) => entry.made !== made);
+    };
+    for (const [kind, , field] of RECORDS) {
+      const all = await onItsOwn(s, () =>
+        pagesOf(
+          s,
+          ctx.session(),
+          `/v2/${kind}?search=${encodeURIComponent(state.runId)}`,
+          kind === 'stories' ? STORIES : 'data'
+        )
       );
-      for (const row of all.rows)
+      if (!all?.ok) continue;
+      for (const row of all.rows) {
+        const id = idOf(row.id);
         if (
           typeof row[field] === 'string' &&
           row[field].startsWith(state.runId) &&
-          idOf(row.id) !== undefined &&
-          !created[kind].includes(row.id)
+          id !== undefined &&
+          !created[kind].includes(id)
         )
-          created[kind].push(row.id);
-    };
-    if (writer) {
-      await byName('stories', 'title');
-      await byName('places', 'name');
-      await byName('speakers', 'name');
+          created[kind].push(id);
+      }
+      if (writer) strike(kind.slice(0, -1) as 'story' | 'place' | 'speaker');
     }
     const tally: Array<[Noun, number, number]> = [];
-    const wipe = async (
-      kind: 'stories' | 'speakers' | 'places',
-      noun: Noun
-    ): Promise<void> => {
+    for (const [kind, noun] of RECORDS) {
       const ids = [...created[kind]];
       let failed = 0;
       for (const id of ids) {
         s.check();
-        const reply = await ctx
-          .session()
-          .request('DELETE', `/v2/${kind}/${id}`);
-        if (s.expect(reply, [204, 404]))
-          created[kind] = created[kind].filter((x) => x !== id);
-        else failed += 1;
+        if (!(await removeRecord(ctx, s, kind, id))) failed += 1;
       }
       tally.push([noun, ids.length, failed]);
-    };
-    await wipe('stories', 'story');
-    await wipe('speakers', 'speaker');
-    await wipe('places', 'place');
+    }
     let previews = 0;
-    let previewsLeft = 0;
+    let importsLeft = 0;
+    // A preview whose answer was lost is in the list of the imports, under
+    // the file name of this run.
+    if (state.open.some((entry) => entry.made === 'import')) {
+      const all = await onItsOwn(s, () =>
+        pagesOf(s, ctx.session(), '/v2/imports')
+      );
+      if (all?.ok) {
+        for (const row of all.rows) {
+          const id = idOf(row.id);
+          if (
+            id !== undefined &&
+            text(row.sourceFileName)?.startsWith(state.runId) &&
+            !created.imports.includes(id)
+          )
+            created.imports.push(id);
+        }
+        strike('import');
+      } else s.end.failed();
+    }
     for (const id of [...created.imports]) {
       s.check();
-      const manifest = await ctx.session().request('GET', `/v2/imports/${id}`);
-      if (manifest.status !== 200) continue;
-      const status = at(manifest.json, 'data', 'status');
-      if (status === 'committed') {
-        left.keep(`import ${id} (an import record cannot be deleted)`);
+      const manifest = await onItsOwn(s, () =>
+        ctx.session().request('GET', `/v2/imports/${id}`)
+      );
+      const status = text(at(manifest?.json, 'data', 'status'));
+      const mine = () =>
+        text(at(manifest?.json, 'data', 'sourceFileName'))?.startsWith(
+          state.runId
+        ) === true;
+      const end = (how: string): void => {
         created.imports = created.imports.filter((x) => x !== id);
-      } else if (status === 'previewed') {
+        ended.set(id, how);
+      };
+      if (manifest?.status === 404) end('gone');
+      else if (status === 'committed' && mine()) end('committed');
+      else if (status === 'previewed' && mine()) {
         previews += 1;
-        const reply = await ctx
-          .session()
-          .request('DELETE', `/v2/imports/${id}`);
-        if (s.expect(reply, [200, 204]))
-          created.imports = created.imports.filter((x) => x !== id);
-        else previewsLeft += 1;
+        const reply = await onItsOwn(s, () =>
+          ctx.session().request('DELETE', `/v2/imports/${id}`)
+        );
+        if (reply && s.expect(reply, [200, 204])) end('discarded');
+        else importsLeft += 1;
+      } else if ((status === 'discarded' || status === 'failed') && mine())
+        end(status);
+      else {
+        importsLeft += 1;
+        if (manifest && manifest.status !== 404) s.expect(manifest, 200);
       }
     }
     const files = [...created.files];
     let filesLeft = 0;
     for (const fileId of files) {
       s.check();
-      const reply = await ctx
-        .session()
-        .request('DELETE', `/v2/media/${fileId}`);
-      if (s.expect(reply, [204, 404]))
-        created.files = created.files.filter((x) => x !== fileId);
-      else filesLeft += 1;
+      if (!(await removeFile(ctx, s, fileId))) filesLeft += 1;
     }
-    const order: Noun[] = ['story', 'place', 'speaker', 'file'];
+    // An attachment whose answer was lost is gone with the record of this
+    // run it was bound to.
+    state.open = state.open.filter(
+      (entry) =>
+        !entry.on ||
+        created[`${entry.on.owner}s` as keyof Created].includes(entry.on.id)
+    );
     if (
       tally.some(([, , failed]) => failed > 0) ||
-      previewsLeft > 0 ||
+      importsLeft > 0 ||
       filesLeft > 0
     ) {
       for (const [noun, tried, failed] of tally)
         if (failed > 0) s.of(noun, failed, tried);
-      if (previewsLeft > 0) s.of('import', previewsLeft, previews);
+      if (importsLeft > 0) s.of('import', importsLeft, previews + importsLeft);
       if (filesLeft > 0) s.of('file', filesLeft, files.length);
       s.end.failed();
     } else {
-      for (const noun of order)
+      for (const noun of ['story', 'place', 'speaker', 'file'] as const)
         s.of(
           noun,
           noun === 'file'
@@ -672,47 +870,44 @@ async function cleanup(ctx: Ctx, left: Left): Promise<void> {
         );
       if (previews > 0) s.of('import', previews);
     }
-    for (const [kind, noun] of [
-      ['stories', 'story'],
-      ['places', 'place'],
-      ['speakers', 'speaker'],
-    ] as const)
-      for (const id of created[kind]) left.miss(`${noun} ${id}`);
-    if (previewsLeft > 0)
-      left.miss(
-        `${previewsLeft} import preview${previewsLeft === 1 ? '' : 's'} of this run`
-      );
-    if (filesLeft > 0)
-      left.miss(
-        `${filesLeft} file${filesLeft === 1 ? '' : 's'} of this run (a file has an id that is not a number, so it is not printed)`
-      );
   });
 
   // 3. the users: there is no delete, so they are disabled
-  if (created.users.length > 0) {
+  if (
+    created.users.length > 0 ||
+    state.open.some((entry) => entry.made === 'user')
+  ) {
     await report.task('disable the users this run created', async (s) => {
+      // An account whose answer was lost is in the list of the users, under
+      // its login name of this run.
+      if (state.open.some((entry) => entry.made === 'user')) {
+        const all = await onItsOwn(s, () =>
+          pagesOf(s, ctx.session(), '/v2/users')
+        );
+        if (all?.ok) {
+          for (const row of all.rows) {
+            const id = idOf(row.id);
+            if (
+              id !== undefined &&
+              text(row.username)?.startsWith(state.runId) &&
+              !created.users.some((user) => user.id === id)
+            )
+              created.users.push({ id, disabled: row.status === 'disabled' });
+          }
+          state.open = state.open.filter((entry) => entry.made !== 'user');
+        } else s.end.failed();
+      }
       s.total(created.users.length);
       let good = 0;
       for (const user of created.users) {
         s.check();
-        // Sent again for an account the run disabled already: one answer for both.
-        const reply = await ctx
-          .session()
-          .request('PATCH', `/v2/users/${user.id}`, {
-            json: { status: 'disabled' },
-          });
-        if (
-          s.expect(reply, 200) &&
-          at(reply.json, 'data', 'status') === 'disabled'
-        )
+        // Read again also for an account the run disabled already: the
+        // record itself says so.
+        if (await disableUser(ctx, s, user)) {
           user.disabled = true;
-        if (user.disabled) good += 1;
+          good += 1;
+        }
       }
-      for (const user of created.users)
-        if (user.disabled)
-          left.keep(`user ${user.id} (disabled; a user cannot be deleted)`);
-        else
-          left.miss(`user ${user.id} (STILL ACTIVE: it could not be disabled)`);
       if (good < created.users.length)
         s.end.failed(created.users.length - good);
       else s.count(good, created.users.length);
@@ -723,23 +918,135 @@ async function cleanup(ctx: Ctx, left: Left): Promise<void> {
   await report.task('compare the counts', async (s) => {
     if (!state.start) return s.end.notPossible('no start count');
     let same = true;
-    for (const [kind, noun] of [
-      ['stories', 'story'],
-      ['places', 'place'],
-      ['speakers', 'speaker'],
-    ] as const) {
-      const reply = await ctx.session().request('GET', `/v2/${kind}?limit=1`);
+    for (const [kind, noun] of RECORDS) {
+      const reply = await onItsOwn(s, () =>
+        ctx.session().request('GET', `/v2/${kind}?limit=1`)
+      );
       const total =
-        reply.status === 200 ? num(at(reply.json, 'meta', 'total')) : undefined;
+        reply?.status === 200
+          ? num(at(reply.json, 'meta', 'total'))
+          : undefined;
       s.of(noun, total ?? 0, state.start[kind]);
       if (total === undefined || total !== state.start[kind]) same = false;
     }
+    reached.counts = same ? 'equal' : 'different';
     if (!same) s.end.failed();
   });
 
+  listLeft(ctx, left, { ended, nameRead: name.read });
+
   if (state.signedIn)
     await report.task('sign out', async (s) => {
-      if (s.expect(await ctx.session().request('POST', '/v2/auth/logout'), 204))
-        state.signedIn = false;
+      const reply = await onItsOwn(s, () =>
+        ctx.session().request('POST', '/v2/auth/logout')
+      );
+      if (reply && s.expect(reply, 204)) state.signedIn = false;
     });
 }
+
+/** What the cleanup found out beyond the state of the run. */
+interface Learned {
+  /** Set when the cleanup could not sign in: every entry then says so. */
+  why?: string;
+  /** How each import record of this run ended, by id. */
+  ended?: Map<number, string>;
+  /** False when the profile could not be read at the end. */
+  nameRead?: boolean;
+}
+
+/**
+ * What is left on the copy when the run is over, from what the run knows:
+ * every record that was not confirmed gone, by kind and id, or as unknown
+ * (its name starts with the run id) when no answer gave its id.
+ */
+function listLeft(ctx: Ctx, left: Left, learned: Learned = {}): void {
+  const { state } = ctx;
+  const created = state.created;
+  const why = learned.why;
+  const many = (n: number): string => (n === 1 ? '' : 's');
+  // Each entry ends with its reason, between brackets, when there is one.
+  const entry = (what: string, reason?: string): string => {
+    const said = [...new Set([reason, why].filter(Boolean))].join('; ');
+    return said ? `${what} (${said})` : what;
+  };
+  for (const [kind, noun] of RECORDS)
+    for (const id of created[kind]) left.miss(entry(`${noun} ${id}`, why));
+  if (created.files.length > 0)
+    left.miss(
+      entry(
+        `${created.files.length} file${many(created.files.length)} of this run`,
+        why ?? 'a file has an id that is not a number, so it is not printed'
+      )
+    );
+  for (const id of created.imports)
+    left.miss(
+      entry(`import ${id}`, why ?? 'not checked: its status could not be read')
+    );
+  for (const [id, how] of learned.ended ?? [])
+    if (how !== 'gone')
+      left.keep(
+        how === 'committed'
+          ? `import ${id} (an import record cannot be deleted)`
+          : `import ${id} (${how}; an import record cannot be deleted)`
+      );
+  for (const user of created.users)
+    if (user.disabled && !why)
+      left.keep(`user ${user.id} (disabled; a user cannot be deleted)`);
+    else
+      left.miss(
+        entry(
+          `user ${user.id}`,
+          user.disabled || why ? why : 'STILL ACTIVE: it could not be disabled'
+        )
+      );
+  // What no answer gave the id of.
+  const open = new Map<Made, number>();
+  for (const entry of state.open)
+    open.set(entry.made, (open.get(entry.made) ?? 0) + 1);
+  for (const [made, count] of open) {
+    const names = `unknown, name${many(count)} start${many(count) ? '' : 's'} with the run id`;
+    if (made === 'file')
+      left.miss(
+        entry(
+          `${counted('file', count)} ${names}`,
+          why ?? 'the api lists no files'
+        )
+      );
+    else if (made !== 'attachment')
+      left.miss(
+        entry(
+          `${counted(made, count)} ${names}`,
+          why ??
+            (seesEveryRecord(state)
+              ? 'the list could not be read'
+              : `a ${state.role} cannot see every ${made}`)
+        )
+      );
+  }
+  for (const open of state.open)
+    if (open.on)
+      left.miss(
+        entry(`1 attachment unknown on ${open.on.owner} ${open.on.id}`, why)
+      );
+  if (state.displayNameChanged)
+    left.miss(
+      entry(
+        'the display name of the account',
+        why ??
+          (learned.nameRead === false
+            ? 'not known to be back: it may start with the run id'
+            : 'it now starts with the run id')
+      )
+    );
+  if (state.passwordTouched)
+    left.miss(
+      entry(
+        'the password of the account',
+        why ?? 'it was not confirmed to be the typed one'
+      )
+    );
+}
+
+/** Whether the role of the account lists every story, place and speaker of the community. */
+const seesEveryRecord = (state: State): boolean =>
+  state.role === 'editor' || state.role === 'admin';

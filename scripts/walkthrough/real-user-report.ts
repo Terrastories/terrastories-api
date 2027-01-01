@@ -37,6 +37,8 @@ export const REASONS = [
   'no map settings saved yet',
   'no start count',
   'the daily import limit of this target',
+  'the cleanup could not sign in',
+  'the api would not store the display name back as it is',
 ] as const;
 export type Reason = (typeof REASONS)[number];
 const REASON_SET: ReadonlySet<string> = new Set(REASONS);
@@ -54,6 +56,7 @@ const NOUNS = {
   import: 'imports',
   session: 'sessions',
   community: 'communities',
+  attachment: 'attachments',
 } as const;
 export type Noun = keyof typeof NOUNS;
 
@@ -154,6 +157,10 @@ function nounOf(noun: Noun): string {
   if (!(noun in NOUNS)) throw new Error('unknown noun');
   return NOUNS[noun];
 }
+
+/** "1 story" or "2 stories". */
+export const counted = (noun: Noun, n: number): string =>
+  `${number(n)} ${n === 1 ? noun : nounOf(noun)}`;
 
 /** "METHOD /route/:id STATUS CODE", or less when less is known. */
 function callOf(info: CallInfo): string {

@@ -11,7 +11,7 @@
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import bcrypt from 'bcrypt';
-import { count, eq, getTableColumns } from 'drizzle-orm';
+import { count, eq, getTableColumns, like } from 'drizzle-orm';
 import { expect } from 'vitest';
 import { PNG_BYTES, wavBytes } from '../../../scripts/walkthrough/client.js';
 import {
@@ -58,7 +58,57 @@ export interface RealUserFixture {
   privateValues: PrivateValues;
   /** Rows of the stand-in community per table, to prove a run left none. */
   counts: () => Promise<Record<string, number>>;
+  /**
+   * The rows a run may leave behind, read in the database itself: every
+   * story, place, speaker, file, account and import whose name starts with
+   * "qa-", as a run names what it makes.
+   */
+  leftovers: () => Promise<Leftovers>;
+  /** The account as the database holds it now. */
+  account: (role: Role) => Promise<AccountRow>;
+  /** Gives the display name of an account another form. */
+  setDisplayName: (role: Role, name: string) => Promise<void>;
+  /** Undoes what a sign-in stored: the account has its V1 (bcrypt) password again. */
+  revertUpgrade: (role: Role) => Promise<void>;
+  /**
+   * Gives a story, a place or a speaker another name, as someone else may
+   * while a run is on: the run must then leave it alone.
+   */
+  rename: (
+    kind: 'story' | 'place' | 'speaker',
+    id: number,
+    name: string
+  ) => Promise<void>;
+  /** The place whose name holds "Import" (with `placeCalledImport`). */
+  importPlace?: { id: number };
 }
+
+/** What a run left, by kind: ids, and for an account and an import its state. */
+export interface Leftovers {
+  stories: number[];
+  places: number[];
+  speakers: number[];
+  files: string[];
+  users: Array<{ id: number; active: boolean }>;
+  imports: Array<{ id: number; status: string }>;
+}
+
+export interface AccountRow {
+  displayName: string | null;
+  passwordAlgorithm: string;
+  active: boolean;
+}
+
+export interface SeedOptions {
+  /**
+   * A real place with "Import" in its name: a search that the server
+   * ignores must not make a run take it for one of its own.
+   */
+  placeCalledImport?: boolean;
+}
+
+/** Every name a run gives starts with this. */
+export const RUN_PREFIX = 'qa-';
 
 export type Put = (key: string, bytes: Uint8Array) => Promise<unknown>;
 
@@ -107,7 +157,8 @@ export function expectNothingPrivate(
 export async function seedRealUser(
   db: AnyDb,
   put: Put,
-  seeded: { slug: string; admin: Account }
+  seeded: { slug: string; admin: Account },
+  options: SeedOptions = {}
 ): Promise<RealUserFixture> {
   const t = tablesFor(db);
   const tag = randomBytes(4).toString('hex');
@@ -136,12 +187,21 @@ export async function seedRealUser(
 
   // ---- accounts: a V1 (bcrypt) password each ---------------------------
   const accounts = { admin: seeded.admin } as Record<Role, Account>;
+  /** The V1 columns of each account made here, to undo an upgrade of its stored password. */
+  const v1 = new Map<Role, Record<string, string>>();
   for (const role of ['viewer', 'member', 'editor'] as const) {
     const identifier = `${tag}-${role}`;
     const password = randomPassword();
     const email = `${identifier}@fixture.example.test`;
     const salt = (await bcrypt.genSalt(10, 'a')).slice(7);
     const wrapped = await railsBcryptKey(password, salt, 10);
+    const columns = {
+      passwordHash: wrapped,
+      passwordAlgorithm: RAILS_BCRYPT_ALGORITHM,
+      passwordSalt: salt,
+      passwordParams: JSON.stringify({ cost: 10 }),
+      passwordVerifier: await sha256Hex(wrapped),
+    };
     await db.insert(t.users).values({
       email,
       username: identifier,
@@ -153,12 +213,9 @@ export async function seedRealUser(
       communityId,
       isActive: true,
       // A migrated Rails account: bcrypt wrapped, upgraded at first login.
-      passwordHash: wrapped,
-      passwordAlgorithm: RAILS_BCRYPT_ALGORITHM,
-      passwordSalt: salt,
-      passwordParams: JSON.stringify({ cost: 10 }),
-      passwordVerifier: await sha256Hex(wrapped),
+      ...columns,
     });
+    v1.set(role, columns);
     accounts[role] = { identifier, password };
     names.push(`${tag} ${role} display`);
     logins.push(identifier);
@@ -273,6 +330,19 @@ export async function seedRealUser(
     },
     7_800
   );
+  // A real place that a run must never touch, whatever a search answers.
+  let importPlace: { id: number } | undefined;
+  if (options.placeCalledImport)
+    importPlace = await place(
+      `${tag} Importholm`,
+      {
+        region: `${tag} Westholm`,
+        typeOfPlace: 'landing',
+        latitude: 3.4567,
+        longitude: 4.5678,
+      },
+      7_700
+    );
   await attach(
     await file(`${tag}-harbour.png`, 'image/png'),
     'place',
@@ -561,5 +631,97 @@ export async function seedRealUser(
       }
       return out;
     },
+    leftovers: async () => {
+      const pattern = `${RUN_PREFIX}%`;
+      const ids = async (column: unknown, table: unknown) => {
+        const rows = (await db
+          .select({ id: getTableColumns(table as never).id })
+          .from(table as never)
+          .where(like(column as never, pattern))) as Array<{ id: unknown }>;
+        return rows.map((row) => row.id);
+      };
+      const users = (await db
+        .select({
+          id: t.users.id,
+          active: t.users.isActive,
+        })
+        .from(t.users)
+        .where(like(t.users.username, pattern))) as Array<{
+        id: number;
+        active: unknown;
+      }>;
+      const imports = (await db
+        .select({
+          id: t.importManifests.id,
+          status: t.importManifests.status,
+        })
+        .from(t.importManifests)
+        .where(like(t.importManifests.sourceFileName, pattern))) as Array<{
+        id: number;
+        status: string;
+      }>;
+      return {
+        stories: (await ids(t.stories.title, t.stories)) as number[],
+        places: (await ids(t.places.name, t.places)) as number[],
+        speakers: (await ids(t.speakers.name, t.speakers)) as number[],
+        files: (await ids(t.files.originalName, t.files)) as string[],
+        users: users.map((row) => ({
+          id: row.id,
+          active: Boolean(row.active),
+        })),
+        imports,
+      };
+    },
+    account: async (role) => {
+      const [row] = (await db
+        .select({
+          displayName: t.users.displayName,
+          passwordAlgorithm: t.users.passwordAlgorithm,
+          active: t.users.isActive,
+        })
+        .from(t.users)
+        .where(eq(t.users.username, accounts[role].identifier))) as Array<{
+        displayName: string | null;
+        passwordAlgorithm: string;
+        active: unknown;
+      }>;
+      return {
+        displayName: row?.displayName ?? null,
+        passwordAlgorithm: row?.passwordAlgorithm ?? '',
+        active: Boolean(row?.active),
+      };
+    },
+    setDisplayName: async (role, name) => {
+      await db
+        .update(t.users)
+        .set({ displayName: name })
+        .where(eq(t.users.username, accounts[role].identifier));
+      names.push(name);
+    },
+    /** Undoes what a sign-in stored: the account has its V1 (bcrypt) password again. */
+    revertUpgrade: async (role) => {
+      const columns = v1.get(role);
+      if (!columns) throw new Error(`the ${role} account was not made here`);
+      await db
+        .update(t.users)
+        .set(columns)
+        .where(eq(t.users.username, accounts[role].identifier));
+    },
+    rename: async (kind, id, name) => {
+      if (kind === 'story') {
+        await db
+          .update(t.stories)
+          .set({ title: name })
+          .where(eq(t.stories.id, id));
+        titles.push(name);
+      } else if (kind === 'place') {
+        await db.update(t.places).set({ name }).where(eq(t.places.id, id));
+        names.push(name);
+      } else {
+        await db.update(t.speakers).set({ name }).where(eq(t.speakers.id, id));
+        names.push(name);
+      }
+    },
+    ...(importPlace ? { importPlace } : {}),
   };
 }

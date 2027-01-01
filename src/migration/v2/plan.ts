@@ -2573,8 +2573,16 @@ export function planTransform(
     // Media of an owner that a rule left out follows that owner.
     const follows = byRule === 'follows';
     if (owner === null) {
-      if (follows) followsOwner(table, row, null, true);
-      else orphan(table, row, null, unattributedCode, byRule === 'root');
+      if (!follows) {
+        orphan(table, row, null, unattributedCode, byRule === 'root');
+      } else if (allMode) {
+        followsOwner(table, row, null, true);
+      } else {
+        // It follows a row without an owner of its own, which a scoped run
+        // leaves as not_selected: so is this one.
+        warn('orphan_row_not_selected', table, row.id ?? null);
+        reject(table, row, 'not_selected', null);
+      }
       return null;
     }
     // pending_media_slice promises the media slice has bytes to copy; a selected

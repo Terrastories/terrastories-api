@@ -917,6 +917,46 @@ describe('left out or archived, and reported', () => {
     expect(plan.manual).toEqual([]);
   });
 
+  it('a scoped run does not report a row that only follows an orphan of no community', () => {
+    const plan = planTransform(
+      scene(
+        {
+          media: [{ id: '71', story_id: '9999' }],
+          active_storage_attachments: [attachment('1', 'Media', '71', '100')],
+        },
+        ['100']
+      ),
+      { communities: ['one'] }
+    );
+    expect(statuses(plan, 'media')).toEqual({ not_selected: 1 });
+    expect(statuses(plan, 'active_storage_attachments')).toEqual({
+      not_selected: 1,
+    });
+    expect(plan.repairs).toEqual([]);
+    expect(plan.manual).toEqual([]);
+  });
+
+  it('a partial capture is not a complete source: there an orphan stays MANUAL', () => {
+    const tables = linked({ places_stories: [edge('9', '9000', '30')] });
+    const bundle = scene(tables);
+    // What a --community capture of community 1 looks like.
+    (bundle.manifest as unknown as { complete: boolean }).complete = false;
+    (bundle.manifest.blobSelection as unknown as { mode: string }).mode =
+      'community_allowlist';
+    (
+      bundle.manifest.blobSelection as unknown as { communities: unknown[] }
+    ).communities = [{ id: 1, slug: 'one' }];
+    const plan = planTransform(bundle, { communities: ['one'] });
+    expect(plan.manual).toEqual([
+      { table: 'places_stories', id: '9', code: 'story_missing' },
+    ]);
+    expect(lines(plan)).toEqual([]);
+    // The same rows in a complete source are left out by the rule.
+    expect(
+      planTransform(scene(tables), { communities: ['one'] }).repairs
+    ).toHaveLength(1);
+  });
+
   it('null_community_user: archives the account', () => {
     const plan = run({
       users: [user('20', null, { role: '1', super_admin: 'false' })],

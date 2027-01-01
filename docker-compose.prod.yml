@@ -56,10 +56,6 @@ services:
         reservations:
           cpus: '0.5'
           memory: 256M
-      restart_policy:
-        condition: unless-stopped
-        delay: 5s
-        max_attempts: 3
     # Production health check
     healthcheck:
       test:
@@ -90,7 +86,7 @@ services:
   # =============================================================================
   db:
     # Remove public port exposure (security)
-    ports: []
+    ports: !reset []
     environment:
       # Use strong password from environment
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
@@ -103,10 +99,6 @@ services:
         reservations:
           cpus: '0.25'
           memory: 128M
-      restart_policy:
-        condition: unless-stopped
-        delay: 10s
-        max_attempts: 3
     restart: unless-stopped
     # Production-optimized PostgreSQL configuration
     command: >
@@ -182,7 +174,7 @@ services:
   # =============================================================================
   tileserver:
     # Remove public port (served through Nginx)
-    ports: []
+    ports: !reset []
     # Resource limits
     deploy:
       resources:

@@ -102,10 +102,15 @@ The scope guard keeps an agent's irreversible actions tied to the active goal. S
 ```bash
 npm run scope -- start --issue 328 --goal "housekeeping runbook" --ref 338 --ref 339
 npm run scope -- status
-npm run scope -- merge --ref 338 --head <reviewed-40-char-sha>  # resolves PR #338's real refs; needs human grant; gh merges only if the head still matches
-npm run scope -- allow --action merge --ref 338   # human-only speed bump (needs a TTY); not a hard boundary
-npm run scope -- pr-create --ref '#338' --ack "reason"  # reversible: decision only, agent runs gh
+# merge resolves the real refs of the PR, needs a human grant, and gh merges only if the head still matches
+npm run scope -- merge --ref 338 --head <reviewed-40-char-sha>
+# allow is a human-only speed bump that needs a TTY, not a hard boundary
+npm run scope -- allow --action merge --ref 338
+# pr-create is reversible: decision only, agent runs gh
+npm run scope -- pr-create --ref '#338' --ack "reason"
 ```
+
+In a shell, always quote `'#338'`: an unquoted `#` starts a comment and drops the rest of the line.
 
 Allowed set = tracking issue + its sub-issues + `#N` checklist items + explicit `--ref`s. References are keyword-anchored (`Closes/Refs/Part of/Scope: #N`), branch-name (`type/326-slug`), or commit trailers; bare `#N` mentions do not count. Any error or missing scope fails closed (blocks). The guard is deterministic by design; do not replace its decision with an LLM judgment.
 

@@ -71,8 +71,7 @@ describe('Production Infrastructure Validation - Phase 1', () => {
       expect(prodCompose).toContain('deploy:');
       expect(prodCompose).toContain('resources:');
       expect(prodCompose).toContain('limits:');
-      expect(prodCompose).toContain('restart_policy:');
-      expect(prodCompose).toContain('unless-stopped');
+      expect(prodCompose).toContain('restart: unless-stopped');
     });
 
     test('production security measures are in place', async () => {

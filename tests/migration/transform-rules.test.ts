@@ -940,6 +940,27 @@ describe('left out or archived, and reported', () => {
     }
   );
 
+  it('only an imported super_admin needs a password', () => {
+    const users = [
+      user('21', null, { encrypted_password: '' }),
+      member('22', '1', { encrypted_password: '' }),
+    ];
+    const archived = planTransform(scene({ users }));
+    expect(archived.manual).toEqual([]);
+    expect(archived.canonical.users.map((u) => u.id)).toEqual([10, 11, 22]);
+    expect(archived.canonical.users.at(-1)).toMatchObject({
+      is_active: 1,
+      password_verifier: null,
+    });
+    const system = planTransform(scene({ users }), {
+      includeSystemUsers: true,
+    });
+    expect(system.manual).toEqual([
+      { table: 'users', id: '21', code: 'super_admin_no_password' },
+    ]);
+    expect(system.canonical.users.map((u) => u.id)).toEqual([10, 11, 22]);
+  });
+
   it('a row that only follows from an archived one does not count', () => {
     const plan = planTransform(
       scene(

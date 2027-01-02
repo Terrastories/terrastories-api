@@ -231,6 +231,12 @@ export async function seedSynthetic(
     longitude: -58.2,
   });
   await place('Unmapped spot', { latitude: null, longitude: null });
+  // Only the interview place of a story: whoever may not edit it gets the
+  // name and no link (#494).
+  const porch = await place('Porch of the telling', {
+    latitude: 6.75,
+    longitude: -58.1,
+  });
   await attach(
     await file('riverbend.png', 'image/png', picture([36, 112, 168])),
     'place',
@@ -362,7 +368,7 @@ export async function seedSynthetic(
     places: [riverbend.id],
     speakers: [maria.id],
     interviewerId: maria.id,
-    interviewLocationId: riverbend.id,
+    interviewLocationId: porch.id,
     media: [
       await file('river-story.png', 'image/png', picture([46, 125, 50])),
       await file('river-story.wav', 'audio/wav', wav()),

@@ -139,6 +139,12 @@ const openFilters = (page: Page) =>
     .locator('details.filters')
     .evaluate((node: HTMLDetailsElement) => void (node.open = true));
 
+/** The value of "Interview place" on a story page. */
+const interviewPlace = (page: Page) =>
+  page
+    .locator('main .facts dt', { hasText: 'Interview place' })
+    .locator('xpath=following-sibling::dd[1]');
+
 /** What the last window said in its console: a failure shows it. */
 let said: string[] = [];
 
@@ -360,6 +366,10 @@ describe.skipIf(!browser)('the QA page against the synthetic API', () => {
     await shows(
       page.getByRole('link', { name: 'Maria of the river', exact: true })
     ).visible();
+    // The place of the interview is a name without a link: a viewer may not
+    // open it, and it is in no list of places (#494).
+    await shows(interviewPlace(page)).text('Porch of the telling');
+    await shows(interviewPlace(page).getByRole('link')).count(0);
     await loaded(page.locator('main figure img'));
     await plays(page.locator('main audio'));
     await shot(page, 'story-phone');
@@ -486,15 +496,21 @@ describe.skipIf(!browser)('the QA page against the synthetic API', () => {
     await shot(page, 'story-list-laptop');
     await page.getByRole('link', { name: NEWEST[0], exact: true }).click();
     await shows(page.locator('main h1')).text(NEWEST[0]);
+    // An editor edits the place of the interview and gets to it (#494).
+    await shows(interviewPlace(page).getByRole('link')).text(
+      'Porch of the telling'
+    );
     await loaded(page.locator('main figure img'));
     await shot(page, 'story-laptop');
 
-    // A place with coordinates, then a change the API refuses.
+    // A place with coordinates, then a change the API refuses. An editor's
+    // list also holds the place of the interview.
     await page.getByRole('link', { name: 'Places', exact: true }).click();
     await shows(page.locator('[data-place-id] h2')).texts([
       'Riverbend',
       'Delta of the mist',
       'Unmapped spot',
+      'Porch of the telling',
     ]);
     await page.getByRole('button', { name: 'New place' }).click();
     await page.getByLabel('Name', { exact: true }).fill('Place of the test');

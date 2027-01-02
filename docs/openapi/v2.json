@@ -17012,7 +17012,7 @@
       "get": {
         "operationId": "get_v2_places",
         "summary": "List own-community places",
-        "description": "List own-community places (`viewer`/`member`: `with readable stories` only; `editor`/`admin`: all own-community places incl. story-less, `visible`; `#162` restricted/unevidenced rows hidden for all roles); supports portable lat/lng bbox/near filtering and `?search=` (name, description text, region, type; story-search normalisation; applied after role visibility, totals count matches only)",
+        "description": "List own-community places (`viewer`/`member`: `with readable stories` only; `editor`/`admin`: all own-community places incl. story-less, `visible`; `#162` restricted/unevidenced rows hidden for all roles; a story's interview place is listed, searched and filtered like any other place, through a `StoryPlace` edge, #494); supports portable lat/lng bbox/near filtering and `?search=` (name, description text, region, type; story-search normalisation; applied after role visibility, totals count matches only)",
         "tags": ["places"],
         "security": [
           {
@@ -17717,7 +17717,7 @@
       "get": {
         "operationId": "get_v2_places_By_id",
         "summary": "Own-community place detail",
-        "description": "Own-community place detail (`viewer`/`member`: `with readable stories`, else `404`; `editor`/`admin`: `visible`; `#162` restricted/unevidenced rows `404` for all roles)",
+        "description": "Own-community place detail (`viewer`/`member`: `with readable stories`, else `404`; `editor`/`admin`: `visible`; `#162` restricted/unevidenced rows `404` for all roles; a story's `interviewLocationId` alone makes no place readable, #494)",
         "tags": ["places"],
         "security": [
           {
@@ -18551,7 +18551,7 @@
       "get": {
         "operationId": "get_v2_public_communities_By_slug",
         "summary": "Public community detail, mapConfig",
-        "description": "Public community detail, `mapConfig` (`mapboxStyleUrl` + public `pk.*` `mapboxAccessToken` only when `exposeMapboxCredentials=true` and online, else `null`; `protomapsApiKey`/`protomapsBasemapStyle` when set and online, Rails parity), branding/static-map refs, public `storiesCount`, map points, and filter options derived from publicly readable stories (`404` if private/disabled)",
+        "description": "Public community detail, `mapConfig` (`mapboxStyleUrl` + public `pk.*` `mapboxAccessToken` only when `exposeMapboxCredentials=true` and online, else `null`; `protomapsApiKey`/`protomapsBasemapStyle` when set and online, Rails parity), branding/static-map refs, public `storiesCount`, map points, and filter options derived from publicly readable stories, each through a `StoryPlace` edge only (#494: a story's interview place is on no map and in no filter option) (`404` if private/disabled)",
         "tags": ["public"],
         "security": [],
         "x-registry-caller": "Anonymous, other-community, `super_admin`, any authenticated role (public projection only)",
@@ -19360,7 +19360,7 @@
       "get": {
         "operationId": "get_v2_public_communities_By_slug_places_By_placeId",
         "summary": "Public place detail",
-        "description": "Public place detail; served only when associated with ≥1 publicly readable story via `StoryPlace` or `interviewLocationId` (`404` otherwise)",
+        "description": "Public place detail; served only when it is a story place of ≥1 publicly readable story (a `StoryPlace` edge; a story's `interviewLocationId` opens no place here, #494) (`404` otherwise)",
         "tags": ["public"],
         "security": [],
         "x-registry-caller": "Anonymous, other-community, `super_admin`, any caller (anonymous §6.4a column)",
@@ -19974,7 +19974,7 @@
       "get": {
         "operationId": "get_v2_public_communities_By_slug_stories",
         "summary": "List publicly readable stories",
-        "description": "List publicly readable stories (`visibility=public`, `#162` clear) with filters (`place`, `region`, `typeOfPlace`, `topic`, `language`, `speaker`, `affiliation`), sort (`newest`, `title` asc|desc + ID tie-break), and map points (`404` if community private/disabled)",
+        "description": "List publicly readable stories (`visibility=public`, `#162` clear) with filters (`place`, `region`, `typeOfPlace`, `topic`, `language`, `speaker`, `affiliation`), sort (`newest`, `title` asc|desc + ID tie-break), and map points of their story places; `interviewLocation` is the place summary, or `{ name }` only when the caller cannot open the place (#494) (`404` if community private/disabled)",
         "tags": ["public"],
         "security": [],
         "x-registry-caller": "Anonymous, other-community, `super_admin`, any caller (anonymous §6.4a column)",
@@ -20103,54 +20103,70 @@
                               "interviewLocation": {
                                 "anyOf": [
                                   {
-                                    "type": "object",
-                                    "properties": {
-                                      "id": {
-                                        "type": "integer",
-                                        "exclusiveMinimum": 0,
-                                        "maximum": 2147483647
+                                    "anyOf": [
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "id": {
+                                            "type": "integer",
+                                            "exclusiveMinimum": 0,
+                                            "maximum": 2147483647
+                                          },
+                                          "name": {
+                                            "type": "string"
+                                          },
+                                          "description": {
+                                            "type": ["string", "null"]
+                                          },
+                                          "typeOfPlace": {
+                                            "type": ["string", "null"]
+                                          },
+                                          "region": {
+                                            "type": ["string", "null"]
+                                          },
+                                          "latitude": {
+                                            "type": ["number", "null"]
+                                          },
+                                          "longitude": {
+                                            "type": ["number", "null"]
+                                          },
+                                          "createdAt": {
+                                            "type": "string",
+                                            "format": "date-time",
+                                            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                          },
+                                          "updatedAt": {
+                                            "type": "string",
+                                            "format": "date-time",
+                                            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                          }
+                                        },
+                                        "required": [
+                                          "id",
+                                          "name",
+                                          "description",
+                                          "typeOfPlace",
+                                          "region",
+                                          "latitude",
+                                          "longitude",
+                                          "createdAt",
+                                          "updatedAt"
+                                        ],
+                                        "additionalProperties": false
                                       },
-                                      "name": {
-                                        "type": "string"
-                                      },
-                                      "description": {
-                                        "type": ["string", "null"]
-                                      },
-                                      "typeOfPlace": {
-                                        "type": ["string", "null"]
-                                      },
-                                      "region": {
-                                        "type": ["string", "null"]
-                                      },
-                                      "latitude": {
-                                        "type": ["number", "null"]
-                                      },
-                                      "longitude": {
-                                        "type": ["number", "null"]
-                                      },
-                                      "createdAt": {
-                                        "type": "string",
-                                        "format": "date-time",
-                                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                                      },
-                                      "updatedAt": {
-                                        "type": "string",
-                                        "format": "date-time",
-                                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "name": {
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": ["name"],
+                                        "additionalProperties": false,
+                                        "description": "The place where the interview was held, by name only. The caller cannot open it: it has no id, region, type, coordinates or photo."
                                       }
-                                    },
-                                    "required": [
-                                      "id",
-                                      "name",
-                                      "description",
-                                      "typeOfPlace",
-                                      "region",
-                                      "latitude",
-                                      "longitude",
-                                      "createdAt",
-                                      "updatedAt"
                                     ],
-                                    "additionalProperties": false
+                                    "description": "The place summary when the caller may open the place (an editor or an admin of the community, or the place is a story place of a story the caller can read); otherwise `{ name }` only."
                                   },
                                   {
                                     "type": "null"
@@ -20668,8 +20684,8 @@
     "/v2/public/communities/{slug}/stories/{storyId}": {
       "get": {
         "operationId": "get_v2_public_communities_By_slug_stories_By_storyId",
-        "summary": "Public story detail with readable places, speakers, interview metadata, attachments, and External...",
-        "description": "Public story detail with readable places, speakers, interview metadata, attachments, and `ExternalMediaLink`s (`404` if hidden/withheld/unknown)",
+        "summary": "Public story detail with readable places, speakers, interview metadata",
+        "description": "Public story detail with readable places, speakers, interview metadata (`interviewLocation` is the place summary, or `{ name }` only unless a publicly readable story has the place as a story place, #494), attachments, and `ExternalMediaLink`s (`404` if hidden/withheld/unknown)",
         "tags": ["public"],
         "security": [],
         "x-registry-caller": "Anonymous, other-community, `super_admin`, any caller (anonymous §6.4a column)",
@@ -20720,54 +20736,70 @@
                         "interviewLocation": {
                           "anyOf": [
                             {
-                              "type": "object",
-                              "properties": {
-                                "id": {
-                                  "type": "integer",
-                                  "exclusiveMinimum": 0,
-                                  "maximum": 2147483647
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "integer",
+                                      "exclusiveMinimum": 0,
+                                      "maximum": 2147483647
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "description": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "typeOfPlace": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "region": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "latitude": {
+                                      "type": ["number", "null"]
+                                    },
+                                    "longitude": {
+                                      "type": ["number", "null"]
+                                    },
+                                    "createdAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                    },
+                                    "updatedAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                    }
+                                  },
+                                  "required": [
+                                    "id",
+                                    "name",
+                                    "description",
+                                    "typeOfPlace",
+                                    "region",
+                                    "latitude",
+                                    "longitude",
+                                    "createdAt",
+                                    "updatedAt"
+                                  ],
+                                  "additionalProperties": false
                                 },
-                                "name": {
-                                  "type": "string"
-                                },
-                                "description": {
-                                  "type": ["string", "null"]
-                                },
-                                "typeOfPlace": {
-                                  "type": ["string", "null"]
-                                },
-                                "region": {
-                                  "type": ["string", "null"]
-                                },
-                                "latitude": {
-                                  "type": ["number", "null"]
-                                },
-                                "longitude": {
-                                  "type": ["number", "null"]
-                                },
-                                "createdAt": {
-                                  "type": "string",
-                                  "format": "date-time",
-                                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                                },
-                                "updatedAt": {
-                                  "type": "string",
-                                  "format": "date-time",
-                                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "name": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": ["name"],
+                                  "additionalProperties": false,
+                                  "description": "The place where the interview was held, by name only. The caller cannot open it: it has no id, region, type, coordinates or photo."
                                 }
-                              },
-                              "required": [
-                                "id",
-                                "name",
-                                "description",
-                                "typeOfPlace",
-                                "region",
-                                "latitude",
-                                "longitude",
-                                "createdAt",
-                                "updatedAt"
                               ],
-                              "additionalProperties": false
+                              "description": "The place summary when the caller may open the place (an editor or an admin of the community, or the place is a story place of a story the caller can read); otherwise `{ name }` only."
                             },
                             {
                               "type": "null"
@@ -22570,7 +22602,7 @@
       "get": {
         "operationId": "get_v2_stories",
         "summary": "List own-community stories permitted by caller role",
-        "description": "List own-community stories permitted by caller role (`viewer`: `public`; `member`: `public|community`; `editor`/`admin`: `public|community|editors`; `#162` hidden) with filters, plain-text search, deterministic sort, and map points",
+        "description": "List own-community stories permitted by caller role (`viewer`: `public`; `member`: `public|community`; `editor`/`admin`: `public|community|editors`; `#162` hidden) with filters, plain-text search, deterministic sort, and map points of story places; `interviewLocation` is the place summary for editors and admins and for a place readable through a story place, otherwise `{ name }` only (#494)",
         "tags": ["stories"],
         "security": [
           {
@@ -22703,54 +22735,70 @@
                               "interviewLocation": {
                                 "anyOf": [
                                   {
-                                    "type": "object",
-                                    "properties": {
-                                      "id": {
-                                        "type": "integer",
-                                        "exclusiveMinimum": 0,
-                                        "maximum": 2147483647
+                                    "anyOf": [
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "id": {
+                                            "type": "integer",
+                                            "exclusiveMinimum": 0,
+                                            "maximum": 2147483647
+                                          },
+                                          "name": {
+                                            "type": "string"
+                                          },
+                                          "description": {
+                                            "type": ["string", "null"]
+                                          },
+                                          "typeOfPlace": {
+                                            "type": ["string", "null"]
+                                          },
+                                          "region": {
+                                            "type": ["string", "null"]
+                                          },
+                                          "latitude": {
+                                            "type": ["number", "null"]
+                                          },
+                                          "longitude": {
+                                            "type": ["number", "null"]
+                                          },
+                                          "createdAt": {
+                                            "type": "string",
+                                            "format": "date-time",
+                                            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                          },
+                                          "updatedAt": {
+                                            "type": "string",
+                                            "format": "date-time",
+                                            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                          }
+                                        },
+                                        "required": [
+                                          "id",
+                                          "name",
+                                          "description",
+                                          "typeOfPlace",
+                                          "region",
+                                          "latitude",
+                                          "longitude",
+                                          "createdAt",
+                                          "updatedAt"
+                                        ],
+                                        "additionalProperties": false
                                       },
-                                      "name": {
-                                        "type": "string"
-                                      },
-                                      "description": {
-                                        "type": ["string", "null"]
-                                      },
-                                      "typeOfPlace": {
-                                        "type": ["string", "null"]
-                                      },
-                                      "region": {
-                                        "type": ["string", "null"]
-                                      },
-                                      "latitude": {
-                                        "type": ["number", "null"]
-                                      },
-                                      "longitude": {
-                                        "type": ["number", "null"]
-                                      },
-                                      "createdAt": {
-                                        "type": "string",
-                                        "format": "date-time",
-                                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                                      },
-                                      "updatedAt": {
-                                        "type": "string",
-                                        "format": "date-time",
-                                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                      {
+                                        "type": "object",
+                                        "properties": {
+                                          "name": {
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": ["name"],
+                                        "additionalProperties": false,
+                                        "description": "The place where the interview was held, by name only. The caller cannot open it: it has no id, region, type, coordinates or photo."
                                       }
-                                    },
-                                    "required": [
-                                      "id",
-                                      "name",
-                                      "description",
-                                      "typeOfPlace",
-                                      "region",
-                                      "latitude",
-                                      "longitude",
-                                      "createdAt",
-                                      "updatedAt"
                                     ],
-                                    "additionalProperties": false
+                                    "description": "The place summary when the caller may open the place (an editor or an admin of the community, or the place is a story place of a story the caller can read); otherwise `{ name }` only."
                                   },
                                   {
                                     "type": "null"
@@ -23342,54 +23390,70 @@
                         "interviewLocation": {
                           "anyOf": [
                             {
-                              "type": "object",
-                              "properties": {
-                                "id": {
-                                  "type": "integer",
-                                  "exclusiveMinimum": 0,
-                                  "maximum": 2147483647
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "integer",
+                                      "exclusiveMinimum": 0,
+                                      "maximum": 2147483647
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "description": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "typeOfPlace": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "region": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "latitude": {
+                                      "type": ["number", "null"]
+                                    },
+                                    "longitude": {
+                                      "type": ["number", "null"]
+                                    },
+                                    "createdAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                    },
+                                    "updatedAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                    }
+                                  },
+                                  "required": [
+                                    "id",
+                                    "name",
+                                    "description",
+                                    "typeOfPlace",
+                                    "region",
+                                    "latitude",
+                                    "longitude",
+                                    "createdAt",
+                                    "updatedAt"
+                                  ],
+                                  "additionalProperties": false
                                 },
-                                "name": {
-                                  "type": "string"
-                                },
-                                "description": {
-                                  "type": ["string", "null"]
-                                },
-                                "typeOfPlace": {
-                                  "type": ["string", "null"]
-                                },
-                                "region": {
-                                  "type": ["string", "null"]
-                                },
-                                "latitude": {
-                                  "type": ["number", "null"]
-                                },
-                                "longitude": {
-                                  "type": ["number", "null"]
-                                },
-                                "createdAt": {
-                                  "type": "string",
-                                  "format": "date-time",
-                                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                                },
-                                "updatedAt": {
-                                  "type": "string",
-                                  "format": "date-time",
-                                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "name": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": ["name"],
+                                  "additionalProperties": false,
+                                  "description": "The place where the interview was held, by name only. The caller cannot open it: it has no id, region, type, coordinates or photo."
                                 }
-                              },
-                              "required": [
-                                "id",
-                                "name",
-                                "description",
-                                "typeOfPlace",
-                                "region",
-                                "latitude",
-                                "longitude",
-                                "createdAt",
-                                "updatedAt"
                               ],
-                              "additionalProperties": false
+                              "description": "The place summary when the caller may open the place (an editor or an admin of the community, or the place is a story place of a story the caller can read); otherwise `{ name }` only."
                             },
                             {
                               "type": "null"
@@ -24232,8 +24296,8 @@
       },
       "get": {
         "operationId": "get_v2_stories_By_id",
-        "summary": "Story detail with §6.4a-permitted places, speakers, interview metadata, attachments, and External...",
-        "description": "Story detail with §6.4a-permitted places, speakers, interview metadata, attachments, and `ExternalMediaLink`s (`404` if unreadable, `#162` hidden, or cross-community)",
+        "summary": "Story detail with §6.4a-permitted places, speakers, interview metadata",
+        "description": "Story detail with §6.4a-permitted places, speakers, interview metadata (`interviewLocation` as on `GET /v2/stories`, #494), attachments, and `ExternalMediaLink`s (`404` if unreadable, `#162` hidden, or cross-community)",
         "tags": ["stories"],
         "security": [
           {
@@ -24288,54 +24352,70 @@
                         "interviewLocation": {
                           "anyOf": [
                             {
-                              "type": "object",
-                              "properties": {
-                                "id": {
-                                  "type": "integer",
-                                  "exclusiveMinimum": 0,
-                                  "maximum": 2147483647
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "integer",
+                                      "exclusiveMinimum": 0,
+                                      "maximum": 2147483647
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "description": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "typeOfPlace": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "region": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "latitude": {
+                                      "type": ["number", "null"]
+                                    },
+                                    "longitude": {
+                                      "type": ["number", "null"]
+                                    },
+                                    "createdAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                    },
+                                    "updatedAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                    }
+                                  },
+                                  "required": [
+                                    "id",
+                                    "name",
+                                    "description",
+                                    "typeOfPlace",
+                                    "region",
+                                    "latitude",
+                                    "longitude",
+                                    "createdAt",
+                                    "updatedAt"
+                                  ],
+                                  "additionalProperties": false
                                 },
-                                "name": {
-                                  "type": "string"
-                                },
-                                "description": {
-                                  "type": ["string", "null"]
-                                },
-                                "typeOfPlace": {
-                                  "type": ["string", "null"]
-                                },
-                                "region": {
-                                  "type": ["string", "null"]
-                                },
-                                "latitude": {
-                                  "type": ["number", "null"]
-                                },
-                                "longitude": {
-                                  "type": ["number", "null"]
-                                },
-                                "createdAt": {
-                                  "type": "string",
-                                  "format": "date-time",
-                                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                                },
-                                "updatedAt": {
-                                  "type": "string",
-                                  "format": "date-time",
-                                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "name": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": ["name"],
+                                  "additionalProperties": false,
+                                  "description": "The place where the interview was held, by name only. The caller cannot open it: it has no id, region, type, coordinates or photo."
                                 }
-                              },
-                              "required": [
-                                "id",
-                                "name",
-                                "description",
-                                "typeOfPlace",
-                                "region",
-                                "latitude",
-                                "longitude",
-                                "createdAt",
-                                "updatedAt"
                               ],
-                              "additionalProperties": false
+                              "description": "The place summary when the caller may open the place (an editor or an admin of the community, or the place is a story place of a story the caller can read); otherwise `{ name }` only."
                             },
                             {
                               "type": "null"
@@ -24976,54 +25056,70 @@
                         "interviewLocation": {
                           "anyOf": [
                             {
-                              "type": "object",
-                              "properties": {
-                                "id": {
-                                  "type": "integer",
-                                  "exclusiveMinimum": 0,
-                                  "maximum": 2147483647
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "integer",
+                                      "exclusiveMinimum": 0,
+                                      "maximum": 2147483647
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "description": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "typeOfPlace": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "region": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "latitude": {
+                                      "type": ["number", "null"]
+                                    },
+                                    "longitude": {
+                                      "type": ["number", "null"]
+                                    },
+                                    "createdAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                    },
+                                    "updatedAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                    }
+                                  },
+                                  "required": [
+                                    "id",
+                                    "name",
+                                    "description",
+                                    "typeOfPlace",
+                                    "region",
+                                    "latitude",
+                                    "longitude",
+                                    "createdAt",
+                                    "updatedAt"
+                                  ],
+                                  "additionalProperties": false
                                 },
-                                "name": {
-                                  "type": "string"
-                                },
-                                "description": {
-                                  "type": ["string", "null"]
-                                },
-                                "typeOfPlace": {
-                                  "type": ["string", "null"]
-                                },
-                                "region": {
-                                  "type": ["string", "null"]
-                                },
-                                "latitude": {
-                                  "type": ["number", "null"]
-                                },
-                                "longitude": {
-                                  "type": ["number", "null"]
-                                },
-                                "createdAt": {
-                                  "type": "string",
-                                  "format": "date-time",
-                                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                                },
-                                "updatedAt": {
-                                  "type": "string",
-                                  "format": "date-time",
-                                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "name": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": ["name"],
+                                  "additionalProperties": false,
+                                  "description": "The place where the interview was held, by name only. The caller cannot open it: it has no id, region, type, coordinates or photo."
                                 }
-                              },
-                              "required": [
-                                "id",
-                                "name",
-                                "description",
-                                "typeOfPlace",
-                                "region",
-                                "latitude",
-                                "longitude",
-                                "createdAt",
-                                "updatedAt"
                               ],
-                              "additionalProperties": false
+                              "description": "The place summary when the caller may open the place (an editor or an admin of the community, or the place is a story place of a story the caller can read); otherwise `{ name }` only."
                             },
                             {
                               "type": "null"
@@ -26303,54 +26399,70 @@
                         "interviewLocation": {
                           "anyOf": [
                             {
-                              "type": "object",
-                              "properties": {
-                                "id": {
-                                  "type": "integer",
-                                  "exclusiveMinimum": 0,
-                                  "maximum": 2147483647
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "integer",
+                                      "exclusiveMinimum": 0,
+                                      "maximum": 2147483647
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "description": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "typeOfPlace": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "region": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "latitude": {
+                                      "type": ["number", "null"]
+                                    },
+                                    "longitude": {
+                                      "type": ["number", "null"]
+                                    },
+                                    "createdAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                    },
+                                    "updatedAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                    }
+                                  },
+                                  "required": [
+                                    "id",
+                                    "name",
+                                    "description",
+                                    "typeOfPlace",
+                                    "region",
+                                    "latitude",
+                                    "longitude",
+                                    "createdAt",
+                                    "updatedAt"
+                                  ],
+                                  "additionalProperties": false
                                 },
-                                "name": {
-                                  "type": "string"
-                                },
-                                "description": {
-                                  "type": ["string", "null"]
-                                },
-                                "typeOfPlace": {
-                                  "type": ["string", "null"]
-                                },
-                                "region": {
-                                  "type": ["string", "null"]
-                                },
-                                "latitude": {
-                                  "type": ["number", "null"]
-                                },
-                                "longitude": {
-                                  "type": ["number", "null"]
-                                },
-                                "createdAt": {
-                                  "type": "string",
-                                  "format": "date-time",
-                                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                                },
-                                "updatedAt": {
-                                  "type": "string",
-                                  "format": "date-time",
-                                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "name": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": ["name"],
+                                  "additionalProperties": false,
+                                  "description": "The place where the interview was held, by name only. The caller cannot open it: it has no id, region, type, coordinates or photo."
                                 }
-                              },
-                              "required": [
-                                "id",
-                                "name",
-                                "description",
-                                "typeOfPlace",
-                                "region",
-                                "latitude",
-                                "longitude",
-                                "createdAt",
-                                "updatedAt"
                               ],
-                              "additionalProperties": false
+                              "description": "The place summary when the caller may open the place (an editor or an admin of the community, or the place is a story place of a story the caller can read); otherwise `{ name }` only."
                             },
                             {
                               "type": "null"
@@ -27056,54 +27168,70 @@
                         "interviewLocation": {
                           "anyOf": [
                             {
-                              "type": "object",
-                              "properties": {
-                                "id": {
-                                  "type": "integer",
-                                  "exclusiveMinimum": 0,
-                                  "maximum": 2147483647
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "id": {
+                                      "type": "integer",
+                                      "exclusiveMinimum": 0,
+                                      "maximum": 2147483647
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    },
+                                    "description": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "typeOfPlace": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "region": {
+                                      "type": ["string", "null"]
+                                    },
+                                    "latitude": {
+                                      "type": ["number", "null"]
+                                    },
+                                    "longitude": {
+                                      "type": ["number", "null"]
+                                    },
+                                    "createdAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                    },
+                                    "updatedAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                    }
+                                  },
+                                  "required": [
+                                    "id",
+                                    "name",
+                                    "description",
+                                    "typeOfPlace",
+                                    "region",
+                                    "latitude",
+                                    "longitude",
+                                    "createdAt",
+                                    "updatedAt"
+                                  ],
+                                  "additionalProperties": false
                                 },
-                                "name": {
-                                  "type": "string"
-                                },
-                                "description": {
-                                  "type": ["string", "null"]
-                                },
-                                "typeOfPlace": {
-                                  "type": ["string", "null"]
-                                },
-                                "region": {
-                                  "type": ["string", "null"]
-                                },
-                                "latitude": {
-                                  "type": ["number", "null"]
-                                },
-                                "longitude": {
-                                  "type": ["number", "null"]
-                                },
-                                "createdAt": {
-                                  "type": "string",
-                                  "format": "date-time",
-                                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                                },
-                                "updatedAt": {
-                                  "type": "string",
-                                  "format": "date-time",
-                                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "name": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": ["name"],
+                                  "additionalProperties": false,
+                                  "description": "The place where the interview was held, by name only. The caller cannot open it: it has no id, region, type, coordinates or photo."
                                 }
-                              },
-                              "required": [
-                                "id",
-                                "name",
-                                "description",
-                                "typeOfPlace",
-                                "region",
-                                "latitude",
-                                "longitude",
-                                "createdAt",
-                                "updatedAt"
                               ],
-                              "additionalProperties": false
+                              "description": "The place summary when the caller may open the place (an editor or an admin of the community, or the place is a story place of a story the caller can read); otherwise `{ name }` only."
                             },
                             {
                               "type": "null"

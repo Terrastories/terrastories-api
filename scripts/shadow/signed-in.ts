@@ -102,7 +102,6 @@ export type MapCause =
   | 'story-without-speaker'
   | 'story-without-mapped-place'
   | 'place-of-such-a-story'
-  | 'place-of-an-interview'
   | 'place-without-coordinates';
 
 export interface SignedInReport {
@@ -597,11 +596,6 @@ export async function compareSignedIn(
       const v1Points = [...new Set(shown.flatMap((story) => story.places))];
       const offOnly = without(mappedOf(left), [...onMap, ...v1Points]);
       explain(role, 'place-of-such-a-story', offOnly);
-      const interviewOnly = interviewPoints(role, b.stories, b.points, [
-        ...onMap,
-        ...offOnly,
-        ...v1Points,
-      ]);
       recordRows(
         map,
         'stories',
@@ -635,7 +629,9 @@ export async function compareSignedIn(
           map,
           'points',
           v1Points,
-          without(b.points, [...offOnly, ...interviewOnly])
+          // Neither side maps the place of an interview (#494): a V2 point
+          // that is only that place is a difference.
+          without(b.points, offOnly)
         ),
       });
       for (const story of shown) {
@@ -676,19 +672,6 @@ export async function compareSignedIn(
     const off = story.places.filter((place) => !place.mapped);
     explain(role, 'place-without-coordinates', idsOf(off));
     return idsOf(story.places.filter((place) => place.mapped));
-  };
-
-  /** V2's points that are only the place of an interview: V1 maps none. */
-  const interviewPoints = (
-    role: Role,
-    stories: V2Story[],
-    points: number[],
-    others: number[]
-  ) => {
-    const at = stories.map((story) => story.interviewLocation);
-    const only = without(points, others).filter((id) => at.includes(id));
-    explain(role, 'place-of-an-interview', only);
-    return only;
   };
 
   // ---- searches ------------------------------------------------------------
@@ -971,15 +954,9 @@ export async function compareSignedIn(
         seeStory(persona, story);
         compareRows(where, 'places', page.places, mapped(role, story));
         // Each side has one marker for a place, however often it is related.
+        // Neither maps the place of an interview (#494).
         const markers = [...new Set(page.places)];
-        const others = [...markers, ...idsOf(story.places)];
-        const interview = interviewPoints(role, [story], points, others);
-        compareRows(
-          where,
-          'points',
-          markers,
-          points.filter((point) => !interview.includes(point))
-        );
+        compareRows(where, 'points', markers, points);
         const names = story.speakers.map(({ name }) => name);
         compareNames(where, 'speakers', page.speakers, names);
         compareNames(

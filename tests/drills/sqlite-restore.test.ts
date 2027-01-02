@@ -719,10 +719,11 @@ describe('SQLite field-kit restore drill (#136)', () => {
       expect(text).not.toContain(secret);
   });
 
-  it('backs up the tiles directory', () => {
+  it('leaves map files out and lists their path and size (#495)', () => {
     const { base } = restore('tiles', true);
-    expect(readFileSync(path.join(base, 'tiles/z0/0.pbf'), 'utf8')).toBe(
-      'tile-bytes'
+    expect(existsSync(path.join(base, 'tiles'))).toBe(false);
+    expect(readFileSync(path.join(base, 'tiles_manifest.txt'), 'utf8')).toBe(
+      `${'tile-bytes'.length}\tz0/0.pbf\n`
     );
   });
 

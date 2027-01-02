@@ -1236,11 +1236,16 @@ export function planTransform(
       const noIdentifier = out.email === null && out.username === null;
       // Nobody can repair an inactive super_admin: user management needs a
       // community and the setup command refuses the account. So no rule makes
-      // one inactive; the run stops.
+      // one inactive, and one without a password, who could never sign in, is
+      // not imported either; the run stops.
       if (out.role === 'super_admin') {
         const cause =
           candidate.inactive[0]?.code ??
-          (noIdentifier ? 'no_identifier' : null);
+          (noIdentifier
+            ? 'no_identifier'
+            : out.password_verifier === null
+              ? 'no_password'
+              : null);
         if (cause !== null) {
           reject('users', candidate.row, 'manual', 'super_admin_' + cause);
           continue;

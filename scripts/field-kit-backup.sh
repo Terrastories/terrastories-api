@@ -221,11 +221,36 @@ if [ -d "$WORK_PATH/data" ]; then
     done < "$LIST_FILE"
 fi
 
-# Backup offline map tiles (critical for field operations)
+# Maps are left out of the backup (#495): each retained backup would hold a full
+# copy of them. Operators keep the originals; tiles_manifest.txt records what to
+# copy in again, one "<size in bytes><TAB><path under tiles/>" line per file. A
+# link to a file has that file's size; any other link has "link" for a size.
+# Anything that would leave the list incomplete fails the backup.
+TILES_LIST="$WORK_PATH/tiles_manifest.txt"
+: > "$TILES_LIST"
 if [ -d "$TILES_DIR" ]; then
-    echo "Backing up offline map tiles..."
-    cp -R "$TILES_DIR" "$WORK_PATH/tiles"
-    echo "Map tiles backed up for offline use"
+    echo "Listing offline maps (the files are not backed up)..."
+    (cd "$TILES_DIR" && find . \( -type f -o -type l \)) > "$LIST_FILE" || {
+        echo "ERROR: could not list every file in $TILES_DIR" >&2
+        exit 1
+    }
+    # A name with a line break would be listed as two other names.
+    if grep -qv '^\./' "$LIST_FILE"; then
+        echo "ERROR: a file name in $TILES_DIR has a line break; rename the file" >&2
+        exit 1
+    fi
+    while IFS= read -r f; do
+        rel="${f#./}"
+        if [ -L "$TILES_DIR/$rel" ] && [ ! -f "$TILES_DIR/$rel" ]; then
+            size="link"
+        else
+            size=$(stat -L -c %s "$TILES_DIR/$rel") || {
+                echo "ERROR: could not read the size of $rel in $TILES_DIR" >&2
+                exit 1
+            }
+        fi
+        printf '%s\t%s\n' "$size" "$rel"
+    done < "$LIST_FILE" > "$TILES_LIST"
 fi
 
 # Create backup metadata

@@ -203,9 +203,12 @@ The command runs the PostgreSQL wrappers listed in the
 --no-file-parallelism`), because each wrapper resets and re-migrates the one
 shared test database through `scripts/qa/qa-database.ts`. They include the
 Fastify and Hono persona journeys, the revocation, outage and upload-race
-wrappers, the import staged-media hold race and role matrix A
+wrappers, the import staged-media hold race, role matrix A
 (`tests/scripts/qa-postgres/role-matrix-a-postgres.test.ts`, the same cases as
-the SQLite matrix in `tests/hono/role-matrix-a.test.ts`). The persona
+the SQLite matrix in `tests/hono/role-matrix-a.test.ts`) and the interview
+place matrix of #494
+(`tests/scripts/qa-postgres/interview-place-postgres.test.ts`, the same cases
+as `tests/hono/interview-place.test.ts`). The persona
 walkthrough (`scripts/walkthrough`, `docs/WALKTHROUGHS.md`) runs here too
 (`tests/scripts/qa-postgres/walkthrough-postgres.test.ts`).
 The persona journeys and expectations are identical to SQLite; only the

@@ -147,6 +147,8 @@ async function story(
   fields: {
     title: string;
     privacyLevel: 'public' | 'members_only' | 'editors';
+    /** A #162 restricted story: hidden from every caller. */
+    restricted?: boolean;
     interviewLocationId?: number;
     storyPlaceIds?: number[];
   }
@@ -157,7 +159,7 @@ async function story(
     communityId: ids.community!,
     language: 'en',
     privacyLevel: fields.privacyLevel,
-    isRestricted: false,
+    isRestricted: fields.restricted ?? false,
     interviewLocationId: fields.interviewLocationId ?? null,
     interviewerId: ids.speaker ?? null,
     createdAt: T0,
@@ -341,6 +343,14 @@ beforeAll(async () => {
     latitude: 5,
     longitude: -54,
   });
+  // Only the interview place of a restricted story (#162), which nobody reads.
+  await place('locked', {
+    name: 'Locked Shed',
+    region: 'Yard',
+    typeOfPlace: 'Shed',
+    latitude: 7,
+    longitude: -56,
+  });
   ids.restricted = await insertRow(tables.places, {
     name: 'Restricted Interview Room',
     region: 'Harbor',
@@ -400,6 +410,12 @@ beforeAll(async () => {
     title: 'Editors Draft',
     privacyLevel: 'editors',
     interviewLocationId: ids.editors,
+  });
+  await story('sealed', {
+    title: 'Sealed Tale',
+    privacyLevel: 'public',
+    restricted: true,
+    interviewLocationId: ids.locked,
   });
   await story('plain', {
     title: 'Plain Tale',
@@ -466,6 +482,7 @@ const EVERY_PLACE = () => [
   ids.home!,
   ids.hiddenEdge!,
   ids.editors!,
+  ids.locked!,
 ];
 
 /** The places the caller may open: exactly the places in its list of places. */
@@ -478,10 +495,13 @@ const openPlaces = (p: Persona): number[] =>
 
 /**
  * The places on the caller's map: an interview place that no readable story
- * has as a story place is on no map, for an editor and an admin too.
+ * has as a story place is on no map, for an editor and an admin too. One that
+ * only a restricted story names is left off the same way.
  */
 const mappedPlaces = (p: Persona): number[] =>
-  openPlaces(p).filter((id) => id !== ids.home && id !== ids.editors);
+  openPlaces(p).filter(
+    (id) => id !== ids.home && id !== ids.editors && id !== ids.locked
+  );
 
 /** Every story, in id order. */
 const ALL_STORIES = () => [
@@ -630,9 +650,11 @@ describe.each(PERSONAS)('an interview place, seen by $name', (p) => {
       ids.speaker
     );
 
-    for (const storyId of ALL_STORIES().filter(
-      (id) => !readableStories(p).includes(id)
-    )) {
+    // The story nobody reads (#162) stays out of every answer.
+    for (const storyId of [
+      ...ALL_STORIES().filter((id) => !readableStories(p).includes(id)),
+      ids.sealed!,
+    ]) {
       const res = await get(p, r.story(storyId));
       expect(res.status).toBe(404);
       expect(res.json).toEqual(NOT_FOUND);
@@ -758,6 +780,12 @@ describe.each(PERSONAS)('an interview place, seen by $name', (p) => {
       total: 0,
       points: [],
     });
+    // The story that names this place is restricted: it selects nothing.
+    expect(await listed(`place=${ids.locked}`)).toEqual({
+      ids: [],
+      total: 0,
+      points: [],
+    });
 
     // The region and the type of an interview place select no story.
     expect(await listed('region=Harbor')).toEqual({
@@ -771,6 +799,16 @@ describe.each(PERSONAS)('an interview place, seen by $name', (p) => {
       points: [],
     });
     expect(await listed('typeOfPlace=Room')).toEqual({
+      ids: [],
+      total: 0,
+      points: [],
+    });
+    expect(await listed('typeOfPlace=Shed')).toEqual({
+      ids: [],
+      total: 0,
+      points: [],
+    });
+    expect(await listed('region=Yard')).toEqual({
       ids: [],
       total: 0,
       points: [],

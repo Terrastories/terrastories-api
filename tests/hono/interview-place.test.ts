@@ -53,7 +53,6 @@ const personaDecision = decidePostgresPersonaQa(
 interface TestDatabase {
   // Both Drizzle dialects expose the same runtime surface, but their
   // TypeScript overloads are incompatible (as in scripts/qa/qa-database.ts).
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   db: any;
   close: () => Promise<void>;
 }
@@ -88,7 +87,6 @@ const SLUG = 'interview-river';
 const KEY = makeDerivedKey();
 
 let opened: TestDatabase | undefined;
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 let db: any;
 let tables: ReturnType<typeof tablesFor>;
 let app: ReturnType<typeof createHonoApp>;
@@ -103,7 +101,6 @@ const nameOf = new Map<number, string>();
 const interviewOf = new Map<number, number>();
 
 async function insertRow(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   table: any,
   values: Record<string, unknown>
 ): Promise<number> {
@@ -528,7 +525,7 @@ async function get(p: Persona, path: string) {
   });
   const text = await res.text();
   // A media answer is bytes, not JSON.
-  let json: unknown = null;
+  let json: any = null;
   if (text) {
     try {
       json = JSON.parse(text);
@@ -536,12 +533,7 @@ async function get(p: Persona, path: string) {
       json = null;
     }
   }
-  return {
-    status: res.status,
-    text,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    json: json as any,
-  };
+  return { status: res.status, text, json };
 }
 
 function readPlacesList(json: unknown) {

@@ -226,11 +226,14 @@ export async function storyView(id) {
       ],
       [
         'Interview place',
+        // Without an id the caller may not open the place: its name only.
         (story.interviewLocation &&
-          link(
-            story.interviewLocation.name,
-            `/places/${story.interviewLocation.id}`
-          )) ||
+          (story.interviewLocation.id
+            ? link(
+                story.interviewLocation.name,
+                `/places/${story.interviewLocation.id}`
+              )
+            : story.interviewLocation.name)) ||
           '—',
       ],
     ]),
@@ -301,7 +304,7 @@ export async function storyForm(id) {
   for (const place of story?.places ?? []) places.set(place.id, place.name);
   for (const speaker of story?.speakers ?? [])
     speakers.set(speaker.id, speaker.name);
-  if (story?.interviewLocation)
+  if (story?.interviewLocation?.id)
     where.set(story.interviewLocation.id, story.interviewLocation.name);
   if (story?.interviewer) by.set(story.interviewer.id, story.interviewer.name);
 

@@ -160,6 +160,31 @@ export type PublicExternalMediaLink = z.infer<
   typeof PublicExternalMediaLinkSchema
 >;
 
+/** An interview place a caller may not open: its name and nothing else. */
+export const InterviewPlaceNameSchema = z
+  .object({ name: z.string() })
+  .strict()
+  .describe(
+    'The place where the interview was held, by name only. The caller cannot open it: it has no id, region, type, coordinates or photo.'
+  );
+
+/**
+ * A story's interview place (#494, SPEC-V2 §6.4a). It is not a place the
+ * story is about and can be somebody's home. An editor or an admin of the
+ * community, and anybody the place is readable for through a story place of
+ * a story they can read, gets the place summary; everybody else gets its name
+ * only. `null` when the story has none or the place is restricted.
+ */
+export const StoryInterviewLocationSchema = z
+  .union([PublicPlaceSummarySchema, InterviewPlaceNameSchema])
+  .describe(
+    'The place summary when the caller may open the place (an editor or an admin of the community, or the place is a story place of a story the caller can read); otherwise `{ name }` only.'
+  );
+
+export type StoryInterviewLocation = z.infer<
+  typeof StoryInterviewLocationSchema
+>;
+
 export const PublicStorySummarySchema = z.object({
   id: z.number().int().positive().max(MAX_DATABASE_ID),
   title: z.string(),
@@ -168,7 +193,7 @@ export const PublicStorySummarySchema = z.object({
   topic: z.string().nullable(),
   language: z.string(),
   dateInterviewed: z.string().datetime().nullable(),
-  interviewLocation: PublicPlaceSummarySchema.nullable(),
+  interviewLocation: StoryInterviewLocationSchema.nullable(),
   interviewer: PublicSpeakerSummarySchema.nullable(),
   places: z.array(PublicPlaceSummarySchema),
   speakers: z.array(PublicSpeakerSummarySchema),

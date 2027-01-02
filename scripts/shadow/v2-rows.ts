@@ -21,7 +21,10 @@ export interface V2Story {
   places: Array<{ id: number; mapped: boolean }>;
   speakers: Array<{ id: number; name: string }>;
   interviewer: { id: number; name: string } | null;
-  /** V2 maps it with the story's places; V1 does not. */
+  /**
+   * The id of the interview place when the caller may open the place (#494).
+   * A caller who gets its name only cannot, and it is null: no map shows it.
+   */
   interviewLocation: number | null;
   files: V2File[];
   links: number[];
@@ -78,9 +81,14 @@ export function v2Story(value: unknown): V2Story {
     }),
     speakers: listOf(row.speakers).map(personOf),
     interviewer: maybe(row.interviewer, (person) => personOf(objectOf(person))),
-    interviewLocation: maybe(row.interviewLocation, (place) =>
-      idOf(objectOf(place))
-    ),
+    interviewLocation: maybe(row.interviewLocation, (value) => {
+      const place = objectOf(value);
+      if (Object.hasOwn(place, 'id')) return idOf(place);
+      // A name and nothing else: the caller may not open the place (#494).
+      nameOf(place);
+      demand(Object.keys(place).length === 1, 'more than a name');
+      return null;
+    }),
     files: listOf(row.attachments).map(fileOf),
     links: v2Ids(row.externalMediaLinks),
   };

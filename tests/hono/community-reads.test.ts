@@ -782,10 +782,10 @@ describe('Slice 6 §6.4a role differentiation and #162 hiding', () => {
     const memberComm = await fetchJson('/v2/community', cookies.member);
     const mParsed = CommunityReadDetailResponseSchema.parse(memberComm.json);
     expect(mParsed.data.storiesCount).toBe(2);
+    // plInterviewComm is only the interview place of stCommunity: no map (#494)
     expect(mParsed.data.points.map((p) => p.id)).toEqual([
       ids.plPublic,
       ids.plCommunity,
-      ids.plInterviewComm,
     ]);
     expect(
       mParsed.data.filters
@@ -797,13 +797,14 @@ describe('Slice 6 §6.4a role differentiation and #162 hiding', () => {
       const roleComm = await fetchJson('/v2/community', cookies[roleKey]);
       const rParsed = CommunityReadDetailResponseSchema.parse(roleComm.json);
       expect(rParsed.data.storiesCount).toBe(3); // excludes #162 stRestricted & stUnevidenced
+      // An interview place is on no map, for editors and admins too (#494);
+      // excludes plRestricted (#162) & plNullCoords
       expect(rParsed.data.points.map((p) => p.id)).toEqual([
         ids.plPublic,
         ids.plCommunity,
-        ids.plInterviewComm,
         ids.plEditors,
         ids.plStoryless,
-      ]); // excludes plRestricted (#162) & plNullCoords!
+      ]);
       expect(
         rParsed.data.filters
           .filter((f) => f.category === 'topic')
@@ -961,22 +962,54 @@ describe('Slice 6 §6.4a role differentiation and #162 hiding', () => {
       (await fetchJson(`/v2/places/${ids.plRestricted}`, cookies.viewer)).status
     ).toBe(404);
 
-    // member places (adds via storyPlaces + interviewLocationId of members_only story)
+    // member places (adds via storyPlaces of the members_only story; its
+    // interview place is in no list, #494)
     const mPlaces = PublicPlacesListResponseSchema.parse(
       (await fetchJson('/v2/places', cookies.member)).json
     );
     expect(mPlaces.data.map((p) => p.id)).toEqual([
       ids.plPublic,
       ids.plCommunity,
-      ids.plInterviewComm,
       ids.plNullCoords,
     ]);
     expect(
-      PublicPlaceDetailResponseSchema.parse(
-        (await fetchJson(`/v2/places/${ids.plInterviewComm}`, cookies.member))
+      (await fetchJson(`/v2/places/${ids.plInterviewComm}`, cookies.member))
+        .status
+    ).toBe(404);
+    // The member reads the story and gets the interview place as a name only;
+    // an editor and an admin edit the place and get the record (#494).
+    const mStory = CommunityStoryDetailResponseSchema.parse(
+      (await fetchJson(`/v2/stories/${ids.stCommunity}`, cookies.member)).json
+    ).data;
+    expect(mStory.interviewLocation).toEqual({
+      name: 'Community Interview Creek',
+    });
+    // The story's map shows its story place and not its interview place.
+    expect(mStory.points.map((p) => p.id)).toEqual([ids.plCommunity]);
+    for (const roleKey of ['editor', 'admin'] as const) {
+      const rStory = CommunityStoryDetailResponseSchema.parse(
+        (await fetchJson(`/v2/stories/${ids.stCommunity}`, cookies[roleKey]))
           .json
-      ).data.id
-    ).toBe(ids.plInterviewComm);
+      ).data;
+      expect(rStory.interviewLocation?.id).toBe(ids.plInterviewComm);
+      expect(rStory.interviewLocation).toMatchObject({
+        latitude: 10.0,
+        longitude: 179.5,
+        region: 'East',
+      });
+      expect(rStory.points.map((p) => p.id)).toEqual([ids.plCommunity]);
+      // The interview place of a story is not a story of that place.
+      expect(
+        CommunityStoriesListResponseSchema.parse(
+          (
+            await fetchJson(
+              `/v2/stories?place=${ids.plInterviewComm}`,
+              cookies[roleKey]
+            )
+          ).json
+        ).meta.total
+      ).toBe(0);
+    }
     expect(
       (await fetchJson(`/v2/places/${ids.plEditors}`, cookies.member)).status
     ).toBe(404);

@@ -4370,9 +4370,8 @@ export async function createFixture(
         [
           'typeOfPlace public type',
           'typeOfPlace=QA%20public%20place%20type',
-          idsByTitle(
-            canReadCommunity ? [communityStory, publicStory] : [publicStory]
-          ),
+          // The community story was only recorded at that place (#494).
+          idsByTitle([publicStory]),
         ],
         [
           'typeOfPlace village',

@@ -7,6 +7,10 @@
  *
  * Scope notes that the spec states once and this module mirrors:
  *
+ * - A story's interview place is not an association (#494): only a story
+ *   place or a speaker edge associates a row with a story. The spec's
+ *   interview-place rows, the map note included, are not rows here;
+ *   src/repositories/public-visibility.ts applies them.
  * - The #162 override (option A) applies over EVERY cell: a row with
  *   `isRestricted = true` or an unknown/unevidenced privacy value is hidden
  *   for every viewer — own-community editors, community admins and super

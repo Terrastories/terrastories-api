@@ -417,12 +417,32 @@ export function storedCulturalRestrictionsPresent(
 }
 
 /**
- * Role-parameterised place predicate matching SPEC-V2 §6.4a + #162:
+ * Whether `viewer` manages places and so reads a story-less place on its own:
+ * own-community editors and admins only (§6.4a `story-less === 'visible'`).
+ */
+export function storyLessPlacesVisibleToViewer(
+  viewer: ReadRuleViewer
+): boolean {
+  return (
+    readRuleOutcome({
+      resource: 'place',
+      association: 'story-less',
+      viewer,
+      privacyEvidence: 'clear',
+      viewerIsOwner: false,
+    }) === 'visible'
+  );
+}
+
+/**
+ * Role-parameterised place predicate matching SPEC-V2 §6.4a + #162 + #494:
  * - When `story-less === 'visible'` (`own-editor`, `own-admin`): every
  *   same-community unrestricted place.
  * - When `via-readable-story === 'with-readable-stories'`: same-community
- *   unrestricted places referenced by >= 1 readable story via `story_places`
- *   OR `stories.interview_location_id`.
+ *   unrestricted places referenced by >= 1 readable story via `story_places`.
+ *
+ * Only a `story_places` edge associates a place with a story (#494): a story's
+ * `interview_location_id` makes no place readable.
  */
 export function readablePlaceConditionForViewer(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -452,12 +472,22 @@ export function readablePlaceConditionForViewer(
   if (viaStoryOutcome !== 'with-readable-stories') {
     return FAIL_CLOSED_SQL;
   }
-  const storyGate = storyConditionForViewer(
-    tables.stories,
-    communityId,
-    viewer
-  );
-  const viaEdge = exists(
+  return and(
+    placeBaseConditionForViewer(placeTable, communityId, viewer),
+    storyPlaceOfReadableStory(database, tables, communityId, viewer, placeTable)
+  )!;
+}
+
+/** The place is a story place of a story the viewer can read. */
+function storyPlaceOfReadableStory(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  database: any,
+  tables: DialectTables,
+  communityId: number,
+  viewer: ReadRuleViewer,
+  placeTable: DialectTables['places']
+): SQL {
+  return exists(
     database
       .select({ one: sql`1` })
       .from(tables.storyPlaces)
@@ -469,28 +499,68 @@ export function readablePlaceConditionForViewer(
         and(
           eq(tables.storyPlaces.communityId, communityId),
           eq(tables.storyPlaces.placeId, placeTable.id),
-          storyGate
+          storyConditionForViewer(tables.stories, communityId, viewer)
         )
       )
   );
-  const viaInterviewLocation = exists(
+}
+
+/**
+ * Map-point predicate for a place (#494): the place where an interview was
+ * held is on no map, for editors and admins too, unless a story the viewer
+ * can read has it as a story place. A place that no story names as its
+ * interview place is not affected, so a story-less place stays on the map of
+ * an editor or an admin. Every other viewer already needs a story place of a
+ * readable story (`readablePlaceConditionForViewer`).
+ */
+export function mappedPlaceConditionForViewer(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  database: any,
+  tables: DialectTables,
+  communityId: number,
+  viewer: ReadRuleViewer,
+  placeTable: DialectTables['places'] = tables.places
+): SQL {
+  const readable = readablePlaceConditionForViewer(
+    database,
+    tables,
+    communityId,
+    viewer,
+    placeTable
+  );
+  if (!storyLessPlacesVisibleToViewer(viewer)) {
+    return readable;
+  }
+  const noInterviewHere = notExists(
     database
       .select({ one: sql`1` })
       .from(tables.stories)
       .where(
-        and(eq(tables.stories.interviewLocationId, placeTable.id), storyGate)
+        and(
+          eq(tables.stories.communityId, communityId),
+          eq(tables.stories.interviewLocationId, placeTable.id)
+        )
       )
   );
   return and(
-    placeBaseConditionForViewer(placeTable, communityId, viewer),
-    or(viaEdge, viaInterviewLocation)
+    readable,
+    or(
+      storyPlaceOfReadableStory(
+        database,
+        tables,
+        communityId,
+        viewer,
+        placeTable
+      ),
+      noInterviewHere
+    )
   )!;
 }
 
 /**
  * Place predicate matching SPEC-V2 §6.4a `with readable stories`:
  * same community, unrestricted, and referenced by >= 1 publicly readable
- * story via `story_places` OR `stories.interview_location_id`.
+ * story via `story_places`.
  */
 export function readablePlaceCondition(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

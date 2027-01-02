@@ -26,6 +26,7 @@ import {
   V2Session,
   type Role,
 } from '../../../scripts/shadow/signed-in-session.js';
+import { v2Story } from '../../../scripts/shadow/v2-rows.js';
 import type { HomeStory, Kind } from '../../../scripts/shadow/v1-pages.js';
 import * as html from './v1-templates.js';
 
@@ -390,17 +391,19 @@ function v2(url: URL, method: string, body: string, cookie: string): Reply {
     fileId: fileId(name),
     originalName: name === 'film' ? 'v.mp4' : name + '.png',
   });
+  // V2 maps story places only: the place of an interview is on no map (#494).
   const pointsOf = (shown: Row[]) =>
-    [
-      ...new Set(
-        shown.flatMap((s) => [
-          ...s.places!,
-          ...(s.interviewedAt ? [s.interviewedAt] : []),
-        ])
-      ),
-    ]
+    [...new Set(shown.flatMap((s) => s.places!))]
       .filter(isMapped)
       .map((id) => ({ id }));
+  // An editor or an admin may open the interview place and gets its id; a
+  // viewer and a member get its name only (#494).
+  const interviewLocation = (row: Row) => {
+    if (!row.interviewedAt) return null;
+    return ['editor', 'admin'].includes(role)
+      ? { id: row.interviewedAt }
+      : { name: DATA.places.find(({ id }) => id === row.interviewedAt)!.name };
+  };
   const project = (kind: Kind, row: Row): Record<string, unknown> =>
     kind === 'stories'
       ? {
@@ -414,9 +417,7 @@ function v2(url: URL, method: string, body: string, cookie: string): Reply {
           })),
           speakers: row.speakers!.map(person),
           interviewer: row.interviewer ? person(row.interviewer) : null,
-          interviewLocation: row.interviewedAt
-            ? { id: row.interviewedAt }
-            : null,
+          interviewLocation: interviewLocation(row),
           points: pointsOf([row]),
           attachments: mediaOf(row).map(file),
           externalMediaLinks: [{ id: row.id + 100 }],
@@ -442,9 +443,10 @@ function v2(url: URL, method: string, body: string, cookie: string): Reply {
       data: {
         name: MARK + ' &  community',
         filters: [
-          ...pointsOf(
-            stories.map((s) => ({ ...s, interviewedAt: undefined }))
-          ).map(({ id }) => ({ category: 'place', value: id })),
+          ...pointsOf(stories).map(({ id }) => ({
+            category: 'place',
+            value: id,
+          })),
           ...visible('v2', role, 'speakers').map(({ id }) => ({
             category: 'speaker',
             value: id,
@@ -893,26 +895,59 @@ describe('signed-in comparison', () => {
       );
     });
 
-    it('explains the place of an interview', async () => {
+    it('accepts an interview place by name, which is not a place the caller saw', async () => {
       world = {
         ...same,
         extraStories: [
-          {
-            ...noSpeaker,
-            visibility: 'editors',
-            speakers: [20],
-            places: [10],
-            interviewedAt: 13,
-          },
+          { ...noSpeaker, speakers: [20], places: [10], interviewedAt: 13 },
         ],
       };
       const report = await compare();
+      // A viewer and a member get the name only (#494): the run does not
+      // take it for a place they saw. An editor and an admin get the place.
       expect(brief(report)).toEqual([]);
-      expect(report.mapRule[0]).toEqual({
-        role: 'editor',
-        cause: 'place-of-an-interview',
-        ids: [13],
-      });
+      expect(passed(report)).toBe(true);
+      // With an id it is a place the viewer saw, and both sides refuse it.
+      world = {
+        ...world,
+        json: (role, path, body) =>
+          role === 'viewer' && path === '/v2/stories/4'
+            ? {
+                ...body,
+                data: { ...body.data, interviewLocation: { id: 13 } },
+              }
+            : body,
+      };
+      expect(brief(await compare())).toEqual(['viewer place listed  13']);
+    });
+
+    it('reports a point that is only the place of an interview', async () => {
+      const at: Row = {
+        ...noSpeaker,
+        visibility: 'editors',
+        speakers: [20],
+        places: [10],
+        interviewedAt: 13,
+      };
+      world = {
+        ...same,
+        extraStories: [at],
+        json: (role, path, body) =>
+          role === 'editor' && path === '/v2/stories'
+            ? {
+                ...body,
+                data: {
+                  ...body.data,
+                  points: [...body.data.points, { id: 13 }],
+                },
+              }
+            : body,
+      };
+      const report = await compare();
+      // Neither side maps the place of an interview (#494). A V2 answer that
+      // carries such a point is a difference, not a rule of V1's map.
+      expect(report.mapRule).toEqual([]);
+      expect(brief(report)).toContain('editor home points extra 13');
     });
 
     it('still reports a story that only one side shows', async () => {
@@ -1480,5 +1515,26 @@ describe('accounts and addresses', () => {
       '東京都',
     ]);
     expect(searchWords(['aaa bbb ccc ddd'], 2)).toEqual(['aaa', 'ccc']);
+  });
+});
+
+describe('the interview place of a V2 story (#494)', () => {
+  const read = (interviewLocation: unknown) =>
+    v2Story({
+      id: 1,
+      places: [],
+      speakers: [],
+      interviewer: null,
+      interviewLocation,
+      attachments: [],
+      externalMediaLinks: [],
+    }).interviewLocation;
+
+  it('is a place with an id, or exactly a name', () => {
+    expect(read(null)).toBeNull();
+    expect(read({ id: 13, name: 'Porch' })).toBe(13);
+    expect(read({ name: 'Porch' })).toBeNull();
+    for (const wrong of [{}, { name: 1 }, { name: 'Porch', latitude: 1 }])
+      expect(() => read(wrong)).toThrow();
   });
 });

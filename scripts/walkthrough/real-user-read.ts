@@ -109,7 +109,9 @@ function newestFirst(a: Row, b: Row): boolean {
 
 /** Whether a story belongs in the result of a story filter. */
 function fitsFilter(story: Row, category: string, value: unknown): boolean {
-  const places = [...rows(story.places), object(story.interviewLocation)];
+  // Only a story place selects a story: the place of the interview is a name
+  // on the story and does not count (#494).
+  const places = rows(story.places);
   const speakers = [...rows(story.speakers), object(story.interviewer)];
   switch (category) {
     case 'place':

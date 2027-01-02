@@ -33,6 +33,8 @@ const POSTGRES_TITLE = /PostgreSQL\)$/;
 const EXCLUDED: Record<string, string> = {
   'tests/hono/role-matrix-a.test.ts':
     'selects PostgreSQL only under QA_PERSONAS_POSTGRES=1; npm run qa:personas:postgres runs it there',
+  'tests/hono/interview-place.test.ts':
+    'selects PostgreSQL only under QA_PERSONAS_POSTGRES=1; npm run qa:personas:postgres runs it there',
 };
 
 interface Report {

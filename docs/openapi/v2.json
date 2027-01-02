@@ -584,7 +584,7 @@
       "get": {
         "operationId": "get_explore_communities_By_slug_places_By_placeId",
         "summary": "Public place detail",
-        "description": "Public place detail (requires §6.4a publicly readable story association)",
+        "description": "Public place detail (requires a §6.4a publicly readable story that has it as a story place; an interview place alone answers `404`, #494)",
         "tags": ["explore"],
         "security": [],
         "x-registry-caller": "Anonymous (anonymous §6.4a column)",
@@ -6040,7 +6040,7 @@
       "get": {
         "operationId": "get_v2_community",
         "summary": "Read own active community record, branding refs, mapConfig",
-        "description": "Read own active community record, branding refs, `mapConfig` (the community's raw stored Mapbox/Protomaps fields, never the instance token; `null` without a row) plus sibling `mapRender` `{mapboxStyleUrl, mapboxAccessToken, source` one of community, instance or none} resolved with the optional `MAPBOX_ACCESS_TOKEN` fallback, `none` offline, and role-appropriate metadata (`disabled`denied except sovereignty endpoints;`super_admin` `403`)",
+        "description": "Read own active community record, branding refs, `mapConfig` (the community's raw stored Mapbox/Protomaps fields, never the instance token; `null` without a row) plus sibling `mapRender` `{mapboxStyleUrl, mapboxAccessToken, source` one of community, instance or none} resolved with the optional `MAPBOX_ACCESS_TOKEN` fallback, `none` offline, and role-appropriate metadata; its map points also include, for an editor or an admin, places without a story the caller can read, except an interview place (#494) (`disabled`denied except sovereignty endpoints;`super_admin` `403`)",
         "tags": ["community"],
         "security": [
           {
@@ -17012,7 +17012,7 @@
       "get": {
         "operationId": "get_v2_places",
         "summary": "List own-community places",
-        "description": "List own-community places (`viewer`/`member`: `with readable stories` only; `editor`/`admin`: all own-community places incl. story-less, `visible`; `#162` restricted/unevidenced rows hidden for all roles; a story's interview place is listed, searched and filtered like any other place, through a `StoryPlace` edge, #494); supports portable lat/lng bbox/near filtering and `?search=` (name, description text, region, type; story-search normalisation; applied after role visibility, totals count matches only)",
+        "description": "List own-community places (`viewer`/`member`: `with readable stories` only; `editor`/`admin`: all own-community places incl. story-less, `visible`; `#162` restricted/unevidenced rows hidden for all roles; for `viewer`/`member` only a `StoryPlace` edge counts, never an interview place, #494); supports portable lat/lng bbox/near filtering and `?search=` (name, description text, region, type; story-search normalisation; applied after role visibility, totals count matches only)",
         "tags": ["places"],
         "security": [
           {

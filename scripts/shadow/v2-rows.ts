@@ -81,11 +81,13 @@ export function v2Story(value: unknown): V2Story {
     }),
     speakers: listOf(row.speakers).map(personOf),
     interviewer: maybe(row.interviewer, (person) => personOf(objectOf(person))),
-    interviewLocation: maybe(row.interviewLocation, (place) => {
-      // A name only: the caller may not open the place (#494).
-      return Object.hasOwn(objectOf(place), 'id')
-        ? idOf(objectOf(place))
-        : null;
+    interviewLocation: maybe(row.interviewLocation, (value) => {
+      const place = objectOf(value);
+      if (Object.hasOwn(place, 'id')) return idOf(place);
+      // A name and nothing else: the caller may not open the place (#494).
+      nameOf(place);
+      demand(Object.keys(place).length === 1, 'more than a name');
+      return null;
     }),
     files: listOf(row.attachments).map(fileOf),
     links: v2Ids(row.externalMediaLinks),

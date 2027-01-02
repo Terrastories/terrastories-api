@@ -26,6 +26,7 @@ import {
   V2Session,
   type Role,
 } from '../../../scripts/shadow/signed-in-session.js';
+import { v2Story } from '../../../scripts/shadow/v2-rows.js';
 import type { HomeStory, Kind } from '../../../scripts/shadow/v1-pages.js';
 import * as html from './v1-templates.js';
 
@@ -1514,5 +1515,26 @@ describe('accounts and addresses', () => {
       '東京都',
     ]);
     expect(searchWords(['aaa bbb ccc ddd'], 2)).toEqual(['aaa', 'ccc']);
+  });
+});
+
+describe('the interview place of a V2 story (#494)', () => {
+  const read = (interviewLocation: unknown) =>
+    v2Story({
+      id: 1,
+      places: [],
+      speakers: [],
+      interviewer: null,
+      interviewLocation,
+      attachments: [],
+      externalMediaLinks: [],
+    }).interviewLocation;
+
+  it('is a place with an id, or exactly a name', () => {
+    expect(read(null)).toBeNull();
+    expect(read({ id: 13, name: 'Porch' })).toBe(13);
+    expect(read({ name: 'Porch' })).toBeNull();
+    for (const wrong of [{}, { name: 1 }, { name: 'Porch', latitude: 1 }])
+      expect(() => read(wrong)).toThrow();
   });
 });

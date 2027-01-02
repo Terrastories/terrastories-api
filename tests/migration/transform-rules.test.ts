@@ -925,8 +925,10 @@ describe('left out or archived, and reported', () => {
   it.each([
     ['super_admin_password_hash_malformed', { encrypted_password: 'broken' }],
     ['super_admin_no_identifier', { email: null, username: ' ' }],
+    ['super_admin_no_password', { encrypted_password: '' }],
+    ['super_admin_no_password', { encrypted_password: null }],
   ])(
-    '%s: stops the run, since nobody could repair an inactive super_admin',
+    '%s: stops the run, since nobody could repair the super_admin',
     (code, extra) => {
       const plan = planTransform(scene({ users: [user('21', null, extra)] }), {
         includeSystemUsers: true,

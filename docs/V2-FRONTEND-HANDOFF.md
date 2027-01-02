@@ -232,7 +232,7 @@ A speaker who takes back consent is withdrawn with `PATCH /v2/speakers/:id` and 
 - UI renders `mapboxStyleUrl` via `mapbox-gl` or MapLibre with `mapboxAccessToken` when set, falling back to OpenFreeMap "liberty" when unset.
 - Story lists return map points, capped at 2000. Filters and sort are server-side. Clustering (Rails used max zoom 14, radius 50), cluster zoom and fit-bounds on filter stay in the client.
 - Map points are places. Match each story to its points by joining the story's `places[].id` to the point id, not by story id or title (Rails matched by title and collided).
-- Map points are story places only. The place where an interview was held is on no map, not for an editor or an admin (SPEC-V2 §6.4a, #494).
+- Map points of a story or a story list are story places only. `GET /v2/community` also returns, to an editor or an admin, places without any story, except an interview place. The place where an interview was held is on no map, not for an editor or an admin, unless a story on that map has it as a story place (SPEC-V2 §6.4a, #494).
 - `interviewLocation` on a story (`GET /v2/stories`, `GET /v2/stories/:id` and the public story routes) is one of two shapes: the place summary, when the caller may open the place, or exactly `{ "name": "…" }`. Show the name as text. Link to the place page and draw nothing unless the object has an `id`. An interview place without an `id` is in no place list, no filter option and no search; an editor and an admin still find it under places, because they edit it. A place page lists its stories through `GET /v2/stories?place=` by story place only, so the page of an interview place that is nobody's story place shows no story, for an editor and an admin too.
 
 ### 6.2 Default basemap by deployment

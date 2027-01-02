@@ -1065,12 +1065,7 @@ export class PublicContentRepository {
 
     // Points are the story places of the story (#494): the place where the
     // interview was held is on no map.
-    const candidatePointPlaces = new Map<number, PublicPlaceRecord>();
-    for (const place of places) {
-      candidatePointPlaces.set(place.id, place);
-    }
-    const points: ExplorePlaceRow[] = Array.from(candidatePointPlaces.values())
-      .sort((a, b) => a.id - b.id)
+    const points: ExplorePlaceRow[] = places
       .filter(
         (
           place
@@ -1079,6 +1074,7 @@ export class PublicContentRepository {
           longitude: number;
         } => isValidCoordinates(place.latitude, place.longitude)
       )
+      .sort((a, b) => a.id - b.id)
       .slice(0, MAX_POINTS);
 
     return {

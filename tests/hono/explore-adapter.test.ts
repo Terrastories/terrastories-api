@@ -1562,18 +1562,13 @@ it('serves the Rails place show shape and hides unassociated or restricted place
       },
     ],
   });
-  // A place associated only as a public story's interview location is
-  // readable per SPEC-V2 §6.4a.
-  const meeting = await body(
-    `/explore/communities/public-alpha/places/${ids.p4}`
-  );
-  expect(meeting.status).toBe(200);
-  expect(meeting.json.data.name).toBe('Meeting Point');
   const missing = await body('/explore/communities/public-alpha/places/999999');
   expect(missing.status).toBe(404);
   // p3 is only associated with a members_only story; p2 is restricted;
-  // pB belongs to another community. All answer the identical 404.
-  for (const placeId of [ids.p3, ids.p2, ids.pB]) {
+  // pB belongs to another community; p4 is only the interview place of a
+  // public story, a name on that story and no more (SPEC-V2 §6.4a, #494).
+  // All answer the identical 404.
+  for (const placeId of [ids.p3, ids.p2, ids.pB, ids.p4]) {
     const withheld = await body(
       `/explore/communities/public-alpha/places/${placeId}`
     );
@@ -1749,11 +1744,22 @@ it('treats a place without coordinates as readable but unmapped', async () => {
     (await body(`${base}/stories/${mapped}`)).json.data.interviewLocation
   ).toEqual({ name: 'Unmapped' });
 
-  for (const placeId of [unmappedPlace, interviewOnly]) {
-    const shown = await body(`${base}/places/${placeId}`);
-    expect(shown.status).toBe(200);
-    expect(shown.json.data.points).toEqual([]);
-  }
-  for (const placeId of [restricted, unassociated])
+  const shown = await body(`${base}/places/${unmappedPlace}`);
+  expect(shown.status).toBe(200);
+  expect(shown.json.data.points).toEqual([]);
+
+  // Only an interview place (#494): neither opened nor a birthplace.
+  const bornAt = async (placeId: number) => {
+    await db
+      .update(tables.speakers)
+      .set({ birthplaceId: placeId })
+      .where(eq(tables.speakers.id, speakerId));
+    const page = await body(`${base}/stories/${unmapped}`);
+    return page.json.data.speakers[0].birthplace;
+  };
+  expect(await bornAt(interviewOnly)).toBeUndefined();
+  expect(await bornAt(mappedPlace)).toEqual({ name: 'Mapped' });
+
+  for (const placeId of [interviewOnly, restricted, unassociated])
     expect((await body(`${base}/places/${placeId}`)).status).toBe(404);
 });

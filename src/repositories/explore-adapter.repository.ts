@@ -14,7 +14,8 @@
  *   reach a response; direct reads answer the same 404 as missing ids.
  * - Place/speaker visibility follows the §6.4a decision table: a place or
  *   speaker appears only through its association (story_places/story_speakers
- *   edge, interview location/interviewer) with a publicly readable story.
+ *   edge, interviewer) with a publicly readable story. An interview location
+ *   is only a name on its story and associates no place (#494).
  *   Restricted places are never exposed (SPEC Appendix A.3), and speakers
  *   withdrawn via `isActive = false` stay absent from public projections.
  *   These conditions are applied in EVERY joined relation — including filter
@@ -61,7 +62,10 @@ import {
   communityToPhysical,
   storyVisibilityToPhysical,
 } from '../policy/canonical-state.js';
-import { withdrawnSpeakerPhotoGate } from './public-visibility.js';
+import {
+  readablePlaceCondition,
+  withdrawnSpeakerPhotoGate,
+} from './public-visibility.js';
 
 export interface ExploreCommunityRow {
   id: number;
@@ -808,7 +812,8 @@ export class ExploreAdapterRepository {
 
   /**
    * An unrestricted same-community place by id, with or without coordinates,
-   * or null. Callers establish the story association.
+   * or null. Only for a readable story's interview location, which is served
+   * as a name; it does not say that the place may be opened.
    */
   async readablePlace(
     communityId: number,
@@ -826,44 +831,28 @@ export class ExploreAdapterRepository {
   }
 
   /**
-   * A place readable by an anonymous caller per SPEC §6.4a: unrestricted,
-   * in a public community, and associated with at least one publicly readable
-   * story through a story_places edge or as that story's interview location.
-   * Coordinates are not required. Null otherwise (withheld = missing).
+   * A place an anonymous caller may open, by the gate the canonical public
+   * surface uses (SPEC §6.4a): unrestricted and a story place of a publicly
+   * readable story. An interview location alone does not open it (#494).
+   * Coordinates are not required. Null otherwise (withheld = missing). The
+   * community gate is the caller's `publicCommunityBySlug` result.
    */
   async publicPlaceById(
     communityId: number,
     placeId: number
   ): Promise<ExploreReadablePlaceRow | null> {
-    const { places, stories, storyPlaces } = this.tables;
+    const { places } = this.tables;
     const rows: ExploreReadablePlaceRow[] = await this.database
-      .selectDistinct(this.visiblePlaceColumns())
+      .select(this.visiblePlaceColumns())
       .from(places)
-      .innerJoin(storyPlaces, eq(storyPlaces.placeId, places.id))
-      .innerJoin(stories, eq(stories.id, storyPlaces.storyId))
       .where(
         and(
           eq(places.id, placeId),
-          this.readablePlaceConditions(communityId),
-          this.publicStoryGate(communityId)
+          readablePlaceCondition(this.database, this.tables, communityId)
         )
       )
       .limit(1);
-    const row = rows[0];
-    if (row) return row;
-    // Interview-location-only association (no story_places edge).
-    const interview = await this.database
-      .select({ value: sql<number>`1` })
-      .from(stories)
-      .where(
-        and(
-          eq(stories.interviewLocationId, placeId),
-          this.publicStoryGate(communityId)
-        )
-      )
-      .limit(1);
-    if (!interview.length) return null;
-    return this.readablePlace(communityId, placeId);
+    return rows[0] ?? null;
   }
 
   /**

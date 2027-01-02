@@ -472,12 +472,22 @@ export function readablePlaceConditionForViewer(
   if (viaStoryOutcome !== 'with-readable-stories') {
     return FAIL_CLOSED_SQL;
   }
-  const storyGate = storyConditionForViewer(
-    tables.stories,
-    communityId,
-    viewer
-  );
-  const viaEdge = exists(
+  return and(
+    placeBaseConditionForViewer(placeTable, communityId, viewer),
+    storyPlaceOfReadableStory(database, tables, communityId, viewer, placeTable)
+  )!;
+}
+
+/** The place is a story place of a story the viewer can read. */
+function storyPlaceOfReadableStory(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  database: any,
+  tables: DialectTables,
+  communityId: number,
+  viewer: ReadRuleViewer,
+  placeTable: DialectTables['places']
+): SQL {
+  return exists(
     database
       .select({ one: sql`1` })
       .from(tables.storyPlaces)
@@ -489,14 +499,10 @@ export function readablePlaceConditionForViewer(
         and(
           eq(tables.storyPlaces.communityId, communityId),
           eq(tables.storyPlaces.placeId, placeTable.id),
-          storyGate
+          storyConditionForViewer(tables.stories, communityId, viewer)
         )
       )
   );
-  return and(
-    placeBaseConditionForViewer(placeTable, communityId, viewer),
-    viaEdge
-  )!;
 }
 
 /**
@@ -525,34 +531,28 @@ export function mappedPlaceConditionForViewer(
   if (!storyLessPlacesVisibleToViewer(viewer)) {
     return readable;
   }
-  const edgeStory = aliasedTable(
-    tables.stories,
-    'mapped_interview_place_story'
-  );
-  const interviewPlaceOfNoReadableStory = and(
-    eq(tables.stories.communityId, communityId),
-    eq(tables.stories.interviewLocationId, placeTable.id),
-    notExists(
-      database
-        .select({ one: sql`1` })
-        .from(tables.storyPlaces)
-        .innerJoin(edgeStory, eq(tables.storyPlaces.storyId, edgeStory.id))
-        .where(
-          and(
-            eq(tables.storyPlaces.communityId, communityId),
-            eq(tables.storyPlaces.placeId, placeTable.id),
-            storyConditionForViewer(edgeStory, communityId, viewer)
-          )
+  const noInterviewHere = notExists(
+    database
+      .select({ one: sql`1` })
+      .from(tables.stories)
+      .where(
+        and(
+          eq(tables.stories.communityId, communityId),
+          eq(tables.stories.interviewLocationId, placeTable.id)
         )
-    )
+      )
   );
   return and(
     readable,
-    notExists(
-      database
-        .select({ one: sql`1` })
-        .from(tables.stories)
-        .where(interviewPlaceOfNoReadableStory)
+    or(
+      storyPlaceOfReadableStory(
+        database,
+        tables,
+        communityId,
+        viewer,
+        placeTable
+      ),
+      noInterviewHere
     )
   )!;
 }

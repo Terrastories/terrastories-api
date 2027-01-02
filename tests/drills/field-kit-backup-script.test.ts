@@ -14,6 +14,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -487,4 +488,225 @@ describe('field-kit-backup.sh status file (#143 S19)', () => {
     );
     expect(status.exit_code).toBe(r.status);
   });
+});
+
+describe('field-kit-backup.sh lists maps and leaves them out (#495)', () => {
+  const MAP_BYTES = 'map-bytes-sentinel';
+
+  /** Map files as an operator could copy them in: path to content. */
+  const MAPS: Record<string, string> = {
+    'mbtiles/region.mbtiles': MAP_BYTES.repeat(5000),
+    'mbtiles/with space and ünïcode.mbtiles': MAP_BYTES,
+    'mbtiles/ leading, back\\slash and\ttab.mbtiles': MAP_BYTES,
+    'mbtiles/half.mbtiles.part': `${MAP_BYTES}-half`,
+    'styles/plain/style.json': `{"name":"${MAP_BYTES}"}`,
+    'fonts/Noto Sans/0-255.pbf': '',
+    '-dash.txt': MAP_BYTES,
+    '.hidden': MAP_BYTES,
+  };
+
+  function treeWithMaps(maps = MAPS) {
+    const dirs = tree();
+    const tiles = path.join(dirs.root, 'tiles');
+    mkdirSync(tiles);
+    for (const [rel, content] of Object.entries(maps)) {
+      mkdirSync(path.dirname(path.join(tiles, rel)), { recursive: true });
+      writeFileSync(path.join(tiles, rel), content);
+    }
+    return { ...dirs, tiles };
+  }
+
+  const listOf = (maps: Record<string, string>) =>
+    Object.entries(maps)
+      .map(([rel, content]) => `${Buffer.byteLength(content)}\t${rel}`)
+      .sort();
+
+  /** The one finished backup, unpacked when it is an archive. */
+  function openBackup(dirs: ReturnType<typeof tree>) {
+    const [name, ...others] = leftovers(dirs);
+    expect(others).toEqual([]);
+    if (!name!.endsWith('.tar.gz')) return path.join(dirs.backups, name!);
+    const out = mkdtempSync(path.join(dirs.root, 'unpacked-'));
+    execFileSync('tar', ['-xzf', path.join(dirs.backups, name!), '-C', out]);
+    return path.join(out, name!.replace(/\.tar\.gz$/, ''));
+  }
+
+  const readList = (backup: string) =>
+    readFileSync(path.join(backup, 'tiles_manifest.txt'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .sort();
+
+  // Uploads keep their absolute path under the archive root.
+  const uploadsRoot = tmpdir().split(path.sep)[1]!;
+
+  /** Neither a tiles entry nor the bytes of a map, wherever they are. */
+  function expectNoMaps(backup: string) {
+    expect(readdirSync(backup).sort()).toEqual(
+      [
+        'backup_info.json',
+        'data',
+        'tiles_manifest.txt',
+        uploadsRoot,
+        'uploads_manifest.txt',
+      ].sort()
+    );
+    expect(spawnSync('grep', ['-rlF', MAP_BYTES, backup]).status).toBe(1);
+  }
+
+  /** A PATH directory with one stub per command, run as `sh`. */
+  function stubbed(stubs: Record<string, string>) {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-tiles-'));
+    for (const [command, body] of Object.entries(stubs)) {
+      const real = spawnSync('sh', ['-c', `command -v ${command}`], {
+        encoding: 'utf8',
+      }).stdout.trim();
+      writeFileSync(
+        path.join(dir, command),
+        `#!/bin/sh\nREAL=${real}\n${body}\n`
+      );
+      chmodSync(path.join(dir, command), 0o755);
+    }
+    return { PATH: `${dir}:${process.env.PATH ?? ''}` };
+  }
+
+  function expectFailedRun(
+    r: ReturnType<typeof run>,
+    dirs: ReturnType<typeof tree>
+  ) {
+    expect(r.status).not.toBe(0);
+    expect(leftovers(dirs)).toEqual([]);
+    const status = JSON.parse(
+      readFileSync(path.join(dirs.backups, 'backup-status.json'), 'utf8')
+    );
+    expect(status.exit_code).toBe(r.status);
+    expect(status.archive_sha256).toBeNull();
+  }
+
+  it.each(['true', 'false'])(
+    'holds the complete list and no map (compression %s)',
+    (compression) => {
+      const dirs = treeWithMaps();
+      const r = run(['sh'], dirs, {
+        TILES_DIR: dirs.tiles,
+        BACKUP_COMPRESSION: compression,
+      });
+      expect(r.status, r.stderr).toBe(0);
+      const backup = openBackup(dirs);
+      expectNoMaps(backup);
+      expect(readList(backup)).toEqual(listOf(MAPS));
+    }
+  );
+
+  it.skipIf(!has('busybox'))('does the same with the BusyBox tools', () => {
+    const dirs = treeWithMaps();
+    const tools = mkdtempSync(path.join(tmpdir(), 'tsapi-backup-busybox-'));
+    const busybox = spawnSync('sh', ['-c', 'command -v busybox'], {
+      encoding: 'utf8',
+    }).stdout.trim();
+    for (const tool of [
+      'find',
+      'grep',
+      'stat',
+      'cp',
+      'mv',
+      'tar',
+      'du',
+      'dirname',
+    ])
+      symlinkSync(busybox, path.join(tools, tool));
+    const r = run([busybox, 'sh'], dirs, {
+      TILES_DIR: dirs.tiles,
+      PATH: `${tools}:${process.env.PATH ?? ''}`,
+    });
+    expect(r.status, r.stderr).toBe(0);
+    const backup = openBackup(dirs);
+    expectNoMaps(backup);
+    expect(readList(backup)).toEqual(listOf(MAPS));
+  });
+
+  it('lists a link to a file with its size, and marks any other link', () => {
+    const dirs = treeWithMaps({ 'mbtiles/a.mbtiles': MAP_BYTES });
+    symlinkSync('a.mbtiles', path.join(dirs.tiles, 'mbtiles/b.mbtiles'));
+    symlinkSync('/nonexistent/c', path.join(dirs.tiles, 'mbtiles/c.mbtiles'));
+    symlinkSync('mbtiles', path.join(dirs.tiles, 'folder'));
+    const r = run(['sh'], dirs, { TILES_DIR: dirs.tiles });
+    expect(r.status, r.stderr).toBe(0);
+    const backup = openBackup(dirs);
+    expectNoMaps(backup);
+    expect(readList(backup)).toEqual(
+      [
+        `${MAP_BYTES.length}\tmbtiles/a.mbtiles`,
+        `${MAP_BYTES.length}\tmbtiles/b.mbtiles`,
+        'link\tmbtiles/c.mbtiles',
+        'link\tfolder',
+      ].sort()
+    );
+  });
+
+  it('succeeds with an empty list when tiles is empty or missing', () => {
+    const empty = treeWithMaps({});
+    const missing = tree();
+    for (const [dirs, tiles] of [
+      [empty, empty.tiles],
+      [missing, path.join(missing.root, 'no-tiles')],
+    ] as const) {
+      const r = run(['sh'], dirs, { TILES_DIR: tiles });
+      expect(r.status, r.stderr).toBe(0);
+      const backup = openBackup(dirs);
+      expectNoMaps(backup);
+      expect(readList(backup)).toEqual([]);
+    }
+  });
+
+  it('fails when the search of tiles stops part way', () => {
+    const dirs = treeWithMaps();
+    const r = run(['sh'], dirs, {
+      TILES_DIR: dirs.tiles,
+      ...stubbed({
+        find: `"$REAL" "$@"\ncode=$?\n[ "$PWD" != '${dirs.tiles}' ] || exit 1\nexit $code`,
+      }),
+    });
+    expectFailedRun(r, dirs);
+    expect(r.stderr).toContain('ERROR: could not list every file');
+  });
+
+  it('fails when the size of a map cannot be read', () => {
+    const dirs = treeWithMaps();
+    const r = run(['sh'], dirs, {
+      TILES_DIR: dirs.tiles,
+      ...stubbed({
+        stat: 'for a; do case "$a" in *region.mbtiles) exit 1 ;; esac; done\nexec "$REAL" "$@"',
+      }),
+    });
+    expectFailedRun(r, dirs);
+    expect(r.stderr).toContain('mbtiles/region.mbtiles');
+  });
+
+  it('fails on a name the list cannot hold on one line', () => {
+    const dirs = treeWithMaps({
+      'mbtiles/two\nlines.mbtiles': MAP_BYTES,
+      // Both halves exist as files of their own: no size lookup fails.
+      'mbtiles/two': MAP_BYTES,
+      'lines.mbtiles': MAP_BYTES,
+    });
+    const r = run(['sh'], dirs, { TILES_DIR: dirs.tiles });
+    expectFailedRun(r, dirs);
+    expect(r.stderr).toContain('line break');
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    'fails when a folder in tiles cannot be read',
+    () => {
+      const dirs = treeWithMaps();
+      const locked = path.join(dirs.tiles, 'styles');
+      chmodSync(locked, 0o000);
+      try {
+        const r = run(['sh'], dirs, { TILES_DIR: dirs.tiles });
+        expectFailedRun(r, dirs);
+      } finally {
+        chmodSync(locked, 0o700);
+      }
+    }
+  );
 });

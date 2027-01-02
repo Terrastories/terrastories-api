@@ -81,6 +81,18 @@ Each map served is logged as `field-kit maps: data <name>` or `style <name>`. An
 
 The kit serves vector tiles, which the browser draws. It does not render raster (`.png`) tiles from a style found in `tiles/`: that needs more memory than the tile server has (128 MB). A style entry added to `config/tileserver/config.field-kit.json` turns rendering on for that style, and a few requests can then stop the tile server.
 
+**Maps are not in the kit's backups. Keep the original of every file you put in `tiles/` somewhere other than the kit.** A backup holds only `tiles_manifest.txt`, a list of the files that were in `tiles/`: one line per file, with its size in bytes, a tab and its path inside `tiles/`. After a restore, copy the originals into `tiles/` again and check them against the list. In the repository folder on the kit, with the name of the backup you restored:
+
+```bash
+BACKUP=fieldkit_backup_YYYYMMDD_HHMMSS
+docker compose -f docker-compose.yml -f docker-compose.field-kit.yml exec -T field-backup tar -xzOf "/backups/$BACKUP.tar.gz" "$BACKUP/tiles_manifest.txt" > tiles_manifest.txt
+while IFS="$(printf '\t')" read -r size file; do
+  [ "$(stat -L -c %s "tiles/$file" 2>/dev/null)" = "$size" ] || echo "missing or different: $file ($size)"
+done < tiles_manifest.txt
+```
+
+It prints one line for each file that is missing or has another size, and nothing when all are there. The size shows a missing or half-copied file, not a changed one. An entry with `link` instead of a size was a link that did not lead to a file: check it by hand. When the files are back, restart the tile server as above.
+
 ## Container deployment (V2)
 
 The `production` image target and the production and field-kit Compose profiles run the V2 Hono server (`dist/hono-server.js`), not Fastify:

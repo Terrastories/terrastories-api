@@ -567,6 +567,232 @@ export async function runRepositoryContract(database: unknown): Promise<void> {
     );
   }
 
+  // #494 (V2 read path): the place where an interview was held is not a place
+  // the story is about. Only a story_places edge associates a place with a
+  // story, so an interview place is in no list, filter, map or place read
+  // unless a story the caller can read has it as a story place; own-community
+  // editors and admins keep the place because they edit it, but it is on no
+  // map for them either. The same assertions run on both backends.
+  const { PublicCommunitiesRepository } =
+    await import('../src/repositories/public-communities.repository.js');
+  const interviewSlug = 'public-interview-place';
+  const [interviewCommunity] = await (database as any)
+    .insert(orderTables.communities)
+    .values({
+      name: 'Public Interview Place',
+      slug: interviewSlug,
+      locale: 'en',
+      publicStories: true,
+      isActive: true,
+    })
+    .returning();
+  const interviewCommunityId = interviewCommunity.id as number;
+  const [interviewOnly, storyOnly, interviewAndStory, restrictedInterview] =
+    await (database as any)
+      .insert(orderTables.places)
+      .values([
+        {
+          name: 'Interview Only',
+          communityId: interviewCommunityId,
+          latitude: -1.1,
+          longitude: -47.1,
+          isRestricted: false,
+        },
+        {
+          name: 'Story Only',
+          communityId: interviewCommunityId,
+          latitude: -1.2,
+          longitude: -47.2,
+          isRestricted: false,
+        },
+        {
+          name: 'Interview And Story',
+          communityId: interviewCommunityId,
+          latitude: -1.3,
+          longitude: -47.3,
+          isRestricted: false,
+        },
+        {
+          name: 'Restricted Interview',
+          communityId: interviewCommunityId,
+          latitude: -1.4,
+          longitude: -47.4,
+          isRestricted: true,
+        },
+      ])
+      .returning();
+  const publicStory = (title: string, extra: Record<string, unknown>) => ({
+    title,
+    slug: title.toLowerCase().replace(/\s+/g, '-'),
+    communityId: interviewCommunityId,
+    createdBy: storyAuthor.id,
+    privacyLevel: 'public',
+    isRestricted: false,
+    language: 'en',
+    ...extra,
+  });
+  const [
+    atInterviewOnly,
+    atInterviewAndStory,
+    aboutInterviewAndStory,
+    atRestricted,
+  ] = await (database as any)
+    .insert(orderTables.stories)
+    .values([
+      publicStory('Interview At Interview Only', {
+        interviewLocationId: interviewOnly.id,
+      }),
+      publicStory('Interview At Interview And Story', {
+        interviewLocationId: interviewAndStory.id,
+      }),
+      publicStory('About Interview And Story', {}),
+      publicStory('Interview At Restricted Interview', {
+        interviewLocationId: restrictedInterview.id,
+      }),
+    ])
+    .returning();
+  await (database as any).insert(orderTables.storyPlaces).values([
+    {
+      communityId: interviewCommunityId,
+      storyId: atInterviewOnly.id,
+      placeId: storyOnly.id,
+    },
+    {
+      communityId: interviewCommunityId,
+      storyId: aboutInterviewAndStory.id,
+      placeId: interviewAndStory.id,
+    },
+  ]);
+  const interviewCommunityRow =
+    await publicStories.explore.publicCommunityBySlug(interviewSlug);
+  assert.ok(
+    interviewCommunityRow,
+    'the interview-place community must be a public community'
+  );
+  const publicCommunities = new PublicCommunitiesRepository(database as any);
+  const paging = { limit: 20, offset: 0 };
+  const newest = { ...paging, sort: 'newest' as const };
+  const idOrder = [interviewOnly.id, storyOnly.id, interviewAndStory.id];
+  for (const [viewer, edits] of [
+    ['anonymous-public', false],
+    ['own-viewer', false],
+    ['own-member', false],
+    ['own-editor', true],
+    ['own-admin', true],
+  ] as const) {
+    const label = `interview place, ${viewer}`;
+    const places = await publicStories.listPlacesInCommunity(
+      interviewCommunityRow,
+      paging,
+      viewer
+    );
+    assert.deepEqual(
+      places.places.map((place: any) => place.id),
+      edits ? idOrder : [storyOnly.id, interviewAndStory.id],
+      `${label}: only an editor or an admin has the interview place in the list`
+    );
+    assert.equal(
+      places.total,
+      edits ? 3 : 2,
+      `${label}: the place count follows the list`
+    );
+    // An editor or an admin opens the place because they edit it.
+    assert.equal(
+      (
+        await publicStories.getPlaceByIdInCommunity(
+          interviewCommunityRow,
+          interviewOnly.id,
+          viewer
+        )
+      )?.place.id ?? null,
+      edits ? interviewOnly.id : null,
+      `${label}: the interview place opens by id for an editor or an admin only`
+    );
+    const byPlace = await publicStories.listStoriesInCommunity(
+      interviewCommunityRow,
+      { ...newest, place: [interviewOnly.id] },
+      viewer
+    );
+    assert.equal(
+      byPlace.total,
+      0,
+      `${label}: a story's interview place selects no story`
+    );
+    const mapped = await publicCommunities.publicPlacesOfCommunityStories(
+      interviewCommunityId,
+      viewer
+    );
+    assert.deepEqual(
+      mapped.map((place: any) => place.id),
+      [storyOnly.id, interviewAndStory.id],
+      `${label}: the interview place is on no map`
+    );
+    const stories = await publicStories.listStoriesInCommunity(
+      interviewCommunityRow,
+      newest,
+      viewer
+    );
+    assert.deepEqual(
+      stories.points.map((place: any) => place.id),
+      [storyOnly.id, interviewAndStory.id],
+      `${label}: the story list maps story places only`
+    );
+    for (const [story, place, everybody] of [
+      [atInterviewOnly, interviewOnly, false],
+      [atInterviewAndStory, interviewAndStory, true],
+    ] as const) {
+      // Everybody may open a place that a public story has as a story place.
+      const opens = edits || everybody;
+      const detail = await publicStories.getStoryByIdInCommunity(
+        interviewCommunityRow,
+        story.id,
+        viewer
+      );
+      // The list and the detail answer alike; the map is keyed by place id.
+      for (const location of [
+        detail?.interviewLocation,
+        stories.interviewLocationsById.get(place.id),
+      ]) {
+        assert.equal(
+          location?.name,
+          place.name,
+          `${label}: the story names its interview place`
+        );
+        assert.equal(
+          location?.place?.id ?? null,
+          opens ? place.id : null,
+          `${label}: the record comes only with a place the caller may open`
+        );
+      }
+      assert.deepEqual(
+        detail?.points.map((place: any) => place.id),
+        story === atInterviewOnly ? [storyOnly.id] : [],
+        `${label}: a story maps its story places and not its interview place`
+      );
+    }
+    const restrictedDetail = await publicStories.getStoryByIdInCommunity(
+      interviewCommunityRow,
+      atRestricted.id,
+      viewer
+    );
+    for (const location of [
+      stories.interviewLocationsById.get(restrictedInterview.id),
+      restrictedDetail?.interviewLocation,
+    ]) {
+      assert.equal(
+        location ?? null,
+        null,
+        `${label}: a restricted interview place stays hidden, its name too`
+      );
+    }
+    assert.deepEqual(
+      (await publicCommunities.filterPlaces(interviewCommunityId, viewer)).map(
+        (place: any) => place.id
+      ),
+      edits ? idOrder : [storyOnly.id, interviewAndStory.id],
+      `${label}: the filter options follow the list`
+    );
+  }
   // SPEC-V2 A.4: withdrawal through the V2 repositories. Racing withdrawals
   // record one change, and the withdrawn speaker's photo leaves the public
   // reads even when the story itself also owns the file.

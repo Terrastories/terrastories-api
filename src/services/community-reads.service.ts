@@ -78,6 +78,7 @@ import {
   parsePublicPaginationQuery,
   parsePublicStoriesQuery,
   projectExternalMediaLink,
+  projectInterviewLocation,
   projectPlaceSummary,
   projectSpeakerSummary,
   projectStoryAttachment,
@@ -229,9 +230,7 @@ export class CommunityReadsService {
       dateInterviewed: story.dateInterviewed
         ? story.dateInterviewed.toISOString()
         : null,
-      interviewLocation: deps.interviewLocation
-        ? projectPlaceSummary(deps.interviewLocation)
-        : null,
+      interviewLocation: projectInterviewLocation(deps.interviewLocation),
       interviewer: deps.interviewer
         ? projectCommunitySpeaker(
             deps.interviewer,

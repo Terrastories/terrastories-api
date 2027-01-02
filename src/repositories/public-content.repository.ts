@@ -155,6 +155,18 @@ export interface PublicStoryAttachmentRecord {
   originalName: string;
 }
 
+/**
+ * The interview place of a story (#494). Every caller who can read the story
+ * gets its name; the record itself only a caller who may open the place: an
+ * own-community editor or admin, or anybody the place is readable for through
+ * a story place.
+ */
+export interface InterviewLocationRecord {
+  name: string;
+  /** Null for a caller who gets the name only. */
+  place: PublicPlaceRecord | null;
+}
+
 export interface PublicPlaceMediaRecord {
   placeId: number;
   fileId: string;
@@ -191,7 +203,7 @@ export interface PublicStoriesPageResult {
   points: ExplorePlaceRow[];
   placesByStoryId: Map<number, PublicPlaceRecord[]>;
   speakersByStoryId: Map<number, PublicSpeakerRecord[]>;
-  interviewLocationsById: Map<number, PublicPlaceRecord>;
+  interviewLocationsById: Map<number, InterviewLocationRecord>;
   interviewersById: Map<number, PublicSpeakerRecord>;
   birthplacesById: Map<number, PublicPlaceRecord>;
   speakerPhotosBySpeakerId: Map<number, string>;
@@ -205,7 +217,7 @@ export interface PublicStoryDetailResult {
   places: PublicPlaceRecord[];
   points: ExplorePlaceRow[];
   speakers: PublicSpeakerRecord[];
-  interviewLocation: PublicPlaceRecord | null;
+  interviewLocation: InterviewLocationRecord | null;
   interviewer: PublicSpeakerRecord | null;
   birthplacesById: Map<number, PublicPlaceRecord>;
   speakerPhotosBySpeakerId: Map<number, string>;
@@ -338,7 +350,6 @@ interface StoryCandidate extends SearchableDescription {
   id: number;
   title: string;
   topic: string | null;
-  interviewLocationId: number | null;
 }
 
 interface PlaceCandidate extends SearchableDescription {
@@ -499,6 +510,8 @@ export class PublicContentRepository {
       'story_filter_speaker'
     );
 
+    // Only a `StoryPlace` edge associates a place with a story (#494): a
+    // story's interview place selects no story, for an editor or an admin too.
     const placePred = (placeClause: SQL): SQL => {
       const viaEdge = exists(
         this.database
@@ -520,10 +533,7 @@ export class PublicContentRepository {
             and(
               placeBaseConditionForViewer(filterPlaces, communityId, viewer),
               placeClause,
-              or(
-                eq(filterPlaces.id, this.tables.stories.interviewLocationId),
-                viaEdge
-              )
+              viaEdge
             )
           )
       );
@@ -648,15 +658,14 @@ export class PublicContentRepository {
     if (needleKey === null) {
       // Materialise the filtered readable story IDs once per query so D1 never
       // exceeds its 100 bound-parameter cap even when every filter is full.
-      const filteredStories = this.database.$with('filtered_stories').as(
-        this.database
-          .select({
-            id: this.tables.stories.id,
-            interviewLocationId: this.tables.stories.interviewLocationId,
-          })
-          .from(this.tables.stories)
-          .where(whereClause)
-      );
+      const filteredStories = this.database
+        .$with('filtered_stories')
+        .as(
+          this.database
+            .select({ id: this.tables.stories.id })
+            .from(this.tables.stories)
+            .where(whereClause)
+        );
 
       const [totalRow] = await this.database
         .with(filteredStories)
@@ -691,6 +700,8 @@ export class PublicContentRepository {
         .limit(query.limit)
         .offset(query.offset);
 
+      // Points are the story places of the listed stories (#494): the place
+      // where an interview was held is on no map.
       const pointPlace = aliasedTable(this.tables.places, 'story_list_point');
       const pointViaEdge = exists(
         this.database
@@ -706,12 +717,6 @@ export class PublicContentRepository {
               eq(this.tables.storyPlaces.placeId, pointPlace.id)
             )
           )
-      );
-      const pointViaInterview = exists(
-        this.database
-          .select({ one: sql`1` })
-          .from(filteredStories)
-          .where(eq(filteredStories.interviewLocationId, pointPlace.id))
       );
 
       const rawPoints: Array<{
@@ -741,7 +746,7 @@ export class PublicContentRepository {
                 and(
                   placeBaseConditionForViewer(pointPlace, community.id, viewer),
                   validPointCoordinatesCondition(pointPlace),
-                  or(pointViaEdge, pointViaInterview)
+                  pointViaEdge
                 )
               )
               .orderBy(asc(pointPlace.id))
@@ -758,7 +763,6 @@ export class PublicContentRepository {
           description: unstoredDescription(this.tables.stories),
           descriptionPlain: this.tables.stories.descriptionPlain,
           topic: this.tables.stories.topic,
-          interviewLocationId: this.tables.stories.interviewLocationId,
         })
         .from(this.tables.stories)
         .where(whereClause)
@@ -806,14 +810,9 @@ export class PublicContentRepository {
       if (total === 0) {
         points = [];
       } else {
-        const matchedIds = matched.map((row) => row.id);
+        // Story places of the matching stories only (#494).
         const pointPlaceIds = new Set<number>();
-        for (const row of matched) {
-          if (row.interviewLocationId !== null) {
-            pointPlaceIds.add(row.interviewLocationId);
-          }
-        }
-        for (const chunk of chunkValues(matchedIds)) {
+        for (const chunk of chunkValues(matched.map((row) => row.id))) {
           const edgeRows: Array<{ placeId: number }> = await this.database
             .select({ placeId: this.tables.storyPlaces.placeId })
             .from(this.tables.storyPlaces)
@@ -897,7 +896,7 @@ export class PublicContentRepository {
           .filter((id): id is number => id !== null)
       )
     );
-    const interviewLocationsById = await this.loadVisiblePlacesById(
+    const interviewLocationsById = await this.loadInterviewLocationsById(
       community.id,
       interviewLocationIds,
       viewer
@@ -1018,12 +1017,12 @@ export class PublicContentRepository {
 
     const interviewLocationsById =
       story.interviewLocationId !== null
-        ? await this.loadVisiblePlacesById(
+        ? await this.loadInterviewLocationsById(
             community.id,
             [story.interviewLocationId],
             viewer
           )
-        : new Map<number, PublicPlaceRecord>();
+        : new Map<number, InterviewLocationRecord>();
     const interviewLocation =
       story.interviewLocationId !== null
         ? (interviewLocationsById.get(story.interviewLocationId) ?? null)
@@ -1064,12 +1063,11 @@ export class PublicContentRepository {
       [story.id]
     );
 
+    // Points are the story places of the story (#494): the place where the
+    // interview was held is on no map.
     const candidatePointPlaces = new Map<number, PublicPlaceRecord>();
     for (const place of places) {
       candidatePointPlaces.set(place.id, place);
-    }
-    if (interviewLocation) {
-      candidatePointPlaces.set(interviewLocation.id, interviewLocation);
     }
     const points: ExplorePlaceRow[] = Array.from(candidatePointPlaces.values())
       .sort((a, b) => a.id - b.id)
@@ -1759,43 +1757,58 @@ export class PublicContentRepository {
     return result;
   }
 
-  private async loadVisiblePlacesById(
+  /**
+   * Interview places by id (#494). A restricted place is absent, so the
+   * story shows no interview place at all (#162). Every other place gives
+   * its name; the record comes with it only when the caller may open the
+   * place, which `readablePlaceConditionForViewer` decides: an own-community
+   * editor or admin always, anybody else through a story place of a story
+   * they can read.
+   */
+  private async loadInterviewLocationsById(
     communityId: number,
     placeIds: number[],
     viewer: ReadRuleViewer = ANON_PUBLIC
-  ): Promise<Map<number, PublicPlaceRecord>> {
-    const result = new Map<number, PublicPlaceRecord>();
+  ): Promise<Map<number, InterviewLocationRecord>> {
+    const result = new Map<number, InterviewLocationRecord>();
     if (placeIds.length === 0) {
       return result;
     }
+    const places = this.tables.places;
+    const openable = sql<number>`case when (${readablePlaceConditionForViewer(
+      this.database,
+      this.tables,
+      communityId,
+      viewer
+    )}) then 1 else 0 end`;
 
     for (const chunk of chunkValues(Array.from(new Set(placeIds)))) {
       const rows = await this.database
         .select({
-          id: this.tables.places.id,
-          communityId: this.tables.places.communityId,
-          name: this.tables.places.name,
-          description: this.tables.places.description,
-          typeOfPlace: this.tables.places.typeOfPlace,
-          region: this.tables.places.region,
-          latitude: this.tables.places.latitude,
-          longitude: this.tables.places.longitude,
-          createdAt: this.tables.places.createdAt,
-          updatedAt: this.tables.places.updatedAt,
+          id: places.id,
+          communityId: places.communityId,
+          name: places.name,
+          description: places.description,
+          typeOfPlace: places.typeOfPlace,
+          region: places.region,
+          latitude: places.latitude,
+          longitude: places.longitude,
+          createdAt: places.createdAt,
+          updatedAt: places.updatedAt,
+          openable,
         })
-        .from(this.tables.places)
+        .from(places)
         .where(
           and(
-            placeBaseConditionForViewer(
-              this.tables.places,
-              communityId,
-              viewer
-            ),
-            inArray(this.tables.places.id, chunk)
+            placeBaseConditionForViewer(places, communityId, viewer),
+            inArray(places.id, chunk)
           )
         );
-      for (const row of rows) {
-        result.set(row.id, row);
+      for (const { openable: mayOpen, ...place } of rows) {
+        result.set(place.id, {
+          name: place.name,
+          place: Number(mayOpen) === 1 ? place : null,
+        });
       }
     }
 

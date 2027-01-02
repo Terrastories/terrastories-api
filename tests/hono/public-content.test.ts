@@ -743,11 +743,9 @@ describe('V2 public story, place, speaker, and media endpoints (#145 Slice 5)', 
     });
     // stB1 and stB2 share T2: desc id tie-break orders stB2 before stB1
     expect(parsed.data.stories.map((s) => s.id)).toEqual([ids.stB2, ids.stB1]);
-    // points include only valid-coord readable places across matching stories
-    expect(parsed.data.points.map((p) => p.id)).toEqual([
-      ids.pRiver,
-      ids.pInterviewLoc,
-    ]);
+    // points are the valid-coord story places of the matching stories; the
+    // interview place is on no map (#494)
+    expect(parsed.data.points.map((p) => p.id)).toEqual([ids.pRiver]);
     for (const secret of NEVER_EXPOSED) {
       expect(newest.text).not.toContain(secret);
     }
@@ -774,7 +772,9 @@ describe('V2 public story, place, speaker, and media endpoints (#145 Slice 5)', 
     expect(stA.speakers[0]!.birthplace?.id).toBe(ids.pRiver);
     expect(stA.interviewer?.id).toBe(ids.spInterviewer);
     expect(stA.interviewer?.birthplace).toBeNull(); // pBirthplaceOnly is NOT readable
-    expect(stA.interviewLocation?.id).toBe(ids.pInterviewLoc);
+    // The interview place is a name on the story, nothing more (#494).
+    expect(stA.interviewLocation).toEqual({ name: 'Interview Clearing' });
+    expect(stA.interviewLocation).not.toHaveProperty('id');
     expect(stA.attachments.map((a) => a.fileId)).toEqual([
       fileIds.storyMedia1,
       fileIds.storyMedia2,
@@ -830,7 +830,9 @@ describe('V2 public story, place, speaker, and media endpoints (#145 Slice 5)', 
         )
       ).json
     );
-    expect(byInterviewLoc.data.stories.map((s) => s.id)).toEqual([ids.stA]);
+    // A story's interview place selects no story (#494).
+    expect(byInterviewLoc.data.stories.map((s) => s.id)).toEqual([]);
+    expect(byInterviewLoc.meta.total).toBe(0);
 
     const byRegion = PublicStoriesListResponseSchema.parse(
       (
@@ -846,7 +848,7 @@ describe('V2 public story, place, speaker, and media endpoints (#145 Slice 5)', 
       (
         await fetchJson(
           app,
-          '/v2/public/communities/public-alpha/stories?typeOfPlace=Clearing'
+          '/v2/public/communities/public-alpha/stories?typeOfPlace=Archive'
         )
       ).json
     );
@@ -960,10 +962,7 @@ describe('V2 public story, place, speaker, and media endpoints (#145 Slice 5)', 
     expect(parsed.data.attachments[0]!.url).toBe(
       `https://cdn.example.test/v2/public/communities/public-alpha/media/${fileIds.storyMedia1}`
     );
-    expect(parsed.data.points.map((p) => p.id)).toEqual([
-      ids.pRiver,
-      ids.pInterviewLoc,
-    ]);
+    expect(parsed.data.points.map((p) => p.id)).toEqual([ids.pRiver]);
 
     for (const hiddenId of [
       ids.stRestricted,
@@ -991,11 +990,11 @@ describe('V2 public story, place, speaker, and media endpoints (#145 Slice 5)', 
     );
     expect(placesList.status).toBe(200);
     const parsedPlaces = PublicPlacesListResponseSchema.parse(placesList.json);
-    // pRiver (edge), pNoCoords (edge, null coords ok), pInterviewLoc (interviewLocationId)
+    // pRiver (edge), pNoCoords (edge, null coords ok); pInterviewLoc is only
+    // a story's interview place and is in no list (#494)
     expect(parsedPlaces.data.map((p) => p.id)).toEqual([
       ids.pRiver,
       ids.pNoCoords,
-      ids.pInterviewLoc,
     ]);
     const river = parsedPlaces.data[0]!;
     expect(river.description).toBe('<p>Clean bend <strong>here</strong></p>');
@@ -1020,15 +1019,16 @@ describe('V2 public story, place, speaker, and media endpoints (#145 Slice 5)', 
 
     const placeDetail = await fetchJson(
       app,
-      `/v2/public/communities/public-alpha/places/${ids.pInterviewLoc}`
+      `/v2/public/communities/public-alpha/places/${ids.pRiver}`
     );
     expect(placeDetail.status).toBe(200);
     expect(
       PublicPlaceDetailResponseSchema.parse(placeDetail.json).data.id
-    ).toBe(ids.pInterviewLoc);
+    ).toBe(ids.pRiver);
 
     for (const hiddenPlaceId of [
       ids.pRestricted,
+      ids.pInterviewLoc, // an interview place opens for nobody through its story (#494)
       ids.pStoryless,
       ids.pMembersOnly,
       ids.pBirthplaceOnly, // birthplaceId alone never exposes a place
@@ -1275,7 +1275,7 @@ describe('PR #243 Slice 5 review fixes', () => {
       for (let i = 0; i < 8; i++) {
         sevenParams.append(
           'typeOfPlace',
-          i === 0 ? 'Clearing' : `OtherType${i}`
+          i === 0 ? 'Archive' : `OtherType${i}`
         );
         sevenParams.append('topic', i === 0 ? 'Fishing' : `OtherTopic${i}`);
         sevenParams.append('language', i === 0 ? 'Portuguese' : `lang${i}`);
@@ -1945,7 +1945,8 @@ describe('PR #243 Slice 5 review fixes', () => {
       expect(storedPlaceEdges).toHaveLength(3);
 
       // 2) Slice 4 detail and Slice 5 share identical place/speaker visibility
-      //    (including interviewLocationId & interviewerId) + sanitised >20k community desc
+      //    (the interviewer is associated; the interview place is not, #494)
+      //    + sanitised >20k community desc
       const commDetail = await fetchJson(
         isoApp,
         '/v2/public/communities/parity-village'
@@ -1958,13 +1959,12 @@ describe('PR #243 Slice 5 review fixes', () => {
       expect(parsedComm.data.points.map((p) => p.id)).toEqual([
         placeA!.id,
         placeB!.id,
-        interviewOnlyPlace!.id,
       ]);
       expect(
         parsedComm.data.filters
           .filter((f) => f.category === 'place')
           .map((f) => f.value)
-      ).toEqual([placeA!.id, placeB!.id, interviewOnlyPlace!.id]);
+      ).toEqual([placeA!.id, placeB!.id]);
       expect(
         parsedComm.data.filters
           .filter((f) => f.category === 'speaker')
@@ -1973,8 +1973,11 @@ describe('PR #243 Slice 5 review fixes', () => {
       expect(parsedList.data.points.map((p) => p.id)).toEqual([
         placeA!.id,
         placeB!.id,
-        interviewOnlyPlace!.id,
       ]);
+      // The story still names its interview place.
+      expect(parsedDetail.data.interviewLocation).toEqual({
+        name: 'Interview Only Place',
+      });
 
       const allLogs = JSON.stringify([
         ...errSpy.mock.calls,

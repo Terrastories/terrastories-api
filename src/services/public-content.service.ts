@@ -41,6 +41,7 @@ import {
   type PublicStoryDetailResponse,
   type PublicStorySort,
   type PublicStorySummary,
+  type StoryInterviewLocation,
 } from '../shared/schemas/public-content.js';
 import type {
   CommunityBoundingBox,
@@ -59,6 +60,7 @@ import {
 } from './public-communities.service.js';
 import {
   PublicContentRepository,
+  type InterviewLocationRecord,
   type PublicExternalMediaLinkRecord,
   type PublicPlaceRecord,
   type PublicSpeakerRecord,
@@ -116,6 +118,21 @@ export function projectPlaceSummary(
     createdAt: iso(row.createdAt),
     updatedAt: iso(row.updatedAt),
   };
+}
+
+/**
+ * A story's interview place (#494): the place summary for a caller who may
+ * open the place, and its name only for everybody else.
+ */
+export function projectInterviewLocation(
+  location: InterviewLocationRecord | null
+): StoryInterviewLocation | null {
+  if (location === null) {
+    return null;
+  }
+  return location.place
+    ? projectPlaceSummary(location.place)
+    : { name: location.name };
 }
 
 export function projectSpeakerSummary(
@@ -432,7 +449,7 @@ export class PublicContentService {
     deps: {
       places: PublicPlaceRecord[];
       speakers: PublicSpeakerRecord[];
-      interviewLocation: PublicPlaceRecord | null;
+      interviewLocation: InterviewLocationRecord | null;
       interviewer: PublicSpeakerRecord | null;
       birthplacesById: Map<number, PublicPlaceRecord>;
       speakerPhotosBySpeakerId: Map<number, string>;
@@ -458,9 +475,7 @@ export class PublicContentService {
       dateInterviewed: story.dateInterviewed
         ? iso(story.dateInterviewed)
         : null,
-      interviewLocation: deps.interviewLocation
-        ? projectPlaceSummary(deps.interviewLocation)
-        : null,
+      interviewLocation: projectInterviewLocation(deps.interviewLocation),
       interviewer: deps.interviewer
         ? projectSpeakerSummary(
             deps.interviewer,

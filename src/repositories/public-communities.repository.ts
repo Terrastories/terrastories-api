@@ -27,6 +27,7 @@ import {
   activeCommunityCondition,
   activeUnrestrictedFileCondition,
   culturalRestrictionsPresence,
+  mappedPlaceConditionForViewer,
   publicCommunityCondition,
   readablePlaceConditionForViewer,
   readableSpeakerConditionForViewer,
@@ -262,7 +263,8 @@ export class PublicCommunitiesRepository {
       .from(places)
       .where(
         and(
-          readablePlaceConditionForViewer(
+          // A map point, not a list row: an interview place is on no map (#494).
+          mappedPlaceConditionForViewer(
             this.database,
             this.tables,
             communityId,
